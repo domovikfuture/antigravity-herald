@@ -1,0 +1,839 @@
+// Offline tests for the Telegram channel: a mocked grammy API transport
+// records every call; no network access happens anywhere in this file.
+
+import { afterEach, describe, expect, test } from "bun:test";
+import type { Database } from "bun:sqlite";
+import { Bot } from "grammy";
+import type { Update } from "grammy/types";
+import { openDatabase } from "../src/db";
+import { appConfigSchema, type AppConfig } from "../src/config";
+import {
+  AcpTurnError,
+  type AcpPermissionRequest,
+  type AcpTurnResult,
+  type AgentRunner,
+  type SendPromptOptions,
+  type StartSessionOptions,
+  type StartSessionResult,
+} from "../src/acp/runner";
+import { createTask, blockTask, getApprovalRecord, getTask, listTaskEvents } from "../src/kanban/state";
+import { HubOrchestrator, type HubDeps, type HubEvent } from "../src/hub/orchestrator";
+import { TelegramChannel, splitMessage, BLOCKED_QUESTION_EVENT } from "../src/channels/telegram";
+
+// ---------------------------------------------------------------------------
+// Fixtures
+// ---------------------------------------------------------------------------
+
+const SECRET = "super-secret-hub-token-9f2";
+const TOKEN = "123456:TEST-TOKEN-xyz";
+const BOT_USERNAME = "agy_hub_test_bot";
+const BOT_INFO = {
+  id: 42,
+  is_bot: true as const,
+  first_name: "Test",
+  username: BOT_USERNAME,
+  can_join_groups: false,
+  can_read_all_group_messages: false,
+  supports_guest_queries: false,
+  supports_inline_queries: false,
+  needs_inline_query_location: false,
+  can_connect_to_business: false,
+  has_main_web_app: false,
+  has_topics_enabled: false,
+  allows_users_to_create_topics: false,
+  has_topic_sidebar: false,
+  can_manage_bots: false,
+  supports_join_request_queries: false,
+};
+const OWNER_ID = 101;
+const CHAT_ID = 777000;
+const HUB_CWD = "/tmp/agyhub-telegram-tests";
+
+function makeConfig(): AppConfig {
+  return appConfigSchema.parse({
+    profile: "tests",
+    projects: [{ slug: "demo", paths: ["/tmp/demo"] }],
+  });
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/** Polls `fn()` until true or the deadline passes. */
+async function pollUntil(fn: () => boolean, timeoutMs = 2000, intervalMs = 10): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (fn()) return;
+    await sleep(intervalMs);
+  }
+  throw new Error("pollUntil: condition not met in time");
+}
+
+// ---------------------------------------------------------------------------
+// Scripted in-memory FakeRunner (offline AgentRunner)
+// ---------------------------------------------------------------------------
+
+interface TurnScript {
+  text?: string;
+  deltas?: string[];
+  /** Delay between deltas so the edit throttle has time to fire. */
+  deltaDelayMs?: number;
+  permission?: { title: string; preview: string; kind?: "tool" | "question" };
+  throw?: Error;
+}
+
+function startResult(sessionId: string): StartSessionResult {
+  return { sessionId, agentCapabilities: {}, loadSessionSupported: true, systemPromptAppendSupported: true };
+}
+
+class FakeRunner implements AgentRunner {
+  readonly prompts: { sessionId: string; prompt: string; opts?: SendPromptOptions }[] = [];
+  readonly decisions: ("allow" | "deny")[] = [];
+  private callIndex = 0;
+  private sessionCount = 0;
+
+  constructor(private readonly scripts: TurnScript[]) {}
+
+  async startSession(_opts: StartSessionOptions): Promise<StartSessionResult> {
+    return startResult(`s_${this.sessionCount++}`);
+  }
+
+  async loadSession(sessionId: string): Promise<StartSessionResult> {
+    return startResult(sessionId);
+  }
+
+  async sendPrompt(sessionId: string, prompt: string, opts?: SendPromptOptions): Promise<AcpTurnResult> {
+    this.prompts.push({ sessionId, prompt, opts });
+    const script: TurnScript = this.scripts[this.callIndex++] ?? {};
+    if (script.permission !== undefined) {
+      const handler = opts?.onPermissionRequest;
+      if (!handler) throw new AcpTurnError("FakeRunner: no permission handler registered");
+      const request: AcpPermissionRequest = {
+        sessionId,
+        requestId: this.callIndex,
+        toolCallId: `tool_${this.callIndex}`,
+        kind: script.permission.kind ?? "tool",
+        title: script.permission.title,
+        preview: script.permission.preview,
+        options: [{ optionId: "allow_once", name: "Allow once", kind: "allow_once" }],
+        reason: "requires approval",
+        signal: new AbortController().signal,
+      };
+      this.decisions.push(await handler(request));
+    }
+    if (script.deltas !== undefined) {
+      for (const delta of script.deltas) {
+        if (script.deltaDelayMs !== undefined) await sleep(script.deltaDelayMs);
+        opts?.onEvent?.({ type: "text_delta", sessionId, text: delta });
+      }
+    }
+    if (script.throw !== undefined) throw script.throw;
+    return { sessionId, stopReason: "end_turn", text: script.text ?? "ok", cancelled: false };
+  }
+
+  async cancel(_sessionId: string): Promise<void> {}
+  async closeSession(_sessionId: string): Promise<void> {}
+  async close(): Promise<void> {}
+}
+
+// ---------------------------------------------------------------------------
+// Mock Telegram API transport
+// ---------------------------------------------------------------------------
+
+interface RecordedCall {
+  method: string;
+  payload: Record<string, unknown>;
+}
+
+interface SentMessage {
+  messageId: number;
+  chatId: number;
+  text: string;
+}
+
+/** One scripted transport failure; null falls through to the normal handler. */
+type ScriptedFailure = {
+  ok: false;
+  error_code: number;
+  description: string;
+  parameters?: { retry_after?: number };
+};
+
+class TelegramMock {
+  readonly calls: RecordedCall[] = [];
+  readonly sent: SentMessage[] = [];
+  private nextMessageId = 1000;
+  private readonly liveText = new Map<number, string>();
+  private readonly scripts = new Map<string, (ScriptedFailure | null)[]>();
+
+  /** Scripts the next outcomes for `method`; `null` entries use the normal handler. */
+  scriptNext(method: string, results: (ScriptedFailure | null)[]): void {
+    this.scripts.set(method, [...results]);
+  }
+
+  /** Installs the recording transport on the bot. */
+  install(bot: Bot): void {
+    const handler = async (
+      _prev: unknown,
+      method: string,
+      payload: unknown,
+      signal?: AbortSignal,
+    ): Promise<{ ok: true; result: unknown } | { ok: false; error_code: number; description: string }> => {
+      const record = payload as Record<string, unknown>;
+      this.calls.push({ method, payload: record });
+      const scripted = this.scripts.get(method);
+      if (scripted !== undefined && scripted.length > 0) {
+        const next = scripted.shift();
+        if (next !== null && next !== undefined) return next;
+      }
+      if (method === "getMe") return { ok: true, result: BOT_INFO };
+      if (method === "deleteWebhook") return { ok: true, result: true };
+      if (method === "answerCallbackQuery") return { ok: true, result: true };
+      if (method === "sendMessage" || method === "editMessageText") {
+        const text = String(record.text ?? "");
+        if (text.length > 4096) {
+          return { ok: false, error_code: 400, description: "message is too long" };
+        }
+        const messageId =
+          method === "editMessageText" ? Number(record.message_id) : this.nextMessageId++;
+        if (method === "editMessageText" && this.liveText.get(messageId) === text) {
+          return { ok: false, error_code: 400, description: "message is not modified" };
+        }
+        this.liveText.set(messageId, text);
+        if (method === "sendMessage") {
+          this.sent.push({ messageId, chatId: Number(record.chat_id), text });
+        }
+        return {
+          ok: true,
+          result: { message_id: messageId, chat: { id: Number(record.chat_id) }, date: 1700000000, text },
+        };
+      }
+      if (method === "getUpdates") {
+        if (signal?.aborted) return { ok: true, result: [] };
+        await Promise.race([
+          sleep(25),
+          new Promise<void>((resolve) => {
+            signal?.addEventListener("abort", () => resolve(), { once: true });
+          }),
+        ]);
+        return { ok: true, result: [] };
+      }
+      return { ok: true, result: true };
+    };
+    bot.api.config.use(handler as unknown as Parameters<typeof bot.api.config.use>[0]);
+  }
+
+  byMethod(method: string): RecordedCall[] {
+    return this.calls.filter((call) => call.method === method);
+  }
+
+  sendMessagePayloads(): string[] {
+    return this.byMethod("sendMessage").map((call) => String(call.payload.text ?? ""));
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Update builders
+// ---------------------------------------------------------------------------
+
+let updateSeq = 1;
+let messageSeq = 5000;
+
+function userBody(id: number) {
+  return { id, is_bot: false, first_name: "Owner" };
+}
+
+function textUpdate(fromId: number, text: string, replyToMessageId?: number): Update {
+  const messageId = ++messageSeq;
+  const base = {
+    message_id: messageId,
+    from: userBody(fromId),
+    chat: { id: CHAT_ID, type: "private" },
+    date: 1700000000,
+    text,
+  };
+  const message = replyToMessageId === undefined
+    ? base
+    : { ...base, reply_to_message: { message_id: replyToMessageId, date: 1700000000, text: "question" } };
+  return { update_id: updateSeq++, message } as unknown as Update;
+}
+
+function nonTextUpdate(fromId: number): Update {
+  return {
+    update_id: updateSeq++,
+    message: {
+      message_id: ++messageSeq,
+      from: userBody(fromId),
+      chat: { id: CHAT_ID, type: "private" },
+      date: 1700000000,
+      sticker: { file_id: "x", file_unique_id: "x", width: 1, height: 1, is_animated: false, is_video: false, type: "regular", file_size: 1 },
+    },
+  } as unknown as Update;
+}
+
+function callbackUpdate(fromId: number, data: string, promptMessageId: number): Update {
+  return {
+    update_id: updateSeq++,
+    callback_query: {
+      id: `cbq_${updateSeq}`,
+      from: userBody(fromId),
+      message: { message_id: promptMessageId, chat: { id: CHAT_ID, type: "private" }, date: 1700000000 },
+      chat_instance: "c",
+      data,
+    },
+  } as unknown as Update;
+}
+
+// ---------------------------------------------------------------------------
+// Harness
+// ---------------------------------------------------------------------------
+
+interface Harness {
+  db: Database;
+  orch: HubOrchestrator;
+  runner: FakeRunner;
+  channel: TelegramChannel;
+  mock: TelegramMock;
+  events: HubEvent[];
+  wakes: { count: number };
+}
+
+interface HarnessOptions {
+  chatId?: number;
+  allowedUserIds?: number[];
+  editThrottleMs?: number;
+  approvalTimeoutMs?: number;
+  runUsage?: () => Promise<string>;
+  withBotInfo?: boolean;
+  /** Injectable 429 backoff sleep (records delays instead of waiting). */
+  sleep?: (ms: number) => Promise<void>;
+  retry429CapMs?: number;
+  retry429Max?: number;
+  /** Log recorder (default: swallow log lines). */
+  log?: (message: string) => void;
+}
+
+let activeDb: Database | null = null;
+
+function makeHarness(scripts: TurnScript[] = [], options: HarnessOptions = {}): Harness {
+  const db = openDatabase(":memory:");
+  activeDb = db;
+  const runner = new FakeRunner(scripts);
+  const events: HubEvent[] = [];
+  const wakes = { count: 0 };
+  const orchDeps: HubDeps = {
+    db,
+    config: makeConfig(),
+    secrets: [SECRET],
+    runnerFactory: () => runner,
+    cwd: HUB_CWD,
+    timeouts: { acpIdleTimeoutMs: 60_000, approvalTimeoutMs: options.approvalTimeoutMs ?? 2_000 },
+    ...(options.runUsage !== undefined ? { runUsage: options.runUsage } : {}),
+  };
+  const orch = new HubOrchestrator(orchDeps);
+  orch.subscribe((event) => events.push(event));
+  const bot = options.withBotInfo === false
+    ? new Bot(TOKEN)
+    : new Bot(TOKEN, { botInfo: { ...BOT_INFO } });
+  const mock = new TelegramMock();
+  mock.install(bot);
+  const channel = new TelegramChannel({
+    bot,
+    orchestrator: orch,
+    db,
+    secrets: [SECRET],
+    allowedUserIds: options.allowedUserIds ?? [OWNER_ID],
+    ...(options.chatId !== undefined ? { chatId: options.chatId } : {}),
+    editThrottleMs: options.editThrottleMs,
+    ...(options.sleep !== undefined ? { sleep: options.sleep } : {}),
+    ...(options.retry429CapMs !== undefined ? { retry429CapMs: options.retry429CapMs } : {}),
+    ...(options.retry429Max !== undefined ? { retry429Max: options.retry429Max } : {}),
+    wakeDispatcher: () => {
+      wakes.count += 1;
+    },
+    log: options.log ?? (() => {}), // failures are asserted via calls or the recorder
+  });
+  return { db, orch, runner, channel, mock, events, wakes };
+}
+
+afterEach(async () => {
+  await sleep(30); // let enqueued queue items drain before the db closes
+  if (activeDb !== null) {
+    activeDb.close();
+    activeDb = null;
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+describe("telegram channel", () => {
+  test("allowlist: strangers trigger zero API and orchestrator calls", async () => {
+    const h = makeHarness([{ text: "never" }], { chatId: CHAT_ID });
+    await h.channel.handleIncomingUpdate(textUpdate(202, "hi from stranger"));
+
+    expect(h.mock.calls).toHaveLength(0);
+    expect(h.runner.prompts).toHaveLength(0);
+    const rows = h.db.query("SELECT id FROM messages").all();
+    expect(rows).toHaveLength(0);
+
+    // Empty allowlist rejects everyone.
+    const closed = makeHarness([], { chatId: CHAT_ID, allowedUserIds: [] });
+    await closed.channel.handleIncomingUpdate(textUpdate(OWNER_ID, "anyone"));
+    expect(closed.mock.calls).toHaveLength(0);
+    expect(closed.runner.prompts).toHaveLength(0);
+  });
+
+  test("allowlist: callback from a stranger leaves the approval pending", async () => {
+    const h = makeHarness(
+      [{ permission: { title: "Run shell", preview: `cat ${SECRET}` } }],
+      { chatId: CHAT_ID, approvalTimeoutMs: 60_000 },
+    );
+    await h.orch.handleUserMessage("cli", "deploy please");
+    await pollUntil(() => h.mock.byMethod("sendMessage").some((c) => c.payload.reply_markup !== undefined));
+    const approval = h.events.find((e) => e.type === "approval_needed");
+    expect(approval !== undefined).toBe(true);
+    const id = (approval as { approval: { approvalId: string } }).approval.approvalId;
+    const prompt = h.mock.sent.find((m) => m.text.includes("🔐 Approval required"));
+    expect(prompt).toBeDefined();
+
+    await h.channel.handleIncomingUpdate(callbackUpdate(202, `approve:${id}`, prompt!.messageId));
+
+    expect(h.mock.byMethod("answerCallbackQuery")).toHaveLength(0);
+    expect(h.runner.decisions).toEqual([]);
+    const record = getApprovalRecord(h.db, id);
+    expect(record?.status).toBe("pending");
+  });
+
+  test("inline approve: redacted prompt, single resolution, keyboard removed", async () => {
+    const h = makeHarness(
+      [{ permission: { title: "Run shell", preview: `cat file && echo ${SECRET}` } }, { text: "deployed" }],
+      { chatId: CHAT_ID, approvalTimeoutMs: 60_000 },
+    );
+    await h.orch.handleUserMessage("cli", "deploy please");
+    await pollUntil(() => h.mock.byMethod("sendMessage").some((c) => c.payload.reply_markup !== undefined));
+    const approval = h.events.find((e) => e.type === "approval_needed") as {
+      approval: { approvalId: string };
+    };
+    const id = approval.approval.approvalId;
+    const prompt = h.mock.sent.find((m) => m.text.includes("🔐 Approval required"))!;
+    const promptCall = h.mock.byMethod("sendMessage").find((c) => c.payload.reply_markup !== undefined)!;
+    const markup = promptCall.payload.reply_markup as { inline_keyboard: { callback_data: string }[][] };
+    expect(markup.inline_keyboard[0][0].callback_data).toBe(`approve:${id}`);
+    expect(markup.inline_keyboard[0][1].callback_data).toBe(`deny:${id}`);
+    expect(prompt.text).toContain("[REDACTED]");
+    expect(prompt.text).toContain("Run shell");
+    expect(prompt.text).not.toContain(SECRET);
+    expect(prompt.text).not.toContain(TOKEN);
+
+    await h.channel.handleIncomingUpdate(callbackUpdate(OWNER_ID, `approve:${id}`, prompt.messageId));
+
+    expect(h.runner.decisions).toEqual(["allow"]);
+    const answers = h.mock.byMethod("answerCallbackQuery");
+    expect(answers).toHaveLength(1);
+    expect((answers[0]!.payload.text as string)).toContain("Approved");
+    const edits = h.mock.byMethod("editMessageText");
+    expect(edits.some((c) => String(c.payload.text).includes("✅ Approved via Telegram"))).toBe(true);
+    const edit = edits.find((c) => String(c.payload.text).includes("✅ Approved via Telegram"))!;
+    expect(edit.payload.reply_markup).toBeUndefined();
+    const record = getApprovalRecord(h.db, id);
+    expect(record?.status).toBe("approved");
+    expect(record?.resolvedBy).toBe("telegram");
+
+    // Second click on the same approval: answered, not resolved twice.
+    await h.channel.handleIncomingUpdate(callbackUpdate(OWNER_ID, `approve:${id}`, prompt.messageId));
+    const secondAnswers = h.mock.byMethod("answerCallbackQuery");
+    expect(secondAnswers).toHaveLength(2);
+    expect(secondAnswers[1]!.payload.text).toMatch(/already/i);
+    expect(h.runner.decisions).toEqual(["allow"]);
+    await h.orch.idle();
+  });
+
+  test("inline deny flow resolves with deny", async () => {
+    const h = makeHarness(
+      [{ permission: { title: "Run shell", preview: "ls" } }],
+      { chatId: CHAT_ID, approvalTimeoutMs: 60_000 },
+    );
+    await h.orch.handleUserMessage("cli", "deploy please");
+    await pollUntil(() => h.mock.byMethod("sendMessage").some((c) => c.payload.reply_markup !== undefined));
+    const approval = h.events.find((e) => e.type === "approval_needed") as {
+      approval: { approvalId: string };
+    };
+    const id = approval.approval.approvalId;
+    const prompt = h.mock.sent.find((m) => m.text.includes("🔐 Approval required"))!;
+
+    await h.channel.handleIncomingUpdate(callbackUpdate(OWNER_ID, `deny:${id}`, prompt.messageId));
+    expect(h.runner.decisions).toEqual(["deny"]);
+    const record = getApprovalRecord(h.db, id);
+    expect(record?.status).toBe("denied");
+  });
+
+  test("unknown callback data answers once with Unknown action", async () => {
+    const h = makeHarness([], { chatId: CHAT_ID });
+    await h.channel.handleIncomingUpdate(callbackUpdate(OWNER_ID, "bogus:data", 4242));
+    const answers = h.mock.byMethod("answerCallbackQuery");
+    expect(answers).toHaveLength(1);
+    expect(answers[0]!.payload.text).toBe("Unknown action");
+  });
+
+  test("reply-to-blocked routes the answer into the task and wakes the dispatcher", async () => {
+    const h = makeHarness([], { chatId: CHAT_ID });
+    const task = createTask(h.db, { title: "Pick DB", projectSlug: "demo", workflow: "single-pass", body: "" });
+    blockTask(h.db, task.id, "Which DB?", "s_1");
+
+    const sent = await h.channel.sendTaskQuestion(task.id, "Which DB?");
+    expect(sent).toBe(true);
+    const questionEvents = listTaskEvents(h.db, task.id).filter((e) => e.kind === BLOCKED_QUESTION_EVENT);
+    expect(questionEvents).toHaveLength(1);
+    const questionMessage = h.mock.sent.find((m) => m.text.includes("Which DB?"))!;
+    expect(questionEvents[0]!.payload).toEqual({ chatId: CHAT_ID, messageId: questionMessage.messageId });
+
+    await h.channel.handleIncomingUpdate(textUpdate(OWNER_ID, "use Postgres", questionMessage.messageId));
+
+    expect(getTask(h.db, task.id)?.status).toBe("ready");
+    const unblocked = listTaskEvents(h.db, task.id).filter((e) => e.kind === "unblocked");
+    expect(unblocked).toHaveLength(1);
+    expect(unblocked[0]!.payload.source).toBe("telegram");
+    const answers = h.db
+      .query("SELECT content, role, source FROM messages WHERE content = 'use Postgres'").all();
+    expect(answers).toHaveLength(1);
+    expect(h.wakes.count).toBe(1);
+    expect(h.runner.prompts).toHaveLength(0);
+    expect(h.mock.byMethod("editMessageText").some((c) => String(c.payload.text).includes("Answered from Telegram"))).toBe(true);
+  });
+
+  test("reply to the question of an unblocked task is ignored with a notice", async () => {
+    const h = makeHarness([], { chatId: CHAT_ID });
+    const task = createTask(h.db, { title: "Pick DB", projectSlug: "demo", workflow: "single-pass", body: "" });
+    blockTask(h.db, task.id, "Which DB?", "s_1");
+    await h.channel.sendTaskQuestion(task.id, "Which DB?");
+    // The task is no longer blocked (re-block would be needed; simulate by resolving).
+    const { unblockTask } = await import("../src/kanban/state");
+    unblockTask(h.db, task.id, "already answered", "cli");
+
+    const questionMessage = h.mock.sent.find((m) => m.text.includes("Which DB?"))!;
+    const callsBefore = h.mock.calls.length;
+    await h.channel.handleIncomingUpdate(textUpdate(OWNER_ID, "late answer", questionMessage.messageId));
+
+    expect(getTask(h.db, task.id)?.status).toBe("ready");
+    expect(h.wakes.count).toBe(0);
+    const notice = h.mock.sendMessagePayloads().find((t) => t.includes("the reply was ignored"));
+    expect(notice).toBeDefined();
+    expect(notice).toContain(task.id);
+    expect(h.runner.prompts).toHaveLength(0);
+    expect(h.mock.calls.length).toBeGreaterThan(callsBefore);
+  });
+
+  test("reply to an unrelated bot message is treated as a normal hub message", async () => {
+    const h = makeHarness([{ text: "hub says hi" }], { chatId: CHAT_ID });
+    await h.channel.handleIncomingUpdate(textUpdate(OWNER_ID, "hello hub", 9999));
+    expect(h.runner.prompts).toHaveLength(1);
+    await h.orch.idle();
+    await sleep(50);
+    expect(h.mock.sendMessagePayloads().some((t) => t.includes("hub says hi"))).toBe(true);
+  });
+
+  test("commands: /new, /usage, /tasks route through the orchestrator; foreign bots ignored", async () => {
+    const h = makeHarness([{ text: "hub reply" }], {
+      chatId: CHAT_ID,
+      runUsage: async () => "usage: 42%",
+    });
+
+    await h.channel.handleIncomingUpdate(textUpdate(OWNER_ID, "/new@agy_hub_test_bot"));
+    await pollUntil(() => h.mock.sendMessagePayloads().some((t) => t.includes("Hub session reset")));
+
+    await h.channel.handleIncomingUpdate(textUpdate(OWNER_ID, "/usage"));
+    await pollUntil(() => h.mock.sendMessagePayloads().some((t) => t.includes("usage: 42%")));
+
+    await h.channel.handleIncomingUpdate(textUpdate(OWNER_ID, "/tasks"));
+    await pollUntil(() => h.mock.sendMessagePayloads().some((t) => t.includes("No active tasks")));
+
+    const callsBefore = h.mock.calls.length;
+    const rowsBefore = (h.db.query("SELECT id FROM messages").all() as unknown[]).length;
+    await h.channel.handleIncomingUpdate(textUpdate(OWNER_ID, "/bogus@some_other_bot extra"));
+    expect(h.mock.calls.length).toBe(callsBefore);
+    expect((h.db.query("SELECT id FROM messages").all() as unknown[]).length).toBe(rowsBefore);
+    expect(h.runner.prompts).toHaveLength(0);
+
+    // Plain text: mirrored to the hub, not echoed back, final reply sent.
+    await h.channel.handleIncomingUpdate(textUpdate(OWNER_ID, "hello hub"));
+    expect(h.runner.prompts).toHaveLength(1);
+    await h.orch.idle();
+    await sleep(50);
+    expect(h.mock.sendMessagePayloads().some((t) => t.includes("hello hub"))).toBe(false);
+    expect(h.mock.sendMessagePayloads().some((t) => t.includes("hub reply"))).toBe(true);
+  });
+
+  test("non-text message from an allowlisted user gets a hint", async () => {
+    const h = makeHarness([], { chatId: CHAT_ID });
+    await h.channel.handleIncomingUpdate(nonTextUpdate(OWNER_ID));
+    expect(h.mock.sendMessagePayloads()).toEqual(["Only text messages, photos and documents are supported."]);
+  });
+
+  test("streaming edits are throttled, final edit equals final text, no stale edits", async () => {
+    const h = makeHarness(
+      [{ deltas: ["a", "b", "c", "d"], deltaDelayMs: 30, text: "final reply text" }],
+      { chatId: CHAT_ID, editThrottleMs: 40 },
+    );
+    // A cli-originated user message containing the secret is mirrored redacted.
+    await h.orch.handleUserMessage("cli", `run ${SECRET} deploy`);
+    await h.orch.idle();
+    await sleep(260);
+
+    expect(h.mock.sendMessagePayloads().some((t) => t.includes("[REDACTED]"))).toBe(true);
+    expect(h.mock.sendMessagePayloads().some((t) => t.includes(SECRET))).toBe(false);
+    const allTexts = [
+      ...h.mock.sendMessagePayloads(),
+      ...h.mock.byMethod("editMessageText").map((c) => String(c.payload.text)),
+    ];
+    expect(allTexts.some((t) => t.includes("final reply text"))).toBe(true);
+
+    const editsBefore = h.mock.byMethod("editMessageText").length;
+    expect(editsBefore).toBeLessThanOrEqual(3);
+    const lastEdit = h.mock.byMethod("editMessageText").at(-1);
+    expect(lastEdit).toBeDefined();
+    expect(lastEdit!.payload.text).toBe("final reply text");
+
+    await sleep(150);
+    expect(h.mock.byMethod("editMessageText").length).toBe(editsBefore);
+  });
+
+  test("start/stop: long polling resolves onStart, is idempotent and stops cleanly", async () => {
+    const h = makeHarness([], { withBotInfo: false });
+    await h.channel.start();
+    expect(h.channel.isRunning).toBe(true);
+    expect(h.mock.byMethod("getMe")).toHaveLength(1);
+    expect(h.mock.byMethod("deleteWebhook")).toHaveLength(1);
+
+    await h.channel.start(); // no-op
+    expect(h.channel.isRunning).toBe(true);
+
+    await h.channel.stop();
+    expect(h.channel.isRunning).toBe(false);
+    await h.channel.stop(); // idempotent
+    expect(h.channel.isRunning).toBe(false);
+  });
+
+  test("long text is split into chunks under the Telegram hard limit", async () => {
+    const h = makeHarness([], { chatId: CHAT_ID });
+    const ok = await h.channel.sendNotice("lorem ipsum ".repeat(750)); // 9000 chars
+    expect(ok).toBe(true);
+    const messages = h.mock.sent;
+    expect(messages.length).toBeGreaterThanOrEqual(2);
+    for (const message of messages) {
+      expect(message.text.length).toBeLessThanOrEqual(4096);
+    }
+    expect(messages.map((m) => m.text).join("")).toContain("lorem ipsum");
+  });
+
+  test("sendNotice without a known chat id fails without API calls; chat id is learned", async () => {
+    const h = makeHarness([]);
+    expect(await h.channel.sendNotice("anyone there?")).toBe(false);
+    expect(h.mock.calls).toHaveLength(0);
+
+    await h.channel.handleIncomingUpdate(textUpdate(OWNER_ID, "hi", undefined));
+    const stored = h.db.query("SELECT value FROM hub_state WHERE key = 'telegram_chat_id'").get() as
+      | { value: string }
+      | null;
+    expect(stored?.value).toBe(String(CHAT_ID));
+
+    expect(await h.channel.sendNotice("now I can talk")).toBe(true);
+    expect(h.mock.sent.every((m) => m.chatId === CHAT_ID)).toBe(true);
+  });
+
+  test("turn_error delivers exactly one failure message", async () => {
+    const h = makeHarness([{ throw: new Error("boom") }], { chatId: CHAT_ID });
+    await h.orch.handleUserMessage("cli", "break it");
+    await h.orch.idle();
+    await sleep(120);
+
+    const matching = [
+      ...h.mock.sendMessagePayloads(),
+      ...h.mock.byMethod("editMessageText").map((c) => String(c.payload.text)),
+    ].filter((t) => t.includes("Turn failed: boom"));
+    expect(matching).toHaveLength(1);
+  });
+
+  // ------------------------------------------------ fence-safe chunking
+
+  const fencePattern = /^\s*(`{3,}|~{3,})/;
+  const countFenceLines = (text: string): number =>
+    text.split("\n").filter((line) => fencePattern.test(line)).length;
+
+  function makeFencedText(): { text: string; codeBody: string } {
+    const codeBody = Array.from(
+      { length: 200 },
+      (_, i) => `const value${i} = ${i} * 3; // compute value number ${i}`,
+    ).join("\n");
+    const text = [
+      "# Report",
+      "",
+      "Prose before the fenced block.",
+      "",
+      "```js",
+      codeBody,
+      "```",
+      "",
+      "Trailing prose after the code block.",
+      "tail line",
+    ].join("\n");
+    return { text, codeBody };
+  }
+
+  test("splitMessage cuts around fenced code blocks with balanced fences", () => {
+    const { text, codeBody } = makeFencedText();
+    expect(text.length).toBeGreaterThan(6000);
+    // The opening fence sits well before the default limit so the natural cut
+    // would land inside the block.
+    expect(text.indexOf("```js")).toBeLessThan(100);
+
+    const chunks = splitMessage(text);
+    expect(chunks.length).toBeGreaterThan(1);
+    for (const chunk of chunks) {
+      expect(chunk.length).toBeLessThanOrEqual(3800);
+      expect(countFenceLines(chunk) % 2).toBe(0);
+    }
+
+    // Stripping every fence line and re-joining keeps the code body intact.
+    const stripped = chunks
+      .map((chunk) => chunk.split("\n").filter((line) => !fencePattern.test(line)).join("\n"))
+      .join("\n");
+    expect(stripped).toContain(codeBody);
+  });
+
+  test("sendNotice of fenced text sends payloads under the hard limit with balanced fences", async () => {
+    const h = makeHarness([], { chatId: CHAT_ID });
+    const { text, codeBody } = makeFencedText();
+    const ok = await h.channel.sendNotice(text);
+    expect(ok).toBe(true);
+
+    const payloads = h.mock.sendMessagePayloads();
+    expect(payloads.length).toBeGreaterThan(1);
+    for (const payload of payloads) {
+      expect(payload.length).toBeLessThanOrEqual(4096);
+      expect(countFenceLines(payload) % 2).toBe(0);
+    }
+    const stripped = payloads
+      .map((payload) => payload.split("\n").filter((line) => !fencePattern.test(line)).join("\n"))
+      .join("\n");
+    expect(stripped).toContain(codeBody);
+  });
+
+  // ------------------------------------------------------- 429 handling
+
+  const tooManyRequests = (retryAfter: number) => ({
+    ok: false as const,
+    error_code: 429,
+    description: `Too Many Requests: retry after ${retryAfter}`,
+    parameters: { retry_after: retryAfter },
+  });
+
+  test("429 with retry_after is retried with capped sleeps and then succeeds", async () => {
+    const sleeps: number[] = [];
+    const h = makeHarness([], {
+      chatId: CHAT_ID,
+      retry429CapMs: 3000,
+      sleep: async (ms) => {
+        sleeps.push(ms);
+      },
+    });
+    h.mock.scriptNext("sendMessage", [tooManyRequests(2), tooManyRequests(7), null]);
+
+    const ok = await h.channel.sendNotice("hello retry");
+    expect(ok).toBe(true);
+    expect(h.mock.sent).toHaveLength(1);
+    expect(sleeps).toEqual([2000, 3000]);
+  });
+
+  test("429 forever exhausts retries and sendNotice resolves false", async () => {
+    const sleeps: number[] = [];
+    const h = makeHarness([], {
+      chatId: CHAT_ID,
+      retry429Max: 2,
+      sleep: async (ms) => {
+        sleeps.push(ms);
+      },
+    });
+    h.mock.scriptNext("sendMessage", [
+      tooManyRequests(1),
+      tooManyRequests(1),
+      tooManyRequests(1),
+      tooManyRequests(1),
+    ]);
+
+    const ok = await h.channel.sendNotice("hello doomed");
+    expect(ok).toBe(false);
+    expect(h.mock.byMethod("sendMessage")).toHaveLength(3);
+    expect(h.mock.sent).toHaveLength(0);
+    expect(sleeps).toHaveLength(2);
+  });
+
+  test("editMessageText 400 'message is not modified' is success without retry or log", async () => {
+    const logs: string[] = [];
+    const h = makeHarness(
+      [{ deltas: ["alpha ", "beta", "gamma"], deltaDelayMs: 30, text: "alpha beta gamma FINAL" }],
+      { chatId: CHAT_ID, editThrottleMs: 40, log: (m) => logs.push(m) },
+    );
+    h.mock.scriptNext("editMessageText", [
+      { ok: false, error_code: 400, description: "Bad Request: message is not modified" },
+      { ok: false, error_code: 400, description: "Bad Request: message is not modified" },
+    ]);
+
+    await h.orch.handleUserMessage("cli", "stream please");
+    await h.orch.idle();
+    await sleep(250);
+
+    // Exactly ONE edit (no plain-text retry), and no error was logged.
+    const edits = h.mock.byMethod("editMessageText");
+    expect(edits).toHaveLength(1);
+    expect(edits[0]!.payload.text).toBe("alpha beta gamma FINAL");
+    expect(logs.some((m) => m.includes("editMessageText failed"))).toBe(false);
+    await sleep(100);
+    expect(h.mock.byMethod("editMessageText")).toHaveLength(1);
+  });
+
+  // --------------------------------------- concurrent approve/deny clicks
+
+  test("rapid approve then deny clicks resolve once and never double-edit the prompt", async () => {
+    const h = makeHarness(
+      [{ permission: { title: "Run shell", preview: "ls" } }, { text: "deployed" }],
+      { chatId: CHAT_ID, approvalTimeoutMs: 60_000 },
+    );
+    await h.orch.handleUserMessage("cli", "deploy please");
+    await pollUntil(() => h.mock.byMethod("sendMessage").some((c) => c.payload.reply_markup !== undefined));
+    const approval = h.events.find((e) => e.type === "approval_needed") as {
+      approval: { approvalId: string };
+    };
+    const id = approval.approval.approvalId;
+    const prompt = h.mock.sent.find((m) => m.text.includes("🔐 Approval required"))!;
+
+    // Two clicks racing for the same approval.
+    await Promise.all([
+      h.channel.handleIncomingUpdate(callbackUpdate(OWNER_ID, `approve:${id}`, prompt.messageId)),
+      h.channel.handleIncomingUpdate(callbackUpdate(OWNER_ID, `deny:${id}`, prompt.messageId)),
+    ]);
+    await sleep(80); // let the queued prompt edits drain
+
+    // Exactly one resolution and one "already resolved" toast.
+    expect(h.runner.decisions).toEqual(["allow"]);
+    const answers = h.mock.byMethod("answerCallbackQuery");
+    expect(answers).toHaveLength(2);
+    expect(answers.some((c) => String(c.payload.text).includes("Approved"))).toBe(true);
+    expect(answers.some((c) => c.payload.text === "Already resolved elsewhere")).toBe(true);
+
+    // Exactly one prompt edit, showing approval, keyboard removed, no
+    // "(already resolved)" appended by the losing click.
+    const approvedEdits = h.mock
+      .byMethod("editMessageText")
+      .filter((c) => String(c.payload.text).includes("Approved via Telegram"));
+    expect(approvedEdits).toHaveLength(1);
+    expect(approvedEdits[0]!.payload.reply_markup).toBeUndefined();
+    expect(
+      h.mock.byMethod("editMessageText").some((c) => String(c.payload.text).includes("(already resolved)")),
+    ).toBe(false);
+    expect(getApprovalRecord(h.db, id)?.status).toBe("approved");
+    await h.orch.idle();
+  });
+});

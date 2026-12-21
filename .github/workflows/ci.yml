@@ -1,0 +1,16 @@
+# Gates for the public repository (release spec §3.3): offline, no secret access.
+# setup-bun takes the Bun version from package.json "engines.bun" (>= 1.4).
+on:
+  push:
+  pull_request:
+
+jobs:
+  gates:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: oven-sh/setup-bun@v2
+      - run: bun install --frozen-lockfile
+      - run: bun test
+      - run: bun x tsc --noEmit
+      - run: bun x tsc --noEmit --noUnusedLocals --noUnusedParameters

@@ -1,0 +1,1134 @@
+// Kanban worker pipelines (spec sections 5.3 and 5.6).
+//
+// runTaskPipeline drives one task through either:
+// - "single-pass": one worker turn; the agent performs the git handoff itself
+//   per the profile's workflow instructions, or
+// - "gated": worker turn -> read-only judge loop (up to maxJudgeRounds) ->
+//   deterministic finalizer (git push + optional finalizerCommand).
+//
+// Hard guarantees:
+// - Every string that reaches the database or a notification passes through
+//   redactSecrets(text, deps.secrets).
+// - Permission requests register with the shared ApprovalBroker, freeze the
+//   task timeout clock, and default to deny on timeout/abort.
+// - Judge turns are read-only: every permission request is denied.
+// - git push is deterministic daemon-side code (never the agent), never
+//   --force, and never on a default-looking branch.
+// - Expected failures never throw out of runTaskPipeline; unexpected
+//   exceptions fail the task with a redacted message.
+
+import type { Database } from "bun:sqlite";
+import { readFileSync, statSync } from "node:fs";
+import { join } from "node:path";
+import { buildSafeAcpEnv } from "../acp/env";
+import {
+  isAuthRequiredError,
+  isQuotaErrorValue,
+  isQuotaTurnText,
+  type AcpPermissionRequest,
+  type AcpTurnResult,
+  type AgentRunner,
+  type SendPromptOptions,
+} from "../acp/runner";
+import { defaultHomeDir, type AppConfig } from "../config";
+import { loadProjectMemory, renderProjectFactsAppendix } from "../memory";
+import { redactSecrets } from "../redact";
+import { composeWorkerSystemPromptAppend, renderWorkerSkillsAppendix } from "../skills/render";
+import { findProjectByPath, loadSkillCatalog } from "../skills/store";
+import {
+  appendMessage,
+  attachTaskWorkspace,
+  blockTask,
+  completeTask,
+  createApprovalRecord,
+  failTask,
+  getApprovalRecord,
+  getTask,
+  markWaitingApproval,
+  resolveApprovalRecord,
+  resumeTaskFromApproval,
+  scheduleQuotaRetry,
+  setTaskSessionId,
+  startTask,
+  type TaskRecord,
+  type TaskWorkflow,
+} from "./state";
+import { ensureTaskWorktree, getDiffAndCommits, isInsideDirectory, pushBranch as pushBranchDefault } from "./worktree";
+
+// ---------------------------------------------------------------------------
+// Small helpers
+// ---------------------------------------------------------------------------
+
+function defaultNowSec(): number {
+  return Math.floor(Date.now() / 1000);
+}
+
+/** Truncates to `max` characters without appending a marker. */
+function truncate(text: string, max: number): string {
+  return text.length <= max ? text : text.slice(0, max);
+}
+
+/** Keeps the tail of `text` (for stderr/stdout excerpts). */
+function tail(text: string, max = 2000): string {
+  const trimmed = text.trim();
+  return trimmed.length <= max ? trimmed : `…${trimmed.slice(trimmed.length - max)}`;
+}
+
+// ---------------------------------------------------------------------------
+// Prompts
+// ---------------------------------------------------------------------------
+
+function defaultWorkflowInstructions(workflow: TaskWorkflow): string {
+  const lines = [
+    "Work only inside the workspace directory you were assigned; do not touch other checkouts.",
+    "Commit your work with English conventional commit messages (feat:, fix:, chore:, test:).",
+    "Never use --no-verify and never force-push.",
+    "Run the repository's quality gates (tests, typecheck, lint) before you finish.",
+  ];
+  if (workflow === "gated") {
+    lines.push(
+      "Do not push and do not open pull requests: the hub pushes the branch and runs the finalizer after the review pass passes.",
+    );
+  } else {
+    lines.push(
+      "Complete the git handoff yourself exactly as the profile's workflow instructions describe; still never use --no-verify or force-push.",
+    );
+  }
+  lines.push(
+    'If you need a business or product decision, stop and ask by running: agy-hub task block <task-id> --question "your question".',
+  );
+  lines.push("End your final message with a short summary of what you did.");
+  return lines.join("\n");
+}
+
+/** Loads the project's workflow file content, or undefined when absent/unreadable. */
+function loadWorkflowText(project: AppConfig["projects"][number]): string | undefined {
+  const workflowFile = project.workflowFile;
+  if (workflowFile === undefined || workflowFile.length === 0) return undefined;
+  try {
+    const content = readFileSync(workflowFile, "utf8").trim();
+    return content.length > 0 ? content : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export function buildTaskPrompt(
+  task: TaskRecord,
+  project: AppConfig["projects"][number],
+  workflow: TaskWorkflow,
+  workflowText?: string,
+): string {
+  const instructions = workflowText !== undefined && workflowText.trim().length > 0
+    ? workflowText
+    : defaultWorkflowInstructions(workflow);
+  const lines = [
+    `You are implementing one Kanban task for the project "${project.slug}".`,
+    "",
+    `Task id: ${task.id}`,
+    `Title: ${task.title}`,
+  ];
+  if (task.body.trim().length > 0) {
+    lines.push("", "Body:", truncate(task.body.trim(), 8000));
+  }
+  lines.push("", "Workflow instructions:", instructions);
+  return `${lines.join("\n")}\n`;
+}
+
+export interface JudgePromptInput {
+  task: TaskRecord;
+  diff: string;
+  commits: string[];
+  dirtyFiles: string[];
+  repoChecks: Array<{ command: string; exitCode: number; output: string }>;
+  workerText: string;
+}
+
+export function buildJudgePrompt(input: JudgePromptInput): string {
+  const checks =
+    input.repoChecks.length > 0
+      ? input.repoChecks
+          .map((check) => `- ${check.command} -> exit ${check.exitCode}\n${tail(check.output, 2000)}`)
+          .join("\n")
+      : "- (no deterministic repo checks were configured)";
+  const commits = input.commits.length > 0 ? input.commits.join("\n") : "(no commits yet)";
+  const diff = input.diff.trim().length > 0 ? truncate(input.diff, 60_000) : "(empty diff)";
+  const dirty = input.dirtyFiles.length > 0 ? input.dirtyFiles.join("\n") : "(none)";
+  const lines = [
+    "You are a strict, READ-ONLY code reviewer. Do not modify any files; report findings only.",
+    "",
+    `Task id: ${input.task.id}`,
+    `Title: ${input.task.title}`,
+  ];
+  if (input.task.body.trim().length > 0) {
+    lines.push(`Body: ${truncate(input.task.body.trim(), 2000)}`);
+  }
+  lines.push(
+    "",
+    "Deterministic repo checks:",
+    checks,
+    "",
+    "Commits under review:",
+    commits,
+    "",
+    "Uncommitted (dirty) files:",
+    dirty,
+    "",
+    "Diff of the changes:",
+    diff,
+    "",
+    "Worker final report:",
+    truncate(input.workerText, 4000),
+    "",
+    "Review the change set for correctness, regressions, security issues, and missing quality gates.",
+    "Answer with a verdict line exactly in one of these forms:",
+    "Verdict: PASS",
+    "Verdict: CHANGES_REQUESTED",
+    "For CHANGES_REQUESTED, list the blocking issues after the verdict line.",
+  );
+  return `${lines.join("\n")}\n`;
+}
+
+function buildFollowUpPrompt(issues: string): string {
+  return [
+    "The review pass requested changes to your work.",
+    "Blocking issues to fix:",
+    issues,
+    "",
+    "Address every blocking issue in the same workspace, run the repository's quality gates again, and commit the fixes with English conventional commit messages. Do not push.",
+    "End your final message with a short summary of what changed.",
+  ].join("\n") + "\n";
+}
+
+export type JudgeVerdict = "PASS" | "CHANGES_REQUESTED";
+
+/** Extracts `Verdict: PASS` / `Verdict: CHANGES_REQUESTED` from judge output. */
+export function parseJudgeVerdict(text: string): { verdict: JudgeVerdict; issues: string } {
+  const verdictPattern = /\bverdict\b\s*[*_:—-]*\s*(pass|changes_requested)/i;
+  const match = verdictPattern.exec(text);
+  if (match === null) {
+    return { verdict: "CHANGES_REQUESTED", issues: "Judge returned no verdict" };
+  }
+  const verdict = match[1]!.toUpperCase() as JudgeVerdict;
+  if (verdict === "PASS") return { verdict: "PASS", issues: "" };
+  const issues = text
+    .split(/\r?\n/)
+    .filter((line) => !verdictPattern.test(line))
+    .join("\n")
+    .trim();
+  return { verdict: "CHANGES_REQUESTED", issues: issues.length > 0 ? issues : text.trim() };
+}
+
+// ---------------------------------------------------------------------------
+// Approval broker
+// ---------------------------------------------------------------------------
+
+export interface ApprovalPending {
+  approvalId: string;
+  /** Hub approvals have no Kanban task and are NULL here. */
+  taskId: string | null;
+  preview: string;
+  title: string;
+  kind: "tool" | "question";
+  createdAt: number;
+}
+
+export interface ApprovalRequestInput {
+  taskId: string | null;
+  acpSessionId?: string | null;
+  toolCallId?: string | null;
+  title: string;
+  kind: "tool" | "question";
+  /** Already-redacted preview; redacted again defensively. */
+  preview: string;
+  /** Aborts when the agent cancels; a fired signal denies the request. */
+  signal?: AbortSignal;
+}
+
+export interface ApprovalResolvedEvent {
+  approvalId: string;
+  /** Hub approvals have no Kanban task and are NULL here. */
+  taskId: string | null;
+  decision: "allow" | "deny";
+  /** Who settled it: the responder source (`cli`, `telegram`, `ws`, …), `timeout`, `system` or `external`. */
+  source: string;
+}
+
+/** How often a waiting approval re-reads its DB row (external `task cancel` detection). */
+export const APPROVAL_ROW_POLL_MS = 1_000;
+
+interface BrokerEntry {
+  pending: ApprovalPending;
+  resolved: boolean;
+  decision: "allow" | "deny" | null;
+  waiters: Array<{
+    resolve: (decision: "allow" | "deny") => void;
+    timer: ReturnType<typeof setTimeout> | null;
+    /** Polls the approvals row so an external `task cancel` releases the waiter. */
+    poll: ReturnType<typeof setInterval> | null;
+  }>;
+}
+
+/**
+ * In-memory registry of pending approvals backed by the `approvals` table.
+ * First resolution wins: resolve(), a wait timeout, and the agent's abort
+ * signal all race through one guarded settle path.
+ */
+export class ApprovalBroker {
+  private readonly entries = new Map<string, BrokerEntry>();
+  private readonly db: Database;
+  private readonly secrets: string[];
+  private readonly now: () => number;
+
+  /** Optional listener invoked with the pending list after every change. */
+  onPendingChange?: (list: ApprovalPending[]) => void;
+
+  /**
+   * Optional listener invoked once per approval when it settles, whatever the
+   * path (human decision, wait timeout, agent abort, owner shutdown, or a row
+   * settled outside this process). Exceptions thrown by it are swallowed.
+   */
+  onResolved?: (event: ApprovalResolvedEvent) => void;
+
+  constructor(db: Database, secrets: string[] = [], now?: () => number) {
+    this.db = db;
+    this.secrets = secrets;
+    this.now = now ?? defaultNowSec;
+  }
+
+  /** Persists a pending approval row and registers the in-memory entry. */
+  register(input: ApprovalRequestInput): ApprovalPending {
+    const preview = redactSecrets(input.preview, this.secrets);
+    const title = redactSecrets(input.title, this.secrets);
+    const record = createApprovalRecord(
+      this.db,
+      {
+        taskId: input.taskId,
+        acpSessionId: input.acpSessionId ?? null,
+        toolCallId: input.toolCallId ?? null,
+        preview,
+      },
+      this.now(),
+    );
+    const pending: ApprovalPending = {
+      approvalId: record.id,
+      taskId: input.taskId,
+      preview,
+      title,
+      kind: input.kind,
+      createdAt: record.createdAt,
+    };
+    const entry: BrokerEntry = { pending, resolved: false, decision: null, waiters: [] };
+    this.entries.set(record.id, entry);
+
+    const signal = input.signal;
+    if (signal !== undefined) {
+      if (signal.aborted) {
+        this.abortEntry(record.id);
+      } else {
+        signal.addEventListener("abort", () => this.abortEntry(record.id), { once: true });
+      }
+    }
+    this.emitChange();
+    return pending;
+  }
+
+  /** Human resolution; the first call wins, later calls report already_resolved. */
+  resolve(approvalId: string, allow: boolean, source: string = "cli"): { ok: boolean; reason?: "not_found" | "already_resolved" } {
+    const entry = this.entries.get(approvalId);
+    if (entry === undefined) return { ok: false, reason: "not_found" };
+    if (entry.resolved) return { ok: false, reason: "already_resolved" };
+    const decision: "allow" | "deny" = allow ? "allow" : "deny";
+    const status = allow ? "approved" : "denied";
+    const record = resolveApprovalRecord(this.db, approvalId, status, source, this.now());
+    entry.resolved = true;
+    if (record === null) {
+      // Row missing or already resolved elsewhere; still release the waiter.
+      this.finishEntry(entry, decision, "external");
+      return { ok: false, reason: "already_resolved" };
+    }
+    this.finishEntry(entry, decision, source);
+    return { ok: true };
+  }
+
+  /**
+   * Waits for a decision. Timeout persists status 'timeout' (resolved_by
+   * 'timeout') and denies; a fired abort signal also denies (persisted as
+   * 'denied' by 'system').
+   */
+  waitDecision(approvalId: string, timeoutMs: number, onTimeout?: () => void): Promise<"allow" | "deny"> {
+    const entry = this.entries.get(approvalId);
+    if (entry === undefined) return Promise.resolve("deny");
+    if (entry.resolved) return Promise.resolve(entry.decision ?? "deny");
+    return new Promise<"allow" | "deny">((resolve) => {
+      const waiter = {
+        resolve,
+        timer: null as ReturnType<typeof setTimeout> | null,
+        poll: null as ReturnType<typeof setInterval> | null,
+      };
+      waiter.timer = setTimeout(() => {
+        if (entry.resolved) return;
+        resolveApprovalRecord(this.db, approvalId, "timeout", "timeout", this.now());
+        entry.resolved = true;
+        this.finishEntry(entry, "deny", "timeout");
+        onTimeout?.();
+      }, timeoutMs);
+      // The row can be settled outside this process (`agy-hub task cancel`
+      // from the terminal writes the DB directly): release the waiter as soon
+      // as the row is no longer pending instead of waiting for the timeout.
+      waiter.poll = setInterval(() => {
+        if (entry.resolved) return;
+        try {
+          const record = getApprovalRecord(this.db, approvalId);
+          if (record === null || record.status !== "pending") {
+            entry.resolved = true;
+            // The row was settled outside this process (e.g. `agy-hub task
+            // cancel`); report who the row says settled it when known.
+            this.finishEntry(entry, "deny", record?.resolvedBy ?? "external");
+          }
+        } catch {
+          // Database closed under us (shutdown): release the waiter and drop
+          // every timer so the timeout path never touches a closed DB either.
+          entry.resolved = true;
+          this.finishEntry(entry, "deny", "system");
+        }
+      }, APPROVAL_ROW_POLL_MS);
+      entry.waiters.push(waiter);
+    });
+  }
+
+  hasPending(): boolean {
+    for (const entry of this.entries.values()) {
+      if (!entry.resolved) return true;
+    }
+    return false;
+  }
+
+  listPending(): ApprovalPending[] {
+    const list: ApprovalPending[] = [];
+    for (const entry of this.entries.values()) {
+      if (!entry.resolved) list.push(entry.pending);
+    }
+    return list;
+  }
+
+  /** Denies and cancels every still-pending approval (owner shutdown); persisted as resolved_by 'system'. */
+  cancelAll(): void {
+    const now = this.now();
+    for (const entry of this.entries.values()) {
+      if (entry.resolved) continue;
+      this.db.run(
+        "UPDATE approvals SET status = 'cancelled', resolved_by = 'system', resolved_at = ? WHERE id = ? AND status = 'pending'",
+        [now, entry.pending.approvalId],
+      );
+      entry.resolved = true;
+      this.finishEntry(entry, "deny", "system");
+    }
+    this.emitChange();
+  }
+
+  /** Abort (agent cancelled): deny the waiter, persist 'denied' by 'system'. */
+  private abortEntry(approvalId: string): void {
+    const entry = this.entries.get(approvalId);
+    if (entry === undefined || entry.resolved) return;
+    resolveApprovalRecord(this.db, approvalId, "denied", "system", this.now());
+    entry.resolved = true;
+    this.finishEntry(entry, "deny", "system");
+  }
+
+  /** Releases the waiters with `decision`, then reports the settlement (`source`) to `onResolved`. */
+  private finishEntry(entry: BrokerEntry, decision: "allow" | "deny", source: string): void {
+    entry.decision = decision;
+    const waiters = entry.waiters.splice(0);
+    entry.waiters = [];
+    for (const waiter of waiters) {
+      if (waiter.timer !== null) clearTimeout(waiter.timer);
+      if (waiter.poll !== null) clearInterval(waiter.poll);
+      waiter.resolve(decision);
+    }
+    this.emitChange();
+    const listener = this.onResolved;
+    if (listener === undefined) return;
+    try {
+      listener({
+        approvalId: entry.pending.approvalId,
+        taskId: entry.pending.taskId,
+        decision,
+        source,
+      });
+    } catch {
+      // A broken listener must never break the approval flow.
+    }
+  }
+
+  private emitChange(): void {
+    const listener = this.onPendingChange;
+    if (listener === undefined) return;
+    try {
+      listener(this.listPending());
+    } catch {
+      // A broken listener must never break the approval flow.
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Task timeout controller (freeze while awaiting a human decision)
+// ---------------------------------------------------------------------------
+
+class TaskTimeoutController {
+  private remainingMs: number;
+  private timer: ReturnType<typeof setTimeout> | null = null;
+  private armedAt: number | null = null;
+  private frozen = false;
+  expired = false;
+
+  constructor(totalMs: number, private readonly onExpire: () => void) {
+    this.remainingMs = Math.max(1, totalMs);
+  }
+
+  arm(): void {
+    if (this.expired) return;
+    this.clearTimer();
+    this.frozen = false;
+    this.armedAt = Date.now();
+    this.timer = setTimeout(() => {
+      this.expired = true;
+      this.onExpire();
+    }, this.remainingMs);
+  }
+
+  /** Stops the clock while a permission request awaits a human. */
+  freeze(): void {
+    if (this.expired || this.armedAt === null || this.frozen) return;
+    const elapsed = Date.now() - this.armedAt;
+    this.remainingMs = Math.max(0, this.remainingMs - elapsed);
+    this.clearTimer();
+    this.frozen = true;
+  }
+
+  /** Continues with the remaining budget. */
+  resume(): void {
+    if (this.expired || !this.frozen) return;
+    this.arm();
+  }
+
+  cancel(): void {
+    this.clearTimer();
+  }
+
+  private clearTimer(): void {
+    if (this.timer !== null) {
+      clearTimeout(this.timer);
+      this.timer = null;
+    }
+    this.armedAt = null;
+    this.frozen = false;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Pipeline types
+// ---------------------------------------------------------------------------
+
+export interface FinalizerContext {
+  taskId: string;
+  branchName: string;
+  repoPath: string;
+  worktreePath: string;
+  summary: string;
+  judgeVerdict: JudgeVerdict;
+  judgeText: string;
+}
+
+/** Runs execution.finalizerCommand deterministically after judge PASS. */
+export async function defaultRunFinalizer(
+  command: string,
+  ctx: FinalizerContext,
+): Promise<{ exitCode: number; stdout: string; stderr: string }> {
+  const env: Record<string, string> = {
+    ...buildSafeAcpEnv(),
+    AGY_HUB_TASK_ID: ctx.taskId,
+    AGY_HUB_BRANCH: ctx.branchName,
+    AGY_HUB_REPO_PATH: ctx.repoPath,
+    AGY_HUB_WORKTREE_PATH: ctx.worktreePath,
+    AGY_HUB_SUMMARY: ctx.summary,
+    AGY_HUB_JUDGE_VERDICT: ctx.judgeVerdict,
+    AGY_HUB_JUDGE_TEXT: ctx.judgeText,
+  };
+  const proc = Bun.spawn(["/bin/sh", "-c", command], {
+    cwd: ctx.worktreePath,
+    env,
+    stdout: "pipe",
+    stderr: "pipe",
+    stdin: "ignore",
+  });
+  const [stdout, stderr] = await Promise.all([
+    new Response(proc.stdout).text(),
+    new Response(proc.stderr).text(),
+  ]);
+  const exitCode = await proc.exited;
+  return { exitCode, stdout, stderr };
+}
+
+export interface WorkerDeps {
+  db: Database;
+  config: AppConfig;
+  secrets: string[];
+  runner: AgentRunner;
+  judgeRunner?: AgentRunner;
+  approvals: ApprovalBroker;
+  project: AppConfig["projects"][number];
+  /**
+   * The hub home whose skill tiers are loaded (spec §6.1); default
+   * `defaultHomeDir()`. The profile and project tiers are read from here,
+   * the repo tier from the task's worktree.
+   */
+  homeDir?: string;
+  /** Broadcast hook; the worker always also appends a redacted chat message. */
+  notify?: (text: string, taskId: string) => void;
+  /** Unix seconds; default Date.now()/1000. */
+  now?: () => number;
+  /** Test overrides for config.runtime.*Sec. */
+  timeouts?: { taskTimeoutMs?: number; approvalTimeoutMs?: number };
+  /** Deterministic repo checks run before each judge round; default: none. */
+  runRepoChecks?: (worktreePath: string) => Promise<Array<{ command: string; exitCode: number; output: string }>>;
+  /** Injectable push (tests use a spy); default: real pushBranch. */
+  pushBranch?: typeof pushBranchDefault;
+  /** Injectable finalizer (tests use a spy); default: defaultRunFinalizer. */
+  runFinalizer?: typeof defaultRunFinalizer;
+}
+
+export interface RunTaskOptions {
+  /** External stop (dispatcher.stop()); leaves the task in_progress. */
+  signal?: AbortSignal;
+  onStage?: (
+    stage: "worktree" | "worker" | "judge" | "finalizer" | "done" | "failed" | "blocked" | "quota_retry",
+    info?: Record<string, unknown>,
+  ) => void;
+}
+
+// `judgeText` (Task 16) carries the FINAL judge text — the PASS text with its
+// non-blocking notes, or the last CHANGES_REQUESTED text with the blocking
+// issues — so the daemon can hand it to the reflector. It is redacted and is
+// not persisted anywhere else; it is absent for tasks without a judge.
+export type PipelineOutcome =
+  | { kind: "done"; summary?: string; reason?: string; judgeText?: string }
+  | { kind: "failed"; summary?: string; reason?: string; judgeText?: string }
+  | { kind: "blocked"; summary?: string; reason?: string; judgeText?: string }
+  | { kind: "quota_retry"; summary?: string; reason?: string }
+  | { kind: "stopped"; summary?: string; reason?: string };
+
+// ---------------------------------------------------------------------------
+// runTaskPipeline
+// ---------------------------------------------------------------------------
+
+type TurnOutcome =
+  | { type: "ok"; text: string }
+  | { type: "agent_blocked" }
+  | { type: "stopped"; reason: string }
+  | { type: "quota" }
+  | { type: "auth"; message: string }
+  | { type: "timeout" }
+  | { type: "failed"; message: string };
+
+type TurnFailure = Exclude<TurnOutcome, { type: "ok"; text: string }>;
+
+/** Picks "dir" vs "worktree" for the task's workspace (spec 5.3 step 1). */
+function resolveWorkspaceKind(task: TaskRecord, repoPath: string): "worktree" | "dir" {
+  const workspacePath = task.workspacePath;
+  if (workspacePath === null || workspacePath.length === 0) return "worktree";
+  try {
+    if (!statSync(workspacePath).isDirectory()) return "worktree";
+    const managedDir = join(repoPath, ".worktrees");
+    return isInsideDirectory(managedDir, workspacePath) ? "worktree" : "dir";
+  } catch {
+    return "worktree";
+  }
+}
+
+function buildSummary(secrets: string[], workerText: string, commits: string[]): string {
+  const text = truncate(redactSecrets(workerText, secrets).trim(), 4000);
+  const commitLines = commits.length > 0 ? commits.join("\n") : "(no commits)";
+  // Commit messages may quote secrets (e.g. pasted tokens); mask them too.
+  return `${text}\nCommits:\n${redactSecrets(commitLines, secrets)}`;
+}
+
+function describeError(err: unknown): string {
+  const message = err instanceof Error ? err.message : String(err);
+  const maybeTail = (err as { stderrTail?: unknown } | null | undefined)?.stderrTail;
+  const stderrTail = typeof maybeTail === "string" ? maybeTail : undefined;
+  return stderrTail !== undefined && stderrTail.length > 0 ? `${message}\n${stderrTail}` : message;
+}
+
+/**
+ * Runs one task through its pipeline. Never throws for expected failures;
+ * unexpected exceptions fail the task with a redacted message (or report
+ * "stopped" when an external stop is in flight).
+ */
+export async function runTaskPipeline(
+  deps: WorkerDeps,
+  taskInput: TaskRecord,
+  opts: RunTaskOptions = {},
+): Promise<PipelineOutcome> {
+  try {
+    return await runPipelineInner(deps, taskInput, opts);
+  } catch (err) {
+    if (opts.signal?.aborted) return { kind: "stopped", reason: "external stop" };
+    const message = describeError(err);
+    try {
+      failTask(deps.db, taskInput.id, redactSecrets(message, deps.secrets), nowSecOf(deps));
+    } catch {
+      // Terminal states reject failTask; the outer outcome is what matters.
+    }
+    // The ACP session is intentionally left for the idle reaper / startup
+    // recovery: closing it here could break a later session/load resume.
+    return { kind: "failed", reason: message };
+  }
+}
+
+function nowSecOf(deps: WorkerDeps): number {
+  return Math.floor((deps.now ?? defaultNowSec)());
+}
+
+async function closeSessionBestEffort(runner: AgentRunner, sessionId: string | null): Promise<void> {
+  if (sessionId === null) return;
+  try {
+    await runner.closeSession(sessionId);
+  } catch {
+    // Best-effort close.
+  }
+}
+
+/**
+ * Renders the worker skills appendix once per pipeline run (spec §6.3): all
+ * three tiers for the task's project — profile + project from the hub home,
+ * repo tier from the task's worktree. Disabled skills or any failure yield
+ * "" so the session appendix stays the workflow text alone.
+ */
+function renderTaskSkillsAppendix(deps: WorkerDeps, worktreePath: string): string {
+  if (!deps.config.skills.enabled) return "";
+  try {
+    const catalog = loadSkillCatalog({
+      homeDir: deps.homeDir ?? defaultHomeDir(),
+      config: deps.config,
+      project: deps.project,
+      repoPath: worktreePath,
+    });
+    return renderWorkerSkillsAppendix(catalog, {
+      cliBinPath: "agy-hub",
+      maxChars: deps.config.skills.maxIndexChars,
+      skillsRepo: deps.project.skillsRepo,
+    });
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * The project facts appendix (memory-facts spec §3.2) for one task: the
+ * comment-stripped text of `projects/<slug>/memory.md` in the hub home, read
+ * when the session starts so a fact saved before the task reaches it without
+ * a daemon restart. `<slug>` is the task's own project when its slug is
+ * configured, else the project owning the session's path (`findProjectByPath`);
+ * a task of no configured project, a project without a file, an unreadable or
+ * comment-only file, and any failure yield "" — the session appendix then
+ * stays what it is without project facts.
+ */
+function renderTaskProjectFactsAppendix(deps: WorkerDeps, task: TaskRecord, worktreePath: string): string {
+  try {
+    const project =
+      deps.config.projects.find((candidate) => candidate.slug === task.projectSlug) ??
+      findProjectByPath(deps.config, worktreePath);
+    if (project === undefined) return "";
+    const status = loadProjectMemory(deps.homeDir ?? defaultHomeDir(), project.slug, deps.config);
+    return renderProjectFactsAppendix(status);
+  } catch {
+    return "";
+  }
+}
+
+async function runPipelineInner(deps: WorkerDeps, taskInput: TaskRecord, opts: RunTaskOptions): Promise<PipelineOutcome> {
+  const db = deps.db;
+  const now = () => nowSecOf(deps);
+  const redact = (text: string) => redactSecrets(text, deps.secrets);
+  const notify = (taskId: string, text: string): void => {
+    const content = redact(text);
+    try {
+      deps.notify?.(content, taskId);
+    } catch {
+      // Broken broadcast hooks must not break the pipeline.
+    }
+    appendMessage(db, { taskId, role: "assistant", source: "system", content }, now());
+  };
+
+  let task = getTask(db, taskInput.id) ?? taskInput;
+
+  // Claim the task when the caller did not already start it (the dispatcher
+  // normally does this atomically before invoking the pipeline).
+  if (task.status === "ready") {
+    task = startTask(db, task.id, undefined, now());
+    opts.onStage?.("worktree");
+  }
+
+  // ------------------------------------------------------------------ timeout
+  const taskTimeoutMs = deps.timeouts?.taskTimeoutMs ?? deps.config.runtime.taskTimeoutSec * 1000;
+  const approvalTimeoutMs = deps.timeouts?.approvalTimeoutMs ?? deps.config.runtime.approvalTimeoutSec * 1000;
+
+  const turnAbort = new AbortController();
+  let sessionId: string | null = null;
+  let timedOut = false;
+  const timeoutController = new TaskTimeoutController(taskTimeoutMs, () => {
+    timedOut = true;
+    turnAbort.abort();
+    if (sessionId !== null) {
+      void deps.runner.cancel(sessionId).catch(() => {});
+    }
+  });
+  timeoutController.arm();
+
+  if (opts.signal !== undefined) {
+    if (opts.signal.aborted) {
+      turnAbort.abort();
+      timeoutController.cancel();
+    } else {
+      opts.signal.addEventListener(
+        "abort",
+        () => {
+          turnAbort.abort();
+          timeoutController.cancel();
+        },
+        { once: true },
+      );
+    }
+  }
+
+  let workerSessionClosed = false;
+  const closeWorkerSession = async (): Promise<void> => {
+    if (workerSessionClosed || sessionId === null) return;
+    workerSessionClosed = true;
+    await closeSessionBestEffort(deps.runner, sessionId);
+  };
+
+  try {
+    // ------------------------------------------------------------- worktree
+    const repoPath = deps.project.paths[0]!;
+    const kind = resolveWorkspaceKind(task, repoPath);
+    const wt = await ensureTaskWorktree({
+      taskId: task.id,
+      project: { slug: deps.project.slug, paths: deps.project.paths, defaultBranch: deps.project.defaultBranch },
+      workspaceKind: kind,
+      workspacePath: kind === "dir" ? task.workspacePath : null,
+      branchName: task.branchName,
+    });
+    const current = getTask(db, task.id) ?? task;
+    if (
+      current.workspacePath !== wt.worktreePath ||
+      current.branchName !== wt.branchName ||
+      current.baseCommit !== wt.baseCommit
+    ) {
+      attachTaskWorkspace(
+        db,
+        task.id,
+        { workspacePath: wt.worktreePath, branchName: wt.branchName, baseCommit: wt.baseCommit },
+        now(),
+      );
+    }
+
+    // -------------------------------------------------------------- session
+    const workflowText = loadWorkflowText(deps.project) ?? defaultWorkflowInstructions(task.workflow);
+    const projectFactsAppendix = renderTaskProjectFactsAppendix(deps, task, wt.worktreePath);
+    const skillsAppendix = renderTaskSkillsAppendix(deps, wt.worktreePath);
+    const systemPromptAppend = composeWorkerSystemPromptAppend(workflowText, projectFactsAppendix, skillsAppendix);
+    sessionId = task.acpSessionId !== null
+      ? (await deps.runner.loadSession(task.acpSessionId, wt.worktreePath, { systemPromptAppend })).sessionId
+      : (await deps.runner.startSession({ cwd: wt.worktreePath, systemPromptAppend })).sessionId;
+    setTaskSessionId(db, task.id, sessionId, now());
+
+    // --------------------------------------------------- permission handler
+    const handlePermissionRequest = async (request: AcpPermissionRequest): Promise<"allow" | "deny"> => {
+      if (request.signal.aborted) return "deny";
+      const pending = deps.approvals.register({
+        taskId: task.id,
+        acpSessionId: sessionId,
+        toolCallId: request.toolCallId,
+        title: redact(request.title),
+        kind: request.kind,
+        preview: request.preview,
+        signal: request.signal,
+      });
+      // A second concurrent permission request may arrive while the task is
+      // already waiting_approval; that is not an error, just do not transition twice.
+      try {
+        markWaitingApproval(db, task.id, now());
+      } catch {
+        // Already waiting_approval (or no longer active); the decision still flows.
+      }
+      notify(
+        task.id,
+        `Approval needed for ${pending.title}: ${pending.preview} (approve: agy-hub task approve ${pending.approvalId} / deny: agy-hub task deny ${pending.approvalId})`,
+      );
+      timeoutController.freeze();
+      try {
+        const decision = await deps.approvals.waitDecision(pending.approvalId, approvalTimeoutMs);
+        // `agy-hub task cancel` settles the row out-of-process: the waiter is
+        // released as "deny"; do not resume a task that is no longer waiting.
+        if (getTask(db, task.id)?.status === "waiting_approval") {
+          resumeTaskFromApproval(db, task.id, decision, now());
+        }
+        return decision;
+      } finally {
+        timeoutController.resume();
+      }
+    };
+
+    const workerSendOpts = (): SendPromptOptions => ({
+      signal: turnAbort.signal,
+      onPermissionRequest: handlePermissionRequest,
+      permissionTimeoutMs: 86_400_000, // the worker manages the approval timeout itself
+      onEvent: () => {},
+    });
+
+    // --------------------------------------------------------- turn helpers
+    const mapTurnError = (err: unknown): TurnFailure => {
+      if (timedOut) return { type: "timeout" };
+      if (isQuotaErrorValue(err)) return { type: "quota" };
+      if (isAuthRequiredError(err)) return { type: "auth", message: describeError(err) };
+      if (opts.signal?.aborted) return { type: "stopped", reason: "external stop" };
+      return { type: "failed", message: describeError(err) };
+    };
+
+    const runWorkerTurn = async (prompt: string): Promise<TurnOutcome> => {
+      let result: AcpTurnResult;
+      try {
+        result = await deps.runner.sendPrompt(sessionId!, prompt, workerSendOpts());
+      } catch (err) {
+        return mapTurnError(err);
+      }
+      const fresh = getTask(db, task.id);
+      if (fresh?.status === "blocked") return { type: "agent_blocked" };
+      if (opts.signal?.aborted) return { type: "stopped", reason: "external stop" };
+      if (timedOut) return { type: "timeout" };
+      if (isQuotaTurnText(result.text)) return { type: "quota" };
+      if (result.cancelled) return { type: "failed", message: "Worker turn was cancelled" };
+      return { type: "ok", text: result.text };
+    };
+
+    /** Performs the state transitions for a failed/stopped turn outcome. */
+    const handleTurnFailure = async (outcome: TurnFailure): Promise<PipelineOutcome> => {
+      switch (outcome.type) {
+        case "agent_blocked": {
+          // Blocked tasks keep their ACP session for later resume.
+          return { kind: "stopped", reason: "blocked" };
+        }
+        case "stopped": {
+          if (sessionId !== null) {
+            try {
+              await deps.runner.cancel(sessionId);
+            } catch {
+              // Best-effort cancel.
+            }
+          }
+          return { kind: "stopped", reason: outcome.reason };
+        }
+        case "quota": {
+          scheduleQuotaRetry(db, task.id, deps.config.runtime.quotaBackoffSec, now());
+          notify(task.id, "Quota exhausted; retry scheduled");
+          opts.onStage?.("quota_retry");
+          await closeWorkerSession();
+          return { kind: "quota_retry" };
+        }
+        case "auth": {
+          blockTask(
+            db,
+            task.id,
+            redact(
+              `Antigravity authentication required: run \`agy login\` and unblock this task. ${outcome.message}`,
+            ),
+            sessionId,
+            now(),
+          );
+          opts.onStage?.("blocked", { reason: "auth_required" });
+          return { kind: "blocked", reason: "auth_required" };
+        }
+        case "timeout": {
+          failTask(db, task.id, redact(`Task timed out after ${Math.max(1, Math.round(taskTimeoutMs / 1000))} s`), now());
+          opts.onStage?.("failed", { reason: "timeout" });
+          await closeWorkerSession();
+          return { kind: "failed", reason: "timeout" };
+        }
+        case "failed": {
+          failTask(db, task.id, redact(outcome.message), now());
+          opts.onStage?.("failed");
+          await closeWorkerSession();
+          return { kind: "failed", reason: outcome.message };
+        }
+      }
+    };
+
+    const completeAsDone = async (workerText: string, extra: string, judgeText?: string): Promise<PipelineOutcome> => {
+      // `agy-hub task cancel` while this worker was running: the user's
+      // transition wins — never resurrect the task as done. A cancel followed
+      // by `task retry` re-claims the task with a new started_at, so an old
+      // run must not complete the new one either.
+      const current = getTask(db, task.id);
+      if (current === null || current.status === "cancelled" || current.startedAt !== task.startedAt) {
+        await closeWorkerSession();
+        return { kind: "stopped", reason: "task cancelled or re-claimed while running" };
+      }
+      const { commits } = await getDiffAndCommits(wt.worktreePath, wt.baseCommit);
+      // The FINAL summary (worker text + commits + extra, e.g. finalizer
+      // stdout) must be masked before it reaches tasks.result_summary,
+      // task_events.payload_json, or notify().
+      const summary = redact(`${buildSummary(deps.secrets, workerText, commits)}${extra}`);
+      completeTask(db, task.id, summary, now());
+      notify(task.id, `Task ${task.id} done`);
+      opts.onStage?.("done");
+      await closeWorkerSession();
+      // The judge text on the outcome is masked too (it reaches the reflector
+      // prompt and the daemon log); the key stays absent without a judge.
+      const maskedJudgeText = judgeText === undefined ? undefined : redact(judgeText);
+      return maskedJudgeText === undefined
+        ? { kind: "done", summary }
+        : { kind: "done", summary, judgeText: maskedJudgeText };
+    };
+
+    // ------------------------------------------------------------- pipeline
+    if (task.workflow === "single-pass") {
+      opts.onStage?.("worker");
+      const turn = await runWorkerTurn(buildTaskPrompt(task, deps.project, "single-pass", workflowText));
+      if (turn.type !== "ok") return await handleTurnFailure(turn);
+      return await completeAsDone(turn.text, "");
+    }
+
+    // Gated: worker -> judge loop -> deterministic finalizer.
+    const judgeRunner = deps.judgeRunner ?? deps.runner;
+    const maxJudgeRounds = Math.max(1, deps.config.execution.maxJudgeRounds);
+    const finalizerCommand = deps.config.execution.finalizerCommand;
+
+    opts.onStage?.("worker");
+    let workerText: string;
+    {
+      const turn = await runWorkerTurn(buildTaskPrompt(task, deps.project, "gated", workflowText));
+      if (turn.type !== "ok") return await handleTurnFailure(turn);
+      workerText = turn.text;
+    }
+
+    let judgeTextFinal = "";
+    for (let round = 1; round <= maxJudgeRounds; round++) {
+      opts.onStage?.("judge", { round });
+      const repoChecks = deps.runRepoChecks
+        ? await deps.runRepoChecks(wt.worktreePath)
+        : [];
+      const { diff, commits, dirtyFiles } = await getDiffAndCommits(wt.worktreePath, wt.baseCommit);
+      const judgePrompt = buildJudgePrompt({ task, diff, commits, dirtyFiles, repoChecks, workerText });
+
+      let judgeText = "";
+      let judgeSessionId: string | null = null;
+      try {
+        // The judge checks the diff against the project's conventions, so it
+        // gets the same project facts as the worker (memory-facts spec §3.2).
+        // Without facts the options object stays `{ cwd }` as before.
+        judgeSessionId = (await judgeRunner.startSession(
+          projectFactsAppendix === "" ? { cwd: wt.worktreePath } : { cwd: wt.worktreePath, systemPromptAppend: projectFactsAppendix },
+        )).sessionId;
+        let judgeResult: AcpTurnResult;
+        try {
+          judgeResult = await judgeRunner.sendPrompt(judgeSessionId, judgePrompt, {
+            signal: turnAbort.signal,
+            onPermissionRequest: () => "deny", // judge turns are strictly read-only
+            permissionTimeoutMs: 86_400_000,
+            onEvent: () => {},
+          });
+        } finally {
+          await closeSessionBestEffort(judgeRunner, judgeSessionId);
+        }
+        // Same post-turn mapping as runWorkerTurn: a judge reporting quota
+        // exhaustion as plain turn-completion text, an external stop, or a
+        // timeout must not be mistaken for a missing verdict
+        // (CHANGES_REQUESTED) and burn a judge round.
+        if (timedOut) return await handleTurnFailure({ type: "timeout" });
+        if (opts.signal?.aborted || judgeResult.cancelled) {
+          return await handleTurnFailure({ type: "stopped", reason: "external stop" });
+        }
+        if (isQuotaTurnText(judgeResult.text)) return await handleTurnFailure({ type: "quota" });
+        judgeText = judgeResult.text;
+      } catch (err) {
+        return await handleTurnFailure(mapTurnError(err));
+      }
+
+      const { verdict, issues } = parseJudgeVerdict(judgeText);
+      if (verdict === "PASS") {
+        judgeTextFinal = judgeText;
+        break;
+      }
+      if (round < maxJudgeRounds) {
+        opts.onStage?.("worker", { round: round + 1, reason: "judge_changes_requested" });
+        const turn = await runWorkerTurn(buildFollowUpPrompt(issues));
+        if (turn.type !== "ok") return await handleTurnFailure(turn);
+        workerText = turn.text;
+        continue;
+      }
+      // Exhausted all judge rounds without a pass.
+      blockTask(
+        db,
+        task.id,
+        redact(`Judge did not pass after ${maxJudgeRounds} round(s). Blocking issues:\n${issues}`),
+        sessionId,
+        now(),
+      );
+      opts.onStage?.("blocked", { reason: "judge_did_not_pass", rounds: maxJudgeRounds });
+      return { kind: "blocked", reason: "judge_did_not_pass", judgeText: redact(judgeText) };
+    }
+
+    if (judgeTextFinal === "" ) {
+      // Unreachable, but keeps TypeScript honest about the loop's exit paths.
+      return { kind: "blocked", reason: "judge_did_not_pass" };
+    }
+
+    // ------------------------------------------------------ stage 3: push +
+    // finalizer
+    opts.onStage?.("finalizer");
+    const pushBranchFn = deps.pushBranch ?? pushBranchDefault;
+    try {
+      await pushBranchFn(wt.worktreePath, wt.branchName);
+    } catch (err) {
+      failTask(db, task.id, redact(describeError(err)), now());
+      opts.onStage?.("failed", { reason: "push_failed" });
+      await closeWorkerSession();
+      return { kind: "failed", reason: "push_failed" };
+    }
+
+    const { commits } = await getDiffAndCommits(wt.worktreePath, wt.baseCommit);
+    const summary = buildSummary(deps.secrets, workerText, commits);
+
+    if (finalizerCommand.trim().length > 0) {
+      const runFinalizerFn = deps.runFinalizer ?? defaultRunFinalizer;
+      const finalized = await runFinalizerFn(finalizerCommand, {
+        taskId: task.id,
+        branchName: wt.branchName,
+        repoPath,
+        worktreePath: wt.worktreePath,
+        summary,
+        judgeVerdict: "PASS",
+        judgeText: judgeTextFinal,
+      });
+      if (finalized.exitCode !== 0) {
+        blockTask(
+          db,
+          task.id,
+          redact(`Finalizer command failed (exit ${finalized.exitCode}): ${tail(finalized.stderr, 2000)}`),
+          sessionId,
+          now(),
+        );
+        opts.onStage?.("blocked", { reason: "finalizer_failed" });
+        return { kind: "blocked", reason: "finalizer_failed", judgeText: redact(judgeTextFinal) };
+      }
+      return await completeAsDone(workerText, `\nJudge: PASS\nFinalizer output:\n${tail(finalized.stdout, 4000)}`, judgeTextFinal);
+    }
+
+    return await completeAsDone(workerText, "\nJudge: PASS", judgeTextFinal);
+  } finally {
+    timeoutController.cancel();
+  }
+}

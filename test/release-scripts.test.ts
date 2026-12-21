@@ -1,0 +1,630 @@
+// Release preparation: the pins of the release path. This file starts with the
+// CHANGELOG pin and is extended by the release-check / publication tasks.
+//
+// The publication script cuts a release from package.json "version" and refuses
+// when the CHANGELOG does not name that version (release spec §3.2), so the
+// newest released heading of CHANGELOG.md and package.json are pinned together
+// here. Both sides are parsed: nothing below names a version literal.
+//
+// The release check (scripts/release-smoke.sh, spec §3.1) and the CI workflow
+// (spec §3.3) are pinned as contracts: the step list, the flags, the gate lines.
+// Running the whole check takes minutes and needs `agy`, so only its cheap
+// paths are exercised here (usage, a failing first step, --keep); the full run
+// is the release procedure itself.
+//
+// The publication script (scripts/publish-snapshot.sh, spec §3.2) is the only
+// code that pushes, so it is exercised for real against local bare
+// repositories (`git init --bare` in a temp dir passed as --remote): the
+// first publication, a second release, every refusal. No test touches the
+// network: the remote is always a path, and the machine's git config is
+// replaced by a test identity so the runs do not depend on it.
+
+import { afterAll, describe, expect, test } from "bun:test";
+import { appendFileSync, copyFileSync, cpSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+const repoRoot = join(import.meta.dir, "..");
+
+/**
+ * The newest released version of a Keep a Changelog file: the first `## [x.y.z]`
+ * heading that is not `## [Unreleased]`. `null` when the file has none.
+ */
+function topChangelogVersion(changelog: string): string | null {
+  for (const line of changelog.split("\n")) {
+    const match = /^## \[([^\]]+)\]/.exec(line);
+    if (match && match[1] !== "Unreleased") return match[1];
+  }
+  return null;
+}
+
+describe("release preparation", () => {
+  test("CHANGELOG.md exists and its top version heading equals the package.json version", () => {
+    const changelogPath = join(repoRoot, "CHANGELOG.md");
+    expect(existsSync(changelogPath)).toBe(true);
+
+    const pkg = JSON.parse(readFileSync(join(repoRoot, "package.json"), "utf8")) as { version: string };
+    expect(topChangelogVersion(readFileSync(changelogPath, "utf8"))).toBe(pkg.version);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Release check — scripts/release-smoke.sh (`bun run release:check`, spec §3.1)
+// ---------------------------------------------------------------------------
+
+const smokeScript = join(repoRoot, "scripts", "release-smoke.sh");
+
+/** The steps of spec §3.1, in order — the `begin "<title>"` calls of the script. */
+const RELEASE_CHECK_STEPS = [
+  "git archive $REF",
+  "bun install --frozen-lockfile",
+  "bun test",
+  "bun x tsc --noEmit",
+  "bun x tsc --noEmit --noUnusedLocals --noUnusedParameters",
+  "init --home <throwaway home> --template personal-direct --non-interactive",
+  "doctor --home <throwaway home>",
+  "--version == package.json version",
+];
+
+/** The gates CI and the release check run after the install (spec §3.3). */
+const CI_GATES = [
+  "bun install --frozen-lockfile",
+  "bun test",
+  "bun x tsc --noEmit",
+  "bun x tsc --noEmit --noUnusedLocals --noUnusedParameters",
+];
+
+const scratchDirs: string[] = [];
+
+/** An empty directory the script may use as TMPDIR, removed with the others afterwards. */
+function makeScratch(): string {
+  const dir = mkdtempSync(join(tmpdir(), "agyhub-release-"));
+  scratchDirs.push(dir);
+  return dir;
+}
+
+function runScript(args: string[], tmp: string): { exitCode: number; stdout: string; stderr: string } {
+  const run = Bun.spawnSync([smokeScript, ...args], {
+    cwd: tmp,
+    env: { ...process.env, TMPDIR: tmp },
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  return { exitCode: run.exitCode, stdout: run.stdout.toString(), stderr: run.stderr.toString() };
+}
+
+afterAll(() => {
+  for (const dir of scratchDirs.splice(0)) {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+describe("release check — scripts/release-smoke.sh", () => {
+  test("exists, is executable (the 0o755 bits) and starts with the strict bash prologue", () => {
+    expect(existsSync(smokeScript)).toBe(true);
+    // Git stores only the executable bit, so the mode is 0755 minus the umask:
+    // assert the three x bits rather than an exact umask-dependent value.
+    expect(statSync(smokeScript).mode & 0o111).toBe(0o111);
+    const source = readFileSync(smokeScript, "utf8");
+    expect(source.startsWith("#!/usr/bin/env bash\n")).toBe(true);
+    expect(source).toContain("set -euo pipefail");
+  });
+
+  test("--help exits 0 and prints the usage (flags and step list)", () => {
+    const run = runScript(["--help"], makeScratch());
+    expect(run.exitCode).toBe(0);
+    expect(run.stdout).toContain("usage: scripts/release-smoke.sh [--ref <ref>] [--keep] [--help]");
+    expect(run.stdout).toContain("--ref <ref>");
+    expect(run.stdout).toContain("--keep");
+    expect(run.stdout).toContain("--help");
+    for (const gate of CI_GATES.slice(1)) expect(run.stdout).toContain(gate);
+  });
+
+  test("an unknown flag and a valueless --ref are usage errors (exit 2) that create no temp dir", () => {
+    const unknownDir = makeScratch();
+    const unknown = runScript(["--bogus"], unknownDir);
+    expect(unknown.exitCode).toBe(2);
+    expect(unknown.stderr).toContain("unknown argument --bogus");
+
+    const valuelessDir = makeScratch();
+    const valueless = runScript(["--ref"], valuelessDir);
+    expect(valueless.exitCode).toBe(2);
+    expect(valueless.stderr).toContain("--ref needs a value");
+
+    const shortDir = makeScratch();
+    expect(runScript(["-x"], shortDir).exitCode).toBe(2);
+
+    // Usage errors exit before mktemp: nothing is left behind.
+    for (const dir of [unknownDir, valuelessDir, shortDir]) expect(readdirSync(dir)).toEqual([]);
+  });
+
+  test("a bad --ref fails at the archive step: exit 1, one FAIL line, no ok line, temp dir removed", () => {
+    const tmp = makeScratch();
+    const run = runScript(["--ref", "no-such-ref-for-the-test"], tmp);
+    expect(run.exitCode).toBe(1);
+    expect(run.stdout).toMatch(/^FAIL 1\. git archive no-such-ref-for-the-test$/m);
+    expect(run.stdout).not.toMatch(/^ok /m);
+    expect(run.stdout).not.toContain("kept:");
+    expect(readdirSync(tmp)).toEqual([]);
+  });
+
+  test("--keep leaves the temp directory in place and prints its path", () => {
+    const tmp = makeScratch();
+    const run = runScript(["--ref", "no-such-ref-for-the-test", "--keep"], tmp);
+    expect(run.exitCode).toBe(1);
+    const kept = /^kept: (.+)$/m.exec(run.stdout)?.[1];
+    expect(kept).toBeDefined();
+    expect(kept!.startsWith(`${tmp}/`)).toBe(true);
+    expect(existsSync(kept!)).toBe(true);
+    expect(readdirSync(tmp)).toEqual([kept!.slice(tmp.length + 1)]);
+  });
+
+  test("runs exactly the spec §3.1 steps in order and touches git read-only (no push, no tag)", () => {
+    const code = readFileSync(smokeScript, "utf8")
+      .split("\n")
+      .filter((line) => !line.trimStart().startsWith("#"))
+      .join("\n");
+    const steps = [...code.matchAll(/^begin "(.*)"$/gm)].map((match) => match[1]);
+    expect(steps).toEqual(RELEASE_CHECK_STEPS);
+
+    const gitSubcommands = [...code.matchAll(/\bgit (?:-C "\$ROOT" )?([a-z-]+)/g)].map((match) => match[1]);
+    expect(gitSubcommands.length).toBeGreaterThanOrEqual(2);
+    for (const subcommand of gitSubcommands) expect(["archive", "rev-parse"]).toContain(subcommand);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// package.json — `bun run release:check`
+// ---------------------------------------------------------------------------
+
+describe("release check — package.json script", () => {
+  test('"release:check" runs scripts/release-smoke.sh', () => {
+    const pkg = JSON.parse(readFileSync(join(repoRoot, "package.json"), "utf8")) as { scripts: Record<string, string> };
+    expect(pkg.scripts["release:check"]).toBe("scripts/release-smoke.sh");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// CI — .github/workflows/ci.yml (spec §3.3)
+// ---------------------------------------------------------------------------
+
+describe("CI — .github/workflows/ci.yml", () => {
+  const workflowPath = join(repoRoot, ".github", "workflows", "ci.yml");
+
+  test("runs on push and pull_request, on ubuntu-latest, with oven-sh/setup-bun", () => {
+    expect(existsSync(workflowPath)).toBe(true);
+    const workflow = readFileSync(workflowPath, "utf8");
+    expect(workflow).toMatch(/^on:\n  push:\n  pull_request:\n/m);
+    expect(workflow).toContain("runs-on: ubuntu-latest");
+    expect(workflow).toContain("oven-sh/setup-bun@");
+  });
+
+  test("runs exactly the four gate lines, in order, and references no secrets and no agy", () => {
+    const workflow = readFileSync(workflowPath, "utf8");
+    const runSteps = workflow
+      .split("\n")
+      .filter((line) => /^\s*-?\s*run:/.test(line))
+      .map((line) => line.replace(/^\s*-?\s*run:\s*/, "").trim());
+    expect(runSteps).toEqual(CI_GATES);
+    expect(workflow).not.toContain("secrets.");
+    expect(workflow).not.toMatch(/\bagy\b/);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Publication — scripts/publish-snapshot.sh (spec §3.2, §3.5)
+// ---------------------------------------------------------------------------
+
+const publishScript = join(repoRoot, "scripts", "publish-snapshot.sh");
+
+/**
+ * The repository the publication tests publish from. In the checkout that is
+ * the checkout itself; inside a `git archive` export (the release check) there
+ * is no `.git`, so a throwaway git repository is built from the tree once —
+ * the script under test resolves its repository from its own path, which is
+ * why the tests run the copy that sits inside this repository.
+ */
+let publishRoot: string | null = null;
+function publicationSource(): string {
+  if (publishRoot !== null) return publishRoot;
+  if (existsSync(join(repoRoot, ".git"))) return (publishRoot = repoRoot);
+  const dir = mkdtempSync(join(tmpdir(), "agyhub-source-"));
+  cpSync(repoRoot, dir, {
+    recursive: true,
+    filter: (src) => !/(?:^|\/)(?:\.git|node_modules|\.worktrees)(?:\/|$)/.test(src),
+  });
+  const env = gitTestEnv(mkdtempSync(join(tmpdir(), "agyhub-source-env-")), "set");
+  git(dir, ["init", "--quiet"], env);
+  git(dir, ["add", "-A"], env);
+  git(dir, ["commit", "--quiet", "-m", "fixture: the exported tree"], env);
+  return (publishRoot = dir);
+}
+function publishFrom(): string {
+  return join(publicationSource(), "scripts", "publish-snapshot.sh");
+}
+const packageVersion = (JSON.parse(readFileSync(join(repoRoot, "package.json"), "utf8")) as { version: string }).version;
+
+/**
+ * The commit subject the script must produce: `agy-hub <version> — <headline>`,
+ * where the headline is the top released CHANGELOG heading without its
+ * `[version]` part (`## [0.1.0] — 2026-12-17` -> `2026-12-17`).
+ */
+function expectedReleaseSubject(): string {
+  const heading = readFileSync(join(repoRoot, "CHANGELOG.md"), "utf8")
+    .split("\n")
+    .find((line) => /^## \[[^\]]+\]/.test(line) && !line.startsWith("## [Unreleased]"));
+  if (heading === undefined) throw new Error("CHANGELOG.md has no released heading");
+  const headline = heading.replace(/^## \[[^\]]+\]/, "").replace(/^\s*[-—–]\s*/, "").trimEnd();
+  return headline.length > 0 ? `agy-hub ${packageVersion} — ${headline}` : `agy-hub ${packageVersion}`;
+}
+
+/** The next patch version after package.json — the second release of the tests. */
+const nextVersion = packageVersion.replace(/\.(\d+)$/, (_, last: string) => `.${Number(last) + 1}`);
+
+const DROPPED_ENV_KEYS = new Set(["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_CONFIG_COUNT", "AGY_HUB_PUBLIC_REMOTE"]);
+const DROPPED_ENV_PREFIXES = ["GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_", "GIT_AUTHOR_", "GIT_COMMITTER_"];
+
+/**
+ * The environment of every git call and script run of these tests: the
+ * machine's git config (identity, init.defaultBranch, hooks) is replaced by a
+ * test identity — or by none (`identity: "unset"`) — and TMPDIR is the scratch
+ * dir, so a kept temp directory is cleaned up with it.
+ */
+function gitTestEnv(tmp: string, identity: "set" | "unset"): Record<string, string> {
+  const env: Record<string, string> = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (value === undefined || DROPPED_ENV_KEYS.has(key) || DROPPED_ENV_PREFIXES.some((prefix) => key.startsWith(prefix))) continue;
+    env[key] = value;
+  }
+  const config = join(tmp, "gitconfig");
+  writeFileSync(config, "[user]\n\tname = agy-hub release test\n\temail = release-test@example.invalid\n");
+  env.GIT_CONFIG_GLOBAL = identity === "set" ? config : "/dev/null";
+  env.GIT_CONFIG_NOSYSTEM = "1";
+  env.TMPDIR = tmp;
+  return env;
+}
+
+/** `git <args>` in `cwd`; the trimmed stdout, or the stderr in the thrown error. */
+function git(cwd: string, args: string[], env: Record<string, string>): string {
+  const run = Bun.spawnSync(["git", ...args], { cwd, env, stdout: "pipe", stderr: "pipe" });
+  if (run.exitCode !== 0) throw new Error(`git ${args.join(" ")} failed: ${run.stderr.toString()}`);
+  return run.stdout.toString().trim();
+}
+
+function runPublish(script: string, args: string[], env: Record<string, string>): { exitCode: number; stdout: string; stderr: string } {
+  const run = Bun.spawnSync([script, ...args], { cwd: env.TMPDIR, env, stdout: "pipe", stderr: "pipe" });
+  return { exitCode: run.exitCode, stdout: run.stdout.toString(), stderr: run.stderr.toString() };
+}
+
+/** A local bare repository under `tmp` standing in for the public remote; its HEAD is `main` (a host's default). */
+function makeBare(tmp: string, env: Record<string, string>): string {
+  const dir = join(tmp, "bare.git");
+  git(tmp, ["init", "--quiet", "--bare", dir], env);
+  git(dir, ["symbolic-ref", "HEAD", "refs/heads/main"], env);
+  return dir;
+}
+
+/** The temp directories a publish run left under `tmp`. */
+function publishTempDirs(tmp: string): string[] {
+  return readdirSync(tmp).filter((name) => name.startsWith("agy-hub-publish."));
+}
+
+interface CloneFixture {
+  dir: string;
+  env: Record<string, string>;
+  /** package.json bumped, CHANGELOG not yet: the script must refuse this ref. */
+  mismatch: string;
+  /** The CHANGELOG entry and a docs change on top: a publishable second release. */
+  release: string;
+  /** A file tracked despite the snapshot's own .gitignore: the release tree would lose it. */
+  ignored: string;
+  /** A file the hygiene test rejects: the publication must stop. */
+  leaky: string;
+}
+
+let cloneFixture: CloneFixture | null = null;
+
+/**
+ * A throwaway clone of the checkout: the refs the private checkout must never
+ * carry (a CHANGELOG mismatch, a second release, a hygiene offender) are
+ * committed here and published from here — the script under test is the
+ * working tree's copy, so the fixture also works before it is committed.
+ */
+function releases(tmp: string): CloneFixture {
+  if (cloneFixture !== null) return cloneFixture;
+  const dir = join(tmp, "src");
+  const env = gitTestEnv(tmp, "set");
+  git(tmp, ["clone", "--quiet", publicationSource(), dir], env);
+  copyFileSync(publishScript, join(dir, "scripts", "publish-snapshot.sh"));
+
+  const commit = (message: string): string => {
+    git(dir, ["add", "-A"], env);
+    git(dir, ["commit", "--quiet", "-m", message], env);
+    return git(dir, ["rev-parse", "HEAD"], env);
+  };
+
+  writeFileSync(join(dir, "package.json"), readFileSync(join(dir, "package.json"), "utf8").replace(`"version": "${packageVersion}"`, `"version": "${nextVersion}"`));
+  const mismatch = commit("bump the version without a CHANGELOG entry");
+
+  const changelog = readFileSync(join(dir, "CHANGELOG.md"), "utf8");
+  writeFileSync(join(dir, "CHANGELOG.md"), changelog.replace("## [Unreleased]\n", `## [Unreleased]\n\n## [${nextVersion}] — 2026-12-18\n\nA docs change.\n`));
+  appendFileSync(join(dir, "README.md"), "\nA docs change for the second release.\n");
+  const release = commit("the second release");
+
+  // Tracked despite the snapshot's own `*.log` rule: `git add -A` would
+  // silently drop it from the release, so the script must refuse this ref.
+  writeFileSync(join(dir, "tracked-but-ignored.log"), "tracked\n");
+  git(dir, ["add", "--force", "tracked-but-ignored.log"], env);
+  const ignored = commit("track a file the snapshot's .gitignore hides");
+
+  // Assembled at runtime: the token shape must not appear in a tracked file.
+  writeFileSync(join(dir, "leak.txt"), `token sk-${"a".repeat(20)}\n`);
+  const leaky = commit("a file the hygiene test rejects");
+
+  cloneFixture = { dir, env, mismatch, release, ignored, leaky };
+  return cloneFixture;
+}
+
+describe("publication — scripts/publish-snapshot.sh", () => {
+  test("exists, is executable (the 0o755 bits), starts with the strict prologue and carries no account, URL or personal path", () => {
+    expect(existsSync(publishScript)).toBe(true);
+    expect(statSync(publishScript).mode & 0o111).toBe(0o111);
+    const source = readFileSync(publishScript, "utf8");
+    expect(source.startsWith("#!/usr/bin/env bash\n")).toBe(true);
+    expect(source).toContain("set -euo pipefail");
+    expect(source).not.toMatch(/https?:\/\/|\/Users\/|\/home\//);
+  });
+
+  test("touches the private checkout read-only and pushes nothing but plain `public main` and `public v<version>` (never forced)", () => {
+    // The usage text, the comments and every quoted message or step title
+    // are dropped; the directory git is pointed at stays visible (a quoted
+    // command substitution that runs git is kept whole).
+    const code = readFileSync(publishScript, "utf8")
+      .replace(/cat <<'USAGE'\n[\s\S]*?\nUSAGE\n/, "")
+      .split("\n")
+      .filter((line) => !line.trimStart().startsWith("#"))
+      .map((line) =>
+        line
+          .replaceAll('"$ROOT"', "ROOT")
+          .replaceAll('"$REPO"', "REPO")
+          .replaceAll('"$WORK"', "WORK")
+          .replaceAll('"$SNAP"', "SNAP")
+          .replaceAll('"$TAG"', "TAG")
+          .replace(/"(?!\$\(git )[^"]*"/g, ""),
+      )
+      .join("\n");
+
+    // Every git call either names its directory — and inside the private
+    // checkout (ROOT) it only ever reads — or is a step command, which runs
+    // in the directory run_step is given: never the checkout. (`git` at the
+    // start of a token: `.git` in a find expression is not a git call.)
+    const gitLines = code.split("\n").filter((line) => /(^|[\s(<])git /.test(line));
+    expect(gitLines.length).toBeGreaterThan(8);
+    for (const line of gitLines) {
+      const pointed = [...line.matchAll(/(^|[\s(<])git -C (ROOT|REPO|WORK) ([a-z-]+)/g)];
+      if (pointed.length > 0) {
+        for (const call of pointed) {
+          if (call[2] === "ROOT") expect(["rev-parse", "show", "archive", "ls-tree"]).toContain(call[3]);
+        }
+        continue;
+      }
+      expect(line).toMatch(/^\s*run_step (SNAP|REPO|WORK) /);
+      expect(line).toMatch(/(^|[\s(<])git (init|remote|clone|checkout|commit|tag|push) /);
+    }
+    // Every ROOT verb is exercised by the canary: rev-parse, show, archive, ls-tree.
+    const rootVerbs = new Set(
+      code
+        .split("\n")
+        .flatMap((line) => [...line.matchAll(/(^|[\s(<])git -C ROOT ([a-z-]+)/g)])
+        .map((call) => call[2]),
+    );
+    expect([...rootVerbs].sort()).toEqual(["archive", "ls-tree", "rev-parse", "show"]);
+    expect(code).not.toMatch(/\bcd ROOT\b/);
+
+    // Two pushes, to `public` only: main and the tag. No force, in any form.
+    const pushes = [...code.matchAll(/(^|[\s(<])git push (\S+) (\S+)/g)];
+    expect(pushes.map((push) => push[0].trimStart())).toEqual(["git push public main", "git push public TAG"]);
+    expect(code).not.toMatch(/--force/);
+    expect(code).not.toMatch(/(^|\s)-f(\s|$)/m);
+  });
+
+  test("--help exits 0 and prints the usage (flags, the env variable, the exit codes)", () => {
+    const run = runPublish(publishFrom(), ["--help"], gitTestEnv(makeScratch(), "set"));
+    expect(run.exitCode).toBe(0);
+    expect(run.stdout).toContain("usage: scripts/publish-snapshot.sh --remote <url> [--ref <ref>] [--init] [--push] [--help]");
+    for (const token of ["--remote <url>", "AGY_HUB_PUBLIC_REMOTE", "--ref <ref>", "--init", "--push", "--help"]) {
+      expect(run.stdout).toContain(token);
+    }
+    expect(run.stdout).toContain("Exit codes: 0 pushed (or dry run ok), 1 refused, 2 usage error.");
+  });
+
+  test("--remote missing (flag and env), an unknown flag and a valueless flag are usage errors (exit 2) that create no temp dir", () => {
+    const tmp = makeScratch();
+    const env = gitTestEnv(tmp, "set");
+
+    const missing = runPublish(publishFrom(), ["--init"], env);
+    expect(missing.exitCode).toBe(2);
+    expect(missing.stderr).toContain("--remote");
+
+    const unknown = runPublish(publishFrom(), ["--remote", "unused", "--bogus"], env);
+    expect(unknown.exitCode).toBe(2);
+    expect(unknown.stderr).toContain("unknown argument --bogus");
+
+    const valuelessRemote = runPublish(publishFrom(), ["--remote"], env);
+    expect(valuelessRemote.exitCode).toBe(2);
+    expect(valuelessRemote.stderr).toContain("--remote needs a value");
+
+    const valuelessRef = runPublish(publishFrom(), ["--remote", "unused", "--ref"], env);
+    expect(valuelessRef.exitCode).toBe(2);
+    expect(valuelessRef.stderr).toContain("--ref needs a value");
+
+    expect(publishTempDirs(tmp)).toEqual([]);
+  });
+
+  test("AGY_HUB_PUBLIC_REMOTE stands in for --remote; an unknown --ref is refused with exit 1", () => {
+    const tmp = makeScratch();
+    const env = { ...gitTestEnv(tmp, "set"), AGY_HUB_PUBLIC_REMOTE: "unused-for-an-unknown-ref" };
+
+    const run = runPublish(publishFrom(), ["--ref", "no-such-ref-for-the-test"], env);
+    expect(run.exitCode).toBe(1);
+    expect(run.stderr).toContain("no-such-ref-for-the-test");
+    expect(publishTempDirs(tmp)).toEqual([]);
+  });
+
+  test("dry run --init: one commit, one annotated tag, the tree of the private checkout, nothing pushed; the temp dir is kept and named", () => {
+    const tmp = makeScratch();
+    const env = gitTestEnv(tmp, "set");
+    const bare = makeBare(tmp, env);
+    const tag = `v${packageVersion}`;
+    const subject = expectedReleaseSubject();
+
+    const run = runPublish(publishFrom(), ["--init", "--ref", "HEAD", "--remote", bare], env);
+    expect(run.exitCode).toBe(0);
+    expect(run.stdout).toMatch(/^dry run — nothing was pushed$/m);
+    expect(run.stdout).toContain(`  remote:  ${bare}`);
+
+    // Kept for inspection: the path is printed and lands under TMPDIR.
+    const kept = /^kept: (.+)$/m.exec(run.stdout)?.[1];
+    expect(kept).toBeDefined();
+    expect(kept!.startsWith(`${tmp}/agy-hub-publish.`)).toBe(true);
+    expect(publishTempDirs(tmp)).toEqual([kept!.slice(tmp.length + 1)]);
+    const repo = join(kept!, "repo");
+
+    expect(git(repo, ["rev-list", "--count", "HEAD"], env)).toBe("1");
+    expect(git(repo, ["branch", "--show-current"], env)).toBe("main");
+    expect(git(repo, ["tag", "-l"], env)).toBe(tag);
+    expect(git(repo, ["cat-file", "-t", tag], env)).toBe("tag");
+    expect(git(repo, ["log", "-1", "--format=%s"], env)).toBe(subject);
+    expect(git(repo, ["tag", "-l", "--format=%(contents:subject)"], env)).toBe(subject);
+    expect(git(repo, ["remote", "get-url", "public"], env)).toBe(bare);
+
+    // The published tree is exactly the tree of the private checkout's HEAD.
+    const checkoutTree = git(publicationSource(), ["ls-tree", "-r", "HEAD"], env);
+    expect(git(repo, ["ls-tree", "-r", "HEAD"], env)).toBe(checkoutTree);
+    expect(git(bare, ["for-each-ref"], env)).toBe("");
+
+    // The summary names the ids and the size of the tree it built.
+    const commitId = git(repo, ["rev-parse", "HEAD"], env);
+    const tagId = git(repo, ["rev-parse", tag], env);
+    expect(tagId).not.toBe(commitId); // annotated: the tag is its own object
+    expect(run.stdout).toContain(`  commit:  ${commitId} ${subject}`);
+    expect(run.stdout).toContain(`  tag:     ${tag} (${tagId})`);
+    const files = checkoutTree.split("\n").length;
+    const bytes = git(publicationSource(), ["ls-tree", "-r", "-l", "HEAD"], env)
+      .split("\n")
+      .map((line) => Number(line.split(/\s+/)[3]))
+      .reduce((sum, size) => sum + size, 0);
+    expect(run.stdout).toContain(`  tree:    ${files} files, ${bytes} bytes`);
+
+    // A commit that reached the remote without its tag (a push cut in half):
+    // the next run does not commit again, it tags the commit already there.
+    git(repo, ["push", "--quiet", bare, "main"], env);
+    const again = runPublish(publishFrom(), ["--ref", "HEAD", "--remote", bare, "--push"], env);
+    expect(again.exitCode).toBe(0);
+    expect(git(bare, ["rev-list", "--count", "main"], env)).toBe("1");
+    expect(git(bare, ["tag", "-l"], env)).toBe(tag);
+    expect(git(bare, ["rev-parse", `${tag}^{commit}`], env)).toBe(commitId);
+  });
+
+  test("--push --init: the bare repository gets main and the annotated tag; a re-run of the same version is refused", () => {
+    const tmp = makeScratch();
+    const env = gitTestEnv(tmp, "set");
+    const bare = makeBare(tmp, env);
+    const tag = `v${packageVersion}`;
+
+    const run = runPublish(publishFrom(), ["--init", "--push", "--ref", "HEAD", "--remote", bare], env);
+    expect(run.exitCode).toBe(0);
+    expect(run.stdout).toContain(`pushed main and ${tag} to ${bare}`);
+    expect(publishTempDirs(tmp)).toEqual([]); // a push leaves nothing behind
+
+    expect(git(bare, ["rev-parse", "--verify", "refs/heads/main"], env)).toMatch(/^[0-9a-f]{40}$/);
+    expect(git(bare, ["cat-file", "-t", tag], env)).toBe("tag");
+    expect(git(bare, ["log", "-1", "--format=%s", "main"], env)).toBe(expectedReleaseSubject());
+    expect(git(bare, ["ls-tree", "-r", "main"], env)).toBe(git(publicationSource(), ["ls-tree", "-r", "HEAD"], env));
+    const first = git(bare, ["rev-parse", "main"], env);
+
+    // The version is on the remote already: refused, and the remote untouched.
+    const again = runPublish(publishFrom(), ["--ref", "HEAD", "--remote", bare, "--push"], env);
+    expect(again.exitCode).toBe(1);
+    expect(again.stderr).toContain(`${tag} is already published`);
+    expect(git(bare, ["rev-parse", "main"], env)).toBe(first);
+    expect(git(bare, ["tag", "-l"], env)).toBe(tag);
+    expect(publishTempDirs(tmp)).toEqual([]);
+  });
+
+  test("git identity unset: refused with exit 1 before anything is built, nothing pushed", () => {
+    const tmp = makeScratch();
+    const env = gitTestEnv(tmp, "unset");
+    const bare = makeBare(tmp, env);
+
+    const run = runPublish(publishFrom(), ["--init", "--push", "--ref", "HEAD", "--remote", bare], env);
+    expect(run.exitCode).toBe(1);
+    expect(run.stderr).toContain("user.name");
+    expect(run.stderr).toContain("user.email");
+    expect(run.stdout).not.toMatch(/^ok /m);
+    expect(git(bare, ["for-each-ref"], env)).toBe("");
+    expect(publishTempDirs(tmp)).toEqual([]);
+  });
+
+  test("CHANGELOG/version mismatch: exit 1, nothing pushed; the fixed ref appends a second commit and tag", () => {
+    const tmp = makeScratch();
+    const fixture = releases(tmp);
+    const bare = makeBare(tmp, fixture.env);
+    const script = join(fixture.dir, "scripts", "publish-snapshot.sh");
+
+    const first = runPublish(publishFrom(), ["--init", "--push", "--ref", "HEAD", "--remote", bare], fixture.env);
+    expect(first.exitCode).toBe(0);
+    const firstCommit = git(bare, ["rev-parse", "main"], fixture.env);
+
+    // package.json names the next version, the CHANGELOG does not: refused
+    // before any snapshot is built, and the remote is exactly as it was.
+    const mismatch = runPublish(script, ["--ref", fixture.mismatch, "--remote", bare, "--push"], fixture.env);
+    expect(mismatch.exitCode).toBe(1);
+    expect(mismatch.stderr).toContain(`add a CHANGELOG entry for ${nextVersion} first`);
+    expect(mismatch.stdout).not.toMatch(/^ok /m);
+    expect(git(bare, ["rev-parse", "main"], fixture.env)).toBe(firstCommit);
+    expect(git(bare, ["tag", "-l"], fixture.env)).toBe(`v${packageVersion}`);
+
+    // With the CHANGELOG entry the same kind of ref becomes the second
+    // release: one more commit on top of the first, one more tag.
+    const second = runPublish(script, ["--ref", fixture.release, "--remote", bare, "--push"], fixture.env);
+    expect(second.exitCode).toBe(0);
+    expect(second.stdout).toContain(`pushed main and v${nextVersion} to ${bare}`);
+    expect(git(bare, ["rev-list", "--count", "main"], fixture.env)).toBe("2");
+    expect(git(bare, ["tag", "-l"], fixture.env)).toBe(`v${packageVersion}\nv${nextVersion}`);
+    expect(git(bare, ["rev-parse", `v${packageVersion}^{commit}`], fixture.env)).toBe(firstCommit);
+    expect(git(bare, ["rev-parse", "main^"], fixture.env)).toBe(firstCommit);
+    expect(git(bare, ["log", "-1", "--format=%s", "main"], fixture.env)).toBe(`agy-hub ${nextVersion} — 2026-12-18`);
+    expect(git(bare, ["ls-tree", "-r", "main"], fixture.env)).toBe(git(fixture.dir, ["ls-tree", "-r", fixture.release], fixture.env));
+  });
+
+  test("a red hygiene test in the snapshot stops the publication: exit 1, nothing committed or pushed", () => {
+    const tmp = makeScratch();
+    const fixture = releases(tmp);
+    const bare = makeBare(tmp, fixture.env);
+    const script = join(fixture.dir, "scripts", "publish-snapshot.sh");
+
+    const run = runPublish(script, ["--init", "--push", "--ref", fixture.leaky, "--remote", bare], fixture.env);
+    expect(run.exitCode).toBe(1);
+    expect(run.stdout).toMatch(/^FAIL 3\. bun test \.\/test\/examples\.test\.ts$/m);
+    expect(run.stdout).toContain("leak.txt");
+    expect(run.stdout).not.toMatch(/^(ok   [4-9]|pushed)/m);
+    expect(git(bare, ["for-each-ref"], fixture.env)).toBe("");
+    expect(publishTempDirs(tmp)).toEqual([]);
+  });
+
+  test("a tracked file the snapshot's own .gitignore would hide is refused: the release tree is the commit's tree exactly", () => {
+    const tmp = makeScratch();
+    const fixture = releases(tmp);
+    const bare = makeBare(tmp, fixture.env);
+    const script = join(fixture.dir, "scripts", "publish-snapshot.sh");
+
+    const run = runPublish(script, ["--init", "--push", "--ref", fixture.ignored, "--remote", bare], fixture.env);
+    expect(run.exitCode).toBe(1);
+    expect(run.stderr).toContain("staged tree is not the tree");
+    expect(run.stdout).toMatch(/^ok   5\. git remote add public <remote>$/m);
+    expect(run.stdout).not.toMatch(/^(ok   [6-9]|pushed)/m);
+    expect(git(bare, ["for-each-ref"], fixture.env)).toBe("");
+    expect(publishTempDirs(tmp)).toEqual([]);
+  });
+});

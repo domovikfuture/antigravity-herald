@@ -1,0 +1,3225 @@
+#!/usr/bin/env bun
+// agy-hub command line interface. Every logic path receives its I/O through
+// `CliIO` (no process.* global reads inside the logic), so the whole CLI runs
+// in-process under tests with fake streams/fetch/launchctl. Machine-readable
+// commands print compact JSON to stdout; human errors go to stderr as
+// `error: ...` and are reflected in the exit code.
+
+import { chmodSync, closeSync, copyFileSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, readSync, statSync, writeFileSync, type Dirent } from "node:fs";
+import * as readline from "node:readline";
+import * as path from "node:path";
+import {
+  appConfigSchema,
+  ConfigError,
+  defaultHomeDir,
+  ensureUserDirs,
+  loadConfig,
+  loadSecrets,
+  readDaemonToken,
+  type AppConfig,
+  type ProjectConfig,
+} from "./config";
+import { openDatabase, withSqliteRetry } from "./db";
+import { formatSearchHit, SearchError, searchHub, type SearchHit } from "./search";
+import {
+  appendMessage,
+  blockTask,
+  cancelTask,
+  createTask,
+  getTask,
+  listTaskEvents,
+  listTasks,
+  retryTask,
+  unblockTask,
+  type TaskStatus,
+  type TaskWorkflow,
+} from "./kanban/state";
+import { CronConfigError, readCronState, type CronChatSink } from "./cron/scheduler";
+import { buildCronJob, jobKind } from "./cron/manager";
+import { mutateConfig } from "./config-store";
+import { AgyAcpRunner, type AgentRunner } from "./acp/runner";
+import { resolveNode24BinDir } from "./acp/env";
+import { runAgyUsage } from "./acp/usage";
+import { redactSecrets, secretValuesOf } from "./redact";
+import { errorMessage } from "./util";
+import { CLI_VERSION } from "./version";
+import { runCliChat } from "./channels/cli-chat";
+import {
+  createRedactingLaunchctlRunner,
+  installLaunchdService,
+  launchctlServiceAction,
+  readLaunchdServiceState,
+  uninstallLaunchdService,
+  type LaunchctlResult,
+  type LaunchctlRunner,
+  type LaunchctlServiceAction,
+} from "./service/launchd";
+import { buildCronSchedulerForConfig, runDaemon } from "./daemon";
+import { formatDoctorReport, runDoctor, type DoctorOptions } from "./doctor";
+import { findProjectByPath, findRepoRoot, loadSkillCatalog, resolveSkill, type SkillRecord } from "./skills/store";
+import { readLedger } from "./skills/ledger";
+import { readUsage, readUsageEvents, recordUsage, usageEventsPath } from "./skills/usage";
+import { usageActorFromEnv, currentRole, isHubRole, withRoleMarkers, withoutRoleMarkers } from "./skills/roles";
+import {
+  consolidateMemory,
+  isMemorySkillId,
+  rollbackMemoryFile,
+  runConsolidateSession,
+} from "./memory/consolidate";
+import {
+  appendMemoryFact,
+  createProjectMemoryFile,
+  isMemoryFileKind,
+  loadMemoryFiles,
+  loadProjectMemory,
+  memoryContributionChars,
+  memoryFileSpec,
+  memoryFilePath,
+  MEMORY_FILE_KINDS,
+  MEMORY_FILE_SPECS,
+  MEMORY_TEMPLATES,
+  memoryLimit,
+  patchMemoryLine,
+  PROJECT_MEMORY_TEMPLATE,
+  projectMemoryFileLabel,
+  projectMemoryPath,
+  removeMemoryLines,
+  writeMemoryFileAtomic,
+  writeMemoryTemplates,
+  type MemoryFileKind,
+  type MemoryFileStatus,
+  type ProjectMemoryStatus,
+} from "./memory";
+import {
+  archiveSkill,
+  listArchivedSkills,
+  pinSkill,
+  planSweep,
+  pruneBackups,
+  readCuratorState,
+  restoreSkill,
+  runCuratorSweep,
+  setCuratorPaused,
+  summarizeSweep,
+  unpinSkill,
+} from "./skills/curator";
+import { buildSafeAcpEnv } from "./acp/env";
+import {
+  applyLessons,
+  applyProposal,
+  dropProposal,
+  exportSkill,
+  exportSkillToDir,
+  listProposals,
+  moveSkill,
+  rollbackSkill,
+  setSkillDisabled,
+  type ApplyReport,
+  type Lesson,
+} from "./skills/apply";
+import { defaultHermesSkillsDir, formatImportLine, importSkills, type ImportResult } from "./skills/bridge";
+
+// ---------------------------------------------------------------------------
+// Constants & small pure helpers
+// ---------------------------------------------------------------------------
+
+/** Hub version (`agy-hub --version`, the `daemon_started` hook payload). */
+export { CLI_VERSION };
+
+const TASK_STATUSES: readonly TaskStatus[] = [
+  "todo",
+  "ready",
+  "in_progress",
+  "waiting_approval",
+  "blocked",
+  "done",
+  "failed",
+  "cancelled",
+] as const;
+
+const WORKFLOWS: readonly TaskWorkflow[] = ["gated", "single-pass"] as const;
+
+const SERVICE_ACTIONS = ["install", "uninstall", "start", "stop", "restart", "status"] as const;
+
+const PROJECT_SLUG_PATTERN = /^[a-z0-9][a-z0-9._-]*$/;
+
+/** Expands a leading `~` using the given env's HOME (left untouched when HOME is unset). */
+export function expandHome(target: string, env: Record<string, string | undefined>): string {
+  const home = env.HOME;
+  if (home === undefined || home.length === 0) return target;
+  if (target === "~") return home;
+  if (target.startsWith("~/")) return path.join(home, target.slice(2));
+  return target;
+}
+
+/** Flattens repeated / comma-separated flag values into a clean list. */
+function collectList(flags: Record<string, string[]>, name: string): string[] {
+  const out: string[] = [];
+  for (const raw of flags[name] ?? []) {
+    for (const part of raw.split(",")) {
+      const trimmed = part.trim();
+      if (trimmed.length > 0) out.push(trimmed);
+    }
+  }
+  return out;
+}
+
+function printJson(stdout: NodeJS.WriteStream, value: unknown): void {
+  stdout.write(`${JSON.stringify(value)}\n`);
+}
+
+// ---------------------------------------------------------------------------
+// Argument parsing (hand-written, no dependencies)
+// ---------------------------------------------------------------------------
+
+export interface ParsedArgs {
+  /** Non-flag tokens, in order; the command chain is a prefix of this. */
+  positionals: string[];
+  /** Flag name -> accumulated values (`--flag` without a value gets "true"). */
+  flags: Record<string, string[]>;
+}
+
+/** A malformed command line (missing flag value); rendered as `error: ...`. */
+export class ArgError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ArgError";
+  }
+}
+
+export interface ParseArgsOptions {
+  /** Flag names that take a value; when one is followed by nothing or by another
+   * `--flag`, parseArgs throws ArgError instead of silently recording "true". */
+  valueFlags?: ReadonlySet<string>;
+}
+
+function pushFlag(flags: Record<string, string[]>, name: string, value: string): void {
+  const list = flags[name];
+  if (list === undefined) {
+    flags[name] = [value];
+  } else {
+    list.push(value);
+  }
+}
+
+/**
+ * Parses `subcommand positional --flag value --flag=value --repeat x --repeat y`.
+ * `--` forces every following token to be a positional. A boolean flag (no
+ * value available) becomes "true"; a flag listed in `options.valueFlags` with
+ * no value throws ArgError (`--title --priority 5` no longer yields
+ * `title="true"`). Values that start with `--` need the `--flag=<value>` form.
+ */
+export function parseArgs(argv: string[], options: ParseArgsOptions = {}): ParsedArgs {
+  const positionals: string[] = [];
+  const flags: Record<string, string[]> = {};
+  let onlyPositionals = false;
+  for (let i = 0; i < argv.length; i += 1) {
+    const token = argv[i]!;
+    if (onlyPositionals) {
+      positionals.push(token);
+      continue;
+    }
+    if (token === "--") {
+      onlyPositionals = true;
+      continue;
+    }
+    if (token.startsWith("--")) {
+      const body = token.slice(2);
+      const eq = body.indexOf("=");
+      if (eq > 0) {
+        pushFlag(flags, body.slice(0, eq), body.slice(eq + 1));
+        continue;
+      }
+      if (body.length === 0) continue; // a bare "--" was handled above
+      const next = argv[i + 1];
+      if (next !== undefined && !next.startsWith("--")) {
+        pushFlag(flags, body, next);
+        i += 1;
+        continue;
+      }
+      if (options.valueFlags?.has(body)) {
+        throw new ArgError(
+          `--${body} requires a value${next !== undefined ? ` (got ${next})` : ""}; use --${body}=<value> when the value starts with "--"`,
+        );
+      }
+      pushFlag(flags, body, "true");
+      continue;
+    }
+    if (token.startsWith("-") && token.length > 1) {
+      // Short flag (e.g. -h); supports an attached value (-h=v) only.
+      const body = token.slice(1);
+      const eq = body.indexOf("=");
+      if (eq > 0) {
+        pushFlag(flags, body.slice(0, eq), body.slice(eq + 1));
+      } else {
+        pushFlag(flags, body, "true");
+      }
+      continue;
+    }
+    positionals.push(token);
+  }
+  return { positionals, flags };
+}
+
+// ---------------------------------------------------------------------------
+// CliIO
+// ---------------------------------------------------------------------------
+
+export interface CliIO {
+  stdin: NodeJS.ReadableStream;
+  stdout: NodeJS.WriteStream;
+  stderr: NodeJS.WriteStream;
+  env: Record<string, string | undefined>;
+  isTTY?: boolean;
+  fetch?: typeof fetch;
+  runLaunchctl?: LaunchctlRunner;
+  /** Injectable `agy <args>` runner for the `usage` command. */
+  runUsage?: (args: string[]) => Promise<LaunchctlResult>;
+  now?: () => number;
+  /** uid for launchd gui-domain targets; defaultCliIO fills it from process.getuid. */
+  uid?: number;
+  /** Bun executable for the launchd plist; defaultCliIO fills it from process.execPath. */
+  bunPath?: string;
+  /** Absolute CLI script path for the launchd plist; computed by defaultCliIO. */
+  cliScriptPath?: string;
+  /** Injectable `agy-hub init` template loader; default reads `examples/<name>.config.json`. */
+  loadTemplate?: (name: string) => unknown;
+  /** Directory holding the example workflow files copied by `init`; default `examples/workflows`. */
+  exampleWorkflowsDir?: string;
+  /** Directory holding the example skills seeded into `<home>/skills` by `init`; default `examples/skills`. */
+  exampleSkillsDir?: string;
+  /** Working directory used to discover the repo skill tier (`<repo>/.agents/skills`); default `process.cwd()`. */
+  cwd?: string;
+  /** Injected effects for `agy-hub doctor` (handshake, Telegram, launchd, sqlite fakes). */
+  doctorDeps?: Partial<DoctorOptions>;
+  /**
+   * Injectable runner for `agy-hub memory consolidate` (tests script the
+   * session); default: one ephemeral read-only agy runner on models.curator.
+   */
+  memoryRunnerFactory?: () => AgentRunner;
+}
+
+/** Reads `examples/<name>.config.json` next to the CLI source (the `init --template` loader). */
+function loadExampleTemplate(name: string): unknown {
+  return JSON.parse(readFileSync(path.resolve(import.meta.dir, "..", "examples", `${name}.config.json`), "utf8"));
+}
+
+/** Builds the real process-backed CliIO. */
+export function defaultCliIO(): CliIO {
+  return {
+    stdin: process.stdin,
+    stdout: process.stdout,
+    stderr: process.stderr,
+    env: process.env as Record<string, string | undefined>,
+    isTTY: process.stdout.isTTY ?? false,
+    uid: typeof process.getuid === "function" ? process.getuid() : undefined,
+    bunPath: process.execPath,
+    cliScriptPath: path.resolve(import.meta.dir, "cli.ts"),
+    loadTemplate: loadExampleTemplate,
+    exampleWorkflowsDir: path.resolve(import.meta.dir, "..", "examples", "workflows"),
+    exampleSkillsDir: path.resolve(import.meta.dir, "..", "examples", "skills"),
+    cwd: process.cwd(),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Help & version
+// ---------------------------------------------------------------------------
+
+export function helpText(): string {
+  return [
+    `agy-hub ${CLI_VERSION} — orchestrator daemon and CLI backed by agy acp --stdio`,
+    "",
+    "Usage: agy-hub [--home <dir>] <command> [args] [flags]",
+    "",
+    "Commands:",
+    "  init [--non-interactive] [--force] [--profile <name>] [--mode gated|single-pass]",
+    "       [--ws-port <n>] [--telegram-user <id>]... [--project <slug>=<path>]...",
+    "       [--template personal-direct|work-pr-gated|none]",
+    "      Create the hub home (config.json, .env, daemon.token, workflows/, scripts/, logs/, hooks/,",
+    "      soul.md, user.md, memory.md as commented templates) and copy the example skills into skills/.",
+    "      --template seeds config.json from examples/<name>.config.json (your flags win) and",
+    "      copies the example workflow files into workflows/.",
+    "  doctor [--json]",
+    "      Check Bun, Node >= 24, the agy CLI + live `agy acp` handshake, config.json,",
+    "      .env/daemon.token permissions, Telegram getMe, hub.db integrity and the launchd",
+    "      service; prints actionable fixes. Exit 1 when any check fails.",
+    "  logs [--task <id>] [--lines <n>] [--json]",
+    "      Tail logs/daemon.log + daemon.err.log (default 100 lines, secrets redacted),",
+    "      or the event/message timeline of one task with --task.",
+    "  daemon [--home <dir>]",
+    "      Run the agy-hub daemon (unified chat, kanban dispatcher, cron, ws server).",
+    "  chat [--home <dir>]",
+    "      Connect the interactive terminal chat to the running daemon.",
+    "  task create --project <slug> --title <t> [--body <b>] [--workflow gated|single-pass]",
+    "              [--priority <n>] [--depends-on <a,b>]...",
+    "  task list [--status <s>] [--project <slug>]",
+    "  task show <id>",
+    "  task retry <id>          failed|cancelled|blocked|done -> ready (previous run cleared)",
+    "  task cancel <id>          todo|ready|in_progress|waiting_approval|blocked -> cancelled",
+    "  task block <id> --question <q>",
+    "  task unblock <id> --answer <a>",
+    "  task approve <approval-id>",
+    "  task deny <approval-id>",
+    "      Resolve a pending permission prompt; <approval-id> is the id shown in",
+    "      `agy-hub chat` / Telegram (not the task id). Needs the running daemon.",
+    "  project add <slug> --path <p> [--name <n>] [--default-branch <b>] [--workflow-file <f>]",
+    "  project list",
+    "  cron add --id <id> (--cron \"<expr>\" [--timezone <tz>] | --interval <N[s|m|h|d]>)",
+    "               (--prompt \"<text>\" | --monitor-command \"<cmd>\" [--prompt \"<text>\"] | --script-command \"<cmd>\") [--deliver <mode>] [--paused]",
+    "      Add a job to config.json atomically (validated first), then ask the running daemon to",
+    "      hot-reload its cron jobs; with the daemon down: note: daemon not running — the change",
+    "      applies on its next start. Ids match [a-z0-9][a-z0-9._-]*; intervals look like 10m, 2h, 1d.",
+    "  cron remove <id> | pause <id> | resume <id>",
+    "      Remove a job or toggle its paused flag (same atomic rewrite + best-effort reload).",
+    "  cron list",
+    "      Job definitions with kind (prompt|monitor|script), paused flag, last run, status and next run.",
+    "  cron run <id>",
+    "      Trigger one cron job immediately (same code path as the scheduler).",
+    "  memory show [--file soul|user|memory] [--project <slug>]",
+    "      Print soul.md (persona), user.md and memory.md with their size and limit; --file picks one.",
+    "      One line per existing project facts file follows; --project <slug> prints that project's file.",
+    "  memory add \"<fact>\" [--to user|memory] [--project <slug>]",
+    "      Append an entry to user.md or memory.md (default: memory), or with --project to",
+    "      projects/<slug>/memory.md (created from a commented template, 0600): the facts every worker",
+    "      and judge of that project gets. Exact duplicates and an entry that would exceed the file's",
+    "      limit are refused with exit 1. Reserved for the hub session",
+    "      (refused under AGY_HUB_ROLE=worker|judge|reflector|curator).",
+    "  memory patch \"<old>\" --with \"<new>\" [--to user|memory] [--project <slug>]",
+    "      Replace the one entry of user.md or memory.md (default: memory) containing <old> with",
+    "      `- <new>`; no match, 2+ matches, an already saved <new> and an over-limit result exit 1.",
+    "      Reserved for the hub session like add (refused under AGY_HUB_ROLE=worker|judge|reflector|curator).",
+    "  memory remove \"<substring>\" [--to user|memory] [--project <slug>]",
+    "      Remove every entry containing the substring (exit 1 when none matches).",
+    "  memory consolidate [--to user|memory] [--project <slug>] [--dry-run]",
+    "      Make room in user.md or memory.md (default: memory), or a project's facts file: one read-only",
+    "      agy session rewrites the entries inside the limit; the CLI validates the result, backs the",
+    "      file up, writes the ledger entry and the file atomically. Undo with",
+    "      skill rollback memory/<kind> --entry <ledger-id> (kind: user, memory, project/<slug>).",
+    "      --dry-run prints the result and writes nothing. Reserved for the hub session like add",
+    "      (refused under AGY_HUB_ROLE=worker|judge|reflector|curator).",
+    "  memory path [--file soul|user|memory] [--project <slug>]",
+    "      Print the file path(s) in the hub home; --project <slug> prints that project's facts file.",
+    '  search "<query>" [--limit 20] [--tasks|--chat] [--since <YYYY-MM-DD>] [--json]',
+    "      Full-text search over tasks and chat history, best match first:",
+    "      one line per hit — date, kind, task id + status + title or message role + source, excerpt.",
+    '  send "<text>" [--ask] [--json]',
+    "      Post a notice to the running daemon's chat (terminal + Telegram) without a model turn;",
+    "      --ask posts it as a user turn instead. Exit 1 when the daemon is not running.",
+    "  skill list [--scope profile|project|repo] [--project <slug>] [--json]",
+    "  skill show <name> [--project <slug>]",
+    "  skill validate [--project <slug>] [--json]",
+    "  skill log [--lines <n>]",
+    "  skill create --name <n> --description \"<Use when …>\" (--file <path> | --stdin)",
+    "      [--scope profile|project --project <slug>]",
+    "  skill patch <name> (--file <path> | --stdin) [--mode append|replace-section --heading \"<h>\"]",
+    "      [--scope … --project <slug>]",
+    "  skill enable|disable <name> [--scope … --project <slug>]",
+    "  skill move <name> --to profile | --to project:<slug>",
+    "  skill export <name> --to-repo <slug> | --to-dir <path> [--force]",
+    "      Copy into <project>/.agents/skills/<name>/ or into <path>/<name>/ (for example",
+    "      ~/.hermes/skills/<category>); never overwrites without --force, never runs git.",
+    "  skill import --from <path> [--all] [--force] [--dry-run] [--scope profile|project --project <slug>] [--shorten-description]",
+    "      Copy skills from a Hermes skills directory (--from defaults to ~/.hermes/skills and then",
+    "      needs --all): one line per skill, imported | skipped (exists | invalid: <code> | no SKILL.md);",
+    "      --dry-run writes nothing; exit 1 when nothing was imported. --shorten-description rewrites",
+    "      a description over 200 characters (agy's limit) to the sentences that fit before validation.",
+    "  skill proposals list [--json] | apply <id> | drop <id>",
+    "  skill rollback <name> [--entry <ledger-id>] [--scope … --project <slug>]",
+    "      Skills the hub has learned: index, full text, validation, ledger. Writing (create,",
+    "      patch, enable|disable, move, export, import, rollback, proposals) is reserved for the hub session",
+    "      (refused under AGY_HUB_ROLE=worker|judge|reflector|curator).",
+    "  curator status | usage | run [--no-consolidate] | pause | resume",
+    "  curator pin <name> | unpin <name> | archive <name> | restore <name> [--project <slug>] | prune",
+    "      Skills curator: stale report, telemetry, a manual sweep (archive + consolidation),",
+    "      pin, archive / restore, backup pruning. Reserved for the hub session (refused under",
+    "      AGY_HUB_ROLE=worker|judge|reflector|curator).",
+    "  usage",
+    "      Show `agy usage` output (secrets redacted).",
+    "  service install|uninstall|start|stop|restart|status [--profile <p>] [--bun <path>]",
+    "         [--cli <path>] [--path <dir>]...",
+    "      Manage the macOS launchd user agent. stop = bootout (stays installed,",
+    "      status: \"stopped\"); start = kickstart when loaded, bootstrap when not.",
+    "",
+    "Global flags:",
+    "  --home <dir>   Hub home directory (default: $AGY_HUB_HOME or ~/.agy-hub)",
+    "  --help, -h     Show this help",
+    "  --version      Show version",
+    "",
+  ].join("\n");
+}
+
+// ---------------------------------------------------------------------------
+// Shared command plumbing
+// ---------------------------------------------------------------------------
+
+/** `--home` flag > $AGY_HUB_HOME > defaultHomeDir(). */
+function resolveHubHome(io: CliIO, flags: Record<string, string[]>): string {
+  const flag = flags.home?.[0]?.trim();
+  if (flag !== undefined && flag.length > 0) return expandHome(flag, io.env);
+  const envHome = io.env.AGY_HUB_HOME?.trim();
+  if (envHome !== undefined && envHome.length > 0) return envHome;
+  return defaultHomeDir();
+}
+
+// ---------------------------------------------------------------------------
+// init
+// ---------------------------------------------------------------------------
+
+interface ProjectPair {
+  slug: string;
+  rawPath: string;
+}
+
+function parseProjectPair(raw: string): ProjectPair {
+  const eq = raw.indexOf("=");
+  if (eq <= 0) {
+    throw new ConfigError(`invalid --project "${raw}" (expected <slug>=<path>)`);
+  }
+  const slug = raw.slice(0, eq).trim();
+  const rawPath = raw.slice(eq + 1).trim();
+  if (slug.length === 0 || rawPath.length === 0) {
+    throw new ConfigError(`invalid --project "${raw}" (expected <slug>=<path>)`);
+  }
+  return { slug, rawPath };
+}
+
+/** `agy-hub init --template <name>` choices: shipped example configs. */
+export const INIT_TEMPLATES = ["personal-direct", "work-pr-gated", "none"] as const;
+export type InitTemplate = (typeof INIT_TEMPLATES)[number];
+
+/** Placeholder hub home used inside examples/*.config.json; rewritten to the real hub home on init. */
+export const TEMPLATE_HOME_PLACEHOLDER = "/Users/your-user/.agy-hub";
+
+function cloneJson<T>(value: T): T {
+  return JSON.parse(JSON.stringify(value)) as T;
+}
+
+/** Rewrites every string under `value` that starts with the placeholder hub home. */
+export function rewriteTemplatePaths<T>(value: T, hubHomeDir: string): T {
+  if (typeof value === "string") {
+    return (value.startsWith(TEMPLATE_HOME_PLACEHOLDER)
+      ? `${hubHomeDir}${value.slice(TEMPLATE_HOME_PLACEHOLDER.length)}`
+      : value) as unknown as T;
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => rewriteTemplatePaths(item, hubHomeDir)) as unknown as T;
+  }
+  if (value !== null && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
+      out[key] = rewriteTemplatePaths(item, hubHomeDir);
+    }
+    return out as T;
+  }
+  return value;
+}
+
+/**
+ * Merges an example template with the user's answers. The user's profile,
+ * port, Telegram allow-list, mode and projects always win; a `null` mode means
+ * the user did not choose one, so the template's mode is kept. When the user
+ * gave no projects the template's example projects are kept (a fresh install is
+ * never left with an empty list, which the daemon refuses to start with).
+ */
+export function mergeInitTemplate(
+  template: Record<string, unknown> | null,
+  user: {
+    profile: string;
+    wsPort: number;
+    telegramUserIds: number[];
+    /** null = user did not choose; the template's execution.mode wins. */
+    mode: string | null;
+    projects: Array<{ slug: string; paths: string[]; defaultBranch: string }>;
+  },
+): Record<string, unknown> {
+  const base = template !== null ? cloneJson(template) : {};
+  const telegram = (base.telegram ?? {}) as Record<string, unknown>;
+  const execution = (base.execution ?? {}) as Record<string, unknown>;
+  const projects = (base.projects ?? []) as unknown[];
+  const templateMode = typeof execution.mode === "string" ? execution.mode : "gated";
+  return {
+    ...base,
+    profile: user.profile,
+    wsPort: user.wsPort,
+    telegram: { ...telegram, allowedUserIds: user.telegramUserIds },
+    execution: { ...execution, mode: user.mode ?? templateMode },
+    projects: user.projects.length > 0 ? user.projects : projects,
+  };
+}
+
+/** Copies the example workflow files into `<home>/workflows` (never overwrites). Returns the new paths. */
+function copyExampleWorkflows(io: CliIO, home: string): string[] {
+  const sourceDir = io.exampleWorkflowsDir;
+  if (sourceDir === undefined || !existsSync(sourceDir)) return [];
+  const targetDir = path.join(home, "workflows");
+  mkdirSync(targetDir, { recursive: true });
+  const copied: string[] = [];
+  for (const entry of readdirSync(sourceDir).sort()) {
+    if (!entry.endsWith(".md")) continue;
+    const target = path.join(targetDir, entry);
+    if (existsSync(target)) continue;
+    copyFileSync(path.join(sourceDir, entry), target);
+    copied.push(target);
+  }
+  return copied;
+}
+
+/** True when `dir` holds a non-dot entry that is a directory with a SKILL.md (dot-entries ignored). */
+function hasSeededSkill(dir: string): boolean {
+  let entries: Dirent[];
+  try {
+    entries = readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return false;
+  }
+  for (const entry of entries) {
+    if (entry.name.startsWith(".") || !entry.isDirectory()) continue;
+    if (existsSync(path.join(dir, entry.name, "SKILL.md"))) return true;
+  }
+  return false;
+}
+
+/** Recursive skill-tree copy that never overwrites; dirs land 0700, files 0600. */
+function copySkillTree(sourceDir: string, targetDir: string): void {
+  if (!existsSync(targetDir)) {
+    mkdirSync(targetDir, { recursive: true });
+  }
+  chmodSync(targetDir, 0o700);
+  for (const entry of readdirSync(sourceDir, { withFileTypes: true })) {
+    const sourceEntry = path.join(sourceDir, entry.name);
+    const targetEntry = path.join(targetDir, entry.name);
+    if (entry.isDirectory()) {
+      copySkillTree(sourceEntry, targetEntry);
+      continue;
+    }
+    if (!entry.isFile() || existsSync(targetEntry)) continue;
+    copyFileSync(sourceEntry, targetEntry);
+    chmodSync(targetEntry, 0o600);
+  }
+}
+
+/**
+ * Seeds the example skills into `<home>/skills`: only when that directory holds NO entry
+ * that is a directory with a SKILL.md (dot-entries ignored), every sub-directory of
+ * `io.exampleSkillsDir` is copied recursively (dirs 0700, files 0600, never overwriting).
+ * Returns the seeded skill names sorted; [] when nothing was copied.
+ */
+export function seedExampleSkills(io: CliIO, home: string): string[] {
+  const sourceDir = io.exampleSkillsDir;
+  if (sourceDir === undefined || !existsSync(sourceDir)) return [];
+  const targetDir = path.join(home, "skills");
+  if (hasSeededSkill(targetDir)) return [];
+  let sourceEntries: Dirent[];
+  try {
+    sourceEntries = readdirSync(sourceDir, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  const seeded: string[] = [];
+  for (const entry of sourceEntries) {
+    if (entry.name.startsWith(".") || !entry.isDirectory()) continue;
+    copySkillTree(path.join(sourceDir, entry.name), path.join(targetDir, entry.name));
+    seeded.push(entry.name);
+  }
+  return seeded.sort();
+}
+
+async function cmdInit(io: CliIO, flags: Record<string, string[]>, home: string): Promise<number> {
+  const force = flags.force !== undefined;
+  const nonInteractive = flags["non-interactive"] !== undefined || io.isTTY !== true;
+
+  const configPath = path.join(home, "config.json");
+  let existingRaw: string | null = null;
+  try {
+    existingRaw = readFileSync(configPath, "utf8");
+  } catch {
+    existingRaw = null;
+  }
+  if (existingRaw !== null && !force) {
+    io.stderr.write(`error: config already exists at ${configPath}; pass --force to overwrite it\n`);
+    return 1;
+  }
+
+  const flagProfile = flags.profile?.[0]?.trim();
+  const flagMode = flags.mode?.[0]?.trim();
+  const flagPort = flags["ws-port"]?.[0];
+  const flagTelegramUsers = flags["telegram-user"] ?? [];
+  const flagProjects = flags.project ?? [];
+  const flagTemplate = flags.template?.[0]?.trim();
+
+  let profile: string;
+  let mode: string;
+  let wsPort: number;
+  let telegramUserIds: number[];
+  let projectPairs: ProjectPair[];
+  let templateName: string;
+  /** True when the user chose the mode (flag or wizard answer); otherwise a template's mode wins. */
+  let modeExplicit: boolean;
+
+  if (nonInteractive) {
+    profile = flagProfile !== undefined && flagProfile.length > 0 ? flagProfile : "default";
+    mode = flagMode ?? "gated";
+    modeExplicit = flagMode !== undefined;
+    wsPort = flagPort !== undefined ? Number.parseInt(flagPort, 10) : 47310;
+    telegramUserIds = flagTelegramUsers.map((raw) => Number.parseInt(raw, 10));
+    projectPairs = flagProjects.map(parseProjectPair);
+    templateName = flagTemplate !== undefined && flagTemplate.length > 0 ? flagTemplate : "none";
+  } else {
+    const rl = readline.createInterface({ input: io.stdin, output: io.stdout });
+    const ask = (question: string): Promise<string> =>
+      new Promise<string>((resolve) => rl.question(question, resolve));
+    try {
+      profile = flagProfile ?? (await ask("Profile name [default]: ")).trim();
+      if (profile.length === 0) profile = "default";
+      const modeAnswer = flagMode ?? (await ask("Execution mode, gated or single-pass [gated]: ")).trim();
+      modeExplicit = modeAnswer.length > 0;
+      mode = modeExplicit ? modeAnswer : "gated";
+      const portAnswer = flagPort ?? (await ask("Web service port [47310]: ")).trim();
+      wsPort = portAnswer.length === 0 ? 47310 : Number.parseInt(portAnswer, 10);
+      const telegramAnswer = (await ask("Telegram user ids, comma-separated []: ")).trim();
+      const telegramRaw = telegramAnswer.length === 0 ? [] : telegramAnswer.split(/[\s,]+/);
+      for (const raw of flagTelegramUsers) telegramRaw.push(raw);
+      telegramUserIds = telegramRaw.filter((raw) => raw.length > 0).map((raw) => Number.parseInt(raw, 10));
+      const projectsAnswer = (await ask("Projects, comma-separated slug=path pairs []: ")).trim();
+      const projectRaw = projectsAnswer.length === 0 ? [] : projectsAnswer.split(",");
+      for (const raw of flagProjects) projectRaw.push(raw);
+      projectPairs = projectRaw.map((raw) => raw.trim()).filter((raw) => raw.length > 0).map(parseProjectPair);
+      const templateAnswer = flagTemplate ?? (await ask("Example config template, personal-direct | work-pr-gated | none [none]: ")).trim();
+      templateName = templateAnswer.length === 0 ? "none" : templateAnswer;
+    } finally {
+      rl.close();
+    }
+  }
+
+  // Validate raw inputs with precise errors before touching the filesystem.
+  if (!(INIT_TEMPLATES as readonly string[]).includes(templateName)) {
+    io.stderr.write(`error: invalid --template "${templateName}" (expected ${INIT_TEMPLATES.join("|")})\n`);
+    return 1;
+  }
+  if (modeExplicit && mode !== "gated" && mode !== "single-pass") {
+    io.stderr.write(`error: invalid mode "${mode}" (expected "gated" or "single-pass")\n`);
+    return 1;
+  }
+  if (!Number.isInteger(wsPort) || wsPort < 1 || wsPort > 65535) {
+    io.stderr.write(`error: invalid --ws-port "${String(wsPort)}" (expected an integer 1-65535)\n`);
+    return 1;
+  }
+  for (const id of telegramUserIds) {
+    if (!Number.isInteger(id)) {
+      io.stderr.write(`error: invalid --telegram-user "${String(id)}" (expected an integer)\n`);
+      return 1;
+    }
+  }
+  for (const pair of projectPairs) {
+    if (!PROJECT_SLUG_PATTERN.test(pair.slug)) {
+      io.stderr.write(
+        `error: invalid project slug "${pair.slug}" (must match ${PROJECT_SLUG_PATTERN.source})\n`,
+      );
+      return 1;
+    }
+  }
+
+  ensureUserDirs(home);
+
+  // Seed the example skills into the fresh skills/ directory (a home that
+  // already has a skill keeps exactly what it has).
+  const seededSkills = seedExampleSkills(io, home);
+  // Persona / user / memory files (chat-ops spec §7): commented templates, one
+  // per missing file; a file the user already wrote is never touched.
+  const memoryFiles = writeMemoryTemplates(home);
+
+  // Optional example template: user answers win, placeholder hub paths are
+  // rewritten to this hub home, and a user without --project keeps the
+  // template's example projects (never an empty list).
+  let templateRaw: Record<string, unknown> | null = null;
+  if (templateName !== "none") {
+    try {
+      const loaded = (io.loadTemplate ?? loadExampleTemplate)(templateName);
+      if (loaded === null || typeof loaded !== "object" || Array.isArray(loaded)) {
+        throw new Error("template is not a JSON object");
+      }
+      templateRaw = loaded as Record<string, unknown>;
+    } catch (err) {
+      io.stderr.write(`error: cannot load --template "${templateName}": ${errorMessage(err)}\n`);
+      return 1;
+    }
+  }
+  const userProjects = projectPairs.map((pair) => ({
+    slug: pair.slug,
+    paths: [expandHome(pair.rawPath, io.env)],
+    defaultBranch: "main",
+  }));
+  const merged = rewriteTemplatePaths(
+    mergeInitTemplate(templateRaw, {
+      profile,
+      wsPort,
+      telegramUserIds,
+      mode: modeExplicit ? mode : null,
+      projects: userProjects,
+    }),
+    home,
+  );
+  const finalMode = (merged.execution as { mode?: unknown }).mode;
+  if (finalMode !== "gated" && finalMode !== "single-pass") {
+    io.stderr.write(`error: invalid execution mode ${JSON.stringify(finalMode)} in --template "${templateName}" (expected "gated" or "single-pass")\n`);
+    return 1;
+  }
+  // Parse through the schema so every default is materialised and the file
+  // is guaranteed valid; projects become { slug, paths, defaultBranch }.
+  const parsed = appConfigSchema.parse(merged);
+  writeFileSync(configPath, `${JSON.stringify(parsed, null, 2)}\n`);
+  const copiedWorkflows = copyExampleWorkflows(io, home);
+
+  printJson(io.stdout, {
+    homeDir: home,
+    configPath,
+    template: templateName,
+    profile: parsed.profile,
+    mode: parsed.execution.mode,
+    wsPort: parsed.wsPort,
+    projects: parsed.projects,
+    copiedWorkflows,
+    seededSkills,
+    memoryFiles,
+    nextSteps: [
+      "Run: agy-hub doctor           (checks Bun, Node 24, agy acp handshake, config, .env permissions, Telegram, hub.db, launchd)",
+      `Put TELEGRAM_BOT_TOKEN=<your-bot-token> into ${path.join(home, ".env")} (keep the file private, mode 0600).`,
+      "Run: agy-hub service install   (register the macOS launchd user agent)",
+      "Run: agy-hub chat              (open the terminal chat)",
+    ],
+  });
+  return 0;
+}
+
+// ---------------------------------------------------------------------------
+// chat
+// ---------------------------------------------------------------------------
+
+/** The daemon bearer token from `<home>/daemon.token`, or null with the "run init first" error printed. */
+function requireDaemonToken(io: CliIO, home: string): string | null {
+  const token = loadSecrets(home).DAEMON_TOKEN;
+  if (token === undefined || token.length === 0) {
+    io.stderr.write(
+      `error: daemon token not found at ${path.join(home, "daemon.token")}; run "agy-hub init" first\n`,
+    );
+    return null;
+  }
+  return token;
+}
+
+async function cmdChat(io: CliIO, home: string): Promise<number> {
+  const token = requireDaemonToken(io, home);
+  if (token === null) return 1;
+  const { config } = loadConfig(home); // a broken config surfaces through runCli's `error:` line
+  // The chat client reports "daemon unreachable" through its exit code.
+  return runCliChat({ port: config.wsPort, token, host: "127.0.0.1", input: io.stdin, output: io.stdout });
+}
+
+// ---------------------------------------------------------------------------
+// task commands
+// ---------------------------------------------------------------------------
+
+async function cmdTaskApproval(
+  io: CliIO,
+  home: string,
+  allow: boolean,
+  id: string | undefined,
+): Promise<number> {
+  if (id === undefined || id.length === 0) {
+    io.stderr.write(`error: missing approval id (usage: task ${allow ? "approve" : "deny"} <approval-id>; the id is the one shown in agy-hub chat / Telegram)\n`);
+    return 1;
+  }
+  const token = requireDaemonToken(io, home);
+  if (token === null) return 1;
+  const { config } = loadConfig(home);
+  const port = config.wsPort;
+  const url = `http://127.0.0.1:${port}/api/approvals/${encodeURIComponent(id)}`;
+  const doFetch = io.fetch ?? fetch;
+  let response: Response;
+  try {
+    response = await doFetch(url, {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: JSON.stringify({ allow, source: "cli" }),
+      signal: AbortSignal.timeout(10_000),
+    });
+  } catch {
+    io.stderr.write(
+      `error: daemon unreachable at 127.0.0.1:${port} (is "agy-hub daemon" running?)\n`,
+    );
+    return 1;
+  }
+  let body: unknown;
+  try {
+    body = await response.json();
+  } catch {
+    body = null;
+  }
+  const payload = body !== null && typeof body === "object" ? (body as { ok?: unknown }) : null;
+  if (payload !== null && payload.ok === true) {
+    printJson(io.stdout, { ok: true, id });
+    return 0;
+  }
+  printJson(io.stdout, body ?? { error: `unexpected response (HTTP ${response.status})` });
+  return 1;
+}
+
+async function cmdTask(
+  io: CliIO,
+  flags: Record<string, string[]>,
+  positionals: string[],
+  home: string,
+): Promise<number> {
+  const sub = positionals[1];
+
+  // Cross-process approvals go through the running daemon's HTTP API: the
+  // daemon owns the in-memory approval waiters.
+  if (sub === "approve") return cmdTaskApproval(io, home, true, positionals[2]);
+  if (sub === "deny") return cmdTaskApproval(io, home, false, positionals[2]);
+
+  const { config } = loadConfig(home);
+  const db = openDatabase(path.join(home, "hub.db"));
+  try {
+    switch (sub) {
+      case "create": {
+        const slug = flags.project?.[0]?.trim() ?? "";
+        const title = flags.title?.[0] ?? "";
+        if (slug.length === 0) {
+          io.stderr.write("error: --project <slug> is required\n");
+          return 1;
+        }
+        if (title.trim().length === 0) {
+          io.stderr.write("error: --title must be a non-empty string\n");
+          return 1;
+        }
+        const project = config.projects.find((candidate) => candidate.slug === slug);
+        if (project === undefined) {
+          const known = config.projects.map((candidate) => candidate.slug).join(", ");
+          io.stderr.write(
+            `error: unknown project "${slug}" (known projects: ${known.length > 0 ? known : "(none configured)"})\n`,
+          );
+          return 1;
+        }
+        // Profile default (execution.mode) unless the task overrides it.
+        const workflow = flags.workflow?.[0] ?? config.execution.mode;
+        if (workflow !== "gated" && workflow !== "single-pass") {
+          io.stderr.write(
+            `error: invalid --workflow "${workflow}" (expected one of: ${WORKFLOWS.join(", ")})\n`,
+          );
+          return 1;
+        }
+        const priorityRaw = flags.priority?.[0];
+        let priority = 0;
+        if (priorityRaw !== undefined) {
+          priority = Number.parseInt(priorityRaw, 10);
+          if (!Number.isInteger(priority)) {
+            io.stderr.write(`error: invalid --priority "${priorityRaw}" (expected an integer)\n`);
+            return 1;
+          }
+        }
+        const dependsOn = collectList(flags, "depends-on");
+        // The daemon may hold a write lock on hub.db: retry SQLITE_BUSY with backoff.
+        const task = await withSqliteRetry(() =>
+          createTask(db, {
+            title,
+            body: flags.body?.[0] ?? "",
+            projectSlug: slug,
+            workflow,
+            priority,
+            dependsOn,
+          }),
+        );
+        printJson(io.stdout, task);
+        return 0;
+      }
+      case "list": {
+        const statusFlag = flags.status?.[0];
+        let status: TaskStatus | undefined;
+        if (statusFlag !== undefined) {
+          if (!TASK_STATUSES.includes(statusFlag as TaskStatus)) {
+            io.stderr.write(
+              `error: invalid --status "${statusFlag}" (expected one of: ${TASK_STATUSES.join(", ")})\n`,
+            );
+            return 1;
+          }
+          status = statusFlag as TaskStatus;
+        }
+        const projectSlug = flags.project?.[0];
+        if (projectSlug !== undefined) {
+          const project = config.projects.find((candidate) => candidate.slug === projectSlug);
+          if (project === undefined) {
+            const known = config.projects.map((candidate) => candidate.slug).join(", ");
+            io.stderr.write(
+              `error: unknown project "${projectSlug}" (known projects: ${known.length > 0 ? known : "(none configured)"})\n`,
+            );
+            return 1;
+          }
+        }
+        printJson(io.stdout, listTasks(db, { status, projectSlug }));
+        return 0;
+      }
+      case "show": {
+        const id = positionals[2];
+        if (id === undefined || id.length === 0) {
+          io.stderr.write("error: missing task id (usage: task show <id>)\n");
+          return 1;
+        }
+        const task = getTask(db, id);
+        if (task === null) {
+          io.stderr.write(`error: unknown task "${id}"\n`);
+          return 1;
+        }
+        printJson(io.stdout, { task, events: listTaskEvents(db, id) });
+        return 0;
+      }
+      case "block": {
+        const id = positionals[2];
+        const question = flags.question?.[0] ?? "";
+        if (id === undefined || id.length === 0) {
+          io.stderr.write("error: missing task id (usage: task block <id> --question <q>)\n");
+          return 1;
+        }
+        if (question.trim().length === 0) {
+          io.stderr.write("error: --question must be a non-empty string\n");
+          return 1;
+        }
+        const task = blockTask(db, id, question, null);
+        printJson(io.stdout, task);
+        return 0;
+      }
+      case "unblock": {
+        const id = positionals[2];
+        const answer = flags.answer?.[0] ?? "";
+        if (id === undefined || id.length === 0) {
+          io.stderr.write("error: missing task id (usage: task unblock <id> --answer <a>)\n");
+          return 1;
+        }
+        if (answer.trim().length === 0) {
+          io.stderr.write("error: --answer must be a non-empty string\n");
+          return 1;
+        }
+        const task = unblockTask(db, id, answer, "cli");
+        printJson(io.stdout, task);
+        return 0;
+      }
+      case "retry":
+      case "cancel": {
+        const id = positionals[2];
+        if (id === undefined || id.length === 0) {
+          io.stderr.write(`error: missing task id (usage: task ${sub} <id>)\n`);
+          return 1;
+        }
+        const before = getTask(db, id);
+        if (before === null) {
+          io.stderr.write(`error: unknown task "${id}"\n`);
+          return 1;
+        }
+        // The daemon may hold the write lock: retry SQLITE_BUSY with backoff.
+        const transition = () => (sub === "retry" ? retryTask(db, id, "cli") : cancelTask(db, id, "cli"));
+        try {
+          const task = await withSqliteRetry(transition);
+          printJson(io.stdout, {
+            ...task,
+            note:
+              sub === "retry"
+                ? "queued as ready; the daemon picks it up on its next dispatcher tick"
+              : before.status === "in_progress" || before.status === "waiting_approval"
+                ? "a worker already running this task stops at the end of its current turn"
+                : undefined,
+          });
+          return 0;
+        } catch (err) {
+          io.stderr.write(`error: ${errorMessage(err)}\n`);
+          return 1;
+        }
+      }
+      default: {
+        io.stderr.write(
+          `error: unknown task subcommand "${sub ?? ""}" (expected create|list|show|block|unblock|approve|deny|retry|cancel)\n`,
+        );
+        return 1;
+      }
+    }
+  } finally {
+    db.close();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// project commands
+// ---------------------------------------------------------------------------
+
+function projectAdd(
+  io: CliIO,
+  flags: Record<string, string[]>,
+  home: string,
+  slug: string | undefined,
+): number {
+  if (slug === undefined || slug.length === 0) {
+    io.stderr.write("error: missing project slug (usage: project add <slug> --path <path>)\n");
+    return 1;
+  }
+  if (!PROJECT_SLUG_PATTERN.test(slug)) {
+    io.stderr.write(
+      `error: invalid project slug "${slug}" (must match ${PROJECT_SLUG_PATTERN.source})\n`,
+    );
+    return 1;
+  }
+  const rawPath = flags.path?.[0];
+  if (rawPath === undefined || rawPath.trim().length === 0) {
+    io.stderr.write("error: --path <path> is required\n");
+    return 1;
+  }
+  const expanded = expandHome(rawPath.trim(), io.env);
+  let stat: ReturnType<typeof statSync> | null = null;
+  try {
+    stat = statSync(expanded);
+  } catch {
+    stat = null;
+  }
+  if (stat === null || !stat.isDirectory()) {
+    io.stderr.write(`error: project path does not exist: ${expanded}\n`);
+    return 1;
+  }
+
+  const configPath = path.join(home, "config.json");
+  let rawText: string;
+  try {
+    rawText = readFileSync(configPath, "utf8");
+  } catch {
+    io.stderr.write(`error: config file not found: ${configPath}. Run agy-hub init first.\n`);
+    return 1;
+  }
+  let raw: unknown;
+  try {
+    raw = JSON.parse(rawText);
+  } catch (err) {
+    io.stderr.write(`error: invalid JSON in ${configPath}: ${errorMessage(err)}\n`);
+    return 1;
+  }
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+    io.stderr.write(`error: invalid config root in ${configPath} (expected a JSON object)\n`);
+    return 1;
+  }
+  const root = raw as Record<string, unknown>;
+  const existingProjects = Array.isArray(root.projects) ? (root.projects as unknown[]) : [];
+  for (const entry of existingProjects) {
+    if (
+      entry !== null &&
+      typeof entry === "object" &&
+      !Array.isArray(entry) &&
+      (entry as { slug?: unknown }).slug === slug
+    ) {
+      io.stderr.write(`error: project "${slug}" already exists\n`);
+      return 1;
+    }
+  }
+
+  const newProject: Record<string, unknown> = {
+    slug,
+    paths: [expanded],
+    defaultBranch: flags["default-branch"]?.[0]?.trim() || "main",
+  };
+  const name = flags.name?.[0]?.trim();
+  if (name !== undefined && name.length > 0) newProject.name = name;
+  const workflowFile = flags["workflow-file"]?.[0]?.trim();
+  if (workflowFile !== undefined && workflowFile.length > 0) {
+    newProject.workflowFile = expandHome(workflowFile, io.env);
+  }
+
+  // Merge into the RAW object so unknown keys survive, then re-validate.
+  root.projects = [...existingProjects, newProject];
+  const parsed = appConfigSchema.safeParse(root);
+  if (!parsed.success || !parsed.data.projects.some((project) => project.slug === slug)) {
+    io.stderr.write(`error: adding project "${slug}" produced an invalid config\n`);
+    return 1;
+  }
+  writeFileSync(configPath, `${JSON.stringify(root, null, 2)}\n`);
+  printJson(io.stdout, parsed.data.projects.find((project) => project.slug === slug));
+  return 0;
+}
+
+// ---------------------------------------------------------------------------
+// logs & doctor
+// ---------------------------------------------------------------------------
+
+export const DEFAULT_LOG_LINES = 100;
+export const MAX_LOG_LINES = 10_000;
+const LOG_READ_WINDOW_BYTES = 2 * 1024 * 1024;
+
+/**
+ * Secret values for redaction from .env + daemon.token alone (config.json is
+ * NOT read), so `logs`, `usage` and `service` keep redacting while the config
+ * is broken or absent. Empty only when nothing loads (no files at all). A
+ * malformed .env (which makes loadSecrets throw) still yields daemon.token, so
+ * DAEMON_TOKEN stays redacted. Fails closed: an unreadable daemon.token throws
+ * (runCli prints the error and exits 1) instead of printing unredacted output.
+ */
+export function loadRedactionSecrets(home: string): string[] {
+  try {
+    return secretValuesOf(loadSecrets(home));
+  } catch {
+    const token = readDaemonToken(home);
+    return token === null ? [] : [token];
+  }
+}
+
+/** Reads at most the last `maxBytes` of a file (bounded memory for big logs). */
+export function readTailBytes(filePath: string, maxBytes: number): string {
+  const size = statSync(filePath).size;
+  const length = Math.min(size, maxBytes);
+  const fd = openSync(filePath, "r");
+  try {
+    const buffer = Buffer.alloc(length);
+    if (length > 0) readSync(fd, buffer, 0, length, size - length);
+    return buffer.toString("utf8");
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** Parses `--lines N` (integer 1..MAX_LOG_LINES, default 100); returns the error text when invalid. */
+export function parseLinesFlag(raw: string | undefined): number | string {
+  if (raw === undefined) return DEFAULT_LOG_LINES;
+  const lines = Number.parseInt(raw, 10);
+  if (!Number.isInteger(lines) || lines < 1 || lines > MAX_LOG_LINES) {
+    return `invalid --lines "${raw}" (expected an integer 1-${MAX_LOG_LINES})`;
+  }
+  return lines;
+}
+
+export interface LogTail {
+  path: string;
+  lines: string[];
+  /** True when older lines exist in the file but were not shown. */
+  truncated: boolean;
+}
+
+/** Last `lines` lines of one log file, each redacted. */
+export function tailLogFile(filePath: string, lines: number, secrets: string[]): LogTail {
+  const all = readTailBytes(filePath, LOG_READ_WINDOW_BYTES).split("\n");
+  if (all[all.length - 1] === "") all.pop(); // trailing newline
+  const window = all.slice(Math.max(0, all.length - lines));
+  return {
+    path: filePath,
+    lines: window.map((line) => redactSecrets(line, secrets)),
+    truncated: all.length > window.length,
+  };
+}
+
+export interface TimelineEntry {
+  at: number;
+  kind: string;
+  text: string;
+}
+
+/** Chronological view of one task: its events (payload as JSON) and its chat messages. */
+export function taskTimeline(db: Parameters<typeof getTask>[0], taskId: string): TimelineEntry[] {
+  const events: TimelineEntry[] = listTaskEvents(db, taskId).map((event) => ({
+    at: event.createdAt,
+    kind: event.kind,
+    text: JSON.stringify(event.payload),
+  }));
+  const messages = db
+    .query<{ role: string; content: string; created_at: number }, [string]>(
+      "SELECT role, content, created_at FROM messages WHERE task_id = ? ORDER BY id",
+    )
+    .all(taskId)
+    .map((message): TimelineEntry => ({ at: message.created_at, kind: `msg:${message.role}`, text: message.content }));
+  return [...events, ...messages].sort((a, b) => a.at - b.at);
+}
+
+const CURATOR_SUBCOMMANDS = [
+  "status",
+  "usage",
+  "run",
+  "pause",
+  "resume",
+  "pin",
+  "unpin",
+  "archive",
+  "restore",
+  "prune",
+] as const;
+
+/** `<n>d ago` / `<n>h ago` / `<n>m ago` for a unix-seconds timestamp; `never` for null. */
+function agoText(seconds: number | null, now: number): string {
+  if (seconds === null) return "never";
+  const delta = Math.max(0, now - seconds);
+  if (delta >= 86400) return `${Math.floor(delta / 86400)}d ago`;
+  if (delta >= 3600) return `${Math.floor(delta / 3600)}h ago`;
+  return `${Math.max(1, Math.floor(delta / 60))}m ago`;
+}
+
+/** The archived skill a `curator restore <name>` names: bare name + optional --project; refuses ambiguity. */
+function resolveArchivedSkill(
+  io: CliIO,
+  home: string,
+  flags: Record<string, string[]>,
+  name: string,
+): { skillId: string; dir: string } | null {
+  const projectSlug = flags.project?.[0]?.trim();
+  const matches = listArchivedSkills(home).filter(
+    (entry) =>
+      entry.skillId.slice(entry.skillId.lastIndexOf("/") + 1) === name &&
+      (projectSlug === undefined || projectSlug.length === 0 || entry.skillId.startsWith(`project/${projectSlug}/`)),
+  );
+  if (matches.length === 0) {
+    io.stderr.write(`error: no archived skill "${name}"${projectSlug ? ` in project ${projectSlug}` : ""}\n`);
+    return null;
+  }
+  if (matches.length > 1) {
+    io.stderr.write(`error: "${name}" is archived in several tiers: ${matches.map((entry) => entry.skillId).join(", ")} (use --project <slug>)\n`);
+    return null;
+  }
+  return matches[0];
+}
+
+/**
+ * `agy-hub curator status | usage | run [--no-consolidate] | pause | resume |
+ * pin <name> | unpin <name> | archive <name> | restore <name> | prune`
+ * (spec §9, §12). Reserved for the user's terminal like the skill writes: under
+ * a hub role nothing runs, not even the read-only reports, so the curator
+ * model never drives its own sweep. `run` takes the same `mkdir` lock as the
+ * daemon's sweep (a concurrent run is refused with the holder's pid).
+ */
+async function cmdCurator(
+  io: CliIO,
+  flags: Record<string, string[]>,
+  positionals: string[],
+  home: string,
+): Promise<number> {
+  const sub = positionals[1] ?? "status";
+  if (!(CURATOR_SUBCOMMANDS as readonly string[]).includes(sub)) {
+    io.stderr.write(`error: unknown curator subcommand "${sub}". Known: ${CURATOR_SUBCOMMANDS.join(", ")}\n`);
+    return 1;
+  }
+  if (isHubRole(io.env)) {
+    io.stderr.write(`error: curator commands are reserved for the hub session (AGY_HUB_ROLE=${currentRole(io.env)})\n`);
+    return 1;
+  }
+  const { config, secrets } = loadConfig(home);
+  const values = secretValuesOf(secrets);
+  const curator = config.skills.curator;
+  const now = Math.floor(Date.now() / 1000);
+
+  if (sub === "status" || sub === "usage") {
+    const state = readCuratorState(home);
+    const snapshot = readUsage(home);
+    if (sub === "status") {
+      const mode = !config.skills.enabled ? "skills disabled" : !curator.enabled ? "disabled" : state.paused ? "paused" : "enabled";
+      let next = "due at the next idle window";
+      if (state.paused) next = "paused";
+      else if (state.lastSweepAt !== null) {
+        const inSeconds = state.lastSweepAt + curator.intervalHours * 3600 - now;
+        if (inSeconds > 0) next = `in ${Math.max(1, Math.ceil(inSeconds / 3600))}h`;
+      }
+      io.stdout.write(`curator: ${mode}\n`);
+      io.stdout.write(`last sweep: ${agoText(state.lastSweepAt, now)}, next sweep: ${next}, runs: ${state.runs}\n`);
+      io.stdout.write(
+        `thresholds: stale after ${curator.staleAfterDays}d, archive after ${curator.archiveAfterDays}d (agent-created, unpinned only); consolidation ${curator.consolidate ? "on" : "off"} (every ${curator.intervalHours}h after ${curator.minIdleMinutes} idle minute(s))\n`,
+      );
+      const plan = planSweep(snapshot, config, now);
+      io.stdout.write(`stale skills (${plan.stale.length}):\n`);
+      for (const skill of plan.stale) {
+        const flagsText = [
+          skill.pinned ? "pinned" : "",
+          skill.createdBy === "user" ? "user-created" : "",
+          plan.archive.some((entry) => entry.skillId === skill.skillId) ? "to archive" : "",
+        ].filter((entry) => entry.length > 0);
+        io.stdout.write(`  ${skill.skillId}  ${skill.inactiveDays}d inactive${flagsText.length > 0 ? `  [${flagsText.join(", ")}]` : ""}\n`);
+      }
+      const archived = listArchivedSkills(home);
+      io.stdout.write(`archived skills (${archived.length}):\n`);
+      for (const entry of archived) io.stdout.write(`  ${entry.skillId}\n`);
+      return 0;
+    }
+    const rows = Object.entries(snapshot.skills).sort(([a], [b]) => (a < b ? -1 : 1));
+    io.stdout.write(`${"skill".padEnd(40)} ${"views".padStart(5)} ${"patches".padStart(8)} ${"state".padEnd(8)} ${"last activity".padEnd(14)} flags\n`);
+    for (const [id, skill] of rows) {
+      const flagText = [skill.pinned ? "pinned" : "", skill.createdBy === "user" ? "user" : "agent", skill.absorbedInto ? `absorbed into ${skill.absorbedInto}` : ""]
+        .filter((entry) => entry.length > 0)
+        .join(", ");
+      io.stdout.write(
+        `${id.padEnd(40)} ${String(skill.viewCount).padStart(5)} ${String(skill.patchCount).padStart(8)} ${skill.state.padEnd(8)} ${agoText(skill.lastActivityAt, now).padEnd(14)} ${flagText}\n`,
+      );
+    }
+    return 0;
+  }
+
+  if (sub === "pause" || sub === "resume") {
+    const state = setCuratorPaused(home, sub === "pause");
+    io.stdout.write(
+      sub === "pause"
+        ? "curator paused: no automatic sweep runs until `agy-hub curator resume`\n"
+        : "curator resumed: the next sweep runs at the next idle window\n",
+    );
+    if (!curator.enabled) io.stdout.write("note: skills.curator.enabled is false in config.json — the scheduler stays off\n");
+    return state.paused === (sub === "pause") ? 0 : 1;
+  }
+
+  if (sub === "pin" || sub === "unpin" || sub === "archive") {
+    const name = positionals[2];
+    if (name === undefined) {
+      io.stderr.write(`error: missing skill name (usage: curator ${sub} <name>)\n`);
+      return 1;
+    }
+    const skill = resolveSkillForWrite(io, home, config, flags, name);
+    if (skill === null) return 1;
+    if (sub === "pin" || sub === "unpin") {
+      const result = sub === "pin" ? pinSkill(home, skill.id) : unpinSkill(home, skill.id);
+      io.stdout.write(`${sub === "pin" ? "pinned" : "unpinned"} ${result.skillId} (ledger ${result.ledgerId})\n`);
+      return 0;
+    }
+    if (skill.scope === "repo") {
+      io.stderr.write(`error: repo skills are read-only for the hub (${skill.id})\n`);
+      return 1;
+    }
+    const result = archiveSkill(home, config, { scope: skill.scope, projectSlug: skill.projectSlug, name: skill.name }, { secrets: values });
+    io.stdout.write(`archived ${result.skillId} (ledger ${result.ledgerId}${result.backup ? `, backup ${result.backup}` : ""})\n`);
+    return 0;
+  }
+
+  if (sub === "restore") {
+    const name = positionals[2];
+    if (name === undefined) {
+      io.stderr.write("error: missing skill name (usage: curator restore <name>)\n");
+      return 1;
+    }
+    const entry = resolveArchivedSkill(io, home, flags, name);
+    if (entry === null) return 1;
+    // `profile/<name>` or `project/<slug>/<name>`.
+    const [scope, slugOrName, maybeName] = entry.skillId.split("/");
+    const project = scope === "project" && maybeName !== undefined;
+    const result = restoreSkill(
+      home,
+      config,
+      project
+        ? { scope: "project", projectSlug: slugOrName, name: maybeName }
+        : { scope: "profile", projectSlug: null, name: slugOrName },
+      { secrets: values },
+    );
+    io.stdout.write(`restored ${result.skillId} (ledger ${result.ledgerId})\n`);
+    return 0;
+  }
+
+  if (sub === "prune") {
+    const removed = pruneBackups(home);
+    if (removed.length === 0) {
+      io.stdout.write("no backups older than 30 days\n");
+      return 0;
+    }
+    io.stdout.write(`pruned ${removed.length} backup(s) older than 30 days:\n`);
+    for (const name of removed) io.stdout.write(`  ${name}\n`);
+    return 0;
+  }
+
+  // run [--no-consolidate]
+  const noConsolidate = flags["no-consolidate"] !== undefined;
+  const consolidate = curator.consolidate && !noConsolidate;
+  const runnerFactory = consolidate
+    ? (): AgentRunner =>
+        new AgyAcpRunner({
+          guardrails: config.guardrails,
+          secretValues: values,
+          cwd: home,
+          model: config.models.curator,
+          name: "curator",
+          env: withoutRoleMarkers(buildSafeAcpEnv()),
+        })
+    : undefined;
+  const result = await runCuratorSweep({ homeDir: home, config, runnerFactory, consolidate, secrets: values });
+  io.stdout.write(`${summarizeSweep(result)}\n`);
+  for (const skill of result.stale) {
+    if (!result.archived.some((entry) => entry.skillId === skill.skillId)) {
+      io.stdout.write(`  stale ${skill.skillId}: ${skill.inactiveDays}d inactive${skill.pinned ? " (pinned)" : skill.createdBy === "user" ? " (user-created)" : ""}\n`);
+    }
+  }
+  for (const skill of result.archived) {
+    io.stdout.write(`  archived ${skill.skillId}: ${skill.inactiveDays}d inactive (ledger ${skill.ledgerId}${skill.backup ? `, backup ${skill.backup}` : ""})\n`);
+  }
+  for (const failure of result.failed) io.stdout.write(`  not archived ${failure.skillId}: ${failure.reason}\n`);
+  const consolidation = result.consolidation;
+  if (consolidation.status === "skipped") {
+    io.stdout.write(`  consolidation skipped (${consolidation.reason ?? "unknown"})\n`);
+  } else {
+    io.stdout.write(`  consolidation: ${consolidation.merges.length} merge(s) applied, ${consolidation.rejected.length} rejected\n`);
+    for (const merge of consolidation.merges) {
+      io.stdout.write(`    ${merge.umbrellaId} (${merge.op}, ledger ${merge.ledgerId}) <- ${merge.absorbed.map((entry) => entry.skillId).join(", ")}\n`);
+    }
+    for (const rejected of consolidation.rejected) io.stdout.write(`    rejected ${rejected.name}: ${rejected.reason}\n`);
+  }
+  return result.failed.length > 0 ? 1 : 0;
+}
+
+function formatTimelineLine(entry: TimelineEntry): string {
+  return `${new Date(entry.at * 1000).toISOString()} ${entry.kind.padEnd(14)} ${entry.text}`;
+}
+
+/**
+ * `agy-hub logs [--task <id>] [--lines N] [--json]`
+ * - without `--task`: tail of `logs/daemon.log` + `logs/daemon.err.log` (launchd output);
+ * - with `--task`: the task's event/message timeline from hub.db.
+ * Every emitted line is redacted with the configured secret values.
+ */
+async function cmdLogs(io: CliIO, flags: Record<string, string[]>, home: string): Promise<number> {
+  const json = flags.json !== undefined;
+  const linesOrError = parseLinesFlag(flags.lines?.[0]);
+  if (typeof linesOrError === "string") {
+    io.stderr.write(`error: ${linesOrError}\n`);
+    return 1;
+  }
+  const lines = linesOrError;
+  const taskId = flags.task?.[0]?.trim();
+  const secrets = loadRedactionSecrets(home);
+
+  if (taskId !== undefined && taskId.length > 0) {
+    const dbPath = path.join(home, "hub.db");
+    if (!existsSync(dbPath)) {
+      io.stderr.write(`error: ${dbPath} does not exist (no daemon has run yet)\n`);
+      return 1;
+    }
+    const db = openDatabase(dbPath);
+    try {
+      const task = getTask(db, taskId);
+      if (task === null) {
+        io.stderr.write(`error: unknown task "${taskId}"\n`);
+        return 1;
+      }
+      const entries = taskTimeline(db, taskId).map((entry) => ({ ...entry, text: redactSecrets(entry.text, secrets) }));
+      const window = entries.slice(Math.max(0, entries.length - lines));
+      if (json) {
+        printJson(io.stdout, {
+          task: { id: task.id, title: redactSecrets(task.title, secrets), status: task.status, projectSlug: task.projectSlug },
+          entries: window,
+          truncated: entries.length > window.length,
+        });
+      } else {
+        io.stdout.write(`task ${task.id} [${task.status}] ${redactSecrets(task.title, secrets)}\n`);
+        for (const entry of window) io.stdout.write(`${formatTimelineLine(entry)}\n`);
+      }
+      return 0;
+    } finally {
+      db.close();
+    }
+  }
+
+  const files = ["daemon.log", "daemon.err.log"]
+    .map((name) => path.join(home, "logs", name))
+    .filter((filePath) => existsSync(filePath));
+  if (files.length === 0) {
+    io.stderr.write(
+      `error: no log files under ${path.join(home, "logs")} (launchd writes daemon.log/daemon.err.log there; run "agy-hub service install", or start the daemon in the foreground with "agy-hub daemon")\n`,
+    );
+    return 1;
+  }
+  const tails = files.map((filePath) => tailLogFile(filePath, lines, secrets));
+  if (json) {
+    printJson(io.stdout, { files: tails });
+    return 0;
+  }
+  for (const tail of tails) {
+    io.stdout.write(
+      `==> ${tail.path} (${tail.lines.length} line${tail.lines.length === 1 ? "" : "s"}${tail.truncated ? `, older lines not shown` : ""}) <==\n`,
+    );
+    if (tail.lines.length > 0) io.stdout.write(`${tail.lines.join("\n")}\n`);
+  }
+  return 0;
+}
+
+/** `agy-hub doctor [--json]`: prints the health report; exit 1 when any check fails. */
+async function cmdDoctor(io: CliIO, flags: Record<string, string[]>, home: string): Promise<number> {
+  const result = await runDoctor({
+    homeDir: home,
+    env: io.env,
+    ...(io.doctorDeps ?? {}),
+  });
+  if (flags.json !== undefined) {
+    printJson(io.stdout, result);
+  } else {
+    io.stdout.write(formatDoctorReport(result));
+  }
+  return result.ok ? 0 : 1;
+}
+
+// ---------------------------------------------------------------------------
+// project commands
+// ---------------------------------------------------------------------------
+
+function cmdProject(
+  io: CliIO,
+  flags: Record<string, string[]>,
+  positionals: string[],
+  home: string,
+): number {
+  const sub = positionals[1];
+  if (sub === "list") {
+    const { config } = loadConfig(home);
+    printJson(io.stdout, config.projects);
+    return 0;
+  }
+  if (sub === "add") {
+    return projectAdd(io, flags, home, positionals[2]);
+  }
+  io.stderr.write(`error: unknown project subcommand "${sub ?? ""}" (expected add|list)\n`);
+  return 1;
+}
+
+// ---------------------------------------------------------------------------
+// cron commands
+// ---------------------------------------------------------------------------
+
+const CRON_DELIVER_MODES = ["always", "on-change", "non-empty", "failure"] as const;
+const CRON_MUTATING_SUBS = new Set(["add", "remove", "pause", "resume"]);
+const CRON_ADD_USAGE =
+  'usage: agy-hub cron add --id <id> (--cron "<expr>" [--timezone <tz>] | --interval <N[s|m|h|d]>) ' +
+  '(--prompt "<text>" | --monitor-command "<cmd>" [--prompt "<text>"] | --script-command "<cmd>") [--deliver <mode>] [--paused]';
+
+/** Raw `cronJobs[]` entries of the on-disk object (unknown keys survive rewrites). */
+type RawCronJob = Record<string, unknown>;
+
+function rawCronJobs(root: Record<string, unknown>): RawCronJob[] {
+  return Array.isArray(root.cronJobs) ? (root.cronJobs as RawCronJob[]) : [];
+}
+
+/**
+ * `--since <YYYY-MM-DD>` → unix seconds of that date's local midnight, or null
+ * when the text is not a calendar date.
+ */
+function parseSinceDate(raw: string): number | null {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(raw);
+  if (match === null) return null;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const date = new Date(year, month - 1, day);
+  if (date.getFullYear() !== year || date.getMonth() !== month - 1 || date.getDate() !== day) return null;
+  return Math.floor(date.getTime() / 1000);
+}
+
+/**
+ * `agy-hub search "<query>" [--limit 20] [--tasks|--chat] [--since <YYYY-MM-DD>] [--json]`
+ * — full-text search over tasks and chat history (chat-ops spec §8) through
+ * the daemon's database (WAL, so it may be open elsewhere). One line per hit:
+ * date, kind, task id + status + title or message role + source, excerpt;
+ * `--json` prints `{ query, hits }`. Exit 1 on a usage error, an empty query
+ * or a hub home without a database yet.
+ */
+function cmdSearch(
+  io: CliIO,
+  flags: Record<string, string[]>,
+  positionals: string[],
+  home: string,
+): number {
+  const usage = 'usage: agy-hub search "<query>" [--limit 20] [--tasks|--chat] [--since <YYYY-MM-DD>] [--json]';
+  const query = positionals.slice(1).join(" ").trim();
+  if (query.length === 0) {
+    io.stderr.write(`error: missing query (${usage})\n`);
+    return 1;
+  }
+  const tasksOnly = flags.tasks !== undefined;
+  const chatOnly = flags.chat !== undefined;
+  if (tasksOnly && chatOnly) {
+    io.stderr.write("error: --tasks and --chat are exclusive\n");
+    return 1;
+  }
+  let limit = 20;
+  if (flags.limit !== undefined) {
+    const raw = flags.limit[flags.limit.length - 1]!;
+    limit = /^\d{1,3}$/.test(raw) ? Number(raw) : Number.NaN;
+    if (!Number.isInteger(limit) || limit < 1 || limit > 100) {
+      io.stderr.write(`error: --limit must be an integer between 1 and 100 (got "${raw}")\n`);
+      return 1;
+    }
+  }
+  let since: number | undefined;
+  if (flags.since !== undefined) {
+    const raw = flags.since[flags.since.length - 1]!;
+    since = parseSinceDate(raw) ?? undefined;
+    if (since === undefined) {
+      io.stderr.write(`error: --since must be a date YYYY-MM-DD (got "${raw}")\n`);
+      return 1;
+    }
+  }
+  const dbPath = path.join(home, "hub.db");
+  if (!existsSync(dbPath)) {
+    io.stderr.write(`error: no hub database at ${dbPath} — nothing to search yet\n`);
+    return 1;
+  }
+
+  let hits: SearchHit[];
+  const db = openDatabase(dbPath);
+  try {
+    hits = searchHub(db, { query, limit, kinds: tasksOnly ? ["tasks"] : chatOnly ? ["messages"] : undefined, since });
+  } catch (err) {
+    io.stderr.write(`error: ${err instanceof SearchError ? err.message : errorMessage(err)}\n`);
+    return 1;
+  } finally {
+    db.close();
+  }
+
+  if (flags.json !== undefined) {
+    printJson(io.stdout, { query, hits });
+    return 0;
+  }
+  if (hits.length === 0) {
+    io.stdout.write(`No hits for "${query}".\n`);
+    return 0;
+  }
+  io.stdout.write(`${hits.map((hit) => formatSearchHit(hit)).join("\n")}\n`);
+  return 0;
+}
+
+async function cmdCron(
+  io: CliIO,
+  flags: Record<string, string[]>,
+  positionals: string[],
+  home: string,
+): Promise<number> {
+  const sub = positionals[1];
+  if (sub !== "list" && sub !== "run" && !CRON_MUTATING_SUBS.has(sub ?? "")) {
+    io.stderr.write(
+      `error: unknown cron subcommand "${sub ?? ""}" (expected add|remove|pause|resume|list|run)\n`,
+    );
+    return 1;
+  }
+  const { config, secrets } = loadConfig(home);
+  const values = secretValuesOf(secrets);
+
+  // Mutating subcommands (chat-ops spec §5.1): atomic config rewrite through
+  // mutateConfig, then a best-effort POST /api/cron/reload (exit 0 either way —
+  // the config change already happened).
+  if (CRON_MUTATING_SUBS.has(sub as string)) {
+    let code: number;
+    try {
+      code = mutateCronJob(io, flags, positionals, sub as string, home, config.cronJobs);
+    } catch (err) {
+      if (err instanceof ConfigError) {
+        io.stderr.write(`error: ${errorMessage(err)}\n`);
+        return 1;
+      }
+      throw err;
+    }
+    return code === 0 ? await reloadDaemonCron(io, config.wsPort, home) : code;
+  }
+
+  if (sub === "list") {
+    const db = openDatabase(path.join(home, "hub.db"));
+    try {
+      printJson(
+        io.stdout,
+        config.cronJobs.map((job) => ({
+          job,
+          state: readCronState(db, job.id),
+          kind: jobKind(job),
+          paused: job.paused === true,
+        })),
+      );
+    } finally {
+      db.close();
+    }
+    return 0;
+  }
+
+  if (sub === "run") {
+    const id = positionals[2];
+    const job = id !== undefined ? config.cronJobs.find((candidate) => candidate.id === id) : undefined;
+    if (id === undefined || job === undefined) {
+      const known = config.cronJobs.map((candidate) => candidate.id).join(", ");
+      io.stderr.write(
+        `error: unknown cron job "${id ?? ""}" (configured jobs: ${known.length > 0 ? known : "(none)"})\n`,
+      );
+      return 1;
+    }
+
+    const db = openDatabase(path.join(home, "hub.db"));
+    try {
+      const runnerFactory = (): AgentRunner =>
+        new AgyAcpRunner({
+          guardrails: config.guardrails,
+          secretValues: values,
+          cwd: home,
+          model: config.models.hub,
+          name: "cron",
+        });
+      const chat: CronChatSink = {
+        postSystemMessage: (text: string) =>
+          appendMessage(db, { taskId: null, role: "system", source: "cron", content: text }),
+      };
+      const scheduler = buildCronSchedulerForConfig({
+        homeDir: home,
+        config,
+        db,
+        secrets: values,
+        runnerFactory,
+        chat,
+        cwd: home,
+      });
+      const result = await scheduler.tickJob(id);
+      printJson(io.stdout, result);
+      return 0;
+    } catch (err) {
+      if (err instanceof CronConfigError) {
+        io.stderr.write(`error: ${errorMessage(err)}\n`);
+        return 1;
+      }
+      throw err;
+    } finally {
+      db.close();
+    }
+  }
+
+  io.stderr.write("error: unreachable cron subcommand\n");
+  return 1;
+}
+
+/** First value of a flag, or undefined; `trim` for ids/enum-like flags only. */
+function flagValue(flags: Record<string, string[]>, name: string, trim = false): string | undefined {
+  const value = flags[name]?.[0];
+  return value === undefined ? undefined : trim ? value.trim() : value;
+}
+
+/**
+ * `cron add|remove|pause|resume`: validates the input with the shared rules
+ * (`buildCronJob`), rewrites `config.json` atomically via `mutateConfig` (an
+ * invalid result throws `ConfigError` and leaves the file untouched) and prints
+ * the outcome as JSON on stdout. Returns 1 with `error: …` on stderr when the
+ * input is rejected; the daemon reload is the caller's job.
+ */
+function mutateCronJob(
+  io: CliIO,
+  flags: Record<string, string[]>,
+  positionals: string[],
+  sub: string,
+  home: string,
+  existing: AppConfig["cronJobs"],
+): number {
+  const ids = existing.map((job) => job.id);
+
+  if (sub === "add") {
+    const id = flagValue(flags, "id", true);
+    if (id === undefined || id.length === 0) {
+      io.stderr.write(`error: missing --id (${CRON_ADD_USAGE})\n`);
+      return 1;
+    }
+    const deliver = flagValue(flags, "deliver", true);
+    if (deliver !== undefined && !(CRON_DELIVER_MODES as readonly string[]).includes(deliver)) {
+      io.stderr.write(
+        `error: invalid --deliver "${deliver}" (expected ${CRON_DELIVER_MODES.join("|")})\n`,
+      );
+      return 1;
+    }
+    const interval = flagValue(flags, "interval", true);
+    const built = buildCronJob(
+      {
+        id,
+        cron: flagValue(flags, "cron", true),
+        timezone: flagValue(flags, "timezone", true),
+        interval,
+        prompt: flagValue(flags, "prompt"),
+        monitorCommand: flagValue(flags, "monitor-command"),
+        scriptCommand: flagValue(flags, "script-command"),
+        deliver: deliver as (typeof CRON_DELIVER_MODES)[number] | undefined,
+        paused: flags.paused !== undefined,
+      },
+      ids,
+    );
+    if (!built.ok) {
+      io.stderr.write(`error: invalid cron job\n${built.problems.map((problem) => `- ${problem}`).join("\n")}\n`);
+      return 1;
+    }
+    mutateConfig(home, (root) => {
+      const jobs = rawCronJobs(root);
+      // Uniqueness is re-checked against the list being written so a
+      // concurrent writer cannot sneak the same id in between the
+      // validation above and the rename (last writer wins, never duplicates).
+      if (jobs.some((entry) => entry.id === id)) {
+        throw new ConfigError(`job "${id}": id already exists`);
+      }
+      root.cronJobs = [...jobs, built.job];
+    });
+    printJson(io.stdout, built.job);
+    return 0;
+  }
+
+  const id = positionals[2];
+  const job = id !== undefined ? existing.find((candidate) => candidate.id === id) : undefined;
+  if (id === undefined || job === undefined) {
+    io.stderr.write(
+      `error: unknown cron job "${id ?? ""}" (configured jobs: ${ids.length > 0 ? ids.join(", ") : "(none)"})\n`,
+    );
+    return 1;
+  }
+  if (sub === "remove") {
+    mutateConfig(home, (root) => {
+      root.cronJobs = rawCronJobs(root).filter((entry) => entry.id !== id);
+    });
+    printJson(io.stdout, { removed: id });
+    return 0;
+  }
+  const paused = sub === "pause";
+  mutateConfig(home, (root) => {
+    for (const entry of rawCronJobs(root)) {
+      if (entry.id === id) entry.paused = paused;
+    }
+  });
+  printJson(io.stdout, { id, paused });
+  return 0;
+}
+
+/**
+ * The daemon token for the best-effort reload, or null (with the "not running"
+ * note printed) when there is none or `.env` cannot be read — the config change
+ * already happened, so even a broken secrets file must not fail the command.
+ */
+function readDaemonTokenOrNote(io: CliIO, home: string): string | null {
+  let token: string | undefined;
+  try {
+    token = loadSecrets(home).DAEMON_TOKEN;
+  } catch {
+    token = undefined;
+  }
+  if (token === undefined || token.length === 0) {
+    io.stderr.write("note: daemon not running — the change applies on its next start\n");
+    return null;
+  }
+  return token;
+}
+
+/**
+ * Best-effort `POST /api/cron/reload` after a cron config rewrite (chat-ops
+ * spec §5.1). The change is already on disk, so every failure is a note on
+ * stderr and the exit code stays 0: daemon down → "applies on its next start".
+ */
+async function reloadDaemonCron(io: CliIO, wsPort: number, home: string): Promise<number> {
+  const token = readDaemonTokenOrNote(io, home);
+  if (token === null) return 0;
+  const url = `http://127.0.0.1:${wsPort}/api/cron/reload`;
+  let response: Response;
+  try {
+    response = await (io.fetch ?? fetch)(url, {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}` },
+      signal: AbortSignal.timeout(10_000),
+    });
+  } catch {
+    io.stderr.write("note: daemon not running — the change applies on its next start\n");
+    return 0;
+  }
+  let payload: { count?: unknown; error?: unknown } | null = null;
+  try {
+    payload = (await response.json()) as { count?: unknown; error?: unknown };
+  } catch {
+    payload = null;
+  }
+  if (!response.ok) {
+    const detail = payload !== null && typeof payload.error === "string" ? `: ${payload.error}` : "";
+    io.stderr.write(
+      `note: daemon did not reload (HTTP ${response.status}${detail}) — the change applies on its next start\n`,
+    );
+    return 0;
+  }
+  const count = payload?.count;
+  io.stderr.write(`daemon reloaded (${typeof count === "number" ? `${count} job(s)` : "ok"})\n`);
+  return 0;
+}
+
+// ---------------------------------------------------------------------------
+// send (chat-ops spec §4.2)
+// ---------------------------------------------------------------------------
+
+/**
+ * `agy-hub send "<text>" [--ask] [--json]` — posts to the running daemon:
+ * default → POST /api/notice (a redacted system message, NO model turn);
+ * `--ask` → POST /api/messages (a user turn from `cli`). Media directives are
+ * never honoured by either path (spec §3.2).
+ */
+async function cmdSend(
+  io: CliIO,
+  flags: Record<string, string[]>,
+  positionals: string[],
+  home: string,
+): Promise<number> {
+  const text = positionals.slice(1).join(" ").trim();
+  if (text.length === 0) {
+    io.stderr.write('error: missing text (usage: agy-hub send "<text>" [--ask] [--json])\n');
+    return 1;
+  }
+  const token = requireDaemonToken(io, home);
+  if (token === null) return 1;
+  const { config } = loadConfig(home);
+  const ask = flags.ask !== undefined;
+  const asJson = flags.json !== undefined;
+  const url = `http://127.0.0.1:${config.wsPort}${ask ? "/api/messages" : "/api/notice"}`;
+  const body = ask ? { content: text, source: "cli" } : { text };
+
+  const doFetch = io.fetch ?? fetch;
+  let response: Response;
+  try {
+    response = await doFetch(url, {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(10_000),
+    });
+  } catch {
+    io.stderr.write("error: daemon is not running (try: agy-hub service start)\n");
+    return 1;
+  }
+
+  let parsedBody: unknown;
+  try {
+    parsedBody = await response.json();
+  } catch {
+    parsedBody = null;
+  }
+  const payload =
+    parsedBody !== null && typeof parsedBody === "object"
+      ? (parsedBody as { ok?: unknown; messageId?: unknown; queued?: unknown; error?: unknown })
+      : null;
+
+  if (!response.ok) {
+    if (response.status === 401) {
+      io.stderr.write("error: unauthorized: check daemon.token\n");
+      return 1;
+    }
+    const serverError = payload !== null && typeof payload.error === "string" ? payload.error : undefined;
+    io.stderr.write(`error: daemon answered HTTP ${response.status}: ${serverError ?? "unexpected response"}\n`);
+    if (asJson) {
+      printJson(io.stdout, parsedBody ?? { error: `unexpected response (HTTP ${response.status})` });
+    }
+    return 1;
+  }
+
+  if (payload !== null && payload.ok === true) {
+    if (asJson) {
+      printJson(io.stdout, parsedBody);
+      return 0;
+    }
+    const queuedSuffix =
+      ask && typeof payload.queued === "number" ? ` (queued ${payload.queued})` : "";
+    io.stdout.write(`sent: message ${String(payload.messageId)}${queuedSuffix}\n`);
+    return 0;
+  }
+
+  // A 2xx body without ok:true is a protocol surprise.
+  io.stderr.write(`error: daemon answered HTTP ${response.status}: unexpected response\n`);
+  if (asJson) printJson(io.stdout, parsedBody ?? { error: `unexpected response (HTTP ${response.status})` });
+  return 1;
+}
+
+// ---------------------------------------------------------------------------
+// skill commands (read-only, spec §12)
+// ---------------------------------------------------------------------------
+
+/** A `SkillProblem`-shaped row; `code` is widened so synthetic problems fit. */
+interface SkillValidateProblem {
+  id: string;
+  dir: string;
+  code: string;
+  message: string;
+  fix: string;
+}
+
+/** One human problem line shared by `skill list` and `skill validate`. */
+function skillProblemLine(problem: { code: string; dir: string; fix: string }): string {
+  return `${problem.code} — ${problem.dir} — ${problem.fix}`;
+}
+
+/** True when a problem belongs to the given scope (derived from its id prefix). */
+function problemMatchesScope(problem: { id: string }, scope: string): boolean {
+  return problem.id.startsWith(`${scope}/`);
+}
+
+/**
+ * `--project <slug>` > a configured project named by $AGY_HUB_PROJECT > undefined.
+ * Prints the unknown-project error and returns null when --project names no configured slug.
+ */
+function resolveSkillProject(
+  config: AppConfig,
+  flags: Record<string, string[]>,
+  io: CliIO,
+): ProjectConfig | undefined | null {
+  const slug = flags.project?.[0]?.trim();
+  if (slug !== undefined && slug.length > 0) {
+    const project = config.projects.find((candidate) => candidate.slug === slug);
+    if (project === undefined) {
+      const known = config.projects.map((candidate) => candidate.slug).join(", ");
+      io.stderr.write(`error: unknown project "${slug}" (known: ${known.length > 0 ? known : "(none configured)"})\n`);
+      return null;
+    }
+    return project;
+  }
+  const envSlug = io.env.AGY_HUB_PROJECT?.trim() ?? "";
+  if (envSlug.length > 0) {
+    return config.projects.find((candidate) => candidate.slug === envSlug);
+  }
+  return undefined;
+}
+
+const SKILL_SUBCOMMANDS = ["list", "show", "validate", "log", "create", "patch", "enable", "disable", "move", "export", "import", "rollback", "proposals"] as const;
+const SKILL_WRITE_SUBCOMMANDS: ReadonlySet<string> = new Set(["create", "patch", "enable", "disable", "move", "export", "import", "rollback"]);
+
+/** Reads `io.stdin` to EOF as UTF-8 (`--stdin`). */
+async function readStdinAll(io: CliIO): Promise<string> {
+  let out = "";
+  for await (const chunk of io.stdin as unknown as AsyncIterable<Buffer | string>) {
+    out += typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8");
+  }
+  return out;
+}
+
+/** Body text for `skill create|patch`: exactly one of `--file <path>` | `--stdin`; null after printing the error. */
+async function readSkillText(io: CliIO, flags: Record<string, string[]>): Promise<string | null> {
+  const file = flags.file?.[0];
+  const hasFile = file !== undefined && file.trim().length > 0;
+  const useStdin = flags.stdin !== undefined;
+  if (hasFile === useStdin) {
+    io.stderr.write("error: pass exactly one of --file <path> | --stdin\n");
+    return null;
+  }
+  if (useStdin) return readStdinAll(io);
+  const expanded = expandHome(file!.trim(), io.env);
+  try {
+    return readFileSync(expanded, "utf8");
+  } catch (err) {
+    io.stderr.write(`error: cannot read ${expanded}: ${errorMessage(err)}\n`);
+    return null;
+  }
+}
+
+/** `--scope` (default: project when `--project` is given, else profile); null after printing the error. */
+function resolveWriteScope(io: CliIO, flags: Record<string, string[]>): "profile" | "project" | null {
+  const raw = flags.scope?.[0]?.trim();
+  if (raw === undefined || raw.length === 0) return flags.project?.[0] !== undefined ? "project" : "profile";
+  if (raw !== "profile" && raw !== "project") {
+    io.stderr.write(`error: invalid --scope "${raw}" (expected profile|project)\n`);
+    return null;
+  }
+  if (raw === "project" && flags.project?.[0] === undefined) {
+    io.stderr.write("error: --scope project requires --project <slug>\n");
+    return null;
+  }
+  return raw;
+}
+
+/** The skill a write command names: `--project` > `$AGY_HUB_PROJECT` > repo tier (cwd) > profile > any project tier. */
+function resolveSkillForWrite(io: CliIO, home: string, config: AppConfig, flags: Record<string, string[]>, name: string): SkillRecord | null {
+  const projectSlug = flags.project?.[0]?.trim();
+  const resolve = (project: string | undefined): SkillRecord | undefined =>
+    resolveSkill({
+      homeDir: home,
+      config,
+      name,
+      ...(project !== undefined ? { project } : {}),
+      cwd: io.cwd,
+      env: io.env,
+    });
+  let skill = resolve(projectSlug !== undefined && projectSlug.length > 0 ? projectSlug : undefined);
+  if (skill === undefined && (projectSlug === undefined || projectSlug.length === 0) && (io.env.AGY_HUB_PROJECT ?? "").trim().length === 0) {
+    // Not in the profile or cwd's repo tier: look through the project tiers so
+    // `skill move <name> --to profile` finds a skill that lives in a project.
+    for (const project of config.projects) {
+      skill = resolve(project.slug);
+      if (skill !== undefined && skill.scope === "project") break;
+      skill = undefined;
+    }
+  }
+  if (skill === undefined) {
+    io.stderr.write(`error: skill "${name}" not found\n`);
+    return null;
+  }
+  return skill;
+}
+
+/**
+ * `skill create|patch|enable|disable|move|export|rollback` — the mutating half
+ * of the skills surface (spec §12). Every write goes through apply.ts; the
+ * hub-role refusal already happened in cmdSkill.
+ */
+async function cmdSkillWrite(io: CliIO, flags: Record<string, string[]>, positionals: string[], home: string, config: AppConfig, sub: string): Promise<number> {
+  const secrets = loadRedactionSecrets(home);
+
+  if (sub === "create" || sub === "patch") {
+    let name = positionals[2]?.trim();
+    if (sub === "create") name = flags.name?.[0]?.trim();
+    if (name === undefined || name.length === 0) {
+      io.stderr.write(sub === "create" ? "error: --name <n> is required\n" : "error: missing skill name (usage: skill patch <name>)\n");
+      return 1;
+    }
+    const scope = resolveWriteScope(io, flags);
+    if (scope === null) return 1;
+    const projectSlug = scope === "project" ? flags.project?.[0]?.trim() : undefined;
+    const text = await readSkillText(io, flags);
+    if (text === null) return 1;
+    let lesson: Lesson;
+    if (sub === "create") {
+      const description = flags.description?.[0];
+      if (description === undefined || description.trim().length === 0) {
+        io.stderr.write('error: --description "<Use when …>" is required\n');
+        return 1;
+      }
+      lesson = { scope, projectSlug, op: "create", name, description, body: text };
+    } else {
+      const rawMode = flags.mode?.[0]?.trim() || "append";
+      if (rawMode !== "append" && rawMode !== "replace-section") {
+        io.stderr.write(`error: invalid --mode "${rawMode}" (expected append|replace-section)\n`);
+        return 1;
+      }
+      const heading = flags.heading?.[0];
+      lesson = {
+        scope,
+        projectSlug,
+        op: "patch",
+        name,
+        patch: { mode: rawMode === "append" ? "append" : "replace_section", ...(heading !== undefined ? { heading } : {}), text },
+      };
+    }
+    const report = applyLessons(home, config, [lesson], { actor: "user", secrets });
+    const applied = report.applied[0];
+    if (applied === undefined) {
+      io.stderr.write(`error: ${report.rejected[0]?.reason ?? "lesson rejected"}\n`);
+      return 1;
+    }
+    io.stdout.write(`${applied.op === "create" ? "created" : "patched"} ${applied.skillId} (ledger ${applied.ledgerId})\n`);
+    return 0;
+  }
+
+  const name = positionals[2]?.trim();
+  if (name === undefined || name.length === 0) {
+    io.stderr.write(`error: missing skill name (usage: skill ${sub} <name>)\n`);
+    return 1;
+  }
+  // `skill rollback memory/<kind>` undoes a `memory consolidate` (memory-facts
+  // spec §3.3): the "skill" is a memory fact file, so the rollback goes through
+  // the single-file backups instead of the skill catalog.
+  if (sub === "rollback" && isMemorySkillId(name)) {
+    const named = flags.entry?.[0]?.trim();
+    try {
+      const rolled = rollbackMemoryFile(home, name, named !== undefined && named.length > 0 ? named : undefined);
+      io.stdout.write(`rolled back ${rolled.skillId} to ${rolled.backup} (ledger ${rolled.ledgerId})\n`);
+      return 0;
+    } catch (err) {
+      io.stderr.write(`error: ${errorMessage(err)}\n`);
+      return 1;
+    }
+  }
+  const toRepo = flags["to-repo"]?.[0]?.trim() ?? "";
+  const toDir = flags["to-dir"]?.[0]?.trim() ?? "";
+  if (sub === "export" && (toRepo.length === 0) === (toDir.length === 0)) {
+    io.stderr.write("error: pass exactly one of --to-repo <slug> | --to-dir <path>\n");
+    return 1;
+  }
+  const skill = resolveSkillForWrite(io, home, config, flags, name);
+  if (skill === null) return 1;
+
+  if (sub === "enable" || sub === "disable") {
+    if (skill.scope === "repo") {
+      io.stderr.write("error: repo skills cannot be disabled (edit the repo or move the skill first)\n");
+      return 1;
+    }
+    const disable = sub === "disable";
+    try {
+      setSkillDisabled(home, config, skill.id, disable);
+    } catch (err) {
+      io.stderr.write(`error: ${errorMessage(err)}\n`);
+      return 1;
+    }
+    io.stdout.write(`${disable ? "disabled" : "enabled"} ${skill.id}\n`);
+    return 0;
+  }
+
+  if (sub === "move") {
+    const rawTo = flags.to?.[0]?.trim();
+    if (rawTo === undefined || rawTo.length === 0) {
+      io.stderr.write("error: --to profile | --to project:<slug> is required\n");
+      return 1;
+    }
+    let target: { scope: "profile" } | { scope: "project"; slug: string };
+    if (rawTo === "profile") target = { scope: "profile" };
+    else if (rawTo.startsWith("project:") && rawTo.length > "project:".length) target = { scope: "project", slug: rawTo.slice("project:".length) };
+    else {
+      io.stderr.write(`error: invalid --to "${rawTo}" (expected profile | project:<slug>)\n`);
+      return 1;
+    }
+    try {
+      const moved = moveSkill(home, config, skill, target, { actor: "user", secrets });
+      io.stdout.write(`moved ${skill.id} -> ${moved.skillId} (ledger ${moved.ledgerId})\n`);
+      return 0;
+    } catch (err) {
+      io.stderr.write(`error: ${errorMessage(err)}\n`);
+      return 1;
+    }
+  }
+
+  if (sub === "export") {
+    // `--to-repo` lands in a project checkout, `--to-dir` in any directory (a
+    // Hermes skills folder, for example); `--force` lets either replace an
+    // existing copy after snapshotting it into `.backups/`.
+    const force = flags.force !== undefined;
+    try {
+      const exported =
+        toRepo.length > 0
+          ? exportSkill(home, config, skill, toRepo, { actor: "user", secrets, force })
+          : exportSkillToDir(home, skill, expandHome(toDir, io.env), { actor: "user", secrets, force });
+      const backup = exported.backup !== undefined ? `; backup ${exported.backup}` : "";
+      io.stdout.write(`exported ${skill.id} -> ${exported.dir} (ledger ${exported.ledgerId}${backup})\n`);
+      return 0;
+    } catch (err) {
+      io.stderr.write(`error: ${errorMessage(err)}\n`);
+      return 1;
+    }
+  }
+  // rollback
+  const entry = flags.entry?.[0]?.trim();
+  try {
+    const rolled = rollbackSkill(home, config, skill, { ...(entry !== undefined && entry.length > 0 ? { entry } : {}), secrets });
+    io.stdout.write(`rolled back ${rolled.skillId} to ${rolled.backup} (ledger ${rolled.ledgerId})\n`);
+    return 0;
+  } catch (err) {
+    io.stderr.write(`error: ${errorMessage(err)}\n`);
+    return 1;
+  }
+}
+
+/** `skill proposals list | apply <id> | drop <id>` (propose mode; `apply` runs the pipeline as the user). */
+function cmdSkillProposals(io: CliIO, flags: Record<string, string[]>, positionals: string[], home: string, config: AppConfig): number {
+  const sub = positionals[2] ?? "";
+  if (sub === "list") {
+    const { proposals, corruptFiles } = listProposals(home);
+    if (flags.json !== undefined) {
+      printJson(io.stdout, { proposals, corruptFiles });
+      return 0;
+    }
+    if (proposals.length === 0) io.stdout.write("No skill proposals.\n");
+    for (const proposal of proposals) {
+      const names = proposal.lessons.map((lesson) => lesson.name).join(", ");
+      io.stdout.write(`${proposal.id}\t${proposal.status}\t${proposal.lessons.length} lesson(s)\t${names}\n`);
+    }
+    if (corruptFiles > 0) io.stdout.write(`(${corruptFiles} unreadable proposal file(s) skipped)\n`);
+    return 0;
+  }
+  if (sub !== "apply" && sub !== "drop") {
+    io.stderr.write(`error: unknown proposals subcommand "${sub}" (expected list|apply|drop)\n`);
+    return 1;
+  }
+  const id = positionals[3]?.trim();
+  if (id === undefined || id.length === 0) {
+    io.stderr.write(`error: missing proposal id (usage: skill proposals ${sub} <id>)\n`);
+    return 1;
+  }
+  if (sub === "apply") {
+    let report: ApplyReport;
+    try {
+      report = applyProposal(home, config, id, { secrets: loadRedactionSecrets(home) });
+    } catch (err) {
+      io.stderr.write(`error: ${errorMessage(err)}\n`);
+      return 1;
+    }
+    for (const rejected of report.rejected) io.stderr.write(`error: rejected ${rejected.name}: ${rejected.reason}\n`);
+    for (const applied of report.applied) io.stdout.write(`${applied.op} ${applied.skillId} (ledger ${applied.ledgerId})\n`);
+    if (report.applied.length === 0) return 1;
+    return 0;
+  }
+  if (sub === "drop") {
+    try {
+      dropProposal(home, id);
+    } catch (err) {
+      io.stderr.write(`error: ${errorMessage(err)}\n`);
+      return 1;
+    }
+    io.stdout.write(`dropped proposal ${id}\n`);
+    return 0;
+  }
+  io.stderr.write(`error: unknown proposals subcommand "${sub}" (expected list|apply|drop)\n`);
+  return 1;
+}
+
+// ---------------------------------------------------------------------------
+// memory commands
+// ---------------------------------------------------------------------------
+
+const MEMORY_SUBCOMMANDS = ["show", "add", "patch", "remove", "consolidate", "path"] as const;
+const MEMORY_WRITE_SUBCOMMANDS: ReadonlySet<string> = new Set(["add", "patch", "remove", "consolidate"]);
+
+/** Usage line of a write verb (`add`, `patch`, `remove`, `consolidate`), shared by its usage errors. */
+function memoryWriteUsage(sub: string): string {
+  if (sub === "patch") return 'memory patch "<old>" --with "<new>" [--to user|memory] [--project <slug>]';
+  if (sub === "consolidate") return "memory consolidate [--to user|memory] [--project <slug>] [--dry-run]";
+  return `memory ${sub} "<${sub === "add" ? "fact" : "substring"}>" [--to user|memory] [--project <slug>]`;
+}
+
+/** Usage line of the read verbs (`show`, `path`), shared by their usage errors. */
+function memoryReadUsage(sub: string): string {
+  return `memory ${sub} [--file soul|user|memory] [--project <slug>]`;
+}
+
+/**
+ * `--project <slug>` of a memory verb (memory-facts spec §3.2): the configured
+ * project whose facts file the verb reads or writes instead of the global
+ * files. Undefined without the flag; `error` text for a slug that is not in
+ * `config.projects` (the message lists the configured slugs).
+ */
+function parseMemoryProject(
+  value: string | undefined,
+  config: AppConfig,
+): { project?: ProjectConfig; error?: undefined } | { project?: undefined; error: string } {
+  if (value === undefined || value.length === 0) return {};
+  const project = config.projects.find((candidate) => candidate.slug === value);
+  if (project === undefined) {
+    const known = config.projects.map((candidate) => candidate.slug).join(", ");
+    return { error: `error: unknown project "${value}" (configured: ${known.length > 0 ? known : "none"})` };
+  }
+  return { project };
+}
+
+/** Whether a value flag was given with a non-empty value. */
+function hasFlagValue(value: string | undefined): boolean {
+  return value !== undefined && value.length > 0;
+}
+
+/** Raw text of a memory file; undefined when it cannot be read (so a write never replaces unreadable content). */
+function readMemoryRaw(filePath: string): string | undefined {
+  try {
+    return readFileSync(filePath, "utf8");
+  } catch {
+    return undefined;
+  }
+}
+
+/** One line per file for `memory show`: `<file>  <chars>/<limit> chars (memory.<key>)` plus its state. */
+function memoryShowHeader(status: MemoryFileStatus): string {
+  const file = memoryFileSpec(status.kind).file;
+  if (!status.exists) return `${file}  absent (agy-hub init writes a commented template)`;
+  if (status.unreadable) return `${file}  unreadable (check its permissions) — nothing is injected`;
+  const base = `${file}  ${status.chars}/${status.limit} chars (memory.${memoryFileSpec(status.kind).limitKey})`;
+  if (status.truncated) return `${base} — over the limit: the hub and cron prompts get only the first ${status.limit}`;
+  if (status.chars === 0) return `${base} — comments only, nothing is injected`;
+  return base;
+}
+
+/** The same line for a project facts file (`memory show` lists one per existing file). */
+function memoryProjectShowHeader(status: ProjectMemoryStatus): string {
+  const file = projectMemoryFileLabel(status.slug);
+  if (!status.exists) return `${file}  absent (agy-hub memory add "<fact>" --project ${status.slug} creates it)`;
+  if (status.unreadable) return `${file}  unreadable (check its permissions) — nothing is injected`;
+  const base = `${file}  ${status.chars}/${status.limit} chars (memory.projectMaxChars)`;
+  if (status.truncated) return `${base} — over the limit: the worker and judge prompts get only the first ${status.limit}`;
+  if (status.chars === 0) return `${base} — comments only, nothing is injected`;
+  return base;
+}
+
+/** `<chars>/<limit> chars` for the success lines of add / remove / patch. */
+function memorySizeText(raw: string, limit: number): string {
+  return `${memoryContributionChars(raw)}/${limit} chars`;
+}
+
+/** The `memory show` block of one existing file: its header line and the raw text (`(unreadable)` / `(empty file)` placeholders). */
+function memoryShowBlock(status: MemoryFileStatus | ProjectMemoryStatus, header: string): string {
+  const text = status.exists ? (status.unreadable ? "(unreadable)" : (readMemoryRaw(status.path) ?? "(unreadable)") || "(empty file)") : "";
+  return `${header}\n${text}`.trimEnd();
+}
+
+/**
+ * `agy-hub memory show|add|patch|remove|consolidate|path [--project <slug>]`: the persona,
+ * user and memory files in the hub home (chat-ops spec §7; memory-facts spec
+ * §3.1 for `patch`, §3.2 for the project facts file `projects/<slug>/memory.md`
+ * every `--project` verb works on instead, §3.3 for `consolidate`). `show` and
+ * `path` read from every session; `add`, `patch`, `remove` and `consolidate`
+ * refuse to run under a hub role (worker, judge, reflector, curator) before
+ * touching anything — with or without `--project` — refuse `--file` (a flag
+ * of the read verbs; the file is picked with `--to`) as a usage error, then
+ * rewrite the file atomically. Exit 1 on every refusal and usage error.
+ */
+async function cmdMemory(
+  io: CliIO,
+  flags: Record<string, string[]>,
+  positionals: string[],
+  home: string,
+): Promise<number> {
+  const sub = positionals[1] ?? "show";
+  if (!(MEMORY_SUBCOMMANDS as readonly string[]).includes(sub)) {
+    io.stderr.write(`error: unknown memory subcommand "${sub}". Known: ${MEMORY_SUBCOMMANDS.join(", ")}\n`);
+    return 1;
+  }
+  if (MEMORY_WRITE_SUBCOMMANDS.has(sub) && isHubRole(io.env)) {
+    io.stderr.write(`error: memory writes are reserved for the hub session (AGY_HUB_ROLE=${currentRole(io.env)})\n`);
+    return 1;
+  }
+  const { config } = loadConfig(home); // a broken config surfaces through runCli's `error:` line
+  const parsedProject = parseMemoryProject(flags.project?.[0], config);
+  if (parsedProject.error !== undefined) {
+    io.stderr.write(`${parsedProject.error}\n`);
+    return 1;
+  }
+  const project = parsedProject.project;
+  // --project picks the project's facts file: it stands alone, so the flags
+  // that pick a global file (--file, --to) cannot be combined with it.
+  if (project !== undefined && hasFlagValue(flags.file?.[0]) && (sub === "show" || sub === "path")) {
+    io.stderr.write(`error: --file cannot be combined with --project (usage: ${memoryReadUsage(sub)})\n`);
+    return 1;
+  }
+  if (project !== undefined && hasFlagValue(flags.to?.[0]) && MEMORY_WRITE_SUBCOMMANDS.has(sub)) {
+    io.stderr.write(`error: --to cannot be combined with --project (usage: ${memoryWriteUsage(sub)})\n`);
+    return 1;
+  }
+  // `--file` picks a file for `show` and `path` only. On a write verb it is
+  // never silently ignored: on `consolidate` it would run a model session on
+  // memory.md and rewrite that file instead, on `add` / `patch` / `remove` it
+  // would write memory.md while the user named user.md — so it is a usage
+  // error on every write verb (the file is picked with --to), before the
+  // file is read.
+  if (MEMORY_WRITE_SUBCOMMANDS.has(sub) && hasFlagValue(flags.file?.[0])) {
+    io.stderr.write(`error: --file cannot be combined with ${sub} (usage: ${memoryWriteUsage(sub)})\n`);
+    return 1;
+  }
+
+  if (sub === "path") {
+    const parsed = parseMemoryKind("file", flags.file?.[0], "soul", MEMORY_FILE_KINDS);
+    if (parsed.error !== undefined) {
+      io.stderr.write(`${parsed.error}\n`);
+      return 1;
+    }
+    const kind = parsed.kind;
+    if (project !== undefined) {
+      io.stdout.write(`${projectMemoryPath(home, project.slug)}\n`);
+      return 0;
+    }
+    if (flags.file?.[0] !== undefined && flags.file[0].length > 0) {
+      io.stdout.write(`${memoryFilePath(home, kind)}\n`);
+      return 0;
+    }
+    for (const spec of MEMORY_FILE_SPECS) io.stdout.write(`${spec.kind}: ${memoryFilePath(home, spec.kind)}\n`);
+    return 0;
+  }
+
+  if (sub === "show") {
+    const parsed = parseMemoryKind("file", flags.file?.[0], "soul", MEMORY_FILE_KINDS);
+    if (parsed.error !== undefined) {
+      io.stderr.write(`${parsed.error}\n`);
+      return 1;
+    }
+    const kind = parsed.kind;
+    if (project !== undefined) {
+      const status = loadProjectMemory(home, project.slug, config);
+      io.stdout.write(`${memoryShowBlock(status, memoryProjectShowHeader(status))}\n`);
+      return 0;
+    }
+    const single = flags.file?.[0] !== undefined && flags.file[0].length > 0;
+    const memory = loadMemoryFiles(home, config);
+    const selected = single ? memory.files.filter((status) => status.kind === kind) : memory.files;
+    const blocks: string[] = [];
+    for (const status of selected) blocks.push(memoryShowBlock(status, memoryShowHeader(status)));
+    // One line per project facts file that exists (a project without one adds
+    // nothing, so a home without project facts prints what it always did).
+    const projectLines = config.projects
+      .map((candidate) => loadProjectMemory(home, candidate.slug, config))
+      .filter((status) => status.exists)
+      .map((status) => memoryProjectShowHeader(status));
+    if (projectLines.length > 0) blocks.push(projectLines.join("\n"));
+    io.stdout.write(`${blocks.join("\n\n")}\n`);
+    return 0;
+  }
+
+  if (sub === "consolidate") return cmdMemoryConsolidate(io, flags, positionals, home, config, project);
+
+  // add / patch / remove: `--to` picks user.md or memory.md (default memory.md);
+  // `--project <slug>` the project's facts file instead.
+  const parsedTo = parseMemoryKind("to", flags.to?.[0], "memory", ["user", "memory"]);
+  if (parsedTo.error !== undefined) {
+    io.stderr.write(`${parsedTo.error}\n`);
+    return 1;
+  }
+  const kind = parsedTo.kind;
+  const argument = positionals[2];
+  const missing = sub === "add" ? "fact" : sub === "patch" ? "old text" : "substring";
+  if (argument === undefined || argument.trim().length === 0) {
+    io.stderr.write(`error: missing ${missing} (usage: ${memoryWriteUsage(sub)})\n`);
+    return 1;
+  }
+  // patch takes the replacement from --with; a blank value counts as missing.
+  const newArgument = flags.with?.[0];
+  if (sub === "patch" && (newArgument === undefined || newArgument.trim().length === 0)) {
+    io.stderr.write(`error: missing --with "<new>" (usage: ${memoryWriteUsage("patch")})\n`);
+    return 1;
+  }
+  const filePath = project === undefined ? memoryFilePath(home, kind) : projectMemoryPath(home, project.slug);
+  const file = project === undefined ? memoryFileSpec(kind).file : projectMemoryFileLabel(project.slug);
+  const limit = project === undefined ? memoryLimit(config, kind) : config.memory.projectMaxChars;
+  // A missing file starts from the commented template, so the entry lands in
+  // a file that still explains itself. A file that cannot be read is never
+  // replaced: its content would be lost.
+  let raw = project === undefined ? MEMORY_TEMPLATES[kind] : PROJECT_MEMORY_TEMPLATE;
+  if (existsSync(filePath)) {
+    const current = readMemoryRaw(filePath);
+    if (current === undefined) {
+      io.stderr.write(`error: cannot read ${file} (check its permissions; nothing was changed)\n`);
+      return 1;
+    }
+    raw = current;
+  }
+  // The core messages of a project file name it instead of the global file.
+  const fileLabel = project === undefined ? undefined : file;
+
+  if (sub === "add") {
+    const result = appendMemoryFact(raw, argument, kind, limit, fileLabel);
+    if (result.error !== undefined || result.raw === undefined) {
+      io.stderr.write(`error: ${result.error ?? "the fact was not saved"}\n`);
+      return 1;
+    }
+    // The first fact of a project creates projects/<slug>/memory.md from the
+    // template (parent directories created, mode 0600) — only once the entry
+    // is accepted, so a refusal leaves no file behind.
+    if (project !== undefined && !existsSync(filePath)) createProjectMemoryFile(home, project.slug);
+    writeMemoryFileAtomic(filePath, result.raw);
+    io.stdout.write(`saved to ${file} (${memorySizeText(result.raw, limit)})\n`);
+    return 0;
+  }
+
+  if (sub === "patch") {
+    // A hub file's over-limit refusal names its config key like `add` does.
+    const patched = patchMemoryLine(raw, argument, newArgument ?? "", file, limit, project === undefined ? kind : undefined);
+    if (patched.error !== undefined || patched.raw === undefined) {
+      io.stderr.write(`error: ${patched.error ?? "nothing was patched"}\n`);
+      return 1;
+    }
+    writeMemoryFileAtomic(filePath, patched.raw);
+    io.stdout.write(`patched ${file}: "${argument}" → "${newArgument}" (${memorySizeText(patched.raw, limit)})\n`);
+    return 0;
+  }
+
+  const removed = removeMemoryLines(raw, argument, kind, fileLabel);
+  if (removed.error !== undefined || removed.raw === undefined) {
+    io.stderr.write(`error: ${removed.error ?? "nothing was removed"}\n`);
+    return 1;
+  }
+  writeMemoryFileAtomic(filePath, removed.raw);
+  io.stdout.write(
+    `removed ${removed.removed ?? 0} ${removed.removed === 1 ? "entry" : "entries"} from ${file} (${memorySizeText(removed.raw, limit)})\n`,
+  );
+  return 0;
+}
+
+/**
+ * `agy-hub memory consolidate [--to user|memory] [--project <slug>] [--dry-run]`
+ * (memory-facts spec §3.3): when a fact file is at its limit, one ephemeral
+ * read-only agy session proposes a shorter entry list; consolidateMemory
+ * validates it with deterministic rules, backs the file up, writes the ledger
+ * entry and only then the file atomically. The hub-role refusal and the
+ * `--project` / `--to` combination checks already happened in cmdMemory.
+ * `--to soul` is refused here: soul.md is persona prose, not entries. The
+ * session is the reflector's setup with the curator model and role
+ * (models.curator, AGY_HUB_ROLE=curator, cwd = the hub home, no tools) and is
+ * bounded by memory.consolidateTimeoutSec; the runner is closed in every case,
+ * and its failures reach the user as `consolidate: session failed: <error>`
+ * with the file untouched.
+ */
+async function cmdMemoryConsolidate(
+  io: CliIO,
+  flags: Record<string, string[]>,
+  positionals: string[],
+  home: string,
+  config: AppConfig,
+  project: ProjectConfig | undefined,
+): Promise<number> {
+  // The file is picked by flags only: `memory consolidate user` (a forgotten
+  // --to) must not silently consolidate memory.md.
+  const stray = positionals[2];
+  if (stray !== undefined) {
+    io.stderr.write(`error: unexpected argument "${stray}" (usage: ${memoryWriteUsage("consolidate")})\n`);
+    return 1;
+  }
+  if (project === undefined && flags.to?.[0] === "soul") {
+    io.stderr.write("error: consolidate works on entry files (user, memory, project facts)\n");
+    return 1;
+  }
+  const parsedTo = parseMemoryKind("to", flags.to?.[0], "memory", ["user", "memory"]);
+  if (parsedTo.error !== undefined) {
+    io.stderr.write(`${parsedTo.error}\n`);
+    return 1;
+  }
+  const kind = parsedTo.kind;
+  const filePath = project === undefined ? memoryFilePath(home, kind) : projectMemoryPath(home, project.slug);
+  const kindLabel = project === undefined ? memoryFileSpec(kind).file : projectMemoryFileLabel(project.slug);
+  const limit = project === undefined ? memoryLimit(config, kind) : config.memory.projectMaxChars;
+  const secrets = loadRedactionSecrets(home);
+  const runner =
+    io.memoryRunnerFactory !== undefined
+      ? io.memoryRunnerFactory()
+      : new AgyAcpRunner({
+          guardrails: config.guardrails,
+          secretValues: secrets,
+          cwd: home,
+          model: config.models.curator,
+          name: "curator",
+          env: withRoleMarkers(buildSafeAcpEnv(), { role: "curator", project: null }),
+        });
+  try {
+    const outcome = await consolidateMemory({
+      homeDir: home,
+      path: filePath,
+      kindLabel,
+      limit,
+      secrets,
+      dryRun: flags["dry-run"] !== undefined,
+      runSession: (prompt) =>
+        runConsolidateSession(runner, { cwd: home, model: config.models.curator, prompt, timeoutMs: config.memory.consolidateTimeoutSec * 1000 }),
+    });
+    if (!outcome.ok) {
+      io.stderr.write(`error: ${outcome.error}\n`);
+      return 1;
+    }
+    io.stdout.write(`${outcome.line}\n`);
+    return 0;
+  } finally {
+    await runner.close();
+  }
+}
+
+/** `--file` / `--to` value resolved against the allowed kinds; `error` text on a bad value. */
+function parseMemoryKind(
+  flag: string,
+  value: string | undefined,
+  fallback: MemoryFileKind,
+  allowed: readonly MemoryFileKind[],
+): { kind: MemoryFileKind; error?: undefined } | { kind?: undefined; error: string } {
+  if (value === undefined || value.length === 0) return { kind: fallback };
+  if (!isMemoryFileKind(value) || !allowed.includes(value)) {
+    return { error: `error: unknown --${flag} "${value}" (expected ${allowed.join("|")})` };
+  }
+  return { kind: value };
+}
+
+// ---------------------------------------------------------------------------
+// skills commands
+// ---------------------------------------------------------------------------
+
+/**
+ * `skill import --from <path> [--all] [--force] [--dry-run] [--scope … --project <slug>] [--shorten-description]`
+ * (chat-ops spec §9): copy skills from a Hermes skills directory into a hub
+ * tier through the bridge — the same redaction / validation / snapshot /
+ * ledger path as every other skill write. `--from` defaults to
+ * `~/.hermes/skills`, and that path — given or implied — needs `--all`, so a
+ * whole Hermes skills tree is never imported by accident. One report line per
+ * skill; a real run that imports nothing exits 1 (a dry run never does).
+ * `--shorten-description` rewrites a description over 200 characters to the
+ * sentences that fit before validation (a dry-run line prints the text).
+ */
+function cmdSkillImport(io: CliIO, flags: Record<string, string[]>, home: string, config: AppConfig): number {
+  const defaultDir = defaultHermesSkillsDir(io.env);
+  const rawFrom = flags.from?.[0]?.trim() ?? "";
+  const from = rawFrom.length > 0 ? expandHome(rawFrom, io.env) : defaultDir;
+  if (flags.all === undefined && path.resolve(from) === path.resolve(defaultDir)) {
+    io.stderr.write(`error: --from defaults to ${defaultDir}; pass --all to import every skill found there\n`);
+    return 1;
+  }
+  const scope = resolveWriteScope(io, flags);
+  if (scope === null) return 1;
+  const projectSlug = scope === "project" ? flags.project?.[0]?.trim() : undefined;
+  const dryRun = flags["dry-run"] !== undefined;
+  let result: ImportResult;
+  try {
+    result = importSkills(home, config, {
+      from,
+      all: flags.all !== undefined,
+      force: flags.force !== undefined,
+      dryRun,
+      scope,
+      ...(projectSlug !== undefined ? { projectSlug } : {}),
+      secrets: loadRedactionSecrets(home),
+      shortenDescription: flags["shorten-description"] !== undefined,
+    });
+  } catch (err) {
+    io.stderr.write(`error: ${errorMessage(err)}\n`);
+    return 1;
+  }
+  if (dryRun) io.stdout.write("Dry run — nothing was written.\n");
+  for (const line of result.lines) io.stdout.write(`${formatImportLine(line, dryRun)}\n`);
+  io.stdout.write(`${result.imported} imported, ${result.skipped} skipped\n`);
+  if (!dryRun && result.imported === 0) {
+    io.stderr.write("error: nothing was imported\n");
+    return 1;
+  }
+  return 0;
+}
+
+/**
+ * `agy-hub skill …`: `list|show|validate|log|proposals list` read from every
+ * session; every mutating subcommand (`create|patch|enable|disable|move|
+ * export|import|rollback|proposals apply|drop`) refuses to run under a hub role
+ * (spec §8 "Roles") before touching anything. The repo tier is discovered from
+ * `io.cwd` and only loaded when the selected project keeps `skillsRepo !== "off"`.
+ */
+async function cmdSkill(
+  io: CliIO,
+  flags: Record<string, string[]>,
+  positionals: string[],
+  home: string,
+): Promise<number> {
+  const sub = positionals[1] ?? "";
+  const proposalsSub = sub === "proposals" ? (positionals[2] ?? "") : undefined;
+  if (!(SKILL_SUBCOMMANDS as readonly string[]).includes(sub)) {
+    io.stderr.write(`error: unknown skill subcommand "${sub}". Known: ${SKILL_SUBCOMMANDS.join(", ")}\n`);
+    return 1;
+  }
+  const mutating = SKILL_WRITE_SUBCOMMANDS.has(sub) || (proposalsSub !== undefined && proposalsSub !== "list" && proposalsSub !== "");
+  if (mutating && isHubRole(io.env)) {
+    io.stderr.write(`error: skill writes are reserved for the hub session (AGY_HUB_ROLE=${currentRole(io.env)})\n`);
+    return 1;
+  }
+  const { config } = loadConfig(home); // a broken config surfaces through runCli's `error:` line
+
+  if (sub === "proposals") return cmdSkillProposals(io, flags, positionals, home, config);
+  if (sub === "import") return cmdSkillImport(io, flags, home, config);
+  if (SKILL_WRITE_SUBCOMMANDS.has(sub)) return cmdSkillWrite(io, flags, positionals, home, config, sub);
+
+  if (sub === "log") {
+    const linesOrError = parseLinesFlag(flags.lines?.[0]);
+    if (typeof linesOrError === "string") {
+      io.stderr.write(`error: ${linesOrError}\n`);
+      return 1;
+    }
+    const { entries, corruptLines } = readLedger(home);
+    const window = entries.slice(Math.max(0, entries.length - linesOrError));
+    if (window.length === 0) {
+      io.stdout.write("No skill ledger entries yet.\n");
+    } else {
+      for (const entry of window) {
+        let line = `${new Date(entry.ts * 1000).toISOString()}  ${entry.actor}  ${entry.action}  ${entry.skillId}  ${entry.summary}`;
+        if (entry.taskId !== undefined) line += ` [task ${entry.taskId}]`;
+        if (entry.backup !== undefined) line += ` [backup ${entry.backup}]`;
+        io.stdout.write(`${line}\n`);
+      }
+    }
+    if (corruptLines > 0) io.stdout.write(`(${corruptLines} unreadable line(s) skipped)\n`);
+    return 0;
+  }
+
+  const project = resolveSkillProject(config, flags, io);
+  if (project === null) return 1;
+
+  if (sub === "show") {
+    const name = positionals[2];
+    if (name === undefined || name.length === 0) {
+      io.stderr.write("error: missing skill name (usage: skill show <name>)\n");
+      return 1;
+    }
+    const projectSlug = flags.project?.[0]?.trim();
+    const skill = resolveSkill({
+      homeDir: home,
+      config,
+      name,
+      ...(projectSlug !== undefined && projectSlug.length > 0 ? { project: projectSlug } : {}),
+      cwd: io.cwd,
+      env: io.env,
+    });
+    if (skill === undefined) {
+      io.stderr.write(`error: skill "${name}" not found\n`);
+      return 1;
+    }
+    let content: string;
+    try {
+      content = readFileSync(skill.skillMd, "utf8");
+    } catch (err) {
+      io.stderr.write(`error: cannot read ${skill.skillMd}: ${errorMessage(err)}\n`);
+      return 1;
+    }
+    io.stdout.write(content);
+    if (!content.endsWith("\n")) io.stdout.write("\n");
+    io.stdout.write("\n");
+    io.stdout.write(`Dir: ${skill.dir}\n`);
+    if (skill.files.length > 0) {
+      io.stdout.write("Files:\n");
+      for (const file of skill.files) io.stdout.write(`${path.join(skill.dir, file)}\n`);
+    }
+    recordUsage(home, { id: skill.id, type: "view", by: usageActorFromEnv(io.env) });
+    return 0;
+  }
+
+  // list + validate share one catalog load.
+  // Repo tier gate (mirrors resolveSkill, so `list`/`validate` hide repo
+  // skills exactly when `show` does): the project tier is the explicit/env
+  // project or the one owning cwd; with an explicit --project the cwd's repo
+  // tier is only loaded when cwd is inside that project's paths.
+  const cwd = io.cwd ?? ".";
+  const cwdProject = findProjectByPath(config, cwd);
+  const explicitSlug = flags.project?.[0]?.trim();
+  const cwdInsideExplicit = explicitSlug === undefined || explicitSlug.length === 0 || cwdProject === project;
+  const gateProject = project ?? cwdProject;
+  const repoPath = cwdInsideExplicit && (gateProject?.skillsRepo ?? "read") !== "off" ? findRepoRoot(cwd) : undefined;
+  const catalog = loadSkillCatalog({
+    homeDir: home,
+    config,
+    ...(project !== null && project !== undefined ? { project } : {}),
+    repoPath,
+  });
+
+  const scopeRaw = flags.scope?.[0]?.trim();
+  let scope: string | undefined;
+  if (scopeRaw !== undefined && scopeRaw.length > 0) {
+    if (scopeRaw !== "profile" && scopeRaw !== "project" && scopeRaw !== "repo") {
+      io.stderr.write(`error: invalid --scope "${scopeRaw}" (expected profile|project|repo)\n`);
+      return 1;
+    }
+    scope = scopeRaw;
+  }
+  const skills = scope === undefined ? catalog.skills : catalog.skills.filter((skill) => skill.scope === scope);
+  const problems =
+    scope === undefined ? catalog.problems : catalog.problems.filter((problem) => problemMatchesScope(problem, scope));
+
+  if (sub === "list") {
+    if (flags.json !== undefined) {
+      printJson(io.stdout, {
+        skills: skills.map((skill) => ({
+          id: skill.id,
+          scope: skill.scope,
+          projectSlug: skill.projectSlug,
+          name: skill.name,
+          description: skill.description,
+          dir: skill.dir,
+          files: skill.files,
+          shadowedBy: skill.shadowedBy,
+          disabled: skill.disabled,
+        })),
+        problems,
+      });
+      return 0;
+    }
+    if (skills.length === 0) {
+      io.stdout.write("No skills found.\n");
+    } else {
+      for (const skill of skills) {
+        let line = `${skill.scope}\t${skill.name}\t${skill.description}`;
+        if (skill.shadowedBy !== null) line += ` [shadowed by ${skill.shadowedBy}]`;
+        if (skill.disabled) line += " [disabled]";
+        io.stdout.write(`${line}\n`);
+      }
+    }
+    for (const problem of problems) {
+      io.stdout.write(`problem: ${skillProblemLine(problem)}\n`);
+    }
+    return 0;
+  }
+
+  // validate: catalog problems + unreadable usage-telemetry lines.
+  const validateProblems: SkillValidateProblem[] = [...problems];
+  const usage = readUsageEvents(home);
+  if (usage.corruptLines > 0) {
+    validateProblems.push({
+      id: "",
+      dir: usageEventsPath(home),
+      code: "corrupt_usage_lines",
+      message: `${usage.corruptLines} unreadable line(s) in the usage telemetry`,
+      fix: "remove the unreadable lines",
+    });
+  }
+  if (flags.json !== undefined) {
+    printJson(io.stdout, {
+      ok: validateProblems.length === 0,
+      skills: skills.map((skill) => skill.id),
+      problems: validateProblems,
+    });
+    return validateProblems.length === 0 ? 0 : 1;
+  }
+  if (validateProblems.length === 0) {
+    io.stdout.write(`OK: ${skills.length} skill(s), no problems\n`);
+    return 0;
+  }
+  for (const problem of validateProblems) {
+    io.stdout.write(`${skillProblemLine(problem)}\n`);
+  }
+  io.stderr.write(`error: ${validateProblems.length} skill problem(s)\n`);
+  return 1;
+}
+
+// ---------------------------------------------------------------------------
+// usage
+// ---------------------------------------------------------------------------
+
+async function cmdUsage(io: CliIO, home: string): Promise<number> {
+  const values = loadRedactionSecrets(home);
+  const run = io.runUsage ?? runAgyUsage;
+  let result: LaunchctlResult;
+  try {
+    result = await run(["usage"]);
+  } catch (err) {
+    io.stderr.write(
+      `error: failed to spawn "agy usage" (${errorMessage(err)}); is the agy CLI installed and on PATH?\n`,
+    );
+    return 1;
+  }
+  const stdoutText = redactSecrets(result.stdout, values);
+  const stderrText = redactSecrets(result.stderr, values);
+  if (stdoutText.length > 0) io.stdout.write(stdoutText.endsWith("\n") ? stdoutText : `${stdoutText}\n`);
+  if (result.code !== 0 && stderrText.trim().length > 0) {
+    io.stderr.write(stderrText.endsWith("\n") ? stderrText : `${stderrText}\n`);
+  }
+  return result.code;
+}
+
+// ---------------------------------------------------------------------------
+// service commands
+// ---------------------------------------------------------------------------
+
+async function cmdService(
+  io: CliIO,
+  flags: Record<string, string[]>,
+  positionals: string[],
+  home: string,
+): Promise<number> {
+  const action: string | undefined = positionals[1];
+  if (action === undefined || !(SERVICE_ACTIONS as readonly string[]).includes(action)) {
+    io.stderr.write(
+      `error: unknown service action "${positionals[1] ?? ""}" (expected ${SERVICE_ACTIONS.join("|")})\n`,
+    );
+    return 1;
+  }
+
+  const osHome = io.env.HOME?.trim();
+  if (osHome === undefined || osHome.length === 0) {
+    io.stderr.write("error: cannot determine the OS home directory (set $HOME)\n");
+    return 1;
+  }
+  // Secrets are redacted from every launchctl byte. They come from .env +
+  // daemon.token alone, so redaction keeps working while config.json is
+  // broken and before `init` wrote one (`--profile` may be used that early).
+  const redactionSecrets = loadRedactionSecrets(home);
+  const runLaunchctl = io.runLaunchctl ?? createRedactingLaunchctlRunner(redactionSecrets);
+
+  // `--profile` skips config loading (works before init); otherwise the
+  // profile comes from config.json (required for install).
+  const profileFlag = flags.profile?.[0]?.trim();
+  let profile: string;
+  if (profileFlag !== undefined && profileFlag.length > 0) {
+    profile = profileFlag;
+  } else {
+    try {
+      profile = loadConfig(home).config.profile;
+    } catch (err) {
+      io.stderr.write(`error: ${errorMessage(err)}\n`);
+      return 1;
+    }
+  }
+
+  if (action === "install") {
+    const bunPath = flags.bun?.[0]?.trim() || io.bunPath;
+    if (bunPath === undefined || bunPath.length === 0) {
+      io.stderr.write("error: cannot determine the bun executable (pass --bun <path>)\n");
+      return 1;
+    }
+    const cliScriptPath = flags.cli?.[0]?.trim() || io.cliScriptPath;
+    if (cliScriptPath === undefined || cliScriptPath.length === 0) {
+      io.stderr.write("error: cannot determine the CLI script path (pass --cli <path>)\n");
+      return 1;
+    }
+    const result = await installLaunchdService({
+      osHomeDir: osHome,
+      hubHomeDir: home,
+      profile,
+      bunPath,
+      cliScriptPath,
+      nodeBinDir: resolveNode24BinDir(),
+      extraEnvPaths: collectList(flags, "path"),
+      ...(runLaunchctl !== undefined ? { runLaunchctl } : {}),
+    });
+    printJson(io.stdout, {
+      installed: true,
+      label: result.label,
+      plistPath: result.plistPath,
+      bootout: result.bootout,
+      bootstrap: result.bootstrap,
+    });
+    return 0;
+  }
+
+  if (action === "uninstall") {
+    const result = await uninstallLaunchdService({
+      osHomeDir: osHome,
+      profile,
+      ...(runLaunchctl !== undefined ? { runLaunchctl } : {}),
+    });
+    printJson(io.stdout, {
+      uninstalled: true,
+      label: result.label,
+      plistPath: result.plistPath,
+      bootout: result.bootout,
+      removed: result.removed,
+    });
+    return 0;
+  }
+
+  // `osHomeDir` lets start/restart bootstrap an unloaded (booted out) agent
+  // and lets status report whether the plist is installed.
+  if (action === "status") {
+    // Distinguishes "installed but stopped (booted out)" from "running": the
+    // plist can exist on disk while launchd has no loaded agent for it.
+    const state = await readLaunchdServiceState({
+      profile,
+      osHomeDir: osHome,
+      ...(runLaunchctl !== undefined ? { runLaunchctl } : {}),
+    });
+    const serviceState =
+      state.installed === false
+        ? "not-installed"
+        : !state.loaded
+          ? "stopped"
+          : state.running
+            ? "running"
+            : "loaded-not-running";
+    printJson(io.stdout, {
+      state: serviceState,
+      installed: state.installed,
+      loaded: state.loaded,
+      running: state.running,
+      pid: state.pid,
+      lastExitCode: state.lastExitCode,
+      plistPath: state.plistPath,
+      stdout: state.print.stdout,
+      stderr: state.print.stderr,
+    });
+    return 0;
+  }
+
+  const result = await launchctlServiceAction(action as LaunchctlServiceAction, {
+    profile,
+    osHomeDir: osHome,
+    ...(runLaunchctl !== undefined ? { runLaunchctl } : {}),
+  });
+  printJson(io.stdout, {
+    ok: result.code === 0,
+    action,
+    method: result.method,
+    loaded: result.loaded,
+    stdout: result.stdout,
+    stderr: result.stderr,
+  });
+  return result.code === 0 ? 0 : 1;
+}
+
+// ---------------------------------------------------------------------------
+// runCli
+// ---------------------------------------------------------------------------
+
+/** Flags that take a value everywhere they are used; a missing value is a usage error. */
+export const VALUE_FLAGS: ReadonlySet<string> = new Set([
+  "home",
+  "profile",
+  "mode",
+  "ws-port",
+  "telegram-user",
+  "project",
+  "template",
+  "title",
+  "body",
+  "workflow",
+  "priority",
+  "depends-on",
+  "question",
+  "answer",
+  "path",
+  "name",
+  "default-branch",
+  "workflow-file",
+  "status",
+  "scope",
+  "bun",
+  "cli",
+  "lines",
+  "task",
+  "description",
+  "file",
+  "heading",
+  "to",
+  "to-repo",
+  "to-dir",
+  "with",
+  "from",
+  "entry",
+  "limit",
+  "since",
+]);
+
+/**
+ * Runs one CLI invocation and returns the process exit code. Never reads
+ * process.* globals: everything comes from `argv` and `io`.
+ */
+export async function runCli(argv: string[], io: CliIO): Promise<number> {
+  let parsed: ParsedArgs;
+  try {
+    parsed = parseArgs(argv, { valueFlags: VALUE_FLAGS });
+  } catch (err) {
+    if (err instanceof ArgError) {
+      io.stderr.write(`error: ${err.message}\n`);
+      return 1;
+    }
+    throw err;
+  }
+  const { flags } = parsed;
+
+  if (flags.version !== undefined) {
+    printJson(io.stdout, { name: "agy-hub", version: CLI_VERSION });
+    return 0;
+  }
+  if (parsed.positionals.length === 0 || flags.help !== undefined || flags.h !== undefined) {
+    io.stdout.write(helpText());
+    return 0;
+  }
+
+  const command = parsed.positionals[0]!;
+  const home = resolveHubHome(io, flags);
+
+  try {
+    switch (command) {
+      case "init":
+        return await cmdInit(io, flags, home);
+      case "doctor":
+        return await cmdDoctor(io, flags, home);
+      case "logs":
+        return await cmdLogs(io, flags, home);
+      case "daemon":
+        await runDaemon({ homeDir: home });
+        return 0;
+      case "chat":
+        return await cmdChat(io, home);
+      case "task":
+        return await cmdTask(io, flags, parsed.positionals, home);
+      case "project":
+        return cmdProject(io, flags, parsed.positionals, home);
+      case "cron":
+        return await cmdCron(io, parsed.flags, parsed.positionals, home);
+      case "send":
+        return await cmdSend(io, flags, parsed.positionals, home);
+      case "skill":
+        return await cmdSkill(io, parsed.flags, parsed.positionals, home);
+      case "memory":
+        return await cmdMemory(io, parsed.flags, parsed.positionals, home);
+      case "search":
+        return cmdSearch(io, flags, parsed.positionals, home);
+      case "curator":
+        return await cmdCurator(io, parsed.flags, parsed.positionals, home);
+      case "usage":
+        return await cmdUsage(io, home);
+      case "service":
+        return await cmdService(io, flags, parsed.positionals, home);
+      default:
+        io.stderr.write(
+          `error: unknown command "${command}" (run "agy-hub --help" for the command list)\n`,
+        );
+        return 1;
+    }
+  } catch (err) {
+    // ConfigError / CronConfigError are the expected user-facing failures;
+    // anything unexpected is reported the same way (error: ... + exit 1).
+    io.stderr.write(`error: ${errorMessage(err)}\n`);
+    return 1;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Entry point
+// ---------------------------------------------------------------------------
+
+if (import.meta.main) {
+  process.exitCode = await runCli(process.argv.slice(2), defaultCliIO());
+}

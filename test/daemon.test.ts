@@ -1,0 +1,1506 @@
+import { afterAll, describe, expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { Bot } from "grammy";
+import { appConfigSchema, readDaemonToken } from "../src/config";
+import { ensureUserDirs } from "../src/config";
+import {
+  buildApprovalNeededPayload,
+  buildApprovalResolvedPayload,
+  buildCronFiredPayload,
+  buildCronSchedulerDeps,
+  buildCronSystemPromptAppend,
+  buildDaemonStartedPayload,
+  buildSkillEventPayload,
+  buildTaskFinishedPayload,
+  buildTaskRecoveredPayload,
+  buildTaskStartedPayload,
+  runDaemon,
+} from "../src/daemon";
+import type { createHookDispatcher } from "../src/hooks";
+import type { ReflectionOutcome } from "../src/skills/learn";
+import type { Lesson } from "../src/skills/apply";
+import { CLI_VERSION } from "../src/version";
+import { openDatabase } from "../src/db";
+import { DEFAULT_CRON_SYSTEM_PROMPT_APPEND } from "../src/cron/scheduler";
+import type { MemoryFiles } from "../src/memory";
+import type { AgyAcpRunner, AgyAcpRunnerOptions } from "../src/acp/runner";
+import type { KanbanDispatcher } from "../src/kanban/dispatcher";
+import type { HubOrchestrator } from "../src/hub/orchestrator";
+import { CronScheduler, type CronSchedulerDeps } from "../src/cron/scheduler";
+import { loadConfig } from "../src/config";
+import { mutateConfig } from "../src/config-store";
+import type { CronControl } from "../src/cron/manager";
+import type { CronReloadResult } from "../src/channels/ws-server";
+import { createTask, completeTask, failTask, getTask, listMessagesSince, listTaskEvents, appendMessage } from "../src/kanban/state";
+import { CuratorScheduler, type CuratorSchedulerDeps } from "../src/skills/curator";
+import { recordUsage } from "../src/skills/usage";
+import type { TelegramChannel } from "../src/channels/telegram";
+import type { TaskRecord } from "../src/kanban/state";
+import type { AcpTurnResult, SendPromptOptions, StartSessionOptions, StartSessionResult } from "../src/acp/runner";
+import { existsSync, readFileSync } from "node:fs";
+
+// Regression tests for the judge finding on Task 8: a startup failure after
+// `dispatcher.start()` must tear down everything that was already started
+// (same order as the shutdown path) instead of leaking a running poll loop.
+// Fully offline: every external service is a fake.
+
+const tempDirs: string[] = [];
+const seq: string[] = [];
+
+function makeHome(config: Record<string, unknown>): string {
+  const dir = mkdtempSync(join(tmpdir(), "agyhub-daemon-"));
+  tempDirs.push(dir);
+  ensureUserDirs(dir);
+  writeFileSync(join(dir, "config.json"), JSON.stringify({ profile: "test", projects: [{ slug: "demo", paths: [dir] }], ...config }));
+  return dir;
+}
+
+class FakeDispatcher {
+  approvals = {};
+  onEvent?: unknown;
+  constructor(_deps: unknown) {}
+  async start() {
+    seq.push("dispatcher.start");
+    return [];
+  }
+  async stop() {
+    seq.push("dispatcher.stop");
+  }
+  wake(): void {}
+}
+
+class FakeOrchestrator {
+  /** The daemon wires `approval_resolved` here (chat-ops spec §6); fakes have no broker. */
+  approvalBroker = { onResolved: undefined as unknown };
+  constructor(_deps: unknown) {}
+  async stop() {
+    seq.push("orchestrator.stop");
+  }
+  /** The daemon subscribes for `approval_needed`; the fake never emits. */
+  subscribe(_listener?: unknown): () => void {
+    return () => {};
+  }
+}
+
+/** Records every constructed runner (per `name`) without spawning anything. */
+const runnerInstances: { name?: string; options: AgyAcpRunnerOptions }[] = [];
+
+class RecordingRunner {
+  readonly options: AgyAcpRunnerOptions;
+  readonly name?: string;
+  constructor(options: AgyAcpRunnerOptions) {
+    this.options = options;
+    this.name = options.name;
+    runnerInstances.push({ name: options.name, options });
+  }
+  // The AgentRunner surface is never exercised here: the pipeline stops at the
+  // worktree stage (the temp home is not a git repo).
+  async startSession(): Promise<never> {
+    throw new Error("RecordingRunner: no sessions in daemon tests");
+  }
+  async loadSession(): Promise<never> {
+    throw new Error("RecordingRunner: no sessions in daemon tests");
+  }
+  async sendPrompt(): Promise<never> {
+    throw new Error("RecordingRunner: no prompts in daemon tests");
+  }
+  async cancel(): Promise<void> {}
+  async closeSession(): Promise<void> {}
+  async close(): Promise<void> {}
+}
+
+/** Last HubOrchestrator deps captured by CapturingOrchestrator. */
+let capturedOrchestratorDeps: Record<string, unknown> | null = null;
+
+class CapturingOrchestrator {
+  /** The daemon wires `approval_resolved` here (chat-ops spec §6); fakes have no broker. */
+  approvalBroker = { onResolved: undefined as unknown };
+  constructor(deps: Record<string, unknown>) {
+    capturedOrchestratorDeps = deps;
+    // The hub runner is created lazily by the real orchestrator; emulate that
+    // so the hub runner's constructor options are recorded too.
+    void (deps.runnerFactory as () => unknown)();
+  }
+  async stop() {
+    seq.push("orchestrator.stop");
+  }
+  /** The daemon subscribes for `approval_needed`; the fake never emits. */
+  subscribe(_listener?: unknown): () => void {
+    return () => {};
+  }
+}
+
+/** Fake dispatcher that triggers the daemon's pipeline closure once on start(). */
+class PipelineTriggeringDispatcher {
+  approvals = {};
+  onEvent?: unknown;
+  onError?: unknown;
+  constructor(private readonly deps: Record<string, unknown>) {}
+  async start(): Promise<unknown[]> {
+    seq.push("dispatcher.start");
+    const db = this.deps.db as Parameters<typeof createTask>[0];
+    const task = createTask(db, { title: "Trigger runner env", body: "", projectSlug: "demo", workflow: "single-pass" });
+    // The real pipeline never throws for expected failures; the temp home is
+    // not a git repo, so the run fails cleanly after constructing the runners.
+    await (this.deps.pipeline as (task: TaskRecord, opts: { signal: AbortSignal }) => Promise<unknown>)(
+      task,
+      { signal: new AbortController().signal },
+    );
+    seq.push("pipeline.done");
+    return [];
+  }
+  async stop() {
+    seq.push("dispatcher.stop");
+  }
+  wake(): void {}
+}
+
+afterAll(() => {
+  for (const dir of tempDirs) {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+describe("runDaemon startup failure teardown", () => {
+  test("ws bind failure stops the already-started dispatcher and closes the hub", async () => {
+    seq.length = 0;
+    const home = makeHome({ wsPort: 47399 });
+    const log: string[] = [];
+    const promise = runDaemon({
+      homeDir: home,
+      deps: {
+        log: (message) => log.push(message),
+        KanbanDispatcher: FakeDispatcher as unknown as typeof KanbanDispatcher,
+        HubOrchestrator: FakeOrchestrator as unknown as typeof HubOrchestrator,
+        startWsServer: async () => {
+          seq.push("ws.start");
+          throw new Error("EADDRINUSE");
+        },
+      },
+    });
+    await expect(promise).rejects.toThrow(/cannot bind ws server on 127\.0\.0\.1:47399.*EADDRINUSE/);
+    expect(seq).toEqual(["dispatcher.start", "ws.start", "dispatcher.stop", "orchestrator.stop"]);
+    expect(log.some((line) => line.includes("daemon ready"))).toBe(false);
+  });
+
+  test("unexpected cron scheduler failure tears down ws server, dispatcher and hub in order", async () => {
+    seq.length = 0;
+    const home = makeHome({
+      wsPort: 47398,
+      cronJobs: [{ id: "job", intervalSec: 60, prompt: "ping" }],
+    });
+    let closeCalls = 0;
+    class BrokenCronScheduler {
+      constructor() {
+        throw new Error("boom");
+      }
+    }
+    const promise = runDaemon({
+      homeDir: home,
+      deps: {
+        log: () => {},
+        KanbanDispatcher: FakeDispatcher as unknown as typeof KanbanDispatcher,
+        HubOrchestrator: FakeOrchestrator as unknown as typeof HubOrchestrator,
+        CronScheduler: BrokenCronScheduler as unknown as typeof CronScheduler,
+        startWsServer: async () => ({
+          port: 47398,
+          url: "http://127.0.0.1:47398",
+          close: async () => {
+            closeCalls += 1;
+            seq.push("ws.close");
+          },
+        }),
+      },
+    });
+    await expect(promise).rejects.toThrow("boom");
+    expect(closeCalls).toBe(1);
+    expect(seq).toEqual(["dispatcher.start", "ws.close", "dispatcher.stop", "orchestrator.stop"]);
+  });
+
+  test("makeHome creates the hub layout init relies on", () => {
+    const home = makeHome({});
+    expect(() => mkdirSync(join(home, "workflows"), { recursive: true })).not.toThrow();
+  });
+
+  test("a dispatcher.start() failure stops the dispatcher and closes the database", async () => {
+    seq.length = 0;
+    const home = makeHome({});
+    let closed = 0;
+    class FailingDispatcher extends FakeDispatcher {
+      override async start(): Promise<never> {
+        seq.push("dispatcher.start");
+        throw new Error("recovery exploded");
+      }
+    }
+    const promise = runDaemon({
+      homeDir: home,
+      deps: {
+        log: () => {},
+        KanbanDispatcher: FailingDispatcher as unknown as typeof KanbanDispatcher,
+        HubOrchestrator: FakeOrchestrator as unknown as typeof HubOrchestrator,
+        openDatabase: (path, options) => {
+          const db = openDatabase(path, options);
+          const originalClose = db.close.bind(db);
+          return new Proxy(db, {
+            get(target, prop, receiver) {
+              if (prop === "close") {
+                return () => {
+                                  closed += 1;
+                                  originalClose();
+                                };
+              }
+              return Reflect.get(target, prop, receiver);
+            },
+          });
+        },
+      },
+    });
+    await expect(promise).rejects.toThrow("recovery exploded");
+    expect(seq).toEqual(["dispatcher.start", "dispatcher.stop"]);
+    expect(closed).toBe(1);
+  });
+
+  test("an empty projects list fails fast before anything starts (Task 8 handoff #3)", async () => {
+    seq.length = 0;
+    const home = makeHome({ projects: [] });
+    let opened = 0;
+    const promise = runDaemon({
+      homeDir: home,
+      deps: {
+        log: () => {},
+        KanbanDispatcher: FakeDispatcher as unknown as typeof KanbanDispatcher,
+        HubOrchestrator: FakeOrchestrator as unknown as typeof HubOrchestrator,
+        openDatabase: (path, options) => {
+          opened += 1;
+          return openDatabase(path, options);
+        },
+      },
+    });
+    await expect(promise).rejects.toThrow(
+      /at least one project is required — run "agy-hub project add <slug> --path <dir>"/,
+    );
+    expect(seq).toEqual([]);
+    expect(opened).toBe(0);
+  });
+});
+
+describe("runDaemon log hygiene", () => {
+  test("a Telegram start failure quoting the bot token is logged redacted; SIGTERM still tears everything down", async () => {
+    seq.length = 0;
+    const TOKEN = "123456789:FAKE_TOKEN_FOR_TESTS_ONLY";
+    const home = makeHome({ wsPort: 47397 });
+    writeFileSync(join(home, ".env"), `TELEGRAM_BOT_TOKEN=${TOKEN}\n`);
+    const log: string[] = [];
+    class FailingTelegram {
+      constructor(_deps: unknown) {}
+      async start(): Promise<never> {
+        // Third-party error text that echoes the request URL / token verbatim.
+        throw new Error(`getMe failed for bot${TOKEN}: 401 Unauthorized`);
+      }
+      async stop(): Promise<void> {
+        seq.push("telegram.stop");
+      }
+    }
+    class FakeBot {
+      constructor(_token: string) {}
+    }
+    const promise = runDaemon({
+      homeDir: home,
+      deps: {
+        log: (message) => log.push(message),
+        KanbanDispatcher: FakeDispatcher as unknown as typeof KanbanDispatcher,
+        HubOrchestrator: FakeOrchestrator as unknown as typeof HubOrchestrator,
+        TelegramChannel: FailingTelegram as unknown as typeof TelegramChannel,
+        Bot: FakeBot as unknown as typeof Bot,
+        startWsServer: async () => ({
+          port: 47397,
+          url: "http://127.0.0.1:47397",
+          close: async () => {
+            seq.push("ws.close");
+          },
+        }),
+      },
+    });
+    const deadline = Date.now() + 5000;
+    while (!log.some((line) => line.includes("daemon ready")) && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    const failureLine = log.find((line) => line.includes("telegram failed to start"));
+    expect(failureLine).toBeDefined();
+    expect(failureLine).toContain("getMe failed for bot[REDACTED]: 401 Unauthorized");
+    expect(log.join("\n")).not.toContain(TOKEN);
+    expect(log.at(-1)).toContain("telegram=off");
+
+    process.emit("SIGTERM", "SIGTERM");
+    await promise;
+    expect(seq).toEqual(["dispatcher.start", "ws.close", "dispatcher.stop", "orchestrator.stop"]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Runner env markers + skills providers (Task 14 part A, spec §6.3, §8)
+// ---------------------------------------------------------------------------
+
+/** Polls `fn()` until true or the deadline passes. */
+async function pollUntil(fn: () => boolean, timeoutMs = 5000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (fn()) return;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  throw new Error("pollUntil: condition not met in time");
+}
+
+describe("persona and memory wiring (chat-ops spec §7)", () => {
+  test("runDaemon hands the hub orchestrator a loadMemoryFiles provider that reads the home, plus the log", async () => {
+    seq.length = 0;
+    runnerInstances.length = 0;
+    capturedOrchestratorDeps = null;
+    const home = makeHome({ wsPort: 47396 });
+    writeFileSync(join(home, "soul.md"), "You are a calm assistant.\n");
+    writeFileSync(join(home, "user.md"), "<!-- profile -->\n- Prefers short answers\n");
+    writeFileSync(join(home, "memory.md"), `- ${"x".repeat(2600)}\n`); // over 2500: a warning must reach the log
+    const log: string[] = [];
+    const promise = runDaemon({
+      homeDir: home,
+      deps: {
+        log: (message) => log.push(message),
+        AgyAcpRunner: RecordingRunner as unknown as typeof AgyAcpRunner,
+        KanbanDispatcher: PipelineTriggeringDispatcher as unknown as typeof KanbanDispatcher,
+        HubOrchestrator: CapturingOrchestrator as unknown as typeof HubOrchestrator,
+        startWsServer: async () => ({
+          port: 47396,
+          url: "http://127.0.0.1:47396",
+          close: async () => {
+            seq.push("ws.close");
+          },
+        }),
+      },
+    });
+    await pollUntil(() => seq.includes("pipeline.done"));
+    await pollUntil(() => log.some((line) => line.includes("daemon ready")));
+    process.emit("SIGTERM", "SIGTERM");
+    await promise;
+
+    const deps = capturedOrchestratorDeps as unknown as { loadMemoryFiles?: () => MemoryFiles; log?: unknown };
+    expect(typeof deps.loadMemoryFiles).toBe("function");
+    expect(typeof deps.log).toBe("function");
+    const memory = deps.loadMemoryFiles!();
+    expect(memory.persona).toBe("You are a calm assistant.");
+    expect(memory.user).toBe("- Prefers short answers");
+    expect(memory.memory).toBe(`- ${"x".repeat(2498)}`);
+    expect(memory.files.map((status) => status.kind)).toEqual(["soul", "user", "memory"]);
+    expect(memory.warnings).toHaveLength(1);
+    expect(memory.warnings[0]).toContain("memory.md is 2602 chars after comments, over its limit of 2500 (memory.memoryMaxChars)");
+  });
+
+  test("runDaemon hands the hub orchestrator a search provider over the daemon's database (chat-ops spec §8)", async () => {
+    seq.length = 0;
+    runnerInstances.length = 0;
+    capturedOrchestratorDeps = null;
+    const home = makeHome({ wsPort: 47397 });
+    const log: string[] = [];
+    const promise = runDaemon({
+      homeDir: home,
+      deps: {
+        log: (message) => log.push(message),
+        KanbanDispatcher: FakeDispatcher as unknown as typeof KanbanDispatcher,
+        HubOrchestrator: CapturingOrchestrator as unknown as typeof HubOrchestrator,
+        startWsServer: async () => ({
+          port: 47397,
+          url: "http://127.0.0.1:47397",
+          close: async () => {
+            seq.push("ws.close");
+          },
+        }),
+      },
+    });
+
+    try {
+      expect(capturedOrchestratorDeps).not.toBeNull();
+      // Teardown below emits SIGTERM: wait until the daemon registered its handler.
+      await pollUntil(() => log.some((line) => line.includes("daemon ready")));
+      // A second connection, as `agy-hub send` would open one: the FTS5 triggers
+      // index the row for the daemon's connection too (WAL).
+      const db = openDatabase(join(home, "hub.db"));
+      try {
+        appendMessage(db, { role: "assistant", source: "cli", content: "The judge was geo-blocked this morning" }, 1_000);
+        createTask(db, { title: "Проверка крона", body: "", projectSlug: "demo", workflow: "single-pass" }, 2_000);
+      } finally {
+        db.close();
+      }
+      const deps = capturedOrchestratorDeps as unknown as {
+        search?: (query: string, options?: { limit?: number }) => Array<Record<string, unknown>>;
+      };
+      expect(typeof deps.search).toBe("function");
+      const hits = deps.search!("geo-bloc", { limit: 8 })!;
+      expect(hits).toHaveLength(1);
+      expect(hits[0]).toMatchObject({ kind: "messages", role: "assistant", source: "cli", taskId: null });
+      expect(Number(hits[0]!.createdAt)).toBe(1_000);
+      expect(String(hits[0]!.excerpt)).toMatch(/«geo-blocked»/);
+      expect(deps.search!("крона")!).toHaveLength(1);
+      expect(deps.search!("nothing-here")!).toEqual([]);
+    } finally {
+      process.emit("SIGTERM", "SIGTERM");
+      await promise;
+    }
+  }, 15_000);
+});
+
+describe("runner env role markers", () => {
+  test("worker and judge runners carry role markers, the hub runner none — even with an inherited AGY_HUB_ROLE", async () => {
+    seq.length = 0;
+    runnerInstances.length = 0;
+    capturedOrchestratorDeps = null;
+    const home = makeHome({ wsPort: 47395 });
+    const savedRole = process.env.AGY_HUB_ROLE;
+    const log: string[] = [];
+    process.env.AGY_HUB_ROLE = "worker"; // inherited: must be stripped from the hub runner
+    try {
+      const promise = runDaemon({
+        homeDir: home,
+        deps: {
+          log: (message) => log.push(message),
+          AgyAcpRunner: RecordingRunner as unknown as typeof AgyAcpRunner,
+          KanbanDispatcher: PipelineTriggeringDispatcher as unknown as typeof KanbanDispatcher,
+          HubOrchestrator: CapturingOrchestrator as unknown as typeof HubOrchestrator,
+          startWsServer: async () => ({
+            port: 47395,
+            url: "http://127.0.0.1:47395",
+            close: async () => {
+              seq.push("ws.close");
+            },
+          }),
+        },
+      });
+
+      // The pipeline closure constructs one worker + one judge runner, then
+      // fails cleanly at the worktree stage. Signal teardown only after the
+      // daemon is fully started (its SIGTERM handler registers last).
+      await pollUntil(() => seq.includes("pipeline.done"));
+      await pollUntil(() => log.some((line) => line.includes("daemon ready")));
+      process.emit("SIGTERM", "SIGTERM");
+      await promise;
+
+      const hub = runnerInstances.find((r) => r.name === "hub");
+      const worker = runnerInstances.find((r) => r.name === "worker");
+      const judge = runnerInstances.find((r) => r.name === "judge");
+      expect(hub).toBeDefined();
+      expect(worker).toBeDefined();
+      expect(judge).toBeDefined();
+
+      expect(worker!.options.env?.AGY_HUB_ROLE).toBe("worker");
+      expect(worker!.options.env?.AGY_HUB_PROJECT).toBe("demo");
+      expect(judge!.options.env?.AGY_HUB_ROLE).toBe("judge");
+      expect(judge!.options.env?.AGY_HUB_PROJECT).toBeUndefined();
+      // The hub runner carries neither marker; the inherited role is removed.
+      expect(hub!.options.env?.AGY_HUB_ROLE).toBeUndefined();
+      expect(hub!.options.env?.AGY_HUB_PROJECT).toBeUndefined();
+
+      expect(seq).toEqual(["dispatcher.start", "pipeline.done", "ws.close", "dispatcher.stop", "orchestrator.stop"]);
+    } finally {
+      if (savedRole === undefined) delete process.env.AGY_HUB_ROLE;
+      else process.env.AGY_HUB_ROLE = savedRole;
+    }
+  }, 15_000);
+
+  test("the hub orchestrator receives a skillsIndex provider rendering the profile tier", async () => {
+    seq.length = 0;
+    runnerInstances.length = 0;
+    capturedOrchestratorDeps = null;
+    const home = makeHome({ wsPort: 47394 });
+    const skillDir = join(home, "skills", "deploy-checklist");
+    mkdirSync(skillDir, { recursive: true });
+    writeFileSync(
+      join(skillDir, "SKILL.md"),
+      ["---", "name: deploy-checklist", "description: Use when shipping a release to production.", "---", "", "Step one.", ""].join("\n"),
+    );
+    const log: string[] = [];
+
+    const promise = runDaemon({
+      homeDir: home,
+      deps: {
+        log: (message) => log.push(message),
+        KanbanDispatcher: FakeDispatcher as unknown as typeof KanbanDispatcher,
+        HubOrchestrator: CapturingOrchestrator as unknown as typeof HubOrchestrator,
+        startWsServer: async () => ({
+          port: 47394,
+          url: "http://127.0.0.1:47394",
+          close: async () => {
+            seq.push("ws.close");
+          },
+        }),
+      },
+    });
+
+    try {
+      // The orchestrator (and its deps) are constructed synchronously, but
+      // signal teardown only after the daemon registered its SIGTERM handler.
+      expect(capturedOrchestratorDeps).not.toBeNull();
+      const skillsIndex = capturedOrchestratorDeps!.skillsIndex as () => string;
+      expect(typeof skillsIndex).toBe("function");
+      const rendered = skillsIndex();
+      expect(rendered).toContain("Skills (procedures this hub has learned");
+      expect(rendered).toContain("- deploy-checklist — Use when shipping a release to production.");
+      await pollUntil(() => log.some((line) => line.includes("daemon ready")));
+    } finally {
+      process.emit("SIGTERM", "SIGTERM");
+      await promise;
+    }
+  }, 15_000);
+});
+
+describe("cron hot reload (Task 21, chat-ops spec §5.2)", () => {
+  /** Real scheduler, plus a record of every construction / updateJobs call. */
+  class RecordingCronScheduler extends CronScheduler {
+    static instances: RecordingCronScheduler[] = [];
+    updates: CronSchedulerDeps["jobs"][] = [];
+    constructor(deps: CronSchedulerDeps) {
+      super(deps);
+      RecordingCronScheduler.instances.push(this);
+    }
+    updateJobs(jobs: CronSchedulerDeps["jobs"]): ReturnType<CronScheduler["updateJobs"]> {
+      this.updates.push(jobs);
+      return super.updateJobs(jobs);
+    }
+  }
+
+  test("a hub that started with zero jobs gets a scheduler on the first reload; /loop's control and the ws reload share it", async () => {
+    seq.length = 0;
+    RecordingCronScheduler.instances = [];
+    capturedOrchestratorDeps = null;
+    let wsOptions: Record<string, unknown> | null = null;
+    const home = makeHome({ wsPort: 47396, cronJobs: [] });
+    const log: string[] = [];
+
+    const promise = runDaemon({
+      homeDir: home,
+      deps: {
+        log: (message) => log.push(message),
+        KanbanDispatcher: FakeDispatcher as unknown as typeof KanbanDispatcher,
+        HubOrchestrator: CapturingOrchestrator as unknown as typeof HubOrchestrator,
+        CronScheduler: RecordingCronScheduler as unknown as typeof CronScheduler,
+        startWsServer: async (opts) => {
+          wsOptions = opts as unknown as Record<string, unknown>;
+          return {
+            port: 47396,
+            url: "http://127.0.0.1:47396",
+            close: async () => {
+              seq.push("ws.close");
+            },
+          };
+        },
+      },
+    });
+
+    try {
+      await pollUntil(() => log.some((line) => line.includes("daemon ready")));
+      // Zero jobs at startup -> no scheduler yet.
+      expect(RecordingCronScheduler.instances).toHaveLength(0);
+      expect(log.some((line) => line.includes("cron=0 jobs"))).toBe(true);
+
+      const reloadCron = wsOptions!.reloadCron as () => CronReloadResult;
+      const cron = capturedOrchestratorDeps!.cron as CronControl;
+      expect(typeof reloadCron).toBe("function");
+      expect(typeof cron.add).toBe("function");
+
+      // `agy-hub cron add` while the daemon runs: the CLI rewrote config.json …
+      mutateConfig(home, (root) => {
+        root.cronJobs = [{ id: "late", intervalSec: 3600, prompt: "added while running" }];
+      });
+      // … and asked for a reload: the first job creates + starts the scheduler, no restart.
+      expect(reloadCron()).toEqual({ ok: true, count: 1, added: ["late"], removed: [], updated: [] });
+      const scheduler = RecordingCronScheduler.instances[0]!;
+      expect(scheduler.running).toBe(true);
+      expect(scheduler.listJobs().map((entry) => entry.job.id)).toEqual(["late"]);
+
+      // /loop goes through the same path: config rewrite + scheduler.updateJobs.
+      const added = cron.add({ id: "loop-check-1", interval: "10m", prompt: "check" });
+      expect(added.ok).toBe(true);
+      expect(added.ok && added.reload).toMatchObject({ ok: true, count: 2 });
+      expect(scheduler.listJobs().map((entry) => entry.job.id)).toEqual(["late", "loop-check-1"]);
+      expect(loadConfig(home).config.cronJobs.map((job) => job.id)).toEqual(["late", "loop-check-1"]);
+      expect(cron.list().map((entry) => entry.job.id)).toEqual(["late", "loop-check-1"]);
+      expect(scheduler.updates).toHaveLength(1);
+
+      // A hand edit that breaks the job list is reported, and the live schedule is untouched.
+      writeFileSync(
+        join(home, "config.json"),
+        JSON.stringify({ profile: "test", projects: [{ slug: "demo", paths: [home] }], cronJobs: [{ id: "broken" }] }),
+      );
+      const rejected = reloadCron();
+      expect(rejected.ok).toBe(false);
+      expect(rejected.ok === false && rejected.error).toContain("Invalid cron configuration");
+      expect(scheduler.listJobs().map((entry) => entry.job.id)).toEqual(["late", "loop-check-1"]);
+      // Invalid JSON on disk -> the loadConfig error, still no crash.
+      writeFileSync(join(home, "config.json"), "{nope");
+      const corrupt = reloadCron();
+      expect(corrupt.ok).toBe(false);
+      expect(corrupt.ok === false && corrupt.error).toContain("Invalid JSON");
+    } finally {
+      process.emit("SIGTERM", "SIGTERM");
+      await promise;
+    }
+    // Teardown stopped the lazily created scheduler too.
+    expect(RecordingCronScheduler.instances[0]!.running).toBe(false);
+    expect(seq).toContain("orchestrator.stop");
+  }, 15_000);
+
+  test("a reload landing between the ws bind and the cron step never yields a second scheduler", async () => {
+    seq.length = 0;
+    RecordingCronScheduler.instances = [];
+    // A startup config that already has a job: step k would normally create
+    // the scheduler itself. A request that arrives right after the bind
+    // (e.g. while Telegram starts) must be the ONLY creation.
+    const home = makeHome({ wsPort: 47397, cronJobs: [{ id: "early", intervalSec: 3600, prompt: "x" }] });
+    const log: string[] = [];
+    const captured: { reload: CronReloadResult | null } = { reload: null };
+
+    const promise = runDaemon({
+      homeDir: home,
+      deps: {
+        log: (message) => log.push(message),
+        KanbanDispatcher: FakeDispatcher as unknown as typeof KanbanDispatcher,
+        HubOrchestrator: CapturingOrchestrator as unknown as typeof HubOrchestrator,
+        CronScheduler: RecordingCronScheduler as unknown as typeof CronScheduler,
+        startWsServer: async (opts) => {
+          // Simulate `POST /api/cron/reload` arriving before step k runs.
+          captured.reload = (opts as unknown as { reloadCron: () => CronReloadResult }).reloadCron();
+          return { port: 47397, url: "http://127.0.0.1:47397", close: async () => {} };
+        },
+      },
+    });
+
+    try {
+      await pollUntil(() => log.some((line) => line.includes("daemon ready")));
+      expect(captured.reload).toEqual({ ok: true, count: 1, added: ["early"], removed: [], updated: [] });
+      expect(RecordingCronScheduler.instances).toHaveLength(1);
+      expect(RecordingCronScheduler.instances[0]!.running).toBe(true);
+      expect(RecordingCronScheduler.instances[0]!.listJobs().map((entry) => entry.job.id)).toEqual(["early"]);
+    } finally {
+      process.emit("SIGTERM", "SIGTERM");
+      await promise;
+    }
+    expect(RecordingCronScheduler.instances).toHaveLength(1);
+    expect(RecordingCronScheduler.instances[0]!.running).toBe(false);
+  }, 15_000);
+});
+
+describe("cron skills append", () => {
+  test("buildCronSystemPromptAppend: bare default without skills, index appended with skills", () => {
+    const emptyHome = makeHome({}); // ensureUserDirs created an empty skills/ dir
+    const config = appConfigSchema.parse({ profile: "test", projects: [{ slug: "demo", paths: [emptyHome] }] });
+    expect(buildCronSystemPromptAppend(config, emptyHome)).toBe(DEFAULT_CRON_SYSTEM_PROMPT_APPEND);
+
+    const skillHome = makeHome({});
+    const skillDir = join(skillHome, "skills", "retry-after-timeout");
+    mkdirSync(skillDir, { recursive: true });
+    writeFileSync(
+      join(skillDir, "SKILL.md"),
+      ["---", "name: retry-after-timeout", "description: Use when a run times out and a retry makes sense.", "---", "", "Back off, then retry once.", ""].join("\n"),
+    );
+    const append = buildCronSystemPromptAppend(config, skillHome);
+    expect(append.startsWith(DEFAULT_CRON_SYSTEM_PROMPT_APPEND + "\n\n")).toBe(true);
+    expect(append).toContain("Skills (procedures this hub has learned");
+    expect(append).toContain("- retry-after-timeout — Use when a run times out and a retry makes sense.");
+  });
+
+  test("buildCronSystemPromptAppend: user.md + memory.md (never soul.md) follow the skills index; truncation warnings reach the log", () => {
+    const home = makeHome({});
+    const config = appConfigSchema.parse({ profile: "test", projects: [{ slug: "demo", paths: [home] }] });
+    writeFileSync(join(home, "soul.md"), "PERSONA TEXT\n");
+    writeFileSync(join(home, "user.md"), "<!-- profile -->\n- Prefers short summaries\n");
+    // 2602 chars after comments against the 2500 default: cut at the limit.
+    writeFileSync(join(home, "memory.md"), `- ${"x".repeat(2600)}\n`);
+    // A profile skill: the index comes first, the memory appendix last.
+    const skillDir = join(home, "skills", "deploy-checklist");
+    mkdirSync(skillDir, { recursive: true });
+    writeFileSync(
+      join(skillDir, "SKILL.md"),
+      ["---", "name: deploy-checklist", "description: Use when shipping a release to production.", "---", "", "Step one.", ""].join("\n"),
+    );
+    const logged: string[] = [];
+    const append = buildCronSystemPromptAppend(config, home, (message) => logged.push(message));
+    expect(append.startsWith(`${DEFAULT_CRON_SYSTEM_PROMPT_APPEND}\n\n`)).toBe(true);
+    const index = append.indexOf("- deploy-checklist — Use when shipping a release to production.");
+    const user = append.indexOf("About the user:\n- Prefers short summaries");
+    expect(index).toBeGreaterThan(0);
+    expect(user).toBeGreaterThan(index);
+    expect(append).toContain(`\n\nAbout the user:\n- Prefers short summaries\n\nHub memory:\n- ${"x".repeat(2498)}`);
+    expect(append.endsWith("x".repeat(2498))).toBe(true);
+    expect(append).not.toContain("PERSONA");
+    expect(append).not.toContain("x".repeat(2499));
+    expect(logged).toHaveLength(1);
+    expect(logged[0]).toMatch(/^memory file truncated: memory\.md is 2602 chars after comments, over its limit of 2500 \(memory\.memoryMaxChars\)/);
+
+    // A fact added after the first render is in the next one (read per session), no restart.
+    writeFileSync(join(home, "user.md"), `<!-- profile -->\n- Prefers short summaries\n- Works in Europe/Berlin\n`);
+    const second = buildCronSystemPromptAppend(config, home);
+    expect(second).toContain("- Works in Europe/Berlin");
+  });
+
+  test("buildCronSchedulerDeps with homeDir wires a per-session provider (fresh index, bare default without)", () => {
+    const skillHome = makeHome({});
+    const skillDir = join(skillHome, "skills", "deploy-checklist");
+    mkdirSync(skillDir, { recursive: true });
+    writeFileSync(
+      join(skillDir, "SKILL.md"),
+      ["---", "name: deploy-checklist", "description: Use when shipping a release to production.", "---", "", "Step one.", ""].join("\n"),
+    );
+    const config = appConfigSchema.parse({ profile: "test", projects: [{ slug: "demo", paths: [skillHome] }] });
+    const db = openDatabase(":memory:");
+    const deps = buildCronSchedulerDeps({
+      config,
+      db,
+      secrets: [],
+      runnerFactory: () => {
+        throw new Error("not used");
+      },
+      chat: { postSystemMessage: () => {} },
+      cwd: skillHome,
+      homeDir: skillHome,
+    });
+    expect(typeof deps.systemPromptAppend).toBe("function");
+    expect((deps.systemPromptAppend as () => string)()).toContain("- deploy-checklist — Use when shipping a release to production.");
+
+    // Without homeDir the dep stays unset (scheduler uses its byte-stable default).
+    const plain = buildCronSchedulerDeps({
+      config,
+      db,
+      secrets: [],
+      runnerFactory: () => {
+        throw new Error("not used");
+      },
+      chat: { postSystemMessage: () => {} },
+      cwd: skillHome,
+    });
+    expect(plain.systemPromptAppend).toBeUndefined();
+    db.close();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Reflector hook (Task 16, spec §7.4 / §15): the daemon reacts to
+// task_finished fire-and-forget with a dedicated read-only runner.
+// ---------------------------------------------------------------------------
+
+/** Fake dispatcher that completes a task and emits task_finished through the daemon's listener. */
+class ReflectingDispatcher {
+  approvals = {};
+  onEvent?: unknown;
+  onError?: unknown;
+  static last: ReflectingDispatcher | null = null;
+  constructor(readonly deps: Record<string, unknown>) {
+    ReflectingDispatcher.last = this;
+  }
+  async start(): Promise<unknown[]> {
+    seq.push("dispatcher.start");
+    return [];
+  }
+  async stop(): Promise<void> {
+    seq.push("dispatcher.stop");
+  }
+  wake(): void {}
+  /** Creates + completes a task, then emits task_finished exactly like the real dispatcher does. */
+  finish(outcome: Record<string, unknown>, status: "done" | "failed" = "done"): TaskRecord {
+    const db = this.deps.db as Parameters<typeof createTask>[0];
+    const task = createTask(db, { title: "Ship the retry helper", body: "Add it.", projectSlug: "demo", workflow: "gated" });
+    const finished = status === "done" ? completeTask(db, task.id, "Worker text\nCommits:\nfeat: retry", 2000) : failTask(db, task.id, "push_failed", 2000);
+    (this.onEvent as (event: unknown) => void)({ type: "task_finished", task: finished, outcome });
+    return finished;
+  }
+}
+
+/** A runner whose turn texts come from a per-name script; `"__hang__"` hangs until the turn's signal aborts. */
+class ScriptedRunner {
+  static scripts: Record<string, string[]> = {};
+  static instances: ScriptedRunner[] = [];
+  readonly options: AgyAcpRunnerOptions;
+  readonly startCalls: StartSessionOptions[] = [];
+  readonly prompts: { sessionId: string; prompt: string; opts?: SendPromptOptions }[] = [];
+  readonly closedSessions: string[] = [];
+  closed = 0;
+
+  constructor(options: AgyAcpRunnerOptions) {
+    this.options = options;
+    ScriptedRunner.instances.push(this);
+  }
+  async startSession(opts: StartSessionOptions): Promise<StartSessionResult> {
+    this.startCalls.push(opts);
+    return { sessionId: `s_${this.options.name}`, agentCapabilities: {}, loadSessionSupported: false, systemPromptAppendSupported: false };
+  }
+  async loadSession(): Promise<StartSessionResult> {
+    throw new Error("ScriptedRunner: no loadSession");
+  }
+  async sendPrompt(sessionId: string, prompt: string, opts?: SendPromptOptions): Promise<AcpTurnResult> {
+    this.prompts.push({ sessionId, prompt, opts });
+    const text = (ScriptedRunner.scripts[this.options.name ?? ""] ?? [])[this.prompts.length - 1];
+    if (text === undefined) throw new Error(`ScriptedRunner[${this.options.name}]: no script for turn ${this.prompts.length}`);
+    if (text === "__hang__") {
+      return new Promise<AcpTurnResult>((resolve) => {
+        const signal = opts?.signal;
+        if (!signal || signal.aborted) {
+          resolve({ sessionId, stopReason: "cancelled", text: "", cancelled: true });
+          return;
+        }
+        signal.addEventListener("abort", () => resolve({ sessionId, stopReason: "cancelled", text: "", cancelled: true }), { once: true });
+      });
+    }
+    return { sessionId, stopReason: "end_turn", text, cancelled: false };
+  }
+  async cancel(): Promise<void> {}
+  async closeSession(sessionId: string): Promise<void> {
+    this.closedSessions.push(sessionId);
+  }
+  async close(): Promise<void> {
+    this.closed += 1;
+  }
+}
+
+const T16_CANDIDATES = JSON.stringify({
+  candidates: [{ scope: "profile", target: "NEW", workingTitle: "Retry a worker once after a timeout" }],
+  reason: "the judge noted timeouts are transient",
+});
+const T16_LESSONS = JSON.stringify({
+  lessons: [
+    {
+      scope: "profile",
+      op: "create",
+      name: "retry-after-timeout",
+      description: "Use when a worker turn times out. Retry the task once.",
+      rationale: "timeouts are transient",
+      body: "Retry the task once after a worker timeout before treating it as a failure.",
+    },
+  ],
+});
+
+describe("reflector hook (Task 16)", () => {
+  test("a finished task with judge notes starts a dedicated reflector runner fire-and-forget; lessons land as skill_learned + a system chat message", async () => {
+    seq.length = 0;
+    ScriptedRunner.scripts = { reflector: [T16_CANDIDATES, T16_LESSONS] };
+    ScriptedRunner.instances = [];
+    const home = makeHome({ wsPort: 47391 });
+    const log: string[] = [];
+    firedHooks = [];
+    const promise = runDaemon({
+      homeDir: home,
+      deps: {
+        log: (message) => log.push(message),
+        AgyAcpRunner: ScriptedRunner as unknown as typeof AgyAcpRunner,
+        KanbanDispatcher: ReflectingDispatcher as unknown as typeof KanbanDispatcher,
+        HubOrchestrator: CapturingOrchestrator as unknown as typeof HubOrchestrator,
+        createHookDispatcher: recordingHooks,
+        startWsServer: async () => ({ port: 47391, url: "http://127.0.0.1:47391", close: async () => { seq.push("ws.close"); } }),
+      },
+    });
+    try {
+      await pollUntil(() => log.some((line) => line.includes("daemon ready")));
+      const dispatcher = ReflectingDispatcher.last!;
+      const judgeText = "Verdict: PASS\nNon-blocking notes: timeouts were transient here.";
+      const task = dispatcher.finish({ kind: "done", summary: "Worker text", judgeText });
+      const before = getTask(dispatcher.deps.db as Parameters<typeof createTask>[0], task.id)!;
+
+      // The listener returned immediately: the reflector runner exists synchronously,
+      // the lessons arrive later.
+      const reflector = ScriptedRunner.instances.find((r) => r.options.name === "reflector");
+      expect(reflector).toBeDefined();
+      expect(reflector!.prompts.length).toBe(0);
+
+      await pollUntil(() => listTaskEvents(dispatcher.deps.db as Parameters<typeof createTask>[0], task.id).some((e) => e.kind === "skill_learned"));
+
+      // Dedicated read-only runner: role marker, reflector model, hub home cwd, no project marker.
+      expect(reflector!.options.env?.AGY_HUB_ROLE).toBe("reflector");
+      expect(reflector!.options.env?.AGY_HUB_PROJECT).toBeUndefined();
+      expect(reflector!.options.model).toBe("gemini-4-hydrogen-low");
+      expect(reflector!.options.cwd).toBe(home);
+      expect(reflector!.startCalls).toHaveLength(1);
+      expect(reflector!.startCalls[0]!.cwd).toBe(home);
+      expect(reflector!.prompts).toHaveLength(2);
+      expect(reflector!.prompts[0]!.prompt).toContain("Ship the retry helper");
+      expect(reflector!.prompts[0]!.prompt).toContain("Non-blocking notes: timeouts were transient");
+      expect(reflector!.prompts[1]!.prompt).toContain("Retry a worker once after a timeout");
+      expect(reflector!.closedSessions).toHaveLength(1);
+
+      // The lesson was applied through the pipeline and reported in chat.
+      const skillMd = join(home, "skills", "retry-after-timeout", "SKILL.md");
+      await pollUntil(() => existsSync(skillMd));
+      expect(readFileSync(skillMd, "utf8")).toContain("Retry the task once after a worker timeout");
+      const db = dispatcher.deps.db as Parameters<typeof createTask>[0];
+      const learned = listTaskEvents(db, task.id).find((e) => e.kind === "skill_learned")!;
+      expect((learned.payload.lessons as Array<{ op: string; skillId: string }>)[0]).toMatchObject({ op: "create", skillId: "profile/retry-after-timeout" });
+      // The same settlement reaches the skill_learned lifecycle hook (chat-ops spec §6).
+      await pollUntil(() => firedHooks.some((hook) => hook.event === "skill_learned"));
+      const skillHook = firedHooks.find((hook) => hook.event === "skill_learned")!;
+      expect(skillHook.payload).toMatchObject({
+        taskId: task.id,
+        lessons: [{ op: "create", skillId: "profile/retry-after-timeout" }],
+        rejected: [],
+      });
+      expect(JSON.stringify(skillHook.payload)).not.toContain("Retry the task once after a worker timeout\n");
+      // task_finished fired as well (before the reflection).
+      expect(firedHooks.some((hook) => hook.event === "task_finished" && JSON.stringify(hook.payload).includes(task.id))).toBe(true);
+      const notice = listMessagesSince(db, 0).find((m) => m.content.includes(`🎓 Skills updated after ${task.id}`));
+      expect(notice).toBeDefined();
+      expect(notice!.taskId).toBe(task.id);
+      expect(notice!.role).toBe("system");
+      expect(notice!.source).toBe("system");
+
+      // The terminal task record is untouched except for the new event.
+      const after = getTask(db, task.id)!;
+      expect(after.status).toBe(before.status);
+      expect(after.resultSummary).toBe(before.resultSummary);
+      expect(after.updatedAt).toBe(before.updatedAt);
+      expect(after.completedAt).toBe(before.completedAt);
+      expect(log.some((line) => line.includes(`reflection ${task.id}`))).toBe(true);
+    } finally {
+      process.emit("SIGTERM", "SIGTERM");
+      await promise;
+    }
+  }, 15_000);
+
+  test("autoLearn off starts no reflector for a finished task", async () => {
+    seq.length = 0;
+    ScriptedRunner.scripts = { reflector: [JSON.stringify({ candidates: [] })] };
+    ScriptedRunner.instances = [];
+    const home = makeHome({ wsPort: 47392, skills: { autoLearn: "off" } });
+    const log: string[] = [];
+    const promise = runDaemon({
+      homeDir: home,
+      deps: {
+        log: (message) => log.push(message),
+        AgyAcpRunner: ScriptedRunner as unknown as typeof AgyAcpRunner,
+        KanbanDispatcher: ReflectingDispatcher as unknown as typeof KanbanDispatcher,
+        HubOrchestrator: CapturingOrchestrator as unknown as typeof HubOrchestrator,
+        startWsServer: async () => ({ port: 47392, url: "http://127.0.0.1:47392", close: async () => { seq.push("ws.close"); } }),
+      },
+    });
+    try {
+      await pollUntil(() => log.some((line) => line.includes("daemon ready")));
+      ReflectingDispatcher.last!.finish({ kind: "done", judgeText: "Verdict: PASS" });
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(ScriptedRunner.instances.some((r) => r.options.name === "reflector")).toBe(false);
+    } finally {
+      process.emit("SIGTERM", "SIGTERM");
+      await promise;
+    }
+  }, 15_000);
+
+  test("shutdown aborts a running reflection: the turn's signal fires, the session closes and the daemon stops promptly", async () => {
+    seq.length = 0;
+    ScriptedRunner.scripts = { reflector: ["__hang__"] };
+    ScriptedRunner.instances = [];
+    const home = makeHome({ wsPort: 47393, skills: { reflectOn: ["failed"] } });
+    const log: string[] = [];
+    const promise = runDaemon({
+      homeDir: home,
+      deps: {
+        log: (message) => log.push(message),
+        AgyAcpRunner: ScriptedRunner as unknown as typeof AgyAcpRunner,
+        KanbanDispatcher: ReflectingDispatcher as unknown as typeof KanbanDispatcher,
+        HubOrchestrator: CapturingOrchestrator as unknown as typeof HubOrchestrator,
+        startWsServer: async () => ({ port: 47393, url: "http://127.0.0.1:47393", close: async () => { seq.push("ws.close"); } }),
+      },
+    });
+    try {
+      await pollUntil(() => log.some((line) => line.includes("daemon ready")));
+      const dispatcher = ReflectingDispatcher.last!;
+      // done is outside reflectOn here: no reflector.
+      dispatcher.finish({ kind: "done", judgeText: "Verdict: PASS" });
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(ScriptedRunner.instances.some((r) => r.options.name === "reflector")).toBe(false);
+      // failed is inside: the reflection starts and hangs on turn 1.
+      dispatcher.finish({ kind: "failed", reason: "push_failed" }, "failed");
+      await pollUntil(() => ScriptedRunner.instances.some((r) => r.options.name === "reflector" && r.prompts.length === 1));
+      const reflector = ScriptedRunner.instances.find((r) => r.options.name === "reflector")!;
+      const signal = reflector.prompts[0]!.opts!.signal!;
+      expect(signal.aborted).toBe(false);
+    } finally {
+      const started = Date.now();
+      process.emit("SIGTERM", "SIGTERM");
+      await promise;
+      expect(Date.now() - started).toBeLessThan(5_000);
+    }
+    const reflector = ScriptedRunner.instances.find((r) => r.options.name === "reflector")!;
+    await pollUntil(() => reflector.prompts[0]!.opts!.signal!.aborted && reflector.closedSessions.length === 1 && reflector.closed === 1);
+    expect(seq).toContain("dispatcher.stop");
+  }, 15_000);
+});
+
+// ---------------------------------------------------------------------------
+// Curator scheduler (Task 17, spec §9): started after the dispatcher, stopped
+// before it, with a dedicated read-only curator runner per sweep.
+// ---------------------------------------------------------------------------
+
+let capturedCuratorDeps: CuratorSchedulerDeps | null = null;
+
+class TracingCuratorScheduler extends CuratorScheduler {
+  static last: TracingCuratorScheduler | null = null;
+  constructor(deps: CuratorSchedulerDeps) {
+    super(deps);
+    capturedCuratorDeps = deps;
+    TracingCuratorScheduler.last = this;
+  }
+  start(): void {
+    seq.push("curator.start");
+    super.start();
+  }
+  async stop(): Promise<void> {
+    seq.push("curator.stop");
+    await super.stop();
+  }
+}
+
+/** ReflectingDispatcher + the idle surface the scheduler's gate reads. */
+class IdleDispatcher extends ReflectingDispatcher {
+  approvals = { hasPending: () => false };
+  get inProgress(): number {
+    return 0;
+  }
+}
+
+/** CapturingOrchestrator + a postSystemMessage that really writes the chat. */
+class PostingOrchestrator extends CapturingOrchestrator {
+  constructor(deps: Record<string, unknown>) {
+    super(deps);
+    (this as unknown as { deps: Record<string, unknown> }).deps = deps;
+  }
+  postSystemMessage(text: string): void {
+    const deps = (this as unknown as { deps: Record<string, unknown> }).deps;
+    appendMessage(deps.db as Parameters<typeof appendMessage>[0], { taskId: null, role: "assistant", source: "system", content: text });
+  }
+}
+
+describe("curator scheduler (Task 17)", () => {
+  test("started after the dispatcher with a dedicated curator runner; a sweep is logged + posted to the chat; stopped before the dispatcher", async () => {
+    seq.length = 0;
+    ScriptedRunner.instances = [];
+    capturedCuratorDeps = null;
+    const home = makeHome({ wsPort: 47394 });
+    // An old agent-created skill: the sweep archives it.
+    const skillDir = join(home, "skills", "old-lesson");
+    mkdirSync(skillDir, { recursive: true, mode: 0o700 });
+    writeFileSync(join(skillDir, "SKILL.md"), "---\nname: old-lesson\ndescription: Use when the old lesson applies.\n---\n\nStep one.\n", { mode: 0o600 });
+    recordUsage(home, { id: "profile/old-lesson", type: "create", by: "agent", ts: Math.floor(Date.now() / 1000) - 200 * 86_400 });
+    const log: string[] = [];
+    const promise = runDaemon({
+      homeDir: home,
+      deps: {
+        log: (message) => log.push(message),
+        AgyAcpRunner: ScriptedRunner as unknown as typeof AgyAcpRunner,
+        KanbanDispatcher: IdleDispatcher as unknown as typeof KanbanDispatcher,
+        HubOrchestrator: PostingOrchestrator as unknown as typeof HubOrchestrator,
+        CuratorScheduler: TracingCuratorScheduler as unknown as typeof CuratorScheduler,
+        startWsServer: async () => ({ port: 47394, url: "http://127.0.0.1:47394", close: async () => { seq.push("ws.close"); } }),
+      },
+    });
+    try {
+      await pollUntil(() => log.some((line) => line.includes("daemon ready")));
+      expect(seq.indexOf("curator.start")).toBeGreaterThan(seq.indexOf("dispatcher.start"));
+
+      // Dedicated read-only runner: curator role marker, curator model, hub home cwd, no project marker.
+      const deps = capturedCuratorDeps!;
+      const runner = deps.runnerFactory!() as unknown as ScriptedRunner;
+      expect(runner.options).toMatchObject({ name: "curator", model: "gemini-4-hydrogen-low", cwd: home });
+      expect(runner.options.env?.AGY_HUB_ROLE).toBe("curator");
+      expect(runner.options.env?.AGY_HUB_PROJECT).toBeUndefined();
+      // The idle gate reads the dispatcher's in-flight / pending-approval surface.
+      expect(deps.isIdle!()).toBe(true);
+
+      // A sweep through the daemon's wiring: deterministic part only (one skill
+      // is below consolidateMinSkills, so no curator session is opened).
+      const scheduler = TracingCuratorScheduler.last;
+      expect(scheduler).not.toBeNull();
+      const result = await scheduler!.runNow();
+      expect(result!.archived.map((skill) => skill.skillId)).toEqual(["profile/old-lesson"]);
+      expect(existsSync(join(home, "skills", ".archive", "profile--old-lesson"))).toBe(true);
+      expect(log).toContain("🧹 Curator: 1 stale, 1 archived, consolidation skipped");
+      const db = ReflectingDispatcher.last!.deps.db as Parameters<typeof appendMessage>[0];
+      const posted = listMessagesSince(db, 0).find((message) => message.content.startsWith("🧹 Curator:"));
+      expect(posted).toMatchObject({ taskId: null, role: "assistant", source: "system" });
+      // No curator session was opened (one skill is below consolidateMinSkills).
+      const curatorRunner = ScriptedRunner.instances.find((r) => r.options.name === "curator")!;
+      expect(curatorRunner.startCalls).toHaveLength(0);
+      expect(curatorRunner.prompts).toHaveLength(0);
+    } finally {
+      process.emit("SIGTERM", "SIGTERM");
+      await promise;
+    }
+    expect(seq.indexOf("curator.stop")).toBeGreaterThan(-1);
+    expect(seq.indexOf("curator.stop")).toBeLessThan(seq.indexOf("dispatcher.stop"));
+  }, 15_000);
+
+  test("curator disabled in config -> no scheduler is created", async () => {
+    seq.length = 0;
+    capturedCuratorDeps = null;
+    const home = makeHome({ wsPort: 47395, skills: { curator: { enabled: false } } });
+    const log: string[] = [];
+    const promise = runDaemon({
+      homeDir: home,
+      deps: {
+        log: (message) => log.push(message),
+        AgyAcpRunner: ScriptedRunner as unknown as typeof AgyAcpRunner,
+        KanbanDispatcher: IdleDispatcher as unknown as typeof KanbanDispatcher,
+        HubOrchestrator: PostingOrchestrator as unknown as typeof HubOrchestrator,
+        CuratorScheduler: TracingCuratorScheduler as unknown as typeof CuratorScheduler,
+        startWsServer: async () => ({ port: 47395, url: "http://127.0.0.1:47395", close: async () => { seq.push("ws.close"); } }),
+      },
+    });
+    try {
+      await pollUntil(() => log.some((line) => line.includes("daemon ready")));
+      expect(capturedCuratorDeps).toBeNull();
+      expect(seq).not.toContain("curator.start");
+    } finally {
+      process.emit("SIGTERM", "SIGTERM");
+      await promise;
+    }
+    expect(seq).not.toContain("curator.stop");
+  }, 15_000);
+});
+
+// ---------------------------------------------------------------------------
+// Lifecycle event hooks (Task 22, chat-ops spec §6)
+// ---------------------------------------------------------------------------
+
+interface FiredHook {
+  event: string;
+  payload: unknown;
+}
+
+let firedHooks: FiredHook[] = [];
+let capturedHookOptions: Record<string, unknown> | null = null;
+let hookAbortCalls = 0;
+
+/** Stands in for `createHookDispatcher`: records every `fire` and the options; mirrors the real drain-on-abort contract. */
+class RecordingHookDispatcher {
+  inFlight = 0;
+  drained = false;
+  constructor(options: Record<string, unknown>) {
+    capturedHookOptions = options;
+  }
+  fire(event: string, payload: unknown): void {
+    if (this.drained) return;
+    firedHooks.push({ event, payload: JSON.parse(JSON.stringify(payload)) });
+  }
+  abort(): void {
+    hookAbortCalls += 1;
+    this.drained = true;
+  }
+  async idle(): Promise<void> {}
+}
+
+const recordingHooks = ((options: Record<string, unknown>) => new RecordingHookDispatcher(options)) as unknown as typeof createHookDispatcher;
+
+/** Emits the dispatcher lifecycle events exactly like the real dispatcher, from start(). */
+class EmittingDispatcher {
+  approvals: Record<string, unknown> = {};
+  onEvent?: unknown;
+  onError?: unknown;
+  static last: EmittingDispatcher | null = null;
+  emitted: { started: TaskRecord; finished: TaskRecord } | null = null;
+  constructor(readonly deps: Record<string, unknown>) {
+    EmittingDispatcher.last = this;
+  }
+  async start(): Promise<TaskRecord[]> {
+    seq.push("dispatcher.start");
+    const db = this.deps.db as Parameters<typeof createTask>[0];
+    const listener = this.onEvent as (event: unknown) => void;
+    const created = createTask(db, { title: "Recovered one", body: "", projectSlug: "demo", workflow: "gated", priority: 3 });
+    listener({ type: "recovered", tasks: [created] });
+    const started = createTask(db, { title: "Started one", body: "secret body must not leak", projectSlug: "demo", workflow: "single-pass", priority: 1 });
+    listener({ type: "task_started", task: started });
+    const finished = completeTask(db, started.id, "done summary", 2000);
+    listener({ type: "task_finished", task: finished, outcome: { kind: "done", judgeText: "Verdict: PASS" } });
+    this.emitted = { started, finished };
+    return [created];
+  }
+  async stop(): Promise<void> {
+    seq.push("dispatcher.stop");
+  }
+  wake(): void {}
+}
+
+/** Replays the approval events the daemon subscribed to: once when it subscribes, once more at shutdown (dropped). */
+class ApprovalReplayingOrchestrator extends FakeOrchestrator {
+  static last: ApprovalReplayingOrchestrator | null = null;
+  listener: ((event: { type: string; approval?: unknown }) => void) | null = null;
+  readonly hubApproval = { approvalId: "ap_hub", taskId: null, title: "Bash: npm test", preview: "npm test", kind: "tool", createdAt: 1 };
+  constructor(deps: unknown) {
+    super(deps);
+    ApprovalReplayingOrchestrator.last = this;
+  }
+  override subscribe(listener: (event: { type: string; approval?: unknown }) => void): () => void {
+    this.listener = listener;
+    // Live: both brokers are already wired when the daemon subscribes.
+    listener({ type: "approval_needed", approval: this.hubApproval });
+    (this.approvalBroker.onResolved as (event: unknown) => void)({ approvalId: "ap_hub", taskId: null, decision: "deny", source: "timeout" });
+    return () => {};
+  }
+  override async stop(): Promise<void> {
+    // Shutdown: the dispatcher is drained by now, so this second approval is NOT delivered.
+    this.listener?.({ type: "approval_needed", approval: this.hubApproval });
+    await super.stop();
+  }
+}
+
+/** FakeDispatcher that keeps a handle so a test can drive its approvals broker. */
+class LastFakeDispatcher extends FakeDispatcher {
+  static last: LastFakeDispatcher | null = null;
+  constructor(deps: unknown) {
+    super(deps);
+    LastFakeDispatcher.last = this;
+  }
+}
+
+/** Real scheduler, plus the deps it was built with. */
+class DepsRecordingCronScheduler extends CronScheduler {
+  static lastDeps: CronSchedulerDeps | null = null;
+  constructor(deps: CronSchedulerDeps) {
+    DepsRecordingCronScheduler.lastDeps = deps;
+    super(deps);
+  }
+}
+
+describe("lifecycle event hooks (Task 22)", () => {
+  test("payload builders emit the documented slices only", () => {
+    const task: TaskRecord = {
+      id: "t_1",
+      title: "Title",
+      body: "BODY-NEVER-IN-PAYLOAD",
+      projectSlug: "demo",
+      workflow: "gated",
+      status: "done",
+      priority: 2,
+      dependsOn: [],
+      acpSessionId: "s1",
+      retryAfter: null,
+      failCount: 1,
+      resultSummary: "ok",
+      errorText: null,
+      workspacePath: "/tmp/ws",
+      branchName: "b",
+      baseCommit: null,
+      createdAt: 1,
+      updatedAt: 2,
+      startedAt: 3,
+      completedAt: 4,
+    };
+    expect(buildTaskStartedPayload(task)).toEqual({
+      task: { id: "t_1", title: "Title", projectSlug: "demo", workflow: "gated", priority: 2 },
+    });
+    expect(buildTaskFinishedPayload(task, { kind: "done", judgeText: "Verdict: PASS", summary: "s" })).toEqual({
+      task: {
+        id: "t_1",
+        title: "Title",
+        projectSlug: "demo",
+        status: "done",
+        resultSummary: "ok",
+        errorText: null,
+        failCount: 1,
+        startedAt: 3,
+        completedAt: 4,
+      },
+      outcome: { kind: "done", reason: null },
+    });
+    expect(buildTaskFinishedPayload(task, undefined).outcome).toEqual({ kind: "unknown", reason: null });
+    expect(buildTaskFinishedPayload(task, { kind: "failed", reason: "judge did not pass" }).outcome).toEqual({ kind: "failed", reason: "judge did not pass" });
+    expect(JSON.stringify(buildTaskFinishedPayload(task, { kind: "done" }))).not.toContain("BODY-NEVER-IN-PAYLOAD");
+    expect(buildTaskRecoveredPayload([task, { id: "t_2" }])).toEqual({ taskIds: ["t_1", "t_2"] });
+    expect(buildApprovalNeededPayload({ approvalId: "ap_1", taskId: "t_1", title: "Bash: npm test", preview: "npm test" })).toEqual({
+      approval: { id: "ap_1", taskId: "t_1", toolName: "Bash: npm test", summary: "npm test" },
+    });
+    expect(buildApprovalResolvedPayload({ approvalId: "ap_1", taskId: null, decision: "allow", source: "telegram" })).toEqual({
+      approvalId: "ap_1",
+      taskId: null,
+      decision: "allow",
+      source: "telegram",
+    });
+    expect(buildCronFiredPayload({ jobId: "nightly", kind: "script", status: "error", exitCode: 3 })).toEqual({
+      jobId: "nightly",
+      kind: "script",
+      status: "error",
+      exitCode: 3,
+    });
+    expect(buildDaemonStartedPayload({ pid: 42, version: "9.9.9", profile: "p" })).toEqual({ pid: 42, version: "9.9.9", profile: "p" });
+  });
+
+  test("buildSkillEventPayload mirrors the reflector's task events (lesson headers only)", () => {
+    const proposed: ReflectionOutcome = {
+      kind: "proposed",
+      proposalId: "prop_1",
+      lessons: [{ op: "create", scope: "profile", projectSlug: null, name: "new-skill", body: "BODY", patch: { mode: "append", text: "PATCH" } } as Lesson],
+    };
+    expect(buildSkillEventPayload("t_1", proposed)).toEqual({
+      event: "skill_proposed",
+      payload: { taskId: "t_1", proposalId: "prop_1", lessons: [{ op: "create", scope: "profile", name: "new-skill" }] },
+    });
+    const applied: ReflectionOutcome = {
+      kind: "applied",
+      applied: [{ op: "patch", skillId: "profile/s", name: "s", summary: "Retry once", ledgerId: "l1", backup: "/tmp/bak" }],
+      rejected: [{ name: "x", skillId: "profile/x", reason: "oversized", ledgerId: "l2" }],
+    };
+    expect(buildSkillEventPayload("t_1", applied)).toEqual({
+      event: "skill_learned",
+      payload: {
+        taskId: "t_1",
+        lessons: [{ op: "patch", skillId: "profile/s", summary: "Retry once" }],
+        rejected: [{ name: "x", reason: "oversized" }],
+      },
+    });
+    expect(buildSkillEventPayload("t_1", { kind: "skipped", reason: "nothing_to_learn" })).toBeNull();
+    expect(buildSkillEventPayload("t_1", { kind: "failed", reason: "boom" })).toBeNull();
+  });
+
+  test("buildCronSchedulerDeps passes onJobFired through only when given", () => {
+    const base = {
+      config: appConfigSchema.parse({ projects: [{ slug: "demo", paths: ["/tmp"] }] }),
+      db: openDatabase(":memory:"),
+      secrets: [],
+      runnerFactory: () => {
+        throw new Error("never");
+      },
+      chat: { postSystemMessage: () => {} },
+      cwd: "/tmp",
+    };
+    expect(buildCronSchedulerDeps(base).onJobFired).toBeUndefined();
+    const onJobFired = (): void => {};
+    expect(buildCronSchedulerDeps({ ...base, onJobFired }).onJobFired).toBe(onJobFired);
+    base.db.close();
+  });
+
+  test("the daemon fires daemon_started first (before recovery and the ready line) and kills in-flight hooks at shutdown", async () => {
+    seq.length = 0;
+    firedHooks = [];
+    capturedHookOptions = null;
+    hookAbortCalls = 0;
+    const home = makeHome({ wsPort: 47397, hooks: { timeoutSec: 7 } });
+    const log: string[] = [];
+    const promise = runDaemon({
+      homeDir: home,
+      deps: {
+        log: (message) => log.push(message),
+        KanbanDispatcher: FakeDispatcher as unknown as typeof KanbanDispatcher,
+        HubOrchestrator: FakeOrchestrator as unknown as typeof HubOrchestrator,
+        createHookDispatcher: recordingHooks,
+        startWsServer: async () => ({ port: 47397, url: "http://127.0.0.1:47397", close: async () => { seq.push("ws.close"); } }),
+      },
+    });
+    try {
+      await pollUntil(() => log.some((line) => line.includes("daemon ready")));
+      expect(firedHooks).toEqual([{ event: "daemon_started", payload: { pid: process.pid, version: CLI_VERSION, profile: "test" } }]);
+      // Options come from the loaded config, the home, the hub secrets (the
+      // daemon token) and the redacting logger.
+      expect(capturedHookOptions).toMatchObject({ homeDir: home, enabled: true, timeoutSec: 7, secrets: [readDaemonToken(home)] });
+      expect(typeof (capturedHookOptions as unknown as { log: unknown }).log).toBe("function");
+    } finally {
+      process.emit("SIGTERM", "SIGTERM");
+      await promise;
+    }
+    expect(hookAbortCalls).toBe(1);
+  });
+
+  test("dispatcher events fire task_recovered, task_started and task_finished with the documented payloads", async () => {
+    seq.length = 0;
+    firedHooks = [];
+    const home = makeHome({ wsPort: 47398 });
+    const log: string[] = [];
+    const promise = runDaemon({
+      homeDir: home,
+      deps: {
+        log: (message) => log.push(message),
+        KanbanDispatcher: EmittingDispatcher as unknown as typeof KanbanDispatcher,
+        HubOrchestrator: FakeOrchestrator as unknown as typeof HubOrchestrator,
+        createHookDispatcher: recordingHooks,
+        startWsServer: async () => ({ port: 47398, url: "http://127.0.0.1:47398", close: async () => { seq.push("ws.close"); } }),
+      },
+    });
+    try {
+      // daemon_started fires before recovery; wait for the ready line so the
+      // shutdown signal below always finds the handlers installed.
+      await pollUntil(() => log.some((line) => line.includes("daemon ready")));
+      const { started, finished } = EmittingDispatcher.last!.emitted!;
+      expect(firedHooks.map((hook) => hook.event)).toEqual(["daemon_started", "task_recovered", "task_started", "task_finished"]);
+      expect(firedHooks[1]!.payload).toEqual({ taskIds: [expect.any(String)] });
+      expect(firedHooks[2]!.payload).toEqual(buildTaskStartedPayload(started));
+      expect(firedHooks[3]!.payload).toEqual(buildTaskFinishedPayload(finished, { kind: "done" }));
+      expect(JSON.stringify(firedHooks[3]!.payload)).not.toContain("Verdict");
+    } finally {
+      process.emit("SIGTERM", "SIGTERM");
+      await promise;
+    }
+  });
+
+  test("approval_needed comes from the hub stream; approval_resolved from both brokers; shutdown-raised events are dropped", async () => {
+    seq.length = 0;
+    firedHooks = [];
+    const home = makeHome({ wsPort: 47399 });
+    const log: string[] = [];
+    const promise = runDaemon({
+      homeDir: home,
+      deps: {
+        log: (message) => log.push(message),
+        KanbanDispatcher: LastFakeDispatcher as unknown as typeof KanbanDispatcher,
+        HubOrchestrator: ApprovalReplayingOrchestrator as unknown as typeof HubOrchestrator,
+        createHookDispatcher: recordingHooks,
+        startWsServer: async () => ({ port: 47399, url: "http://127.0.0.1:47399", close: async () => { seq.push("ws.close"); } }),
+      },
+    });
+    try {
+      await pollUntil(() => log.some((line) => line.includes("daemon ready")));
+      // The kanban broker was wired too: settling it fires approval_resolved.
+      const kanbanBroker = LastFakeDispatcher.last!.approvals as { onResolved?: (event: unknown) => void };
+      expect(kanbanBroker.onResolved).toBeDefined();
+      kanbanBroker.onResolved!({ approvalId: "ap_k", taskId: "t_9", decision: "allow", source: "cli" });
+    } finally {
+      // At shutdown the fake orchestrator replays a second hub approval: the
+      // dispatcher is drained by then, so it must NOT be delivered.
+      process.emit("SIGTERM", "SIGTERM");
+      await promise;
+    }
+    const approvals = firedHooks.filter((hook) => hook.event.startsWith("approval_"));
+    expect(approvals).toEqual([
+      {
+        event: "approval_needed",
+        payload: { approval: { id: "ap_hub", taskId: null, toolName: "Bash: npm test", summary: "npm test" } },
+      },
+      {
+        event: "approval_resolved",
+        payload: { approvalId: "ap_hub", taskId: null, decision: "deny", source: "timeout" },
+      },
+      { event: "approval_resolved", payload: { approvalId: "ap_k", taskId: "t_9", decision: "allow", source: "cli" } },
+    ]);
+    expect(approvals.filter((hook) => hook.event === "approval_needed")).toHaveLength(1);
+  });
+
+  test("the scheduler's onJobFired becomes cron_fired", async () => {
+    seq.length = 0;
+    firedHooks = [];
+    DepsRecordingCronScheduler.lastDeps = null;
+    const home = makeHome({ wsPort: 47401, cronJobs: [{ id: "nightly", intervalSec: 3600, prompt: "status" }] });
+    const log: string[] = [];
+    const promise = runDaemon({
+      homeDir: home,
+      deps: {
+        log: (message) => log.push(message),
+        KanbanDispatcher: FakeDispatcher as unknown as typeof KanbanDispatcher,
+        HubOrchestrator: FakeOrchestrator as unknown as typeof HubOrchestrator,
+        CronScheduler: DepsRecordingCronScheduler as unknown as typeof CronScheduler,
+        createHookDispatcher: recordingHooks,
+        startWsServer: async () => ({ port: 47401, url: "http://127.0.0.1:47401", close: async () => { seq.push("ws.close"); } }),
+      },
+    });
+    try {
+      await pollUntil(() => log.some((line) => line.includes("daemon ready")));
+      expect(DepsRecordingCronScheduler.lastDeps!.onJobFired).toBeDefined();
+      DepsRecordingCronScheduler.lastDeps!.onJobFired!({ jobId: "nightly", kind: "prompt", status: "ok", exitCode: null });
+      expect(firedHooks).toEqual([
+        { event: "daemon_started", payload: { pid: process.pid, version: CLI_VERSION, profile: "test" } },
+        { event: "cron_fired", payload: { jobId: "nightly", kind: "prompt", status: "ok", exitCode: null } },
+      ]);
+    } finally {
+      process.emit("SIGTERM", "SIGTERM");
+      await promise;
+    }
+  });
+});

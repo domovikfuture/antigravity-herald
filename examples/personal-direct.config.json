@@ -1,0 +1,52 @@
+{
+  "profile": "personal",
+  "wsPort": 47311,
+  "telegram": {
+    "allowedUserIds": [123456789]
+  },
+  "models": {
+    "hub": "gemini-4-hydrogen-low",
+    "worker": "gemini-4-hydrogen-medium",
+    "complexWorker": "gemini-4-hydrogen-high",
+    "judge": "gemini-4-hydrogen-medium"
+  },
+  "runtime": {
+    "maxInProgress": 1,
+    "acpIdleTimeoutSec": 900,
+    "taskTimeoutSec": 3600,
+    "approvalTimeoutSec": 1800,
+    "quotaBackoffSec": 900
+  },
+  "execution": {
+    "mode": "single-pass",
+    "maxJudgeRounds": 2,
+    "finalizerCommand": ""
+  },
+  "guardrails": {
+    "autoAllowReadInsideWorkspace": true,
+    "autoAllowSafeTools": ["read_file", "grep_search", "find_by_name"],
+    "requireApprovalPatterns": [
+      "git\\s+push.*\\b(main|master)\\b",
+      "DROP\\s+(TABLE|DATABASE)",
+      "rm\\s+-rf\\s+/"
+    ],
+    "denyPatterns": ["--no-verify", "git\\s+push\\s+.*--force"]
+  },
+  "projects": [
+    {
+      "slug": "side-project",
+      "name": "Side project",
+      "paths": ["/Users/your-user/src/side-project"],
+      "defaultBranch": "main",
+      "workflowFile": "/Users/your-user/.agy-hub/workflows/personal-direct.md"
+    }
+  ],
+  "cronJobs": [
+    {
+      "id": "site-check",
+      "intervalSec": 3600,
+      "monitorCommand": "/Users/your-user/.agy-hub/scripts/site-check.sh",
+      "prompt": "The site health check output changed. Summarize the difference in two sentences and say whether it looks like an outage."
+    }
+  ]
+}

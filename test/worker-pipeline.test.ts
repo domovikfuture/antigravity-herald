@@ -1,0 +1,1465 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { Database } from "bun:sqlite";
+import { openDatabase } from "../src/db";
+import { appConfigSchema, type AppConfig } from "../src/config";
+import { PROJECT_MEMORY_TEMPLATE } from "../src/memory";
+import { renderWorkerSkillsAppendix } from "../src/skills/render";
+import { loadSkillCatalog } from "../src/skills/store";
+import {
+  AcpError,
+  AcpQuotaError,
+  AcpTurnError,
+  type AcpPermissionRequest,
+  type AcpTurnResult,
+  type AgentRunner,
+  type SendPromptOptions,
+  type StartSessionOptions,
+  type StartSessionResult,
+} from "../src/acp/runner";
+import {
+  APPROVAL_ROW_POLL_MS,
+  ApprovalBroker,
+  buildTaskPrompt,
+  parseJudgeVerdict,
+  runTaskPipeline,
+  type FinalizerContext,
+  type PipelineOutcome,
+  type WorkerDeps,
+} from "../src/kanban/worker";
+import { KanbanDispatcher, type DispatcherEvent } from "../src/kanban/dispatcher";
+import {
+  attachTaskWorkspace,
+  blockTask,
+  cancelTask,
+  completeTask,
+  createApprovalRecord,
+  createTask,
+  getApprovalRecord,
+  getTask,
+  listTaskEvents,
+  markWaitingApproval,
+  resolveApprovalRecord,
+  resumeTaskFromApproval,
+  scheduleQuotaRetry,
+  setTaskSessionId,
+  startTask,
+  type TaskRecord,
+} from "../src/kanban/state";
+
+// ---------------------------------------------------------------------------
+// Offline git fixtures: temp bare origin + clone, all under mkdtemp dirs.
+// ---------------------------------------------------------------------------
+
+const SECRET = "super-secret-hub-token-9f2";
+
+const GIT_AUTHOR = ["-c", "user.name=Hub Tests", "-c", "user.email=hub-test@example.invalid"];
+
+interface GitResult {
+  exitCode: number;
+  stdout: string;
+  stderr: string;
+}
+
+function gitSync(cwd: string, args: string[]): GitResult {
+  const proc = Bun.spawnSync(["git", ...args], { cwd, stdout: "pipe", stderr: "pipe" });
+  return { exitCode: proc.exitCode ?? 1, stdout: proc.stdout.toString(), stderr: proc.stderr.toString() };
+}
+
+function expectOk(result: GitResult, label: string): void {
+  if (result.exitCode !== 0) {
+    throw new Error(`git ${label} failed (exit ${result.exitCode}): ${result.stderr.trim()}`);
+  }
+}
+
+function commitFile(cwd: string, file: string, content: string, message: string): void {
+  writeFileSync(join(cwd, file), content);
+  expectOk(gitSync(cwd, ["add", file]), "add");
+  expectOk(gitSync(cwd, [...GIT_AUTHOR, "commit", "-m", message]), "commit");
+}
+
+const roots: string[] = [];
+
+function setupRepo(): { repoPath: string } {
+  const root = mkdtempSync(join(tmpdir(), "agyhub-worker-test-"));
+  roots.push(root);
+  const originPath = join(root, "origin.git");
+  expectOk(gitSync(root, ["init", "--bare", "--initial-branch=main", originPath]), "init --bare");
+  const repoPath = join(root, "repo");
+  expectOk(gitSync(root, ["clone", originPath, repoPath]), "clone");
+  expectOk(gitSync(repoPath, ["config", "user.name", "Hub Tests"]), "config user.name");
+  expectOk(gitSync(repoPath, ["config", "user.email", "hub-test@example.invalid"]), "config user.email");
+  commitFile(repoPath, "README.md", "# sample project\n", "chore: initial commit");
+  expectOk(gitSync(repoPath, ["push", "-u", "origin", "main"]), "push");
+  return { repoPath };
+}
+
+afterEach(() => {
+  for (const dir of roots.splice(0)) {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+/** Polls `fn()` until true or the deadline passes. */
+async function pollUntil(fn: () => boolean, timeoutMs: number, intervalMs = 20): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (fn()) return;
+    await new Promise((resolve) => setTimeout(resolve, intervalMs));
+  }
+  throw new Error("pollUntil: condition not met in time");
+}
+
+// ---------------------------------------------------------------------------
+// Scripted in-memory FakeRunner (offline AgentRunner)
+// ---------------------------------------------------------------------------
+
+type Step =
+  | { kind: "text"; text: string; before?: () => void }
+  | { kind: "permission"; title: string; preview: string; text: string }
+  | { kind: "quota" }
+  | { kind: "auth" }
+  | { kind: "error"; message: string }
+  | { kind: "hang" };
+
+function startResult(sessionId: string): StartSessionResult {
+  return { sessionId, agentCapabilities: {}, loadSessionSupported: true, systemPromptAppendSupported: true };
+}
+
+function turnResult(sessionId: string, text: string): AcpTurnResult {
+  return { sessionId, stopReason: "end_turn", text, cancelled: false };
+}
+
+function hangUntilAborted(opts?: SendPromptOptions): Promise<AcpTurnResult> {
+  return new Promise((_resolve, reject) => {
+    const rejectCancelled = () => reject(new AcpTurnError("Turn cancelled by abort", { cancelled: true }));
+    const signal = opts?.signal;
+    if (!signal || signal.aborted) {
+      rejectCancelled();
+      return;
+    }
+    signal.addEventListener("abort", rejectCancelled, { once: true });
+  });
+}
+
+class FakeRunner implements AgentRunner {
+  readonly startCalls: StartSessionOptions[] = [];
+  readonly loadCalls: { sessionId: string; cwd: string; opts?: { systemPromptAppend?: string } }[] = [];
+  readonly prompts: { sessionId: string; prompt: string; opts?: SendPromptOptions }[] = [];
+  readonly decisions: ("allow" | "deny")[] = [];
+  readonly cancelCalls: string[] = [];
+  readonly closedSessions: string[] = [];
+  private callIndex = 0;
+  private sessionCount = 0;
+  lastCwd = "";
+
+  constructor(private readonly scripts: Step[][]) {}
+
+  async startSession(opts: StartSessionOptions): Promise<StartSessionResult> {
+    this.startCalls.push(opts);
+    this.lastCwd = opts.cwd;
+    return startResult(`s_${this.sessionCount++}`);
+  }
+
+  async loadSession(
+    sessionId: string,
+    cwd: string,
+    opts?: { systemPromptAppend?: string },
+  ): Promise<StartSessionResult> {
+    this.loadCalls.push({ sessionId, cwd, opts });
+    this.lastCwd = cwd;
+    return startResult(sessionId);
+  }
+
+  async sendPrompt(sessionId: string, prompt: string, opts?: SendPromptOptions): Promise<AcpTurnResult> {
+    this.prompts.push({ sessionId, prompt, opts });
+    const index = this.callIndex++;
+    const script = this.scripts[index] ?? [];
+    for (const step of script) {
+      if (step.kind === "permission") {
+        const handler = opts?.onPermissionRequest;
+        if (!handler) throw new AcpTurnError("FakeRunner: no permission handler registered");
+        const request: AcpPermissionRequest = {
+          sessionId,
+          requestId: index,
+          toolCallId: `tool_${index}`,
+          kind: "tool",
+          title: step.title,
+          preview: step.preview,
+          options: [{ optionId: "allow_once", name: "Allow once", kind: "allow_once" }],
+          reason: "requires approval",
+          signal: new AbortController().signal,
+        };
+        this.decisions.push(await handler(request));
+        return turnResult(sessionId, step.text);
+      }
+      if (step.kind === "text") {
+        step.before?.();
+        return turnResult(sessionId, step.text);
+      }
+      if (step.kind === "quota") throw new AcpQuotaError("Quota exhausted: RESOURCE_EXHAUSTED (code 429)");
+      if (step.kind === "auth") throw new AcpError("Antigravity authentication required", { code: -32000 });
+      if (step.kind === "error") throw new AcpTurnError(step.message);
+      if (step.kind === "hang") return hangUntilAborted(opts);
+    }
+    return turnResult(sessionId, "ok");
+  }
+
+  async cancel(sessionId: string): Promise<void> {
+    this.cancelCalls.push(sessionId);
+  }
+
+  async closeSession(sessionId: string): Promise<void> {
+    this.closedSessions.push(sessionId);
+  }
+
+  async close(): Promise<void> {}
+}
+
+// ---------------------------------------------------------------------------
+// Harness
+// ---------------------------------------------------------------------------
+
+interface Harness {
+  db: Database;
+  config: AppConfig;
+  repoPath: string;
+  runner: FakeRunner;
+  judge: FakeRunner;
+  broker: ApprovalBroker;
+  pushCalls: { worktreePath: string; branchName: string }[];
+  finalizerCalls: { command: string; ctx: FinalizerContext }[];
+  deps: WorkerDeps;
+  /** The hub home wired into deps.homeDir (skill tiers load from here). */
+  skillsHome: string;
+}
+
+function makeConfig(
+  repoPath: string,
+  overrides: { mode?: "gated" | "single-pass"; maxJudgeRounds?: number; finalizerCommand?: string } = {},
+): AppConfig {
+  return appConfigSchema.parse({
+    profile: "test",
+    projects: [{ slug: "sample", name: "Sample", paths: [repoPath], defaultBranch: "main" }],
+    execution: {
+      mode: overrides.mode ?? "gated",
+      maxJudgeRounds: overrides.maxJudgeRounds ?? 2,
+      finalizerCommand: overrides.finalizerCommand ?? "",
+    },
+  });
+}
+
+function makeHarness(opts: {
+  mode?: "gated" | "single-pass";
+  maxJudgeRounds?: number;
+  finalizerCommand?: string;
+  workerScripts: Step[][];
+  judgeScripts?: Step[][];
+  taskTimeoutMs?: number;
+  approvalTimeoutMs?: number;
+  now?: () => number;
+  /** Empty temp hub home for the skill tiers; a fresh one is created when omitted. */
+  skillsHome?: string;
+}): Harness {
+  const { repoPath } = setupRepo();
+  const db = openDatabase(":memory:");
+  const config = makeConfig(repoPath, {
+    mode: opts.mode,
+    maxJudgeRounds: opts.maxJudgeRounds,
+    finalizerCommand: opts.finalizerCommand,
+  });
+  const skillsHome = opts.skillsHome ?? mkdtempSync(join(tmpdir(), "agyhub-worker-skills-"));
+  roots.push(skillsHome);
+  const runner = new FakeRunner(opts.workerScripts);
+  const judge = new FakeRunner(opts.judgeScripts ?? []);
+  const broker = new ApprovalBroker(db, [SECRET]);
+  const pushCalls: { worktreePath: string; branchName: string }[] = [];
+  const finalizerCalls: { command: string; ctx: FinalizerContext }[] = [];
+  const deps: WorkerDeps = {
+    db,
+    config,
+    secrets: [SECRET],
+    runner,
+    judgeRunner: judge,
+    approvals: broker,
+    project: config.projects[0]!,
+    homeDir: skillsHome,
+    pushBranch: async (worktreePath, branchName) => {
+      pushCalls.push({ worktreePath, branchName });
+      return { stdout: "pushed", stderr: "" };
+    },
+    runFinalizer: async (command, ctx) => {
+      finalizerCalls.push({ command, ctx });
+      return { exitCode: 0, stdout: "PR created", stderr: "" };
+    },
+    runRepoChecks: async () => [{ command: "bun test", exitCode: 0, output: "42 pass" }],
+    now: opts.now,
+    timeouts: { taskTimeoutMs: opts.taskTimeoutMs ?? 5000, approvalTimeoutMs: opts.approvalTimeoutMs ?? 5000 },
+  };
+  return { db, config, repoPath, runner, judge, broker, pushCalls, finalizerCalls, deps, skillsHome };
+}
+
+function makeTask(db: Database, workflow: "gated" | "single-pass"): TaskRecord {
+  return createTask(
+    db,
+    { title: "Implement the sample feature", body: "Add a feature file to the repo.", projectSlug: "sample", workflow },
+    1000,
+  );
+}
+
+// ---------------------------------------------------------------------------
+// parseJudgeVerdict
+// ---------------------------------------------------------------------------
+
+describe("parseJudgeVerdict", () => {
+  test("parses PASS", () => {
+    expect(parseJudgeVerdict("Verdict: PASS")).toEqual({ verdict: "PASS", issues: "" });
+  });
+
+  test("parses CHANGES_REQUESTED case-insensitively and keeps the issues", () => {
+    const parsed = parseJudgeVerdict("verdict: changes_requested\n- fix the loop\n- add tests");
+    expect(parsed.verdict).toBe("CHANGES_REQUESTED");
+    expect(parsed.issues).toContain("fix the loop");
+    expect(parsed.issues).toContain("add tests");
+    expect(parsed.issues).not.toMatch(/verdict/i);
+  });
+
+  test("tolerates markdown bold verdicts", () => {
+    expect(parseJudgeVerdict("**Verdict:** PASS\nAll good.").verdict).toBe("PASS");
+    expect(parseJudgeVerdict("**Verdict**: CHANGES_REQUESTED\n- tighten validation").verdict).toBe("CHANGES_REQUESTED");
+  });
+
+  test("missing verdict means CHANGES_REQUESTED with a fixed issues text", () => {
+    const parsed = parseJudgeVerdict("Looks great overall, ship it.");
+    expect(parsed.verdict).toBe("CHANGES_REQUESTED");
+    expect(parsed.issues).toBe("Judge returned no verdict");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Prompt builders
+// ---------------------------------------------------------------------------
+
+describe("prompt builders", () => {
+  test("buildTaskPrompt embeds task and custom workflow text, with built-in rules as fallback", () => {
+    const db = openDatabase(":memory:");
+    const task = makeTask(db, "gated");
+    const config = makeConfig("/tmp/does-not-exist", { mode: "gated" });
+    const custom = buildTaskPrompt(task, config.projects[0]!, "gated", "Team workflow rules here.");
+    expect(custom).toContain(task.title);
+    expect(custom).toContain(task.id);
+    expect(custom).toContain("Team workflow rules here.");
+
+    const fallback = buildTaskPrompt(task, config.projects[0]!, "gated");
+    expect(fallback).toContain("--no-verify");
+    expect(fallback).toContain("agy-hub task block");
+    expect(fallback).toContain("never force-push");
+    db.close();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Worker skills appendix (Task 14 part A, spec §6.3, §7.2)
+// ---------------------------------------------------------------------------
+
+/** Writes a valid profile-tier skill into a temp hub home. */
+function writeHomeSkill(homeDir: string, name: string, description: string): void {
+  const dir = join(homeDir, "skills", name);
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(
+    join(dir, "SKILL.md"),
+    ["---", `name: ${name}`, `description: ${description}`, "---", "", "Step one.", "Step two.", ""].join("\n"),
+  );
+}
+
+/** Recovers the exact workflow text the pipeline used from the task prompt. */
+function workflowTextFromPrompt(prompt: string): string {
+  const marker = "Workflow instructions:\n";
+  const start = prompt.indexOf(marker) + marker.length;
+  return prompt.slice(start, -1); // buildTaskPrompt ends `${...}\n`
+}
+
+describe("worker session skills appendix", () => {
+  const HELLO = "Use when saying hello politely.";
+
+  test("a profile skill is appended to the workflow text for a fresh session", async () => {
+    const h = makeHarness({ mode: "single-pass", workerScripts: [[{ kind: "text", text: "did it" }]] });
+    writeHomeSkill(h.skillsHome, "hello", HELLO);
+    const task = makeTask(h.db, "single-pass");
+
+    const outcome = await runTaskPipeline(h.deps, task);
+    expect(outcome.kind).toBe("done");
+
+    const append = h.runner.startCalls[0]!.systemPromptAppend!;
+    const workflowText = workflowTextFromPrompt(h.runner.prompts[0]!.prompt);
+    const worktreePath = join(h.repoPath, ".worktrees", task.id);
+    const expectedAppendix = renderWorkerSkillsAppendix(
+      loadSkillCatalog({ homeDir: h.skillsHome, config: h.config, project: h.deps.project, repoPath: worktreePath }),
+      { cliBinPath: "agy-hub", maxChars: h.config.skills.maxIndexChars, skillsRepo: h.deps.project.skillsRepo },
+    );
+    expect(append).toBe(`${workflowText}\n\n${expectedAppendix}`);
+    expect(append).toContain("Skills:");
+    expect(append).toContain(`- hello — ${HELLO}`);
+    expect(append).toContain("Before starting, load every skill whose description matches the task: agy-hub skill show <name>.");
+    // The session cwd is the worktree, not the hub home.
+    expect(h.runner.startCalls[0]!.cwd).toBe(worktreePath);
+  });
+
+  test("an empty skills home keeps the workflow text byte-for-byte (fresh and resumed sessions)", async () => {
+    const h = makeHarness({
+      mode: "single-pass",
+      workerScripts: [[{ kind: "text", text: "fresh" }], [{ kind: "text", text: "resumed" }]],
+    });
+    const fresh = makeTask(h.db, "single-pass");
+    const resumed = makeTask(h.db, "single-pass");
+    startTask(h.db, resumed.id, { acpSessionId: "resume-session" }, 1000);
+
+    expect((await runTaskPipeline(h.deps, fresh)).kind).toBe("done");
+    expect((await runTaskPipeline(h.deps, resumed)).kind).toBe("done");
+
+    // Fresh task -> startSession; resumed task -> loadSession. Both must keep
+    // the bare workflow text (no skills in the empty temp home).
+    expect(h.runner.startCalls).toHaveLength(1);
+    expect(h.runner.loadCalls).toHaveLength(1);
+    const freshAppend = h.runner.startCalls[0]!.systemPromptAppend!;
+    const resumedAppend = h.runner.loadCalls[0]!.opts!.systemPromptAppend!;
+    const freshWorkflowText = workflowTextFromPrompt(h.runner.prompts[0]!.prompt);
+    const resumedWorkflowText = workflowTextFromPrompt(h.runner.prompts[1]!.prompt);
+    expect(freshAppend).toBe(freshWorkflowText);
+    expect(resumedAppend).toBe(resumedWorkflowText);
+    expect(freshAppend).not.toContain("Skills:");
+    expect(resumedAppend).not.toContain("Skills:");
+  });
+
+  test("skills.enabled false keeps the workflow text even with a skill present", async () => {
+    const h = makeHarness({ mode: "single-pass", workerScripts: [[{ kind: "text", text: "done" }]] });
+    writeHomeSkill(h.skillsHome, "hello", HELLO);
+    const disabledConfig = appConfigSchema.parse({ ...h.config, skills: { enabled: false } });
+    h.deps = { ...h.deps, config: disabledConfig };
+    const task = makeTask(h.db, "single-pass");
+
+    const outcome = await runTaskPipeline(h.deps, task);
+    expect(outcome.kind).toBe("done");
+    expect(h.runner.startCalls[0]!.systemPromptAppend).toBe(workflowTextFromPrompt(h.runner.prompts[0]!.prompt));
+  });
+
+  test("skillsRepo write adds the repo-skill paragraph; read does not", async () => {
+    const withWrite = makeHarness({ mode: "single-pass", workerScripts: [[{ kind: "text", text: "did it" }]] });
+    writeHomeSkill(withWrite.skillsHome, "hello", HELLO);
+    withWrite.deps = { ...withWrite.deps, project: { ...withWrite.deps.project, skillsRepo: "write" } };
+    const taskWrite = makeTask(withWrite.db, "single-pass");
+    expect((await runTaskPipeline(withWrite.deps, taskWrite)).kind).toBe("done");
+    const writeAppend = withWrite.runner.startCalls[0]!.systemPromptAppend!;
+    expect(writeAppend).toContain("`.agents/skills/<name>/SKILL.md`");
+    expect(writeAppend).toContain("commit it with the task.");
+
+    const withRead = makeHarness({ mode: "single-pass", workerScripts: [[{ kind: "text", text: "did it" }]] });
+    writeHomeSkill(withRead.skillsHome, "hello", HELLO);
+    const taskRead = makeTask(withRead.db, "single-pass");
+    expect((await runTaskPipeline(withRead.deps, taskRead)).kind).toBe("done");
+    const readAppend = withRead.runner.startCalls[0]!.systemPromptAppend!;
+    expect(readAppend).toContain("- hello —");
+    expect(readAppend).not.toContain(".agents/skills");
+  });
+
+  test("a repo-tier skill in the task workspace appears in the appendix", async () => {
+    const h = makeHarness({ mode: "single-pass", workerScripts: [[{ kind: "text", text: "did it" }]] });
+    // The task reuses the clone itself as its workspace ("dir" kind), so the
+    // repo tier can be prepared BEFORE the pipeline starts.
+    const workspace = h.repoPath;
+    const repoSkillDir = join(workspace, ".agents", "skills", "repo-skill");
+    mkdirSync(repoSkillDir, { recursive: true });
+    writeFileSync(
+      join(repoSkillDir, "SKILL.md"),
+      ["---", "name: repo-skill", "description: Use when working inside this repository.", "---", "", "Lesson.", ""].join("\n"),
+    );
+    const task = makeTask(h.db, "single-pass");
+    startTask(h.db, task.id, { workspacePath: workspace, branchName: "main", baseCommit: "HEAD" }, 1000);
+
+    const outcome = await runTaskPipeline(h.deps, task);
+    expect(outcome.kind).toBe("done");
+
+    const append = h.runner.startCalls[0]!.systemPromptAppend!;
+    expect(append).toContain("Skills:");
+    expect(append).toContain("- repo-skill — Use when working inside this repository.");
+    expect(h.runner.startCalls[0]!.cwd).toBe(workspace);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Project facts appendix (memory-facts spec §3.2): projects/<slug>/memory.md
+// reaches the worker and the judge of that project, nothing else changes.
+// ---------------------------------------------------------------------------
+
+const FACTS_TEXT = "- Release is `bun release`, never npm";
+const FACTS_APPENDIX = `Project facts (sample) — what is true about this repository in every task:\n${FACTS_TEXT}`;
+
+/** Writes a project facts file into the hub home; returns its path. */
+function writeProjectFacts(homeDir: string, slug: string, body: string): string {
+  const dir = join(homeDir, "projects", slug);
+  mkdirSync(dir, { recursive: true });
+  const file = join(dir, "memory.md");
+  writeFileSync(file, `<!-- facts about ${slug} -->\n${body}\n`);
+  return file;
+}
+
+describe("worker session project facts appendix", () => {
+  const SKILL_LINE = "Use when saying hello politely.";
+
+  /** The skills appendix the pipeline renders for the harness (profile tier only: the worktree has no repo skills). */
+  function skillsAppendixOf(h: Harness, worktreePath: string): string {
+    return renderWorkerSkillsAppendix(
+      loadSkillCatalog({ homeDir: h.skillsHome, config: h.config, project: h.deps.project, repoPath: worktreePath }),
+      { cliBinPath: "agy-hub", maxChars: h.config.skills.maxIndexChars, skillsRepo: h.deps.project.skillsRepo },
+    );
+  }
+
+  test("projects/<slug>/memory.md reaches the worker (fresh and resumed) and the judge of that project, before the skills", async () => {
+    const h = makeHarness({
+      mode: "gated",
+      workerScripts: [[{ kind: "text", text: "did it" }], [{ kind: "text", text: "did it again" }]],
+      judgeScripts: [[{ kind: "text", text: "Verdict: PASS" }], [{ kind: "text", text: "Verdict: PASS" }]],
+    });
+    writeProjectFacts(h.skillsHome, "sample", FACTS_TEXT);
+    writeHomeSkill(h.skillsHome, "hello", SKILL_LINE);
+    const task = makeTask(h.db, "gated");
+    const resumed = makeTask(h.db, "gated");
+    startTask(h.db, resumed.id, { acpSessionId: "resume-session" }, 1000);
+
+    expect((await runTaskPipeline(h.deps, task)).kind).toBe("done");
+    expect((await runTaskPipeline(h.deps, resumed)).kind).toBe("done");
+
+    const workflowText = workflowTextFromPrompt(h.runner.prompts[0]!.prompt);
+    const worktreePath = join(h.repoPath, ".worktrees", task.id);
+    // Order: workflow → project facts → skills, one blank line between the parts.
+    const expected = [workflowText, FACTS_APPENDIX, skillsAppendixOf(h, worktreePath)].join("\n\n");
+    expect(h.runner.startCalls[0]!.systemPromptAppend).toBe(expected);
+    expect(h.runner.loadCalls[0]!.opts?.systemPromptAppend).toBe(expected);
+    // The judge gets the same facts alone (no workflow text, no skills), in each task's worktree.
+    expect(h.judge.startCalls.map((call) => call.cwd)).toEqual([worktreePath, join(h.repoPath, ".worktrees", resumed.id)]);
+    for (const call of h.judge.startCalls) expect(call.systemPromptAppend).toBe(FACTS_APPENDIX);
+  });
+
+  test("a home without a project facts file keeps the worker and judge prompts byte-identical; the judge session starts with `{ cwd }` only", async () => {
+    const h = makeHarness({
+      mode: "gated",
+      workerScripts: [[{ kind: "text", text: "did it" }]],
+      judgeScripts: [[{ kind: "text", text: "Verdict: PASS" }]],
+    });
+    writeHomeSkill(h.skillsHome, "hello", SKILL_LINE);
+    const task = makeTask(h.db, "gated");
+    expect((await runTaskPipeline(h.deps, task)).kind).toBe("done");
+
+    const worktreePath = h.runner.startCalls[0]!.cwd;
+    // The two-part prompt of a home without project facts, unchanged.
+    expect(h.runner.startCalls[0]!.systemPromptAppend).toBe(
+      `${workflowTextFromPrompt(h.runner.prompts[0]!.prompt)}\n\n${skillsAppendixOf(h, worktreePath)}`,
+    );
+    expect(h.judge.startCalls[0]!).toEqual({ cwd: worktreePath });
+  });
+
+  test("a comment-only project file (the untouched template) and an unreadable one contribute nothing", async () => {
+    for (const kind of ["template", "unreadable"] as const) {
+      const h = makeHarness({
+        mode: "gated",
+        workerScripts: [[{ kind: "text", text: "did it" }]],
+        judgeScripts: [[{ kind: "text", text: "Verdict: PASS" }]],
+      });
+      const file = join(h.skillsHome, "projects", "sample", "memory.md");
+      mkdirSync(join(h.skillsHome, "projects", "sample"), { recursive: true });
+      if (kind === "template") {
+        writeFileSync(file, PROJECT_MEMORY_TEMPLATE);
+      } else {
+        mkdirSync(file); // a directory with the file's name: exists, cannot be read
+      }
+      const task = makeTask(h.db, "gated");
+      expect((await runTaskPipeline(h.deps, task)).kind).toBe("done");
+
+      expect(h.runner.startCalls[0]!.systemPromptAppend).toBe(workflowTextFromPrompt(h.runner.prompts[0]!.prompt));
+      expect(h.judge.startCalls[0]!).toEqual({ cwd: h.runner.startCalls[0]!.cwd });
+    }
+  });
+
+  test("facts of another project never reach the task; a task whose slug is not configured takes the project owning its worktree", async () => {
+    const h = makeHarness({
+      mode: "gated",
+      workerScripts: [[{ kind: "text", text: "did it" }], [{ kind: "text", text: "did it" }], [{ kind: "text", text: "did it" }]],
+      judgeScripts: [[{ kind: "text", text: "Verdict: PASS" }], [{ kind: "text", text: "Verdict: PASS" }], [{ kind: "text", text: "Verdict: PASS" }]],
+    });
+    const other = mkdtempSync(join(tmpdir(), "agyhub-worker-other-"));
+    roots.push(other);
+    h.deps = {
+      ...h.deps,
+      config: appConfigSchema.parse({
+        ...h.config,
+        projects: [...h.config.projects, { slug: "other", name: "Other", paths: [other] }],
+      }),
+    };
+    writeProjectFacts(h.skillsHome, "other", "- Other project's rule");
+
+    // A task of `sample`: only `other` has facts -> nothing is injected.
+    const sampleTask = makeTask(h.db, "gated");
+    expect((await runTaskPipeline(h.deps, sampleTask)).kind).toBe("done");
+    expect(h.runner.startCalls[0]!.systemPromptAppend).toBe(workflowTextFromPrompt(h.runner.prompts[0]!.prompt));
+
+    // A task whose slug is not configured runs in `sample`'s worktree (deps.project.paths[0]):
+    // the project owning that path is `sample`, so `other`'s facts stay out.
+    const ghost = createTask(h.db, { title: "Ghost", body: "b", projectSlug: "ghost", workflow: "gated" }, 1000);
+    expect((await runTaskPipeline(h.deps, ghost)).kind).toBe("done");
+    expect(h.runner.startCalls[1]!.systemPromptAppend).toBe(workflowTextFromPrompt(h.runner.prompts[1]!.prompt));
+
+    // With facts for `sample` the same kind of task gets them: the path resolves the project.
+    writeProjectFacts(h.skillsHome, "sample", FACTS_TEXT);
+    const ghost2 = createTask(h.db, { title: "Ghost 2", body: "b", projectSlug: "ghost", workflow: "gated" }, 1000);
+    expect((await runTaskPipeline(h.deps, ghost2)).kind).toBe("done");
+    expect(h.runner.startCalls[2]!.systemPromptAppend).toBe(
+      `${workflowTextFromPrompt(h.runner.prompts[2]!.prompt)}\n\n${FACTS_APPENDIX}`,
+    );
+  });
+});
+
+// ---------------------------------------------------------------------------
+// runTaskPipeline: gated
+// ---------------------------------------------------------------------------
+
+describe("runTaskPipeline (gated)", () => {
+  test("happy path: worker -> judge CHANGES_REQUESTED -> worker -> judge PASS -> push + finalizer", async () => {
+    let workerRunner: FakeRunner | undefined;
+    const commitInWorktree = () => {
+      const cwd = workerRunner!.lastCwd;
+      commitFile(cwd, "feature.txt", "hello feature\n", "feat: add feature");
+    };
+    const h = makeHarness({
+      mode: "gated",
+      finalizerCommand: "open_pull_request.sh",
+      workerScripts: [
+        [{ kind: "text", text: "Round 1 implemented", before: () => commitInWorktree() }],
+        [{ kind: "text", text: "Round 2 fixes applied" }],
+      ],
+      judgeScripts: [
+        [
+          {
+            kind: "permission",
+            title: "inspect diff",
+            preview: "cat feature.txt",
+            text: "Verdict: CHANGES_REQUESTED\n- rename the exported helper",
+          },
+        ],
+        [{ kind: "text", text: "Verdict: PASS" }],
+      ],
+    });
+    workerRunner = h.runner;
+    const task = makeTask(h.db, "gated");
+    const stages: string[] = [];
+
+    const outcome = await runTaskPipeline(h.deps, task, { onStage: (stage) => stages.push(stage) });
+
+    expect(outcome.kind).toBe("done");
+    // Task 16: the final judge text travels on the outcome so the daemon can
+    // hand it to the reflector (it is not persisted anywhere else).
+    expect(outcome.kind === "done" && outcome.judgeText).toBe("Verdict: PASS");
+    const done = getTask(h.db, task.id)!;
+    expect(done.status).toBe("done");
+    expect(done.resultSummary).toContain("Round 2 fixes applied");
+    expect(done.resultSummary).toContain("Commits:");
+    expect(done.resultSummary).toContain("feat: add feature");
+    expect(done.resultSummary).toContain("Judge: PASS");
+    expect(done.resultSummary).toContain("Finalizer output:");
+    expect(done.resultSummary).toContain("PR created");
+
+    // Deterministic push: exactly once, with the right worktree + branch.
+    expect(h.pushCalls.length).toBe(1);
+    expect(h.pushCalls[0]!.worktreePath).toBe(join(h.repoPath, ".worktrees", task.id));
+    expect(h.pushCalls[0]!.branchName).toBe(`agy-hub/${task.id}`);
+
+    // Finalizer received the judge verdict and task context.
+    expect(h.finalizerCalls.length).toBe(1);
+    expect(h.finalizerCalls[0]!.ctx.judgeVerdict).toBe("PASS");
+    expect(h.finalizerCalls[0]!.ctx.taskId).toBe(task.id);
+    expect(h.finalizerCalls[0]!.ctx.branchName).toBe(`agy-hub/${task.id}`);
+    expect(h.finalizerCalls[0]!.ctx.repoPath).toBe(h.repoPath);
+
+    // The judge runner saw the diff, commits, and repo checks in its prompt.
+    const judgePrompt = h.judge.prompts[0]!.prompt;
+    expect(judgePrompt).toContain("feat: add feature");
+    expect(judgePrompt).toContain("+hello feature");
+    expect(judgePrompt).toContain("bun test");
+
+    // Judge turns are read-only: every permission request is denied.
+    expect(h.judge.decisions).toEqual(["deny"]);
+    expect(h.judge.loadCalls.length).toBe(0);
+    expect(h.judge.closedSessions.length).toBe(2);
+
+    // The follow-up worker turn contains the blocking issues.
+    expect(h.runner.prompts.length).toBe(2);
+    expect(h.runner.prompts[1]!.prompt).toContain("rename the exported helper");
+    expect(stages).toContain("judge");
+    expect(stages).toContain("finalizer");
+
+    const kinds = listTaskEvents(h.db, task.id).map((event) => event.kind);
+    expect(kinds).toContain("started");
+    expect(kinds).toContain("worktree_ready");
+    expect(kinds).toContain("completed");
+
+    // Worker session closed after completion.
+    expect(h.runner.closedSessions.length).toBe(1);
+    expect(h.runner.cancelCalls.length).toBe(0);
+  });
+
+  test("blocks after maxJudgeRounds without pushing or finalizing, keeping the session", async () => {
+    const h = makeHarness({
+      mode: "gated",
+      maxJudgeRounds: 2,
+      workerScripts: [[{ kind: "text", text: "round one" }], [{ kind: "text", text: "round two" }]],
+      judgeScripts: [
+        [{ kind: "text", text: "Verdict: CHANGES_REQUESTED\n- fix the login validation" }],
+        [{ kind: "text", text: "Verdict: CHANGES_REQUESTED\n- still broken, fix the login validation" }],
+      ],
+    });
+    const task = makeTask(h.db, "gated");
+
+    const outcome = await runTaskPipeline(h.deps, task);
+
+    expect(outcome.kind).toBe("blocked");
+    // Task 16: the LAST judge text (blocking issues) rides on the outcome.
+    expect(outcome.kind === "blocked" && outcome.judgeText).toBe(
+      "Verdict: CHANGES_REQUESTED\n- still broken, fix the login validation",
+    );
+    const blocked = getTask(h.db, task.id)!;
+    expect(blocked.status).toBe("blocked");
+    expect(blocked.resultSummary).toContain("fix the login validation");
+    expect(blocked.resultSummary).toContain("Judge did not pass after 2 round(s)");
+    expect(blocked.acpSessionId).not.toBeNull();
+    expect(h.pushCalls.length).toBe(0);
+    expect(h.finalizerCalls.length).toBe(0);
+    expect(listTaskEvents(h.db, task.id).some((event) => event.kind === "completed")).toBe(false);
+  });
+
+  test("masks secrets from commit messages and finalizer output in the persisted summary and events", async () => {
+    let workerRunner: FakeRunner | undefined;
+    const h = makeHarness({
+      mode: "gated",
+      finalizerCommand: "open_pull_request.sh",
+      workerScripts: [
+        [
+          {
+            kind: "text",
+            text: `implemented with token ${SECRET}`,
+            before: () => {
+              const cwd = workerRunner!.lastCwd;
+              commitFile(cwd, "feature.txt", "hello feature\n", `feat: add feature using ${SECRET}`);
+            },
+          },
+        ],
+      ],
+      judgeScripts: [[{ kind: "text", text: `Verdict: PASS\nNon-blocking notes: rotate ${SECRET} before shipping` }]],
+    });
+    workerRunner = h.runner;
+    // The finalizer echoes the configured secret in its stdout; that stdout
+    // lands in the summary via completeAsDone's `extra`.
+    h.deps.runFinalizer = async (command, ctx) => {
+      h.finalizerCalls.push({ command, ctx });
+      return { exitCode: 0, stdout: `PR created with credential ${SECRET}`, stderr: "" };
+    };
+    const task = makeTask(h.db, "gated");
+
+    const outcome = await runTaskPipeline(h.deps, task);
+
+    expect(outcome.kind).toBe("done");
+    const done = getTask(h.db, task.id)!;
+    expect(done.status).toBe("done");
+    expect(done.resultSummary).not.toContain(SECRET);
+    expect(done.resultSummary).toContain("[REDACTED]");
+    expect(done.resultSummary).toContain("Commits:");
+    expect(done.resultSummary).toContain("Finalizer output:");
+    expect(outcome.summary).not.toContain(SECRET);
+    // Task 16: the judge text on the outcome is masked too (it reaches the
+    // reflector prompt and the daemon log); the finalizer keeps the raw text.
+    expect(outcome.kind === "done" && outcome.judgeText).not.toContain(SECRET);
+    expect(outcome.kind === "done" && outcome.judgeText).toContain("[REDACTED]");
+    expect(h.finalizerCalls[0]!.ctx.judgeText).toContain(SECRET);
+
+    // No task_events payload_json row may leak the secret either.
+    const payloads = h.db
+      .query<{ payload_json: string; kind: string }, [string]>(
+        "SELECT kind, payload_json FROM task_events WHERE task_id = ?",
+      )
+      .all(task.id);
+    expect(payloads.length).toBeGreaterThan(0);
+    for (const row of payloads) {
+      expect(row.payload_json).not.toContain(SECRET);
+    }
+    const completed = payloads.find((row) => row.kind === "completed");
+    expect(completed?.payload_json).toContain("[REDACTED]");
+    expect(h.finalizerCalls.length).toBe(1);
+  });
+
+  test("judge turn ending with quota text schedules a retry instead of blocking", async () => {
+    const h = makeHarness({
+      mode: "gated",
+      maxJudgeRounds: 2,
+      workerScripts: [[{ kind: "text", text: "round one implemented" }]],
+      judgeScripts: [[{ kind: "text", text: "RESOURCE_EXHAUSTED (code 429)" }]],
+    });
+    const task = makeTask(h.db, "gated");
+
+    const outcome = await runTaskPipeline(h.deps, task);
+
+    expect(outcome.kind).toBe("quota_retry");
+    const t = getTask(h.db, task.id)!;
+    expect(t.status).toBe("ready");
+    expect(t.retryAfter).not.toBeNull();
+    expect(t.failCount).toBe(0);
+    expect(t.resultSummary).toBeNull();
+    expect(t.errorText).toBeNull();
+    expect(h.pushCalls.length).toBe(0);
+    expect(h.finalizerCalls.length).toBe(0);
+    const kinds = listTaskEvents(h.db, task.id).map((event) => event.kind);
+    expect(kinds).toContain("quota_retry");
+    expect(kinds).not.toContain("completed");
+    expect(kinds).not.toContain("failed");
+    expect(kinds).not.toContain("blocked");
+  });
+
+  test("external stop during the judge turn leaves the task in_progress without failing it", async () => {
+    const controller = new AbortController();
+    const h = makeHarness({
+      mode: "gated",
+      workerScripts: [[{ kind: "text", text: "implemented" }]],
+      judgeScripts: [[{ kind: "text", text: "Verdict: PASS", before: () => controller.abort() }]],
+    });
+    const task = makeTask(h.db, "gated");
+
+    const outcome = await runTaskPipeline(h.deps, task, { signal: controller.signal });
+
+    expect(outcome.kind).toBe("stopped");
+    const t = getTask(h.db, task.id)!;
+    expect(t.status).toBe("in_progress");
+    expect(t.errorText).toBeNull();
+    expect(t.resultSummary).toBeNull();
+    expect(h.pushCalls.length).toBe(0);
+    expect(h.finalizerCalls.length).toBe(0);
+    const kinds = listTaskEvents(h.db, task.id).map((event) => event.kind);
+    expect(kinds).not.toContain("completed");
+    expect(kinds).not.toContain("failed");
+    expect(kinds).not.toContain("blocked");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// runTaskPipeline: single-pass
+// ---------------------------------------------------------------------------
+
+describe("runTaskPipeline (single-pass)", () => {
+  test("runs exactly one worker prompt, never the judge, and completes", async () => {
+    const h = makeHarness({
+      mode: "single-pass",
+      workerScripts: [[{ kind: "text", text: "implemented and handed off" }]],
+    });
+    const task = makeTask(h.db, "single-pass");
+
+    const outcome = await runTaskPipeline(h.deps, task);
+
+    expect(outcome.kind).toBe("done");
+    expect(h.runner.prompts.length).toBe(1);
+    expect(h.judge.prompts.length).toBe(0);
+    expect(h.pushCalls.length).toBe(0);
+    expect(h.finalizerCalls.length).toBe(0);
+    const done = getTask(h.db, task.id)!;
+    expect(done.status).toBe("done");
+    expect(done.resultSummary).toContain("implemented and handed off");
+    expect(done.resultSummary).toContain("Commits:");
+    expect(h.runner.closedSessions.length).toBe(1);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Error mapping
+// ---------------------------------------------------------------------------
+
+describe("runTaskPipeline error mapping", () => {
+  test("quota error schedules a retry without incrementing fail_count", async () => {
+    const now = 1_000_000;
+    const h = makeHarness({
+      mode: "single-pass",
+      workerScripts: [[{ kind: "quota" }]],
+      now: () => now,
+    });
+    const task = makeTask(h.db, "single-pass");
+
+    const outcome = await runTaskPipeline(h.deps, task);
+
+    expect(outcome.kind).toBe("quota_retry");
+    const t = getTask(h.db, task.id)!;
+    expect(t.status).toBe("ready");
+    expect(t.retryAfter).toBe(now + 900);
+    expect(t.failCount).toBe(0);
+    expect(listTaskEvents(h.db, task.id).some((event) => event.kind === "quota_retry")).toBe(true);
+  });
+
+  test("auth-required error blocks the task", async () => {
+    const h = makeHarness({ mode: "single-pass", workerScripts: [[{ kind: "auth" }]] });
+    const task = makeTask(h.db, "single-pass");
+
+    const outcome = await runTaskPipeline(h.deps, task);
+
+    expect(outcome.kind).toBe("blocked");
+    const t = getTask(h.db, task.id)!;
+    expect(t.status).toBe("blocked");
+    expect(t.resultSummary).toContain("agy login");
+  });
+
+  test("generic error fails the task with redacted error_text", async () => {
+    const h = makeHarness({
+      mode: "single-pass",
+      workerScripts: [[{ kind: "error", message: `upload failed with token ${SECRET}` }]],
+    });
+    const task = makeTask(h.db, "single-pass");
+
+    const outcome = await runTaskPipeline(h.deps, task);
+
+    expect(outcome.kind).toBe("failed");
+    const t = getTask(h.db, task.id)!;
+    expect(t.status).toBe("failed");
+    expect(t.failCount).toBe(1);
+    expect(t.errorText).toContain("[REDACTED]");
+    expect(t.errorText).not.toContain(SECRET);
+  });
+
+  test("agent blocking the task itself stops the pipeline and keeps the question", async () => {
+    const { repoPath } = setupRepo();
+    const db = openDatabase(":memory:");
+    const config = makeConfig(repoPath, { mode: "single-pass" });
+    const task = createTask(
+      db,
+      { title: "Ask first", body: "", projectSlug: "sample", workflow: "single-pass" },
+      1000,
+    );
+    const broker = new ApprovalBroker(db, [SECRET]);
+    const runner = new FakeRunner([
+      [
+        {
+          kind: "text",
+          text: "asking the human",
+          before: () => {
+            blockTask(db, task.id, "Which database engine should I use?");
+          },
+        },
+      ],
+    ]);
+    const deps: WorkerDeps = {
+      db,
+      config,
+      secrets: [SECRET],
+      runner,
+      judgeRunner: new FakeRunner([]),
+      approvals: broker,
+      project: config.projects[0]!,
+      timeouts: { taskTimeoutMs: 5000, approvalTimeoutMs: 5000 },
+    };
+
+    const outcome = await runTaskPipeline(deps, task);
+
+    expect(outcome.kind).toBe("stopped");
+    const t = getTask(db, task.id)!;
+    expect(t.status).toBe("blocked");
+    expect(t.resultSummary).toBe("Which database engine should I use?");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Approvals
+// ---------------------------------------------------------------------------
+
+describe("runTaskPipeline approvals", () => {
+  test("permission request waits for a human, redacts the preview, resumes on allow", async () => {
+    const h = makeHarness({
+      mode: "single-pass",
+      workerScripts: [
+        [{ kind: "permission", title: "run shell", preview: `deploy --token ${SECRET}`, text: "finished after approval" }],
+      ],
+    });
+    const task = makeTask(h.db, "single-pass");
+
+    const pending = runTaskPipeline(h.deps, task);
+    await pollUntil(() => getTask(h.db, task.id)?.status === "waiting_approval", 2000);
+
+    const list = h.broker.listPending();
+    expect(list.length).toBe(1);
+    expect(list[0]!.title).toBe("run shell");
+    const record = getApprovalRecord(h.db, list[0]!.approvalId)!;
+    expect(record.status).toBe("pending");
+    expect(record.taskId).toBe(task.id);
+    expect(record.preview).toContain("[REDACTED]");
+    expect(record.preview).not.toContain(SECRET);
+    const messages = h.db
+      .query<{ content: string }, [string]>("SELECT content FROM messages WHERE task_id = ?")
+      .all(task.id);
+    expect(messages.some((m) => m.content.startsWith("Approval needed for run shell"))).toBe(true);
+    expect(messages.some((m) => m.content.includes(SECRET))).toBe(false);
+
+    expect(h.broker.resolve(list[0]!.approvalId, true, "cli")).toEqual({ ok: true });
+    expect(h.broker.resolve(list[0]!.approvalId, false, "cli")).toEqual({
+      ok: false,
+      reason: "already_resolved",
+    });
+
+    const outcome = await pending;
+    expect(outcome.kind).toBe("done");
+    expect(getTask(h.db, task.id)?.status).toBe("done");
+    expect(h.runner.decisions).toEqual(["allow"]);
+    const resolved = listTaskEvents(h.db, task.id).find((event) => event.kind === "approval_resolved");
+    expect(resolved?.payload).toEqual({ decision: "allow" });
+    expect(h.broker.hasPending()).toBe(false);
+  });
+
+  test("approval timeout denies, persists timeout status, and the task continues", async () => {
+    const h = makeHarness({
+      mode: "single-pass",
+      workerScripts: [
+        [{ kind: "permission", title: "run shell", preview: "rm -rf tmp/build", text: "finished after deny" }],
+      ],
+      approvalTimeoutMs: 120,
+      taskTimeoutMs: 5000,
+    });
+    const task = makeTask(h.db, "single-pass");
+
+    const outcome = await runTaskPipeline(h.deps, task);
+
+    expect(outcome.kind).toBe("done");
+    expect(h.runner.decisions).toEqual(["deny"]);
+    expect(h.broker.hasPending()).toBe(false);
+    const rows = h.db.query<{ status: string }, []>("SELECT status FROM approvals").all();
+    expect(rows.some((row) => row.status === "timeout")).toBe(true);
+    expect(getTask(h.db, task.id)?.status).toBe("done");
+  });
+
+  test("waiting for an approval freezes the task timeout clock", async () => {
+    const h = makeHarness({
+      mode: "single-pass",
+      workerScripts: [
+        [{ kind: "permission", title: "run shell", preview: "bun install", text: "finished after slow approval" }],
+      ],
+      taskTimeoutMs: 700,
+      approvalTimeoutMs: 5000,
+    });
+    const task = makeTask(h.db, "single-pass");
+
+    const pending = runTaskPipeline(h.deps, task);
+    await pollUntil(() => h.broker.listPending().length === 1, 2000);
+    await new Promise((resolve) => setTimeout(resolve, 900));
+    const list = h.broker.listPending();
+    h.broker.resolve(list[0]!.approvalId, true, "cli");
+
+    const outcome = await pending;
+    expect(outcome.kind).toBe("done");
+    expect(getTask(h.db, task.id)?.status).toBe("done");
+    expect(getTask(h.db, task.id)?.errorText).toBeNull();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Timeouts and external stop
+// ---------------------------------------------------------------------------
+
+describe("runTaskPipeline timeouts", () => {
+  test("task timeout fails a hanging worker", async () => {
+    const h = makeHarness({
+      mode: "single-pass",
+      workerScripts: [[{ kind: "hang" }]],
+      taskTimeoutMs: 250,
+      approvalTimeoutMs: 5000,
+    });
+    const task = makeTask(h.db, "single-pass");
+
+    const outcome = await runTaskPipeline(h.deps, task);
+
+    expect(outcome.kind).toBe("failed");
+    const t = getTask(h.db, task.id)!;
+    expect(t.status).toBe("failed");
+    expect(t.errorText).toMatch(/timed out/i);
+    expect(h.runner.cancelCalls.length).toBe(1);
+  });
+
+  test("external stop leaves the task in_progress for startup recovery", async () => {
+    const h = makeHarness({
+      mode: "single-pass",
+      workerScripts: [[{ kind: "hang" }]],
+      taskTimeoutMs: 10_000,
+    });
+    const task = makeTask(h.db, "single-pass");
+    const controller = new AbortController();
+
+    const pending = runTaskPipeline(h.deps, task, { signal: controller.signal });
+    await pollUntil(() => h.runner.prompts.length === 1, 2000);
+    controller.abort();
+
+    const outcome = await pending;
+    expect(outcome.kind).toBe("stopped");
+    expect(getTask(h.db, task.id)?.status).toBe("in_progress");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// state.ts worker-facing additions
+// ---------------------------------------------------------------------------
+
+describe("approval record helpers", () => {
+  test("create/get/resolve approval records are first-resolution-wins", () => {
+    const db = openDatabase(":memory:");
+    const task = createTask(db, { title: "T", body: "", projectSlug: "s", workflow: "gated" }, 10);
+    const record = createApprovalRecord(
+      db,
+      { taskId: task.id, toolCallId: "tc1", preview: "git push origin release" },
+      20,
+    );
+    expect(record.id).toMatch(/^a_[0-9a-f]{12}$/);
+    expect(record.status).toBe("pending");
+    expect(record.createdAt).toBe(20);
+    expect(getApprovalRecord(db, record.id)?.preview).toBe("git push origin release");
+    const resolved = resolveApprovalRecord(db, record.id, "approved", "telegram", 30);
+    expect(resolved?.status).toBe("approved");
+    expect(resolved?.resolvedBy).toBe("telegram");
+    expect(resolved?.resolvedAt).toBe(30);
+    expect(resolveApprovalRecord(db, record.id, "denied", "cli", 40)).toBeNull();
+    expect(getApprovalRecord(db, "a_missing00000")).toBeNull();
+    db.close();
+  });
+});
+
+describe("worker-facing task transitions", () => {
+  test("startTask, markWaitingApproval, resumeTaskFromApproval, attach, setSession", () => {
+    const db = openDatabase(":memory:");
+    const task = createTask(db, { title: "T2", body: "", projectSlug: "s", workflow: "single-pass" }, 10);
+
+    const started = startTask(
+      db,
+      task.id,
+      { acpSessionId: "sess-1", workspacePath: "/tmp/w", branchName: "b", baseCommit: "abc" },
+      20,
+    );
+    expect(started.status).toBe("in_progress");
+    expect(started.startedAt).toBe(20);
+    expect(started.acpSessionId).toBe("sess-1");
+    expect(started.retryAfter).toBeNull();
+    expect(listTaskEvents(db, task.id).some((event) => event.kind === "started")).toBe(true);
+    expect(() => startTask(db, task.id, undefined, 25)).toThrow("and cannot be started");
+
+    const waiting = markWaitingApproval(db, task.id, 30);
+    expect(waiting.status).toBe("waiting_approval");
+    expect(listTaskEvents(db, task.id).some((event) => event.kind === "waiting_approval")).toBe(true);
+
+    const resumed = resumeTaskFromApproval(db, task.id, "allow", 40);
+    expect(resumed.status).toBe("in_progress");
+    const event = listTaskEvents(db, task.id).find((candidate) => candidate.kind === "approval_resolved");
+    expect(event?.payload).toEqual({ decision: "allow" });
+
+    // Tolerant when the task is no longer waiting_approval.
+    expect(resumeTaskFromApproval(db, task.id, "deny", 50).status).toBe("in_progress");
+
+    const attached = attachTaskWorkspace(
+      db,
+      task.id,
+      { workspacePath: "/w", branchName: "b2", baseCommit: "def" },
+      60,
+    );
+    expect(attached.workspacePath).toBe("/w");
+    expect(attached.branchName).toBe("b2");
+    expect(attached.baseCommit).toBe("def");
+    expect(listTaskEvents(db, task.id).some((candidate) => candidate.kind === "worktree_ready")).toBe(true);
+
+    const withSession = setTaskSessionId(db, task.id, "sess-9", 70);
+    expect(withSession.acpSessionId).toBe("sess-9");
+    expect(withSession.startedAt).toBe(20);
+    db.close();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// KanbanDispatcher
+// ---------------------------------------------------------------------------
+
+describe("KanbanDispatcher", () => {
+  function makeDispatcher(opts: {
+    pipeline: (task: TaskRecord, opts: { signal: AbortSignal }) => Promise<PipelineOutcome | void>;
+    pollIntervalMs?: number;
+    maxInProgress?: number;
+    now?: () => number;
+  }): { dispatcher: KanbanDispatcher; db: Database; events: DispatcherEvent[]; repoPath: string } {
+    const { repoPath } = setupRepo();
+    const db = openDatabase(":memory:");
+    const config = makeConfig(repoPath, { mode: "single-pass" });
+    const events: DispatcherEvent[] = [];
+    const dispatcher = new KanbanDispatcher(
+      {
+        db,
+        config,
+        secrets: [SECRET],
+        pipeline: opts.pipeline,
+        now: opts.now,
+        pollIntervalMs: opts.pollIntervalMs,
+      },
+      { maxInProgress: opts.maxInProgress },
+    );
+    dispatcher.onEvent = (event) => events.push(event);
+    return { dispatcher, db, events, repoPath };
+  }
+
+  test("runs one task at a time in priority order", async () => {
+    const gates = new Map<string, () => void>();
+    const startedOrder: string[] = [];
+    const { dispatcher, db } = makeDispatcher({
+      pipeline: (task) =>
+        new Promise<PipelineOutcome>((resolve) => {
+          startedOrder.push(task.id);
+          gates.set(task.id, () => resolve({ kind: "done" }));
+        }),
+    });
+    const low = createTask(db, { title: "Low", body: "", projectSlug: "sample", workflow: "single-pass", priority: 1 }, 100);
+    const high = createTask(db, { title: "High", body: "", projectSlug: "sample", workflow: "single-pass", priority: 5 }, 101);
+
+    await dispatcher.start();
+    await pollUntil(() => dispatcher.inProgress === 1, 2000);
+    expect(startedOrder).toEqual([high.id]);
+    expect(getTask(db, low.id)?.status).toBe("ready");
+
+    gates.get(high.id)!();
+    await pollUntil(() => startedOrder.length === 2, 2000);
+    expect(startedOrder).toEqual([high.id, low.id]);
+    gates.get(low.id)!();
+    await pollUntil(() => dispatcher.inProgress === 0, 2000);
+    await dispatcher.stop();
+    expect(dispatcher.isRunning).toBe(false);
+  });
+
+  test("wake() picks up a new task well before the poll interval", async () => {
+    const { dispatcher, db } = makeDispatcher({
+      pipeline: async () => ({ kind: "done" }),
+      pollIntervalMs: 30_000,
+    });
+    await dispatcher.start();
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    const t0 = Date.now();
+    const task = createTask(db, { title: "Wake me", body: "", projectSlug: "sample", workflow: "single-pass" }, 100);
+    dispatcher.wake();
+    await pollUntil(() => getTask(db, task.id)?.status === "in_progress", 5000);
+    expect(Date.now() - t0).toBeLessThan(10_000);
+    await dispatcher.stop();
+  });
+
+  test("a failing poll tick (SQLITE_BUSY past busy_timeout) is reported via onError and the loop keeps dispatching", async () => {
+    const { repoPath } = setupRepo();
+    const realDb = openDatabase(":memory:");
+    let busyLeft = 0; // the fault is armed only once the loop is already running
+    const db = new Proxy(realDb, {
+      get(target, prop, receiver) {
+        if (prop === "query") {
+          return (...args: unknown[]) => {
+            if (busyLeft > 0) {
+              busyLeft -= 1;
+              throw Object.assign(new Error("database is locked"), { code: "SQLITE_BUSY" });
+            }
+            return (target.query as (...queryArgs: unknown[]) => unknown)(...args);
+          };
+        }
+        const value = Reflect.get(target, prop, receiver);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    }) as unknown as Database;
+    const errors: unknown[] = [];
+    const dispatcher = new KanbanDispatcher(
+      {
+        db,
+        config: makeConfig(repoPath, { mode: "single-pass" }),
+        secrets: [SECRET],
+        pipeline: async () => ({ kind: "done" }),
+        pollIntervalMs: 20,
+      },
+      { maxInProgress: 1 },
+    );
+    dispatcher.onError = (err) => errors.push(err);
+    await dispatcher.start();
+
+    // The next tick hits the busy database; the loop must survive it ...
+    busyLeft = 1;
+    dispatcher.wake();
+    await pollUntil(() => errors.length === 1, 5000);
+    expect((errors[0] as Error).message).toBe("database is locked");
+
+    // ... and still pick up work on a later tick (no rejected loop promise).
+    const task = createTask(realDb, { title: "After the hiccup", body: "", projectSlug: "sample", workflow: "single-pass" }, 100);
+    dispatcher.wake();
+    await pollUntil(() => getTask(realDb, task.id)?.status === "in_progress", 5000);
+    expect(errors).toHaveLength(1);
+    await dispatcher.stop();
+  });
+
+  test("start() recovers interrupted tasks and runs them", async () => {
+    let pipelineCalls = 0;
+    const { dispatcher, db, events } = makeDispatcher({
+      pipeline: async () => {
+        pipelineCalls++;
+        return { kind: "done" };
+      },
+    });
+    const task = createTask(db, { title: "Interrupted", body: "", projectSlug: "sample", workflow: "single-pass" }, 100);
+    db.run("UPDATE tasks SET status = 'in_progress' WHERE id = ?", [task.id]);
+
+    const recovered = await dispatcher.start();
+    expect(recovered.map((t) => t.id)).toEqual([task.id]);
+    await pollUntil(() => events.some((event) => event.type === "task_finished"), 2000);
+
+    const recoveredIndex = events.findIndex((event) => event.type === "recovered");
+    const startedIndex = events.findIndex((event) => event.type === "task_started");
+    expect(recoveredIndex).toBeGreaterThanOrEqual(0);
+    expect(recoveredIndex).toBeLessThan(startedIndex);
+    expect(pipelineCalls).toBe(1);
+    const messages = db.query<{ content: string }, []>("SELECT content FROM messages").all();
+    expect(messages.some((m) => m.content.includes("Recovered 1 task(s) after daemon restart"))).toBe(true);
+    await dispatcher.stop();
+  });
+
+  test("stop() aborts the in-flight pipeline", async () => {
+    let sawAbort = false;
+    const { dispatcher, db } = makeDispatcher({
+      pipeline: (_task, { signal }) =>
+        new Promise<PipelineOutcome>((resolve) => {
+          signal.addEventListener("abort", () => {
+            sawAbort = signal.aborted;
+            resolve({ kind: "stopped" });
+          });
+        }),
+    });
+    createTask(db, { title: "Stoppable", body: "", projectSlug: "sample", workflow: "single-pass" }, 100);
+
+    await dispatcher.start();
+    await pollUntil(() => dispatcher.inProgress === 1, 2000);
+    await dispatcher.stop();
+    expect(sawAbort).toBe(true);
+    expect(dispatcher.isRunning).toBe(false);
+    expect(dispatcher.inProgress).toBe(0);
+  });
+
+  test("resolveApproval delegates to the shared broker (first resolution wins)", async () => {
+    const { dispatcher, db } = makeDispatcher({ pipeline: async () => ({ kind: "done" }) });
+    const task = createTask(db, { title: "Approvable", body: "", projectSlug: "sample", workflow: "gated" }, 100);
+    const pending = dispatcher.approvals.register({
+      taskId: task.id,
+      title: "run shell",
+      kind: "tool",
+      preview: "git push origin release",
+    });
+
+    expect(dispatcher.resolveApproval(pending.approvalId, true, "cli")).toEqual({ ok: true });
+    expect(dispatcher.resolveApproval(pending.approvalId, false, "cli")).toEqual({
+      ok: false,
+      reason: "already_resolved",
+    });
+    expect(dispatcher.resolveApproval("a_missing00000", true, "cli")).toEqual({ ok: false, reason: "not_found" });
+  });
+
+  test("honors retry_after with the injected clock", async () => {
+    let now = 1000;
+    const { dispatcher, db } = makeDispatcher({
+      pipeline: async () => ({ kind: "done" }),
+      pollIntervalMs: 40,
+      now: () => now,
+    });
+    const task = createTask(db, { title: "Delayed", body: "", projectSlug: "sample", workflow: "single-pass" }, 900);
+    scheduleQuotaRetry(db, task.id, 500, 1000);
+    expect(getTask(db, task.id)?.retryAfter).toBe(1500);
+
+    await dispatcher.start();
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    expect(getTask(db, task.id)?.status).toBe("ready");
+
+    now = 1600;
+    await pollUntil(() => getTask(db, task.id)?.status === "in_progress", 2000);
+    await dispatcher.stop();
+  });
+
+  test("emits approval_needed when a pipeline registers a pending approval", async () => {
+    const { dispatcher, db, events } = makeDispatcher({ pipeline: async () => ({ kind: "done" }) });
+    const task = createTask(db, { title: "Needs OK", body: "", projectSlug: "sample", workflow: "gated" }, 100);
+    await dispatcher.start();
+
+    const pending = dispatcher.approvals.register({
+      taskId: task.id,
+      title: "run shell",
+      kind: "tool",
+      preview: "drop table users",
+    });
+    await pollUntil(() => events.some((event) => event.type === "approval_needed"), 2000);
+    const approvalEvents = events.filter(
+      (event): event is Extract<DispatcherEvent, { type: "approval_needed" }> => event.type === "approval_needed",
+    );
+    expect(approvalEvents.length).toBe(1);
+    expect(approvalEvents[0]!.approval.approvalId).toBe(pending.approvalId);
+    await dispatcher.stop();
+  });
+
+  // `agy-hub task cancel` vs a running worker (Task 11, judge round 1)
+
+  test("a tick whose pipeline settles after `task cancel` neither rejects nor resurrects the task", async () => {
+    let finishPipeline: (() => void) | null = null;
+    const { dispatcher, db, events } = makeDispatcher({
+      pipeline: (task) =>
+        new Promise<PipelineOutcome>((_resolve, reject) => {
+          // The real worker's finalisation would try to complete a task that
+          // the user cancelled meanwhile; completeTask throws for it, so the
+          // pipeline settles with a rejection after the cancel.
+          finishPipeline = () => {
+            try {
+              completeTask(db, task.id, "late", 999);
+            } catch (err) {
+              reject(new Error(err instanceof Error ? err.message : String(err)));
+              return;
+            }
+            reject(new Error("completeTask unexpectedly accepted a cancelled task"));
+          };
+        }),
+    });
+    const task = createTask(db, { title: "Cancel me", body: "", projectSlug: "sample", workflow: "single-pass" }, 100);
+    await dispatcher.start();
+    await pollUntil(() => dispatcher.inProgress === 1 && finishPipeline !== null, 2000);
+
+    cancelTask(db, task.id, "cli", 200);
+    expect(getTask(db, task.id)?.status).toBe("cancelled");
+    finishPipeline!();
+    await pollUntil(() => dispatcher.inProgress === 0, 2000);
+    await dispatcher.stop();
+
+    expect(getTask(db, task.id)?.status).toBe("cancelled");
+    const finished = events.filter((event) => event.type === "task_finished");
+    expect(finished).toHaveLength(1);
+    expect(finished[0]!.task.status).toBe("cancelled");
+    const kinds = listTaskEvents(db, task.id).map((event) => event.kind);
+    expect(kinds).not.toContain("done");
+    expect(kinds).not.toContain("failed");
+    expect(kinds.at(-1)).toBe("cancelled");
+  });
+
+  test("an approval waiter is released as soon as `task cancel` settles its row (no timeout wait)", async () => {
+    const db = openDatabase(":memory:");
+    const task = createTask(db, { title: "Approve me", body: "", projectSlug: "sample", workflow: "single-pass" }, 1);
+    startTask(db, task.id, { acpSessionId: "s" }, 2);
+    const broker = new ApprovalBroker(db, []);
+    const pending = broker.register({
+      taskId: task.id,
+      acpSessionId: "s",
+      title: "shell",
+      kind: "tool",
+      preview: "rm -rf build",
+    });
+    const started = Date.now();
+    const decision = broker.waitDecision(pending.approvalId, 60_000);
+    cancelTask(db, task.id, "cli", 3);
+    expect(await decision).toBe("deny");
+    expect(Date.now() - started).toBeLessThan(APPROVAL_ROW_POLL_MS * 3);
+    expect(getApprovalRecord(db, pending.approvalId)?.status).toBe("cancelled");
+    expect(broker.hasPending()).toBe(false);
+    db.close();
+  });
+});

@@ -1,0 +1,63 @@
+{
+  "profile": "work",
+  "wsPort": 47310,
+  "telegram": {
+    "allowedUserIds": [123456789]
+  },
+  "models": {
+    "hub": "gemini-4-hydrogen-low",
+    "worker": "gemini-4-hydrogen-medium",
+    "complexWorker": "gemini-4-hydrogen-high",
+    "judge": "gemini-4-hydrogen-medium"
+  },
+  "runtime": {
+    "maxInProgress": 1,
+    "acpIdleTimeoutSec": 900,
+    "taskTimeoutSec": 3600,
+    "approvalTimeoutSec": 1800,
+    "quotaBackoffSec": 900
+  },
+  "execution": {
+    "mode": "gated",
+    "maxJudgeRounds": 2,
+    "finalizerCommand": "/Users/your-user/.agy-hub/scripts/open-pr.sh"
+  },
+  "guardrails": {
+    "autoAllowReadInsideWorkspace": true,
+    "autoAllowSafeTools": ["read_file", "grep_search", "find_by_name"],
+    "requireApprovalPatterns": [
+      "git\\s+push.*\\b(main|master)\\b",
+      "DROP\\s+(TABLE|DATABASE)"
+    ],
+    "denyPatterns": ["--no-verify", "git\\s+push\\s+.*--force"]
+  },
+  "projects": [
+    {
+      "slug": "backend",
+      "name": "Backend service",
+      "paths": ["/Users/your-user/src/backend"],
+      "defaultBranch": "main",
+      "workflowFile": "/Users/your-user/.agy-hub/workflows/pr-gated.md"
+    },
+    {
+      "slug": "web",
+      "name": "Web client",
+      "paths": ["/Users/your-user/src/web"],
+      "defaultBranch": "develop"
+    }
+  ],
+  "cronJobs": [
+    {
+      "id": "ci-nightly",
+      "cron": "0 7 * * 1-5",
+      "timezone": "Europe/Berlin",
+      "monitorCommand": "/Users/your-user/.agy-hub/scripts/ci-status.sh",
+      "prompt": "Summarize what changed in the CI status report. Call out failed jobs and likely causes. Keep it under 10 lines."
+    },
+    {
+      "id": "deps-audit",
+      "intervalSec": 21600,
+      "prompt": "Run the dependency audit script in ~/scripts and post a short summary with the number of vulnerable packages."
+    }
+  ]
+}

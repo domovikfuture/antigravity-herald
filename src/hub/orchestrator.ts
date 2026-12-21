@@ -1,0 +1,990 @@
+// Unified chat orchestrator (spec section 5.5): one FIFO turn queue over a
+// lazily spawned hub ACP session, a private ApprovalBroker for hub turns,
+// idle reaping of the ACP process, and /new /stop /usage /tasks /skills commands.
+
+import type { Database } from "bun:sqlite";
+import type { AppConfig } from "../config";
+import { getHubState, setHubState } from "../db";
+import { redactSecrets, redactSecretsDeep } from "../redact";
+import { appendMessage, listTasks, type StoredMessage } from "../kanban/state";
+import { ApprovalBroker, type ApprovalPending } from "../kanban/worker";
+import type { DispatcherEvent } from "../kanban/dispatcher";
+import {
+  isAuthRequiredError,
+  isQuotaErrorValue,
+  isQuotaTurnText,
+  type AcpPermissionRequest,
+  type AcpToolCallInfo,
+  type AcpTurnResult,
+  type AgentRunner,
+  type PromptBlock,
+} from "../acp/runner";
+import { runAgyUsage } from "../acp/usage";
+import { buildHubSystemPrompt, type HubWorkflowText } from "./prompt";
+import type { MemoryFiles } from "../memory";
+import { formatInterval, parseInterval, type CronControl } from "../cron/manager";
+import { formatSearchHit, type SearchHit } from "../search";
+import {
+  DEFAULT_MAX_ATTACHMENT_BYTES,
+  type Attachment,
+  buildAttachmentNotice,
+  parseMediaDirectives,
+  renderStoredContent,
+} from "../media";
+
+// ---------------------------------------------------------------------------
+// Types
+// ---------------------------------------------------------------------------
+
+export type HubSource = "cli" | "telegram";
+export type HubApprovalPending = ApprovalPending;
+export type HubCommand = "new" | "stop" | "usage" | "tasks" | "skills" | "loop" | "search";
+
+export type HubEvent =
+  | { type: "message"; message: StoredMessage; files?: string[] }
+  | { type: "turn_started"; turnId: number; source: HubSource }
+  | { type: "turn_text_delta"; turnId: number; text: string }
+  | { type: "turn_tool_call"; turnId: number; toolCall: AcpToolCallInfo }
+  | {
+      type: "turn_completed";
+      turnId: number;
+      text: string;
+      cancelled: boolean;
+      stopReason: string;
+      /** Delivered files (spec §3.2); present only when the reply named valid `MEDIA:` paths. */
+      files?: string[];
+    }
+  | { type: "turn_error"; turnId: number; message: string; isQuotaError: boolean }
+  | { type: "approval_needed"; approval: HubApprovalPending }
+  | { type: "session_reset" }
+  | { type: "session_reaped" }
+  | { type: "stopped"; droppedQueued: number }
+  | { type: "usage"; text: string };
+
+export type HubListener = (event: HubEvent) => void;
+
+/** Minimal dispatcher surface consumed by the hub (KanbanDispatcher fits). */
+export interface HubDispatcher {
+  onEvent?: (event: DispatcherEvent) => void;
+  resolveApproval(
+    id: string,
+    allow: boolean,
+    source?: string,
+  ): { ok: boolean; reason?: "not_found" | "already_resolved" };
+}
+
+export interface HubDeps {
+  db: Database;
+  config: AppConfig;
+  secrets: string[];
+  /** Called LAZILY: on the first turn and again after every reap/reset/stop. */
+  runnerFactory: () => AgentRunner;
+  /** Hub session cwd; default process.cwd(). */
+  cwd?: string;
+  /** Binary name/path used in the system prompt's CLI examples. */
+  cliBinPath?: string;
+  /** User workflow texts (workflows/*.md) appended to the hub system prompt. */
+  workflowTexts?: HubWorkflowText[];
+  /**
+   * Skills index provider (spec §6.3): evaluated on EVERY ensureSession so
+   * each fresh/reloaded hub session renders the current profile-tier index.
+   * Empty string -> no skills block is appended.
+   */
+  skillsIndex?: () => string;
+  /**
+   * Persona / user / memory files (chat-ops spec §7): evaluated whenever a hub
+   * session is started or loaded (never on a warm turn), so a fact saved with
+   * `agy-hub memory add` reaches the next hub session without a restart.
+   * Truncation warnings from the loader go to `log`.
+   */
+  loadMemoryFiles?: () => MemoryFiles;
+  /** Diagnostic logger (memory-file truncation warnings); default no-op. */
+  log?: (message: string) => void;
+  /**
+   * `/loop` (chat-ops spec §5.3): the daemon's `CronControl` (`mutateConfig` +
+   * `scheduler.updateJobs`). Absent → `/loop` answers that it is unavailable.
+   */
+  cron?: CronControl;
+  /**
+   * `/search` (chat-ops spec §8): full-text search over tasks and chat
+   * history (`searchHub` on the daemon's database). Absent → `/search`
+   * answers that it is unavailable.
+   */
+  search?: (query: string, options?: { limit?: number }) => SearchHit[];
+  /** Optional Kanban dispatcher; its approval_needed events are re-emitted. */
+  dispatcher?: HubDispatcher;
+  /** Default: spawns `agy usage` with a sanitized environment. */
+  runUsage?: () => Promise<string>;
+  /** Unix seconds; default Date.now()/1000. */
+  now?: () => number;
+  /** Test overrides for config.runtime.*Sec. */
+  timeouts?: { acpIdleTimeoutMs?: number; approvalTimeoutMs?: number };
+}
+
+export interface HandleResult {
+  ok: boolean;
+  messageId?: number;
+  queued?: number;
+  command?: HubCommand;
+  text?: string;
+  droppedQueued?: number;
+  reason?: "empty" | "unknown_command" | "idle" | "busy" | "invalid" | "not_found";
+}
+
+interface QueuedTurn {
+  source: HubSource;
+  content: string;
+  /** Files saved on disk that travel with the message (spec §3.6). */
+  attachments: Attachment[];
+}
+
+interface ListenerEntry {
+  listener: HubListener;
+  /** When set, user `message` events from this source are not echoed back. */
+  source: HubSource | null;
+}
+
+// ---------------------------------------------------------------------------
+// Constants & small helpers
+// ---------------------------------------------------------------------------
+
+const SESSION_STATE_KEY = "active_acp_session_id";
+
+/** The runner-level permission timeout; the orchestrator manages approval timeouts itself. */
+const PERMISSION_TIMEOUT_MS = 86_400_000;
+
+const USAGE_TAIL_CHARS = 4000;
+const ERROR_TAIL_CHARS = 2000;
+
+const TERMINAL_TASK_STATUSES = new Set(["done", "failed", "cancelled"]);
+
+/** `/loop` usage text (chat-ops spec §5.3); also the reply to a bare `/loop`. */
+export const LOOP_USAGE = [
+  "/loop <interval> <text…>   run <text…> every <interval> (30s, 10m, 2h, 1d)",
+  "/loop list                 show the loop jobs",
+  "/loop stop <id>            remove a loop job",
+  "Every run is a fresh session: the text must be self-contained.",
+].join("\n");
+
+/** Hits shown per `/search` reply (chat-ops spec §8). */
+export const SEARCH_CHAT_LIMIT = 8;
+
+/** `/search` usage text (chat-ops spec §8); also the reply to a bare `/search`. */
+export const SEARCH_USAGE = `Usage: /search <query> — full-text search over tasks and chat history (top ${SEARCH_CHAT_LIMIT} hits).`;
+
+/** `<id>` part of a loop job: up to four lowercase words of the text (≤ 32 chars, whole words only), else `run`. */
+export function loopSlug(text: string): string {
+  const words = text
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, " ")
+    .split(" ")
+    .filter((word) => word.length > 0);
+  const parts: string[] = [];
+  for (const word of words.slice(0, 4)) {
+    const joined = parts.join("-");
+    if (joined.length + (parts.length > 0 ? 1 : 0) + word.length > 32) break;
+    parts.push(word);
+  }
+  if (parts.length > 0) return parts.join("-");
+  // No whole word fits (a single very long word): keep its head rather than lose it.
+  const first = words[0];
+  return first === undefined ? "run" : first.slice(0, 32);
+}
+
+/** `loop-<slug>-<n>` with the smallest n >= 1 that is not taken. */
+export function nextLoopId(slug: string, taken: ReadonlySet<string>): string {
+  let n = 1;
+  while (taken.has(`loop-${slug}-${n}`)) n += 1;
+  return `loop-${slug}-${n}`;
+}
+
+/** Everything after the command word (`"/loop 10m x"` → `"10m x"`). */
+function stripCommandWord(cmd: string): string {
+  return cmd.trim().replace(/^\/?\S+\s*/, "");
+}
+
+/** Runs `agy usage` (sanitized environment) and shapes its output for the chat; never throws. */
+async function defaultRunUsage(): Promise<string> {
+  const { stdout, stderr, code: exitCode } = await runAgyUsage();
+  if (exitCode !== 0) {
+    const tail = stderr.trim().slice(-USAGE_TAIL_CHARS);
+    return `agy usage failed: ${tail.length > 0 ? tail : `exit code ${exitCode}`}`;
+  }
+  const combined = [stdout.trim(), stderr.trim()]
+    .filter((part) => part.length > 0)
+    .join("\n")
+    .slice(-USAGE_TAIL_CHARS);
+  return combined.length > 0 ? combined : "agy usage returned no output";
+}
+
+function describeError(err: unknown): string {
+  const message = err instanceof Error ? err.message : String(err);
+  const maybeTail = (err as { stderrTail?: unknown } | null)?.stderrTail;
+  const tail = typeof maybeTail === "string" ? maybeTail : undefined;
+  const combined = tail !== undefined && tail.length > 0 ? `${message}\n${tail}` : message;
+  return combined.slice(-ERROR_TAIL_CHARS);
+}
+
+function isCancelledTurnError(err: unknown): boolean {
+  const candidate = err as { cancelled?: unknown } | null;
+  return err instanceof Error && candidate !== null && candidate.cancelled === true;
+}
+
+// ---------------------------------------------------------------------------
+// HubOrchestrator
+// ---------------------------------------------------------------------------
+
+export class HubOrchestrator {
+  private readonly db: Database;
+  private readonly secrets: string[];
+  private readonly now: () => number;
+  private readonly cwd: string;
+  private readonly acpIdleTimeoutMs: number;
+  private readonly approvalTimeoutMs: number;
+
+  private readonly listeners = new Set<ListenerEntry>();
+  private readonly queue: QueuedTurn[] = [];
+  private readonly idleWaiters: Array<() => void> = [];
+  private readonly emittedApprovals = new Set<string>();
+
+  /** Own broker: hub approvals are stored with task_id NULL. */
+  private readonly approvals: ApprovalBroker;
+
+  private runner: AgentRunner | null = null;
+  /** ACP session id of the in-memory warm handle (null after reap/reset). */
+  private currentSessionId: string | null = null;
+  /**
+   * Whether the CURRENT session accepts image content blocks (spec §3.6):
+   * `agentCapabilities.promptCapabilities.image === true` from the latest
+   * startSession/loadSession result. Reset on /new, reap and stop so the
+   * next turn re-reads it from the fresh session answer.
+   */
+  private sessionSupportsImages = false;
+  private currentController: AbortController | null = null;
+  private reapTimer: ReturnType<typeof setTimeout> | null = null;
+  private turnCounter = 0;
+  private pumping = false;
+  private stopped = false;
+
+  constructor(private readonly deps: HubDeps) {
+    this.db = deps.db;
+    this.secrets = deps.secrets;
+    this.now = deps.now ?? (() => Math.floor(Date.now() / 1000));
+    this.cwd = deps.cwd ?? process.cwd();
+    this.acpIdleTimeoutMs =
+      deps.timeouts?.acpIdleTimeoutMs ?? deps.config.runtime.acpIdleTimeoutSec * 1000;
+    this.approvalTimeoutMs =
+      deps.timeouts?.approvalTimeoutMs ?? deps.config.runtime.approvalTimeoutSec * 1000;
+    this.approvals = new ApprovalBroker(this.db, this.secrets, this.now);
+    this.approvals.onPendingChange = (list) => this.handlePendingChange(list);
+
+    // Forward dispatcher approval_needed events to hub listeners (spec 5.4:
+    // both surfaces must see the approval buttons) while keeping any previous
+    // listener the dispatcher already had.
+    const dispatcher = deps.dispatcher;
+    if (dispatcher !== undefined) {
+      const previous = dispatcher.onEvent;
+      dispatcher.onEvent = (event: DispatcherEvent) => {
+        try {
+          previous?.(event);
+        } catch {
+          // A broken previous listener must not break the dispatcher.
+        }
+        if (event.type === "approval_needed") {
+          this.emit({ type: "approval_needed", approval: event.approval });
+        }
+      };
+    }
+  }
+
+  // ------------------------------------------------------------- subscription
+
+  subscribe(listener: HubListener, options?: { source?: HubSource }): () => void {
+    const entry: ListenerEntry = { listener, source: options?.source ?? null };
+    this.listeners.add(entry);
+    return () => {
+      this.listeners.delete(entry);
+    };
+  }
+
+  /**
+   * The hub's own approval broker (hub approvals carry task_id NULL). The
+   * daemon observes `onResolved` on it for the `approval_resolved` event hook;
+   * `onPendingChange` stays owned by the orchestrator.
+   */
+  get approvalBroker(): ApprovalBroker {
+    return this.approvals;
+  }
+
+  private emit(event: HubEvent): void {
+    for (const entry of [...this.listeners]) {
+      if (
+        event.type === "message" &&
+        entry.source !== null &&
+        event.message.role === "user" &&
+        event.message.source === entry.source
+      ) {
+        continue; // no same-source echo
+      }
+      try {
+        entry.listener(event);
+      } catch {
+        // A broken listener must never break the orchestrator.
+      }
+    }
+  }
+
+  // ------------------------------------------------------------ user messages
+
+  /**
+   * Queues one user message. `attachments` (spec §3.4) are files already saved
+   * on disk by the channel; they are listed in the turn text and — for images,
+   * when the agent advertises image prompts — sent as image blocks.
+   */
+  async handleUserMessage(
+    source: HubSource,
+    content: string,
+    attachments?: Attachment[],
+  ): Promise<HandleResult> {
+    const trimmed = content.trim();
+    if (trimmed.length === 0 && (attachments?.length ?? 0) === 0) return { ok: false, reason: "empty" };
+    if (trimmed.startsWith("/")) return this.handleCommand(source, trimmed);
+
+    const safe = redactSecrets(trimmed, this.secrets);
+    const list = attachments ?? [];
+    const message = appendMessage(this.db, { taskId: null, role: "user", source, content: safe, attachments: list }, this.now());
+    const paths = list.length > 0 ? list.map((a) => a.path) : undefined;
+    if (paths !== undefined) {
+      this.emit({ type: "message", message, files: paths });
+    } else {
+      this.emit({ type: "message", message });
+    }
+    this.queue.push({ source, content: safe, attachments: list });
+    const queued = this.queue.length;
+    this.kickPump();
+    return { ok: true, messageId: message.id, queued };
+  }
+
+  /**
+   * Persists a system/assistant message. `media: true` (spec §3.2) honours
+   * `MEDIA:` directives — ONLY for cron prompt-job output; script output,
+   * `agy-hub send` and task notices must call without it.
+   */
+  postSystemMessage(text: string, options?: { media?: boolean }): StoredMessage {
+    const safe = redactSecrets(text, this.secrets);
+    const { text: body, files } =
+      options?.media === true
+        ? parseMediaDirectives(safe, { maxBytes: this.deps.config.telegram.maxAttachmentBytes })
+        : { text: safe, files: [] };
+    const message = appendMessage(
+      this.db,
+      { taskId: null, role: "assistant", source: "system", content: renderStoredContent(body, files), attachments: [] },
+      this.now(),
+    );
+    if (files.length > 0) {
+      this.emit({ type: "message", message, files });
+    } else {
+      this.emit({ type: "message", message });
+    }
+    return message;
+  }
+
+  // ---------------------------------------------------------------- approvals
+
+  resolveApproval(
+    approvalId: string,
+    allow: boolean,
+    responderSource: string = "cli",
+  ): { ok: boolean; reason?: "not_found" | "already_resolved" } {
+    const own = this.approvals.resolve(approvalId, allow, responderSource);
+    if (own.reason === "not_found" && this.deps.dispatcher !== undefined) {
+      return this.deps.dispatcher.resolveApproval(approvalId, allow, responderSource);
+    }
+    return own;
+  }
+
+  private handlePendingChange(list: ApprovalPending[]): void {
+    for (const pending of list) {
+      if (this.emittedApprovals.has(pending.approvalId)) continue;
+      this.emittedApprovals.add(pending.approvalId);
+      this.emit({ type: "approval_needed", approval: pending });
+    }
+  }
+
+  /** The hub turn's onPermissionRequest: register, announce, await a decision. */
+  private async handlePermissionRequest(
+    sessionId: string,
+    request: AcpPermissionRequest,
+  ): Promise<"allow" | "deny"> {
+    if (request.signal.aborted) return "deny";
+    const pending = this.approvals.register({
+      taskId: null,
+      acpSessionId: sessionId,
+      toolCallId: request.toolCallId,
+      title: request.title,
+      kind: request.kind,
+      preview: redactSecrets(request.preview, this.secrets),
+      signal: request.signal,
+    });
+    return this.approvals.waitDecision(pending.approvalId, this.approvalTimeoutMs);
+  }
+
+  // ------------------------------------------------------------------- status
+
+  get activeSessionId(): string | null {
+    return getHubState(this.db, SESSION_STATE_KEY);
+  }
+
+  get queueLength(): number {
+    return this.queue.length;
+  }
+
+  get busy(): boolean {
+    return this.pumping;
+  }
+
+  /** Resolves once no turn is in flight and the queue is empty. */
+  async idle(): Promise<void> {
+    if (!this.pumping && this.queue.length === 0) return;
+    await new Promise<void>((resolve) => {
+      this.idleWaiters.push(resolve);
+    });
+  }
+
+  // -------------------------------------------------------------------- queue
+
+  /** Defers the pump to a microtask so synchronous enqueue bursts keep their FIFO positions. */
+  private kickPump(): void {
+    if (this.pumping || this.stopped) return;
+    queueMicrotask(() => {
+      void this.pumpLoop();
+    });
+  }
+
+  private async pumpLoop(): Promise<void> {
+    if (this.pumping || this.stopped) return;
+    this.pumping = true;
+    try {
+      while (this.queue.length > 0 && !this.stopped) {
+        const item = this.queue.shift();
+        if (item === undefined) break;
+        try {
+          await this.runTurn(item);
+        } catch {
+          // One failing turn must never break the queue (belt and braces).
+        }
+      }
+    } finally {
+      this.pumping = false;
+      this.flushIdleWaiters();
+      if (!this.stopped && this.queue.length === 0) this.armReap();
+    }
+  }
+
+  private flushIdleWaiters(): void {
+    const waiters = this.idleWaiters.splice(0);
+    for (const resolve of waiters) resolve();
+  }
+
+  // -------------------------------------------------------------------- turns
+
+  private async runTurn(item: QueuedTurn): Promise<void> {
+    this.clearReapTimer();
+    const turnId = ++this.turnCounter;
+    this.emit({ type: "turn_started", turnId, source: item.source });
+    const controller = new AbortController();
+    this.currentController = controller;
+    const deltas: string[] = [];
+
+    let runner: AgentRunner;
+    let sessionId: string;
+    try {
+      const session = await this.ensureSession();
+      runner = session.runner;
+      sessionId = session.sessionId;
+    } catch (err) {
+      this.currentController = null;
+      this.handleTurnError(turnId, err);
+      return;
+    }
+
+    try {
+      const result = await runner.sendPrompt(sessionId, this.buildTurnPrompt(item), {
+        signal: controller.signal,
+        permissionTimeoutMs: PERMISSION_TIMEOUT_MS,
+        onEvent: (event) => {
+          if (event.type === "text_delta") {
+            const text = redactSecrets(event.text, this.secrets);
+            deltas.push(text);
+            this.emit({ type: "turn_text_delta", turnId, text });
+          } else if (event.type === "tool_call") {
+            this.emit({ type: "turn_tool_call", turnId, toolCall: this.redactToolCall(event.toolCall) });
+          }
+        },
+        onPermissionRequest: (request) => this.handlePermissionRequest(sessionId, request),
+      });
+      this.finishTurn(turnId, result, deltas);
+    } catch (err) {
+      if (controller.signal.aborted || isCancelledTurnError(err)) {
+        this.emit({
+          type: "turn_completed",
+          turnId,
+          text: redactSecrets(deltas.join(""), this.secrets),
+          cancelled: true,
+          stopReason: "cancelled",
+        });
+      } else {
+        this.handleTurnError(turnId, err);
+      }
+    } finally {
+      this.currentController = null;
+    }
+  }
+
+  /**
+   * Builds the turn prompt (spec §3.6). Without attachments this is the plain
+   * content string (byte-identical to the pre-media behaviour). With
+   * attachments the text block lists every saved file, and one image block
+   * per image attachment is appended ONLY when the session advertised
+   * `promptCapabilities.image` — documents always stay in the text.
+   */
+  private buildTurnPrompt(item: QueuedTurn): string | PromptBlock[] {
+    if (item.attachments.length === 0) return item.content;
+    const notice = buildAttachmentNotice(item.attachments);
+    const turnText = item.content.length > 0 ? `${item.content}\n\n${notice}` : notice;
+    const blocks: PromptBlock[] = [{ type: "text", text: turnText }];
+    if (this.sessionSupportsImages) {
+      for (const attachment of item.attachments) {
+        if (attachment.kind === "image") blocks.push({ type: "image", path: attachment.path });
+      }
+    }
+    return blocks;
+  }
+
+  private finishTurn(turnId: number, result: AcpTurnResult, deltas: string[]): void {
+    const finalText = result.text.length > 0 ? result.text : deltas.join("");
+    const safeText = redactSecrets(finalText, this.secrets);
+    if (!result.cancelled && isQuotaTurnText(finalText)) {
+      this.emit({ type: "turn_error", turnId, message: safeText, isQuotaError: true });
+      this.postSystemMessage("Quota exhausted; try again later");
+      return;
+    }
+    if (result.cancelled) {
+      this.emit({ type: "turn_completed", turnId, text: safeText, cancelled: true, stopReason: result.stopReason });
+      return;
+    }
+    // MEDIA: directives are honoured ONLY for the model-authored assistant
+    // final (spec §3.2). The persisted content keeps `📎 /abs/path` lines.
+    const maxAttachmentBytes = this.deps.config.telegram.maxAttachmentBytes ?? DEFAULT_MAX_ATTACHMENT_BYTES;
+    const { text: body, files } = parseMediaDirectives(safeText, { maxBytes: maxAttachmentBytes });
+    const content = renderStoredContent(body, files);
+    const message = appendMessage(
+      this.db,
+      { taskId: null, role: "assistant", source: "system", content },
+      this.now(),
+    );
+    const carried = files.length > 0 ? files : undefined;
+    if (carried !== undefined) {
+      this.emit({ type: "message", message, files: carried });
+      this.emit({
+        type: "turn_completed",
+        turnId,
+        text: content,
+        cancelled: false,
+        stopReason: result.stopReason,
+        files: carried,
+      });
+    } else {
+      this.emit({ type: "message", message });
+      this.emit({ type: "turn_completed", turnId, text: content, cancelled: false, stopReason: result.stopReason });
+    }
+  }
+
+  private handleTurnError(turnId: number, err: unknown): void {
+    if (isQuotaErrorValue(err)) {
+      this.emit({ type: "turn_error", turnId, message: "Quota exhausted", isQuotaError: true });
+      this.postSystemMessage("Quota exhausted; try again later");
+      return;
+    }
+    if (isAuthRequiredError(err)) {
+      const message = redactSecrets(describeError(err), this.secrets);
+      this.emit({ type: "turn_error", turnId, message, isQuotaError: false });
+      this.postSystemMessage(
+        "ACP authentication required. Run `agy login`, then send /new to start a fresh hub session.",
+      );
+      return;
+    }
+    const message = redactSecrets(describeError(err), this.secrets);
+    this.emit({ type: "turn_error", turnId, message, isQuotaError: false });
+    this.postSystemMessage(`Turn failed: ${message}`);
+  }
+
+  /** Best-effort redaction of a streamed tool call for hub events. */
+  private redactToolCall(toolCall: AcpToolCallInfo): AcpToolCallInfo {
+    return {
+      ...toolCall,
+      title: typeof toolCall.title === "string" ? redactSecrets(toolCall.title, this.secrets) : toolCall.title,
+      paths: toolCall.paths.map((path) => redactSecrets(path, this.secrets)),
+      rawInput: redactSecretsDeep(toolCall.rawInput, this.secrets),
+    };
+  }
+
+  // ----------------------------------------------------------------- sessions
+
+  /**
+   * Persona / user / memory texts for the hub prompt (chat-ops spec §7), or
+   * undefined without a loader. Every truncation the loader reports is
+   * written to the daemon log once per session start.
+   */
+  private loadMemoryFilesForPrompt(): MemoryFiles | undefined {
+    if (this.deps.loadMemoryFiles === undefined) return undefined;
+    const memory = this.deps.loadMemoryFiles();
+    for (const warning of memory.warnings) this.deps.log?.(`memory file truncated: ${warning}`);
+    return memory;
+  }
+
+  /**
+   * Ensures a runner + session for the next turn:
+   * - warm in-memory handle -> reuse without any runner calls;
+   * - persisted id (after reap/restart) -> loadSession on a fresh runner;
+   * - nothing -> startSession and persist the id.
+   */
+  private async ensureSession(): Promise<{ runner: AgentRunner; sessionId: string }> {
+    let runner = this.runner;
+    if (runner === null) {
+      runner = this.deps.runnerFactory();
+      this.runner = runner;
+    }
+    const saved = getHubState(this.db, SESSION_STATE_KEY);
+    if (this.currentSessionId !== null && saved === this.currentSessionId) {
+      return { runner, sessionId: this.currentSessionId };
+    }
+    // Built only for a session that is about to start or load: the skills
+    // index and the memory files are read from disk here, so each new hub
+    // session sees their current state and a warm turn costs no file reads.
+    const memory = this.loadMemoryFilesForPrompt();
+    const systemPromptAppend = buildHubSystemPrompt(this.deps.config, this.deps.cliBinPath ?? "agy-hub", {
+      workflowTexts: this.deps.workflowTexts,
+      skillsIndex: this.deps.skillsIndex?.(),
+      memory,
+    });
+    if (saved !== null) {
+      try {
+        const loaded = await runner.loadSession(saved, this.cwd, { systemPromptAppend });
+        this.sessionSupportsImages = loaded.agentCapabilities.promptCapabilities?.image === true;
+        this.currentSessionId = saved;
+        return { runner, sessionId: saved };
+      } catch {
+        // Stale or unloadable session: fall through to a fresh session.
+      }
+    }
+    const started = await runner.startSession({
+      cwd: this.cwd,
+      systemPromptAppend,
+      additionalDirectories: this.deps.config.projects.flatMap((project) => project.paths),
+    });
+    this.sessionSupportsImages = started.agentCapabilities.promptCapabilities?.image === true;
+    setHubState(this.db, SESSION_STATE_KEY, redactSecrets(started.sessionId, this.secrets));
+    this.currentSessionId = started.sessionId;
+    return { runner, sessionId: started.sessionId };
+  }
+
+  // --------------------------------------------------------------- idle reap
+
+  private armReap(): void {
+    this.clearReapTimer();
+    if (this.stopped || this.runner === null) return;
+    const timer = setTimeout(() => {
+      this.reapTimer = null;
+      void this.reapNow();
+    }, this.acpIdleTimeoutMs);
+    timer.unref?.(); // never keep the process alive just for the reaper
+    this.reapTimer = timer;
+  }
+
+  private clearReapTimer(): void {
+    if (this.reapTimer !== null) {
+      clearTimeout(this.reapTimer);
+      this.reapTimer = null;
+    }
+  }
+
+  /** Closes the warm ACP process but KEEPS active_acp_session_id for session/load. */
+  private async reapNow(): Promise<void> {
+    const runner = this.runner;
+    this.runner = null;
+    this.currentSessionId = null;
+    // A reaped session is re-loaded on the next turn, which re-reads the
+    // capability from the fresh loadSession result (spec §3.6).
+    this.sessionSupportsImages = false;
+    if (runner !== null) {
+      try {
+        await runner.close();
+      } catch {
+        // Best-effort close.
+      }
+    }
+    this.emit({ type: "session_reaped" });
+  }
+
+  // ----------------------------------------------------------------- commands
+
+  /**
+   * Slash commands handled here (without the leading "/"). Keep in sync with
+   * the switch in handleCommand; exported so the README test derives the
+   * documented list from the implementation.
+   */
+  static readonly CHAT_COMMANDS: readonly string[] = ["new", "stop", "usage", "tasks", "skills", "loop", "search"];
+
+  async handleCommand(source: HubSource, cmd: string): Promise<HandleResult> {
+    void source;
+    const name = (cmd.trim().replace(/^\//, "").split(/\s+/)[0] ?? "").toLowerCase();
+    switch (name) {
+      case "new":
+        return this.commandNew();
+      case "stop":
+        return this.commandStop();
+      case "usage":
+        return this.commandUsage();
+      case "tasks":
+        return this.commandTasks();
+      case "skills":
+        return this.commandSkills();
+      case "loop":
+        return this.commandLoop(cmd);
+      case "search":
+        return this.commandSearch(cmd);
+      default: {
+        this.postSystemMessage(
+          `Unknown command: ${name}. Known: ${HubOrchestrator.CHAT_COMMANDS.map((c) => `/${c}`).join(", ")}`,
+        );
+        return { ok: false, reason: "unknown_command" };
+      }
+    }
+  }
+
+  private dropQueue(): number {
+    const dropped = this.queue.length;
+    this.queue.length = 0;
+    return dropped;
+  }
+
+  private async cancelInFlight(): Promise<void> {
+    this.currentController?.abort();
+    const sessionId = this.currentSessionId;
+    const runner = this.runner;
+    if (sessionId !== null && runner !== null) {
+      try {
+        await runner.cancel(sessionId);
+      } catch {
+        // Best-effort cancel.
+      }
+    }
+  }
+
+  private async commandNew(): Promise<HandleResult> {
+    const droppedQueued = this.dropQueue();
+    await this.cancelInFlight();
+    const sessionId = getHubState(this.db, SESSION_STATE_KEY);
+    const runner = this.runner;
+    if (sessionId !== null && runner !== null) {
+      try {
+        await runner.closeSession(sessionId);
+      } catch {
+        // Best-effort close.
+      }
+    }
+    if (runner !== null) {
+      try {
+        await runner.close();
+      } catch {
+        // Best-effort close.
+      }
+    }
+    this.runner = null;
+    this.currentSessionId = null;
+    this.sessionSupportsImages = false;
+    setHubState(this.db, SESSION_STATE_KEY, null);
+    this.postSystemMessage("Hub session reset");
+    this.emit({ type: "session_reset" });
+    return { ok: true, command: "new", droppedQueued };
+  }
+
+  private async commandStop(): Promise<HandleResult> {
+    if (!this.pumping && this.queue.length === 0) {
+      return { ok: false, reason: "idle" };
+    }
+    const droppedQueued = this.dropQueue();
+    await this.cancelInFlight();
+    this.emit({ type: "stopped", droppedQueued });
+    this.postSystemMessage(`Stopped (dropped ${droppedQueued} queued)`);
+    return { ok: true, command: "stop", droppedQueued };
+  }
+
+  private async commandUsage(): Promise<HandleResult> {
+    let text: string;
+    try {
+      const runUsage = this.deps.runUsage ?? defaultRunUsage;
+      text = redactSecrets(await runUsage(), this.secrets);
+    } catch (err) {
+      text = redactSecrets(describeError(err), this.secrets);
+    }
+    this.postSystemMessage(text);
+    this.emit({ type: "usage", text });
+    return { ok: true, command: "usage", text };
+  }
+
+  private commandTasks(): HandleResult {
+    const active = listTasks(this.db).filter((task) => !TERMINAL_TASK_STATUSES.has(task.status));
+    const text = redactSecrets(
+      active.length === 0
+        ? "No active tasks"
+        : active.map((task) => `${task.id} [${task.status}] ${task.title}`).join("\n"),
+      this.secrets,
+    );
+    this.postSystemMessage(text);
+    return { ok: true, command: "tasks", text };
+  }
+
+  /** Replies with the current skills index (spec §7.3); never throws. */
+  private commandSkills(): HandleResult {
+    const rendered = (this.deps.skillsIndex?.() ?? "").trim();
+    const text = redactSecrets(rendered.length > 0 ? rendered : "No skills yet.", this.secrets);
+    this.postSystemMessage(text);
+    return { ok: true, command: "skills", text };
+  }
+
+  /**
+   * `/loop` (chat-ops spec §5.3): `/loop <interval> <text…>` creates the prompt
+   * job `loop-<slug>-<n>` through `deps.cron`; `/loop stop <id>` removes one,
+   * `/loop list` lists the `loop-*` jobs, anything else prints the usage.
+   * Never throws; a failed daemon-side reload is appended as a ⚠️ line.
+   */
+  private commandLoop(cmd: string): HandleResult {
+    // The reply echoes user text and daemon errors: redact like /usage and /tasks do.
+    const reply = (text: string, ok: boolean, reason?: HandleResult["reason"]): HandleResult => {
+      const safe = redactSecrets(text, this.secrets);
+      this.postSystemMessage(safe);
+      return reason === undefined ? { ok, command: "loop", text: safe } : { ok, command: "loop", text: safe, reason };
+    };
+    const cron = this.deps.cron;
+    if (cron === undefined) {
+      return reply("/loop is unavailable: this hub has no cron control.", false, "invalid");
+    }
+    try {
+      return this.loopDispatch(cron, cmd, reply);
+    } catch (err) {
+      // e.g. a corrupt config.json under the control's loadConfig: a reply, never a throw.
+      return reply(`⚠️ loop failed: ${describeError(err)}`, false, "invalid");
+    }
+  }
+
+  private loopDispatch(
+    cron: CronControl,
+    cmd: string,
+    reply: (text: string, ok: boolean, reason?: HandleResult["reason"]) => HandleResult,
+  ): HandleResult {
+    const rest = stripCommandWord(cmd);
+    if (rest.length === 0) return reply(LOOP_USAGE, false, "empty");
+    const sub = (rest.split(/\s+/)[0] ?? "").toLowerCase();
+
+    if (sub === "stop") {
+      const id = rest.slice(4).trim();
+      if (id.length === 0) return reply(LOOP_USAGE, false, "empty");
+      const result = cron.remove(id);
+      if (!result.removed) {
+        if (result.reload !== null && !result.reload.ok) {
+          return reply(`⚠️ loop stop failed: ${result.reload.error}`, false, "invalid");
+        }
+        return reply(`Unknown loop job: ${id}`, false, "not_found");
+      }
+      const warning = result.reload !== null && !result.reload.ok ? `\n⚠️ not deactivated yet: ${result.reload.error}` : "";
+      return reply(`🔁 stopped ${id}${warning}`, true);
+    }
+
+    if (sub === "list") {
+      const loops = cron.list().filter((entry) => entry.job.id.startsWith("loop-"));
+      if (loops.length === 0) return reply("No loop jobs.", true);
+      const lines = loops.map(({ job, state }) => {
+        const paused = job.paused === true ? " [paused]" : "";
+        const cadence = job.intervalSec !== undefined ? `every ${formatInterval(job.intervalSec)}` : `cron "${job.cron ?? ""}"`;
+        const last = state?.lastStatus ?? "never";
+        const next = state?.nextRunAt ?? "-";
+        return `${job.id}  ${cadence}${paused}  last=${last}  next=${next}  — "${job.prompt ?? ""}"`;
+      });
+      return reply(lines.join("\n"), true);
+    }
+
+    // /loop <interval> <text…>
+    const match = /^(\S+)\s+([\s\S]+)$/.exec(rest);
+    if (match === null) {
+      return reply(`⚠️ missing text after the interval "${sub}"\n${LOOP_USAGE}`, false, "empty");
+    }
+    const interval = match[1]!;
+    const text = match[2]!.trim();
+    if (parseInterval(interval) === null) {
+      return reply(`⚠️ invalid interval "${interval}" — use 30s, 10m, 2h or 1d\n${LOOP_USAGE}`, false, "invalid");
+    }
+    const taken = new Set(cron.list().map((entry) => entry.job.id));
+    const id = nextLoopId(loopSlug(text), taken);
+    const result = cron.add({ id, interval, prompt: text });
+    if (!result.ok) {
+      return reply(`⚠️ loop not created:\n${result.problems.map((problem) => `- ${problem}`).join("\n")}`, false, "invalid");
+    }
+    const warning = result.reload.ok ? "" : `\n⚠️ not activated yet: ${result.reload.error}`;
+    return reply(`🔁 ${id}: every ${interval} — "${text}"\nstop with /loop stop ${id}${warning}`, true);
+  }
+
+  /**
+   * `/search` (chat-ops spec §8): `/search <query>` answers with the top
+   * `SEARCH_CHAT_LIMIT` hits, one line each, without a model turn; a bare
+   * `/search` prints the usage. Never throws; a failing search is a ⚠️ line.
+   */
+  private commandSearch(cmd: string): HandleResult {
+    // The reply echoes stored task text and chat messages: redact like /tasks does.
+    const reply = (text: string, ok: boolean, reason?: HandleResult["reason"]): HandleResult => {
+      const safe = redactSecrets(text, this.secrets);
+      this.postSystemMessage(safe);
+      return reason === undefined ? { ok, command: "search", text: safe } : { ok, command: "search", text: safe, reason };
+    };
+    const query = stripCommandWord(cmd).trim();
+    if (query.length === 0) return reply(SEARCH_USAGE, false, "empty");
+    const search = this.deps.search;
+    if (search === undefined) {
+      return reply("/search is unavailable: this hub has no search index.", false, "invalid");
+    }
+    let hits: SearchHit[];
+    try {
+      hits = search(query, { limit: SEARCH_CHAT_LIMIT });
+    } catch (err) {
+      return reply(`⚠️ search failed: ${describeError(err)}`, false, "invalid");
+    }
+    if (hits.length === 0) return reply(`No hits for "${query}".`, true);
+    // The daemon's dep already applies the limit; a custom dep cannot overflow the chat either.
+    return reply(hits.slice(0, SEARCH_CHAT_LIMIT).map((hit) => formatSearchHit(hit)).join("\n"), true);
+  }
+
+  // --------------------------------------------------------------------- stop
+
+  /** Cancels the in-flight turn, drops the queue, cancels pending approvals, closes the runner. Idempotent. */
+  async stop(): Promise<void> {
+    if (this.stopped) return;
+    this.stopped = true;
+    this.clearReapTimer();
+    this.dropQueue();
+    await this.cancelInFlight();
+    this.approvals.cancelAll();
+    const runner = this.runner;
+    this.runner = null;
+    this.currentSessionId = null;
+    this.sessionSupportsImages = false;
+    if (runner !== null) {
+      try {
+        await runner.close();
+      } catch {
+        // Best-effort close.
+      }
+    }
+    this.flushIdleWaiters();
+  }
+}

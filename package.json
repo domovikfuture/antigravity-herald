@@ -1,0 +1,28 @@
+{
+  "name": "agy-hub",
+  "version": "0.1.0",
+  "description": "Public MIT TypeScript + Bun orchestrator daemon and CLI backed by agy acp --stdio",
+  "type": "module",
+  "license": "MIT",
+  "bin": {
+    "agy-hub": "src/cli.ts"
+  },
+  "engines": {
+    "bun": ">=1.4"
+  },
+  "scripts": {
+    "test": "bun test",
+    "typecheck": "bun x tsc --noEmit",
+    "release:check": "scripts/release-smoke.sh"
+  },
+  "dependencies": {
+    "@agentclientprotocol/sdk": "^2.15.0",
+    "croner": "^11.1.0",
+    "grammy": "^1.48.0",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.4.5",
+    "typescript": "^7.0.2"
+  }
+}
