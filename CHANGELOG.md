@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.1] — 2026-12-18
+
+Release tooling and docs.
+
+### Changed
+
+- **Docs** — the skills spec records the status of its former future-work items (memory facts shipped, non-agy runner rejected, skill import shipped).
+- `scripts/publish-snapshot.sh`: the release commit and its tag are titled with the first line of the version's `CHANGELOG.md` section body instead of the heading date (`agy-hub 0.1.0 — First public release.` for a section that opens with that line; the heading text when the section has none), and the optional public identity — `--identity "<Name <email>>"` or the `AGY_HUB_PUBLIC_IDENTITY` variable — keeps a personal email out of the public commit and tag metadata (used inside the temp release repository only, never written to a git config).
+
+### Fixed
+
+- `agy-hub --version` (and the `daemon_started` hook payload) reads the version from `package.json` instead of a second copy in `src/version.ts` — the release check caught the two disagreeing on a bump; a test now pins them equal.
+
 ## [0.1.0] — 2026-12-17
 
 First public release.

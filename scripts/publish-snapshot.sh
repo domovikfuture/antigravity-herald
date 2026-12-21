@@ -3,8 +3,10 @@
 #
 # The public repository is a list of release snapshots: every run adds one
 # commit `agy-hub <version> — <CHANGELOG headline>` and one annotated tag
-# `v<version>` on top of its main. The private history is never pushed, the
-# public history is never rewritten (no force push, ever).
+# `v<version>` on top of its main. The headline is the first line of the
+# version's CHANGELOG section body (`First public release.` for 0.1.0). The
+# private history is never pushed, the public history is never rewritten (no
+# force push, ever).
 #
 #   1. version = package.json "version" at <ref>; the top released `## [x.y.z]`
 #      heading of CHANGELOG.md must name the same version (else: refused)
@@ -14,7 +16,10 @@
 #   3. <tmp>/repo: --init -> git init + git remote add public <remote> (first
 #      publication); else git clone <remote> (it must already have main) and
 #      its tree is replaced by the snapshot
-#   4. one commit + one annotated tag, made with the user's git identity
+#   4. one commit + one annotated tag, made with the user's git identity — or
+#      with the public identity (--identity / AGY_HUB_PUBLIC_IDENTITY), which
+#      reaches the commit and the tag through the git environment of the temp
+#      repository only and is never written to any git config
 #   5. --push: git push public main, then git push public v<version> — never
 #      forced; a rejected push is reported (exit 1). Without --push: a dry run
 #      that prints a summary and keeps <tmp> (its path is printed)
@@ -28,7 +33,7 @@ set -euo pipefail
 
 usage() {
   cat <<'USAGE'
-usage: scripts/publish-snapshot.sh --remote <url> [--ref <ref>] [--init] [--push] [--help]
+usage: scripts/publish-snapshot.sh --remote <url> [--ref <ref>] [--identity "<Name <email>>"] [--init] [--push] [--help]
 
 Publish a clean snapshot of <ref> to the public repository — the only code
 that pushes (release spec §3.2). The public history is a list of release
@@ -44,16 +49,30 @@ Procedure:
   3. <tmp>/repo: --init -> git init + git remote add public <remote> (first
      publication); otherwise git clone <remote> — the remote must already
      have main — and its tree is replaced by the snapshot
-  4. one commit + one annotated tag v<version>, made with your git identity
-     (user.name / user.email; refused when they are unset)
+  4. one commit + one annotated tag v<version>, made with the public identity
+     (--identity / AGY_HUB_PUBLIC_IDENTITY) when one is given, otherwise with
+     your git identity (user.name / user.email; refused when they are unset)
   5. --push: git push public main, then git push public v<version> — never
      forced; a rejected push is reported (exit 1). Without --push: a dry run
      that prints a summary and keeps <tmp> (its path is printed)
+
+The headline of the release commit (and of its tag) is the first line of the
+version's CHANGELOG section body — after its `## [x.y.z]` heading, before the
+first `###` subsection — with a leading `- ` stripped (`First public release.`
+for 0.1.0); when the section has no such line, it is the heading text after
+the dash (`## [0.1.0] — 2026-12-17` -> `2026-12-17`).
 
 Options:
   --remote <url>   the public repository; or the AGY_HUB_PUBLIC_REMOTE variable.
                    It is never stored in the repository.
   --ref <ref>      commit, tag or branch to publish (default: main)
+  --identity "<Name <email>>"
+                   the name and email the release commit and tag are made with
+                   instead of your git identity — keeps a personal email out
+                   of the public commit metadata; or the AGY_HUB_PUBLIC_IDENTITY
+                   variable (the flag wins). Used inside the temp repository
+                   only: never written to a git config, never stored in the
+                   repository. Anything but `Name <email>` is a usage error.
   --init           first publication: the public repository is still empty
   --push           push; without it nothing leaves the machine
   --help, -h       show this help
@@ -80,6 +99,9 @@ usage_error() {
 
 REMOTE="${AGY_HUB_PUBLIC_REMOTE:-}"
 REF="main"
+# The public identity of the release commit and tag: --identity wins over the
+# AGY_HUB_PUBLIC_IDENTITY variable; empty means "the user's git identity".
+IDENTITY="${AGY_HUB_PUBLIC_IDENTITY:-}"
 INIT=0
 PUSH=0
 
@@ -101,6 +123,14 @@ while [[ $# -gt 0 ]]; do
       REF="$2"
       shift 2
       ;;
+    --identity)
+      if [[ $# -lt 2 || -z "$2" ]]; then
+        echo "error: --identity needs a value" >&2
+        exit 2
+      fi
+      IDENTITY="$2"
+      shift 2
+      ;;
     --init)
       INIT=1
       shift
@@ -120,6 +150,26 @@ while [[ $# -gt 0 ]]; do
 done
 
 [[ -n "$REMOTE" ]] || usage_error "--remote <url> is required (or set AGY_HUB_PUBLIC_REMOTE)"
+
+# The public identity, when one is given, is validated here — before anything
+# is built. `Name <email>`: a non-empty name without angle brackets, an email
+# with exactly one `@` and nothing around it but the brackets. Surrounding
+# whitespace of the whole value is tolerated (a trailing newline from an env
+# file), everything else is a usage error.
+PUBLIC_NAME=""
+PUBLIC_EMAIL=""
+if [[ -n "$IDENTITY" ]]; then
+  IDENTITY="$(printf '%s' "$IDENTITY" | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//')"
+  IDENTITY_RE='^([^<>]+)<([^<>@[:space:]]+@[^<>@[:space:]]+)>$'
+  if [[ ! "$IDENTITY" =~ $IDENTITY_RE ]]; then
+    usage_error "the public identity must look like \"Name <email>\" (got: $IDENTITY)"
+  fi
+  PUBLIC_NAME="$(printf '%s' "${BASH_REMATCH[1]}" | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//')"
+  PUBLIC_EMAIL="${BASH_REMATCH[2]}"
+  if [[ -z "$PUBLIC_NAME" ]]; then
+    usage_error "the public identity must look like \"Name <email>\" — the name is empty (got: $IDENTITY)"
+  fi
+fi
 
 ROOT="$(cd "$(dirname -- "$0")/.." && pwd -P)"
 
@@ -154,9 +204,26 @@ if [[ "$TOP_VERSION" != "$VERSION" ]]; then
   refuse "CHANGELOG.md names $TOP_VERSION but package.json is $VERSION — add a CHANGELOG entry for $VERSION first"
 fi
 
-# The headline is the heading without its `[version]` part (`## [0.1.0] —
-# 2026-12-17` -> `2026-12-17`); the commit and the tag carry the same subject.
-HEADLINE="$(printf '%s' "${BASH_REMATCH[2]}" | sed -E 's/^[[:space:]]*(-|—|–)[[:space:]]*//; s/[[:space:]]+$//')"
+# The headline is the first line of the version's CHANGELOG section body —
+# after its heading, before the next `## [` heading — that comes before the
+# first `###` subsection (a list under a `### Added` is not a headline), with a
+# leading `- ` stripped and trimmed (`First public release.` for 0.1.0). A
+# section with no such line keeps the heading text after its dash
+# (`## [0.1.0] — 2026-12-17` -> `2026-12-17`). A CRLF changelog (an editor
+# that keeps Windows line ends) loses its `\r` first — otherwise a "blank"
+# `\r` line reads as the section's lead. Plain `[ \t]` classes and
+# `index()`: the awk must run on macOS's awk and on mawk alike.
+HEADLINE="$(printf '%s\n' "$CHANGELOG" | awk -v version="$VERSION" '
+  { sub(/\r$/, "") }
+  index($0, "## [" version "]") == 1 { in_section = 1; next }
+  in_section && /^## \[/ { exit }
+  in_section && /^###/ { exit }
+  in_section && /[^ \t]/ { print; exit }
+')"
+HEADLINE="$(printf '%s\n' "$HEADLINE" | sed -E 's/^[[:space:]]*-[[:space:]]+//; s/^[[:space:]]+//; s/[[:space:]]+$//')"
+if [[ -z "$HEADLINE" ]]; then
+  HEADLINE="$(printf '%s' "${BASH_REMATCH[2]}" | sed -E 's/^[[:space:]]*(-|—|–)[[:space:]]*//; s/[[:space:]]+$//')"
+fi
 SUBJECT="agy-hub $VERSION"
 if [[ -n "$HEADLINE" ]]; then
   SUBJECT="$SUBJECT — $HEADLINE"
@@ -195,12 +262,19 @@ trap 'exit 143' TERM
 # An unexpected failure of any kind is a refusal (exit 1), never git's 128.
 trap 'echo "error: unexpected failure (exit $?) — nothing was pushed" >&2; exit 1' ERR
 
-# The release is committed under the user's git identity, in the release
-# repository (a fresh clone or init, so only the global/system config counts).
-GIT_NAME="$(git -C "$WORK" config user.name || true)"
-GIT_EMAIL="$(git -C "$WORK" config user.email || true)"
-if [[ -z "$GIT_NAME" || -z "$GIT_EMAIL" ]]; then
-  refuse "user.name and user.email are not set — a release is committed under your git identity"
+# The release is committed under the public identity when one is given;
+# otherwise under the user's git identity, read in the release repository (a
+# fresh clone or init, so only the global/system config counts). The summary
+# names the identity either way, so a dry run shows what a push would publish.
+if [[ -n "$PUBLIC_NAME" ]]; then
+  GIT_NAME="$PUBLIC_NAME"
+  GIT_EMAIL="$PUBLIC_EMAIL"
+else
+  GIT_NAME="$(git -C "$WORK" config user.name || true)"
+  GIT_EMAIL="$(git -C "$WORK" config user.email || true)"
+  if [[ -z "$GIT_NAME" || -z "$GIT_EMAIL" ]]; then
+    refuse "user.name and user.email are not set — a release is committed under your git identity (or give --identity \"Name <email>\" / AGY_HUB_PUBLIC_IDENTITY)"
+  fi
 fi
 
 # --------------------------------------------------------------------------- #
@@ -289,6 +363,16 @@ fi
 # 4. One commit, one annotated tag.
 # --------------------------------------------------------------------------- #
 
+# The public identity reaches the commit (its author and committer) and the
+# tag (its tagger) through the git environment of this process only — from
+# here on every git call targets the release repository or reads the private
+# checkout — and is never written to a git config: not the caller's, not the
+# release repository's.
+if [[ -n "$PUBLIC_NAME" ]]; then
+  export GIT_AUTHOR_NAME="$PUBLIC_NAME" GIT_AUTHOR_EMAIL="$PUBLIC_EMAIL"
+  export GIT_COMMITTER_NAME="$PUBLIC_NAME" GIT_COMMITTER_EMAIL="$PUBLIC_EMAIL"
+fi
+
 if git -C "$REPO" rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
   refuse "$TAG is already published — bump the version in package.json and add a CHANGELOG entry for the new one first"
 fi
@@ -343,6 +427,7 @@ echo "  version: $VERSION"
 echo "  tree:    $FILES files, $BYTES bytes"
 echo "  commit:  $COMMIT_ID $SUBJECT"
 echo "  tag:     $TAG ($TAG_ID)"
+echo "  identity: $GIT_NAME <$GIT_EMAIL>"
 if [[ "$UNCHANGED" == "1" ]]; then
   echo "  note:    the public main already carried this tree — its commit was tagged, not committed again"
 fi

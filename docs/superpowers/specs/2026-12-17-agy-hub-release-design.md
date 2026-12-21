@@ -46,11 +46,11 @@ The **only** code that pushes. Two modes, selected by the state of the public re
 
 Procedure:
 
-1. `--remote <url>` (or `AGY_HUB_PUBLIC_REMOTE`), `--ref <ref>` (default `main`), `--push` (absent → dry run). The remote is never stored in the repository.
+1. `--remote <url>` (or `AGY_HUB_PUBLIC_REMOTE`), `--ref <ref>` (default `main`), `--identity "<Name <email>>"` (or `AGY_HUB_PUBLIC_IDENTITY`; the flag wins), `--push` (absent → dry run). The remote and the identity are never stored in the repository; a malformed identity is a usage error before anything is built.
 2. Version = `package.json` `version`; the `CHANGELOG.md` top entry must name the same version (refuse otherwise: "add a CHANGELOG entry for x.y.z first").
 3. Snapshot = `git archive --format=tar <ref>` into `$TMP/snap` → `bun install --frozen-lockfile` → `bun test ./test/examples.test.ts` inside the snapshot (the hygiene scan runs on the exact bytes that will be published; a red test stops the publication).
 4. Repository under `$TMP/repo`: `--init` → `git init` + `git remote add public <remote>`; else `git clone --quiet <remote> .`. The working tree is replaced by the snapshot (`git rm -r --cached` of everything tracked, then copy the snapshot, `git add -A`; the `.gitignore` comes with the snapshot).
-5. One commit `agy-hub <version> — <CHANGELOG headline>`; an annotated tag `v<version>`. The committer is the user's git identity (`user.name`/`user.email`); the script refuses when they are unset.
+5. One commit `agy-hub <version> — <CHANGELOG headline>`; an annotated tag `v<version>`. The headline is the first non-blank line of that version's `CHANGELOG.md` section body (after its heading, before the next `## [` heading and before the first `###` subsection), with a leading `- ` stripped and trimmed — `agy-hub 0.1.0 — First public release.` — and falls back to the heading text after its dash when the section has no such line. The committer is the user's git identity (`user.name`/`user.email`; the script refuses when they are unset), or exactly the public identity when `--identity "<Name <email>>"` / `AGY_HUB_PUBLIC_IDENTITY` is given: it is the commit's author and committer and the tag's tagger, passed through the git environment (`GIT_AUTHOR_*`, `GIT_COMMITTER_*`) inside the temp repository only — never written to any git config — and the config identity is then not needed; the dry run's summary names the identity.
 6. Dry run prints the summary (files, bytes, commit and tag ids, the remote) and leaves `$TMP` for inspection; `--push` runs `git push public main` and `git push public v<version>` (never `--force`; a rejected non-fast-forward is reported, never overridden).
 7. Exit codes: `0` pushed (or dry run ok), `1` refused (hygiene, CHANGELOG, identity, remote problems), `2` usage.
 
@@ -72,6 +72,7 @@ On `push` and `pull_request`: `oven-sh/setup-bun` (Bun ≥ 1.4), `bun install --
 - `scripts/release-smoke.sh --help` and `scripts/publish-snapshot.sh --help` exit 0 and print usage; both files are executable (`0o755`).
 - `ci.yml` contains `bun install --frozen-lockfile`, `bun test`, both `tsc` lines, and no `secrets.` reference.
 - `publish-snapshot.sh` dry run against a **local bare repository** (`git init --bare` in a temp dir as `--remote`, `--init`): the temp repository gets exactly one commit, one annotated tag `v<version>`, and `git ls-tree -r HEAD` equals `git ls-tree -r <ref>` of the private repository; with a second run (no `--init`) against the same bare repository the public history has two commits and two tags; `--push` to the bare repository is exercised in the test (a local path, no network); a CHANGELOG/version mismatch refuses with exit 1 and pushes nothing.
+- The release headline comes from the CHANGELOG section body: the real `CHANGELOG.md` (a one-line lead), a fixture release with a lead line, a fixture section of `###` lists only (fallback to the heading text), a fixture bullet lead (the `- ` stripped) and a fixture CRLF changelog (the `\r` of a blank line is not the lead); the public identity (`--identity` and `AGY_HUB_PUBLIC_IDENTITY`) is the commit's author, committer and the tag's tagger, needs no git config identity, is written to no config file, and a malformed value is a usage error.
 
 ## 4. Failure modes
 
@@ -81,7 +82,8 @@ On `push` and `pull_request`: `oven-sh/setup-bun` (Bun ≥ 1.4), `bun install --
 | doctor reports a failure | smoke exits 1 and prints the doctor lines |
 | CHANGELOG version ≠ package.json | publish refuses, exit 1 |
 | hygiene test red in the snapshot | publish refuses, exit 1, nothing committed |
-| git identity unset | publish refuses, exit 1 |
+| git identity unset | publish refuses, exit 1 (not needed when a public identity is given) |
+| public identity malformed | usage error, exit 2, before anything is built |
 | non-fast-forward push rejected | publish reports it, exit 1, never `--force` |
 | `--remote` missing and env unset | usage error, exit 2 |
 

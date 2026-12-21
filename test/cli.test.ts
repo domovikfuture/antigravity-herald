@@ -160,7 +160,8 @@ describe("runCli help & dispatch", () => {
   test("--version prints the version", async () => {
     const io = makeIO();
     expect(await runCli(["--version"], io)).toBe(0);
-    expect(io.out()).toContain("0.1.0");
+    const pkg = JSON.parse(readFileSync(join(import.meta.dir, "..", "package.json"), "utf8")) as { version: string };
+    expect(io.out()).toContain(`"version":"${pkg.version}"`);
   });
 
   test("unknown command exits 1 with a hint", async () => {

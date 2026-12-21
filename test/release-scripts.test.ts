@@ -17,9 +17,15 @@
 // repositories (`git init --bare` in a temp dir passed as --remote): the
 // first publication, a second release, every refusal. No test touches the
 // network: the remote is always a path, and the machine's git config is
-// replaced by a test identity so the runs do not depend on it.
+// replaced by a test identity so the runs do not depend on it. The tests pin
+// the release headline rule — the headline is the first line of the version's
+// CHANGELOG section body, the heading text when the body has none — and the
+// public identity override (`--identity` / `AGY_HUB_PUBLIC_IDENTITY`), which
+// is never written to any git config.
 
 import { afterAll, describe, expect, test } from "bun:test";
+
+import { CLI_VERSION } from "../src/version";
 import { appendFileSync, copyFileSync, cpSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -45,6 +51,11 @@ describe("release preparation", () => {
 
     const pkg = JSON.parse(readFileSync(join(repoRoot, "package.json"), "utf8")) as { version: string };
     expect(topChangelogVersion(readFileSync(changelogPath, "utf8"))).toBe(pkg.version);
+  });
+
+  test("CLI_VERSION is package.json's version — one source of truth, so a bump reaches --version and the daemon_started hook", () => {
+    const pkg = JSON.parse(readFileSync(join(repoRoot, "package.json"), "utf8")) as { version: string };
+    expect(CLI_VERSION).toBe(pkg.version);
   });
 });
 
@@ -246,23 +257,52 @@ const packageVersion = (JSON.parse(readFileSync(join(repoRoot, "package.json"), 
 
 /**
  * The commit subject the script must produce: `agy-hub <version> — <headline>`,
- * where the headline is the top released CHANGELOG heading without its
- * `[version]` part (`## [0.1.0] — 2026-12-17` -> `2026-12-17`).
+ * where the headline is the first non-blank line of the released version's
+ * CHANGELOG section body — the lines after its `## [<version>]` heading, up to
+ * the next `## [` heading or the section's first `###` subsection — with a
+ * leading `- ` stripped. When the section body has no such line (only `###`
+ * subsections or blanks), the headline is the heading text after the dash.
  */
 function expectedReleaseSubject(): string {
-  const heading = readFileSync(join(repoRoot, "CHANGELOG.md"), "utf8")
-    .split("\n")
-    .find((line) => /^## \[[^\]]+\]/.test(line) && !line.startsWith("## [Unreleased]"));
-  if (heading === undefined) throw new Error("CHANGELOG.md has no released heading");
-  const headline = heading.replace(/^## \[[^\]]+\]/, "").replace(/^\s*[-—–]\s*/, "").trimEnd();
+  const changelog = readFileSync(join(repoRoot, "CHANGELOG.md"), "utf8").split("\n");
+  const headingIndex = changelog.findIndex((line) => /^## \[[^\]]+\]/.test(line) && !line.startsWith("## [Unreleased]"));
+  if (headingIndex === -1) throw new Error("CHANGELOG.md has no released heading");
+  const heading = changelog[headingIndex]!;
+  // The section body: the lines after the heading, up to the next `## [`
+  // heading or the section's first `###` subsection.
+  const body: string[] = [];
+  for (const line of changelog.slice(headingIndex + 1)) {
+    if (/^## \[/.test(line) || /^###/.test(line)) break;
+    body.push(line);
+  }
+  const lead = body.find((line) => line.trim().length > 0);
+  const headline =
+    lead === undefined
+      ? heading.replace(/^## \[[^\]]+\]/, "").replace(/^\s*[-—–]\s*/, "").trimEnd()
+      : lead.replace(/^\s*-\s+/, "").trim();
   return headline.length > 0 ? `agy-hub ${packageVersion} — ${headline}` : `agy-hub ${packageVersion}`;
 }
 
-/** The next patch version after package.json — the second release of the tests. */
-const nextVersion = packageVersion.replace(/\.(\d+)$/, (_, last: string) => `.${Number(last) + 1}`);
+/** The next patch version after `version`: 0.1.0 -> 0.1.1. */
+function nextPatch(version: string): string {
+  return version.replace(/\.(\d+)$/, (_, last: string) => `.${Number(last) + 1}`);
+}
 
-const DROPPED_ENV_KEYS = new Set(["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_CONFIG_COUNT", "AGY_HUB_PUBLIC_REMOTE"]);
+/** The next patch version after package.json — the second release of the tests. */
+const nextVersion = nextPatch(packageVersion);
+const thirdVersion = nextPatch(nextVersion);
+const fourthVersion = nextPatch(thirdVersion);
+const fifthVersion = nextPatch(fourthVersion);
+
+const DROPPED_ENV_KEYS = new Set(["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_CONFIG_COUNT", "AGY_HUB_PUBLIC_REMOTE", "AGY_HUB_PUBLIC_IDENTITY"]);
 const DROPPED_ENV_PREFIXES = ["GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_", "GIT_AUTHOR_", "GIT_COMMITTER_"];
+
+/** The git identity of every test run: agy-hub release test <release-test@example.invalid>. */
+const TEST_IDENTITY_NAME = "agy-hub release test";
+const TEST_IDENTITY_EMAIL = "release-test@example.invalid";
+const TEST_IDENTITY = `${TEST_IDENTITY_NAME} <${TEST_IDENTITY_EMAIL}>`;
+/** A public identity for the override tests — the reserved `.invalid` TLD, like the test identity. */
+const PUBLIC_IDENTITY = "Public Maintainer <public-maintainer@example.invalid>";
 
 /**
  * The environment of every git call and script run of these tests: the
@@ -277,7 +317,7 @@ function gitTestEnv(tmp: string, identity: "set" | "unset"): Record<string, stri
     env[key] = value;
   }
   const config = join(tmp, "gitconfig");
-  writeFileSync(config, "[user]\n\tname = agy-hub release test\n\temail = release-test@example.invalid\n");
+  writeFileSync(config, `[user]\n\tname = ${TEST_IDENTITY_NAME}\n\temail = ${TEST_IDENTITY_EMAIL}\n`);
   env.GIT_CONFIG_GLOBAL = identity === "set" ? config : "/dev/null";
   env.GIT_CONFIG_NOSYSTEM = "1";
   env.TMPDIR = tmp;
@@ -289,6 +329,13 @@ function git(cwd: string, args: string[], env: Record<string, string>): string {
   const run = Bun.spawnSync(["git", ...args], { cwd, env, stdout: "pipe", stderr: "pipe" });
   if (run.exitCode !== 0) throw new Error(`git ${args.join(" ")} failed: ${run.stderr.toString()}`);
   return run.stdout.toString().trim();
+}
+
+/** `author, committer` of HEAD in `cwd` (`Name <email>` each) and the tagger of its only tag. */
+function identities(cwd: string, env: Record<string, string>): { author: string; committer: string; tagger: string } {
+  const [author, committer] = git(cwd, ["log", "-1", "--format=%an <%ae>%n%cn <%ce>"], env).split("\n");
+  const tagger = git(cwd, ["for-each-ref", "refs/tags", "--format=%(taggername) %(taggeremail)"], env);
+  return { author: author!, committer: committer!, tagger };
 }
 
 function runPublish(script: string, args: string[], env: Record<string, string>): { exitCode: number; stdout: string; stderr: string } {
@@ -316,6 +363,12 @@ interface CloneFixture {
   mismatch: string;
   /** The CHANGELOG entry and a docs change on top: a publishable second release. */
   release: string;
+  /** The third release — a CHANGELOG section of `###` lists only: the headline falls back to the heading text. */
+  listsOnly: string;
+  /** The fourth release — its section lead is a bullet: the headline is the bullet's text without the `- `. */
+  bullet: string;
+  /** The fifth release — its CHANGELOG has CRLF line ends: the `\r` of a blank line is not the section's lead. */
+  crlf: string;
   /** A file tracked despite the snapshot's own .gitignore: the release tree would lose it. */
   ignored: string;
   /** A file the hygiene test rejects: the publication must stop. */
@@ -343,13 +396,47 @@ function releases(tmp: string): CloneFixture {
     return git(dir, ["rev-parse", "HEAD"], env);
   };
 
+  /**
+   * `changelog` with one more released section — `## [version] — date` and
+   * its body — on top of the released ones, below whatever `## [Unreleased]`
+   * holds (its own bullets must not end up inside the new section).
+   */
+  const withRelease = (changelog: string, version: string, date: string, body: string): string =>
+    changelog.replace(/^## \[(?!Unreleased\])/m, `## [${version}] — ${date}\n\n${body}\n\n## [`);
+  const bump = (from: string, to: string): void => {
+    writeFileSync(join(dir, "package.json"), readFileSync(join(dir, "package.json"), "utf8").replace(`"version": "${from}"`, `"version": "${to}"`));
+  };
+  const addSection = (version: string, date: string, body: string): void => {
+    writeFileSync(join(dir, "CHANGELOG.md"), withRelease(readFileSync(join(dir, "CHANGELOG.md"), "utf8"), version, date, body));
+  };
+
   writeFileSync(join(dir, "package.json"), readFileSync(join(dir, "package.json"), "utf8").replace(`"version": "${packageVersion}"`, `"version": "${nextVersion}"`));
   const mismatch = commit("bump the version without a CHANGELOG entry");
 
-  const changelog = readFileSync(join(dir, "CHANGELOG.md"), "utf8");
-  writeFileSync(join(dir, "CHANGELOG.md"), changelog.replace("## [Unreleased]\n", `## [Unreleased]\n\n## [${nextVersion}] — 2026-12-18\n\nA docs change.\n`));
+  addSection(nextVersion, "2026-12-18", "A docs change.");
   appendFileSync(join(dir, "README.md"), "\nA docs change for the second release.\n");
   const release = commit("the second release");
+
+  // The third release: its CHANGELOG section is only `###` lists, so the
+  // release headline falls back to the heading text after the dash.
+  bump(nextVersion, thirdVersion);
+  addSection(thirdVersion, "2026-12-19", "### Added\n\n- A list item that is not a headline.");
+  const listsOnly = commit("the third release: a CHANGELOG section of ### lists only");
+
+  // The fourth release: its CHANGELOG section lead is a bullet, so the
+  // headline is the bullet's text without the `- ` (the `###` subsection is
+  // skipped).
+  bump(thirdVersion, fourthVersion);
+  addSection(fourthVersion, "2026-12-20", "- Cron failures are reported in chat.\n\n### Fixed\n\n- Cron failures.");
+  const bullet = commit("the fourth release: a bullet as the section lead");
+
+  // The fifth release: its CHANGELOG carries CRLF line ends (an editor that
+  // keeps them) — the headline must still be the section's lead line, not
+  // the `\r` of the blank line after the heading.
+  bump(fourthVersion, fifthVersion);
+  addSection(fifthVersion, "2026-12-21", "A CRLF changelog still has a headline.");
+  writeFileSync(join(dir, "CHANGELOG.md"), readFileSync(join(dir, "CHANGELOG.md"), "utf8").replace(/\n/g, "\r\n"));
+  const crlf = commit("the fifth release: the CHANGELOG with CRLF line ends");
 
   // Tracked despite the snapshot's own `*.log` rule: `git add -A` would
   // silently drop it from the release, so the script must refuse this ref.
@@ -361,7 +448,7 @@ function releases(tmp: string): CloneFixture {
   writeFileSync(join(dir, "leak.txt"), `token sk-${"a".repeat(20)}\n`);
   const leaky = commit("a file the hygiene test rejects");
 
-  cloneFixture = { dir, env, mismatch, release, ignored, leaky };
+  cloneFixture = { dir, env, mismatch, release, listsOnly, bullet, crlf, ignored, leaky };
   return cloneFixture;
 }
 
@@ -428,11 +515,22 @@ describe("publication — scripts/publish-snapshot.sh", () => {
     expect(code).not.toMatch(/(^|\s)-f(\s|$)/m);
   });
 
-  test("--help exits 0 and prints the usage (flags, the env variable, the exit codes)", () => {
+  test("--help exits 0 and prints the usage (flags, the environment variables, the exit codes)", () => {
     const run = runPublish(publishFrom(), ["--help"], gitTestEnv(makeScratch(), "set"));
     expect(run.exitCode).toBe(0);
-    expect(run.stdout).toContain("usage: scripts/publish-snapshot.sh --remote <url> [--ref <ref>] [--init] [--push] [--help]");
-    for (const token of ["--remote <url>", "AGY_HUB_PUBLIC_REMOTE", "--ref <ref>", "--init", "--push", "--help"]) {
+    expect(run.stdout).toContain(`usage: scripts/publish-snapshot.sh --remote <url> [--ref <ref>] [--identity "<Name <email>>"] [--init] [--push] [--help]`);
+    for (
+      const token of [
+        "--remote <url>",
+        "AGY_HUB_PUBLIC_REMOTE",
+        "--ref <ref>",
+        `--identity "<Name <email>>"`,
+        "AGY_HUB_PUBLIC_IDENTITY",
+        "--init",
+        "--push",
+        "--help",
+      ]
+    ) {
       expect(run.stdout).toContain(token);
     }
     expect(run.stdout).toContain("Exit codes: 0 pushed (or dry run ok), 1 refused, 2 usage error.");
@@ -458,6 +556,27 @@ describe("publication — scripts/publish-snapshot.sh", () => {
     expect(valuelessRef.exitCode).toBe(2);
     expect(valuelessRef.stderr).toContain("--ref needs a value");
 
+    const valuelessIdentity = runPublish(publishFrom(), ["--remote", "unused", "--identity"], env);
+    expect(valuelessIdentity.exitCode).toBe(2);
+    expect(valuelessIdentity.stderr).toContain("--identity needs a value");
+
+    expect(publishTempDirs(tmp)).toEqual([]);
+  });
+
+  test("a malformed public identity (--identity or AGY_HUB_PUBLIC_IDENTITY) is a usage error (exit 2) before anything is built", () => {
+    const tmp = makeScratch();
+    const env = gitTestEnv(tmp, "set");
+
+    const malformed = ["No Brackets", "Name <not-an-email>", "Name <a@b> extra", " <a@b>", "Name <a b@c.d>"];
+    const flagged = malformed.map((sample) => runPublish(publishFrom(), ["--remote", "unused", "--identity", sample], env));
+    const fromEnv = runPublish(publishFrom(), ["--remote", "unused"], { ...env, AGY_HUB_PUBLIC_IDENTITY: "nope at all" });
+
+    for (const run of [...flagged, fromEnv]) {
+      expect(run.exitCode).toBe(2);
+      expect(run.stderr).toContain(`must look like "Name <email>"`);
+      expect(run.stdout).not.toMatch(/^ok /m);
+    }
+    // Validated before anything is built: no temp directory is left behind.
     expect(publishTempDirs(tmp)).toEqual([]);
   });
 
@@ -497,6 +616,14 @@ describe("publication — scripts/publish-snapshot.sh", () => {
     expect(git(repo, ["log", "-1", "--format=%s"], env)).toBe(subject);
     expect(git(repo, ["tag", "-l", "--format=%(contents:subject)"], env)).toBe(subject);
     expect(git(repo, ["remote", "get-url", "public"], env)).toBe(bare);
+
+    // Without an override the release is made under the test git identity:
+    // the commit's author and committer and the tag's tagger, all of them.
+    const ids = identities(repo, env);
+    expect(ids.author).toBe(TEST_IDENTITY);
+    expect(ids.committer).toBe(TEST_IDENTITY);
+    expect(ids.tagger).toBe(TEST_IDENTITY);
+    expect(run.stdout).toContain(`  identity: ${TEST_IDENTITY}`);
 
     // The published tree is exactly the tree of the private checkout's HEAD.
     const checkoutTree = git(publicationSource(), ["ls-tree", "-r", "HEAD"], env);
@@ -566,6 +693,60 @@ describe("publication — scripts/publish-snapshot.sh", () => {
     expect(publishTempDirs(tmp)).toEqual([]);
   });
 
+  test("AGY_HUB_PUBLIC_IDENTITY: the commit and the tag carry exactly the public identity, the git config identity is not needed and nothing is written to any config", () => {
+    const tmp = makeScratch();
+    const env = { ...gitTestEnv(tmp, "set"), AGY_HUB_PUBLIC_IDENTITY: PUBLIC_IDENTITY };
+    const bare = makeBare(tmp, env);
+    const gitconfigBefore = readFileSync(join(tmp, "gitconfig"), "utf8");
+
+    const run = runPublish(publishFrom(), ["--init", "--ref", "HEAD", "--remote", bare], env);
+    expect(run.exitCode).toBe(0);
+    const kept = /^kept: (.+)$/m.exec(run.stdout)?.[1];
+    expect(kept).toBeDefined();
+    const repo = join(kept!, "repo");
+    const ids = identities(repo, env);
+    expect(ids.author).toBe(PUBLIC_IDENTITY);
+    expect(ids.committer).toBe(PUBLIC_IDENTITY);
+    expect(ids.tagger).toBe(PUBLIC_IDENTITY);
+    expect(run.stdout).toContain(`  identity: ${PUBLIC_IDENTITY}`);
+
+    // The override is never written to a git config: the caller's global
+    // config is untouched and the release repository's own config does not
+    // carry it either.
+    const gitconfigAfter = readFileSync(join(tmp, "gitconfig"), "utf8");
+    expect(gitconfigAfter).toBe(gitconfigBefore);
+    expect(gitconfigAfter).not.toContain("public-maintainer");
+    expect(readFileSync(join(repo, ".git", "config"), "utf8")).not.toContain("public-maintainer");
+  });
+
+  test("the public identity replaces the git identity entirely: with no git config identity the release is still made, pushed, and carries only the public identity", () => {
+    const tmp = makeScratch();
+    const env = { ...gitTestEnv(tmp, "unset"), AGY_HUB_PUBLIC_IDENTITY: PUBLIC_IDENTITY };
+    const bare = makeBare(tmp, env);
+
+    const run = runPublish(publishFrom(), ["--init", "--push", "--ref", "HEAD", "--remote", bare], env);
+    expect(run.exitCode).toBe(0);
+    const ids = identities(bare, env);
+    expect(ids.author).toBe(PUBLIC_IDENTITY);
+    expect(ids.committer).toBe(PUBLIC_IDENTITY);
+    expect(ids.tagger).toBe(PUBLIC_IDENTITY);
+    expect(publishTempDirs(tmp)).toEqual([]);
+  });
+
+  test("--identity wins over AGY_HUB_PUBLIC_IDENTITY", () => {
+    const tmp = makeScratch();
+    const flagIdentity = "Flag Identity <flag-identity@example.invalid>";
+    const env = { ...gitTestEnv(tmp, "set"), AGY_HUB_PUBLIC_IDENTITY: PUBLIC_IDENTITY };
+    const bare = makeBare(tmp, env);
+
+    const run = runPublish(publishFrom(), ["--init", "--push", "--ref", "HEAD", "--remote", bare, "--identity", flagIdentity], env);
+    expect(run.exitCode).toBe(0);
+    const ids = identities(bare, env);
+    expect(ids.author).toBe(flagIdentity);
+    expect(ids.committer).toBe(flagIdentity);
+    expect(ids.tagger).toBe(flagIdentity);
+  });
+
   test("CHANGELOG/version mismatch: exit 1, nothing pushed; the fixed ref appends a second commit and tag", () => {
     const tmp = makeScratch();
     const fixture = releases(tmp);
@@ -594,7 +775,8 @@ describe("publication — scripts/publish-snapshot.sh", () => {
     expect(git(bare, ["tag", "-l"], fixture.env)).toBe(`v${packageVersion}\nv${nextVersion}`);
     expect(git(bare, ["rev-parse", `v${packageVersion}^{commit}`], fixture.env)).toBe(firstCommit);
     expect(git(bare, ["rev-parse", "main^"], fixture.env)).toBe(firstCommit);
-    expect(git(bare, ["log", "-1", "--format=%s", "main"], fixture.env)).toBe(`agy-hub ${nextVersion} — 2026-12-18`);
+    expect(git(bare, ["log", "-1", "--format=%s", "main"], fixture.env)).toBe(`agy-hub ${nextVersion} — A docs change.`);
+    expect(git(bare, ["tag", "-l", "--format=%(contents:subject)", `v${nextVersion}`], fixture.env)).toBe(`agy-hub ${nextVersion} — A docs change.`);
     expect(git(bare, ["ls-tree", "-r", "main"], fixture.env)).toBe(git(fixture.dir, ["ls-tree", "-r", fixture.release], fixture.env));
   });
 
@@ -626,5 +808,39 @@ describe("publication — scripts/publish-snapshot.sh", () => {
     expect(run.stdout).not.toMatch(/^(ok   [6-9]|pushed)/m);
     expect(git(bare, ["for-each-ref"], fixture.env)).toBe("");
     expect(publishTempDirs(tmp)).toEqual([]);
+  });
+
+  test("the release headline comes from the CHANGELOG section body: a ### lists-only section falls back to the heading text, a bullet lead is stripped of its dash, CRLF line ends change nothing", () => {
+    const tmp = makeScratch();
+    const fixture = releases(tmp);
+    const bare = makeBare(tmp, fixture.env);
+    const script = join(fixture.dir, "scripts", "publish-snapshot.sh");
+
+    // Third release: its CHANGELOG section is only `###` lists — the headline
+    // falls back to the heading text after the dash.
+    const third = runPublish(script, ["--init", "--push", "--ref", fixture.listsOnly, "--remote", bare], fixture.env);
+    expect(third.exitCode).toBe(0);
+    expect(git(bare, ["log", "-1", "--format=%s", "main"], fixture.env)).toBe(`agy-hub ${thirdVersion} — 2026-12-19`);
+    expect(git(bare, ["tag", "-l", "--format=%(contents:subject)"], fixture.env)).toBe(`agy-hub ${thirdVersion} — 2026-12-19`);
+
+    // Fourth release: its section lead is a bullet — the headline is the
+    // bullet's text without the `- `; the `###` subsection is skipped. (Two
+    // tags exist now, so the tag subject is read from its ref, not from
+    // `tag -l`, which would print one line per tag.)
+    const fourth = runPublish(script, ["--push", "--ref", fixture.bullet, "--remote", bare], fixture.env);
+    expect(fourth.exitCode).toBe(0);
+    expect(git(bare, ["log", "-1", "--format=%s", "main"], fixture.env)).toBe(`agy-hub ${fourthVersion} — Cron failures are reported in chat.`);
+    expect(git(bare, ["tag", "-l", "--format=%(contents:subject)", `v${fourthVersion}`], fixture.env)).toBe(`agy-hub ${fourthVersion} — Cron failures are reported in chat.`);
+    expect(git(bare, ["rev-list", "--count", "main"], fixture.env)).toBe("2");
+    expect(git(bare, ["tag", "-l"], fixture.env)).toBe(`v${thirdVersion}\nv${fourthVersion}`);
+
+    // Fifth release: the CHANGELOG carries CRLF line ends — the `\r` of the
+    // blank line after the heading is not the lead; the headline is the
+    // section's lead line, as with LF.
+    const fifth = runPublish(script, ["--push", "--ref", fixture.crlf, "--remote", bare], fixture.env);
+    expect(fifth.exitCode).toBe(0);
+    expect(git(bare, ["log", "-1", "--format=%s", "main"], fixture.env)).toBe(`agy-hub ${fifthVersion} — A CRLF changelog still has a headline.`);
+    expect(git(bare, ["tag", "-l", "--format=%(contents:subject)", `v${fifthVersion}`], fixture.env)).toBe(`agy-hub ${fifthVersion} — A CRLF changelog still has a headline.`);
+    expect(git(bare, ["rev-list", "--count", "main"], fixture.env)).toBe("3");
   });
 });

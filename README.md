@@ -75,7 +75,7 @@ git clone https://github.com/domovikfuture/agy-hub.git
 cd agy-hub
 bun install
 bun link                      # exposes the `agy-hub` binary on your PATH
-agy-hub --version             # prints {"name":"agy-hub","version":"0.1.0"} (version from package.json)
+agy-hub --version             # prints {"name":"agy-hub","version":"0.1.1"} (version from package.json)
 ```
 
 Alternatively run it without linking: `bun run src/cli.ts <command>`.
@@ -680,21 +680,25 @@ bun run release:check
 
 # 2. Publish — a clean snapshot of main becomes the next commit + tag on the
 #    public remote. Dry run by default: the release is built in a temp
-#    directory and a summary is printed (files, bytes, commit and tag ids);
-#    nothing is pushed, the temp directory is kept for inspection.
+#    directory and a summary is printed (files, bytes, commit and tag ids,
+#    the identity); nothing is pushed, the temp directory is kept.
 scripts/publish-snapshot.sh --remote <url>            # a release, as a dry run
 scripts/publish-snapshot.sh --remote <url> --push     # the same, pushed
+
+# The release commit and tag carry this identity instead of your git
+# identity (the way to keep a personal email out of the public metadata):
+scripts/publish-snapshot.sh --remote <url> --push --identity "<Name <email>>"
 
 # First publication only, while the public repository is still empty:
 scripts/publish-snapshot.sh --remote <url> --init     # dry run
 scripts/publish-snapshot.sh --remote <url> --init --push
 ```
 
-Every run checks that `package.json` `version` and the top `## [x.y.z]` heading of `CHANGELOG.md` agree (it refuses otherwise), installs the snapshot (`bun install --frozen-lockfile`: the Bun package cache or network access to the registry is needed) and runs the hygiene test (`bun test ./test/examples.test.ts`) on the exact bytes that will be published, and makes the commit `agy-hub <version> — <CHANGELOG headline>` (the entry's heading without its version, e.g. `2026-12-17`) and the annotated tag `v<version>` with your git identity (`user.name` / `user.email`, refused when unset). `--ref <commit | tag | branch>` publishes something other than `main`; `--help` lists everything. This is how a release looks in the public history — one commit and one tag per version, each the complete tree at that version:
+Every run checks that `package.json` `version` and the top `## [x.y.z]` heading of `CHANGELOG.md` agree (it refuses otherwise), installs the snapshot (`bun install --frozen-lockfile`: the Bun package cache or network access to the registry is needed) and runs the hygiene test (`bun test ./test/examples.test.ts`) on the exact bytes that will be published, and makes the commit `agy-hub <version> — <CHANGELOG headline>` and the annotated tag `v<version>`. The headline is the first line of that version's `CHANGELOG.md` section — the lead line before its `###` subsections, a leading `- ` stripped — and falls back to the heading text without its version when the section has no such line. The commit and the tag are made with your git identity (`user.name` / `user.email`, refused when unset); to keep a personal email out of the public commit metadata, give a public identity instead — `--identity "<Name <email>>"` or the `AGY_HUB_PUBLIC_IDENTITY` environment variable (the flag wins) — which is used inside the temp release repository only, is never written to any git config or to the repository, and is named in the dry run's summary. `--ref <commit | tag | branch>` publishes something other than `main`; `--help` lists everything. This is how a release looks in the public history — one commit and one tag per version, each the complete tree at that version:
 
 ```
-a1b2c3d (tag: v0.2.0) agy-hub 0.2.0 — 2027-01-15
-9f8e7d6 (tag: v0.1.0) agy-hub 0.1.0 — 2026-12-17
+a1b2c3d (tag: v0.2.0) agy-hub 0.2.0 — Cron failures are reported in chat
+9f8e7d6 (tag: v0.1.0) agy-hub 0.1.0 — First public release.
 ```
 
 A push is never forced: when the remote has moved on, git rejects it and the script reports that (exit 1) instead of overriding anything.
