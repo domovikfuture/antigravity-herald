@@ -1,6 +1,6 @@
 {
   "name": "agy-hub",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Public MIT TypeScript + Bun orchestrator daemon and CLI backed by agy acp --stdio",
   "type": "module",
   "license": "MIT",

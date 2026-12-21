@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.2] — 2026-12-21
+
+Release pushes require a public identity.
+
+### Changed
+
+- `scripts/publish-snapshot.sh --push` requires the public identity (`--identity "<Name <email>>"` or the `AGY_HUB_PUBLIC_IDENTITY` variable): without one it is a usage error before anything is built, so no release is ever pushed under a git-config identity (a GitHub noreply address keeps any real email out of the public metadata). A dry run still works without one — its summary names the git identity and notes that a push needs the public one.
+
 ## [0.1.1] — 2026-12-18
 
 Release tooling and docs.

@@ -21,7 +21,9 @@
 // the release headline rule — the headline is the first line of the version's
 // CHANGELOG section body, the heading text when the body has none — and the
 // public identity override (`--identity` / `AGY_HUB_PUBLIC_IDENTITY`), which
-// is never written to any git config.
+// is never written to any git config. A push requires that identity (a usage
+// error without one); only a dry run may fall back to the git identity, and
+// its summary says so.
 
 import { afterAll, describe, expect, test } from "bun:test";
 
@@ -580,6 +582,59 @@ describe("publication — scripts/publish-snapshot.sh", () => {
     expect(publishTempDirs(tmp)).toEqual([]);
   });
 
+  test("--push without a public identity (--identity or AGY_HUB_PUBLIC_IDENTITY) is a usage error (exit 2) before anything is built: no temp dir, the remote untouched", () => {
+    const tmp = makeScratch();
+    const env = gitTestEnv(tmp, "set");
+    // The git-config identity IS set here: it must not be used for a push.
+    const bare = makeBare(tmp, env);
+
+    for (const args of [
+      ["--push", "--ref", "HEAD", "--remote", bare],
+      ["--init", "--push", "--ref", "HEAD", "--remote", bare],
+    ]) {
+      const run = runPublish(publishFrom(), args, env);
+      expect(run.exitCode).toBe(2);
+      expect(run.stderr).toContain(
+        '--push needs a public identity — give --identity "<Name <email>>" (or set AGY_HUB_PUBLIC_IDENTITY); the release commit and tag are published under it',
+      );
+      expect(run.stderr).toContain("usage: scripts/publish-snapshot.sh");
+      expect(run.stdout).not.toMatch(/^ok /m);
+      expect(run.stdout).not.toContain("dry run");
+    }
+    // Refused at the arguments: nothing is built, nothing reaches the remote.
+    expect(publishTempDirs(tmp)).toEqual([]);
+    expect(git(bare, ["for-each-ref"], env)).toBe("");
+  });
+
+  test("--push with a malformed identity reports the malformed value, not the missing one: the malformed check runs first", () => {
+    const tmp = makeScratch();
+    const env = gitTestEnv(tmp, "set");
+
+    const run = runPublish(publishFrom(), ["--init", "--push", "--ref", "HEAD", "--remote", "unused", "--identity", "No Brackets"], env);
+    expect(run.exitCode).toBe(2);
+    expect(run.stderr).toContain(`must look like "Name <email>"`);
+    expect(run.stderr).not.toContain("--push needs a public identity");
+    expect(publishTempDirs(tmp)).toEqual([]);
+  });
+
+  test("the dry-run summary: without a public identity it names the git identity and says a push needs one; with a public identity it carries no such note", () => {
+    const tmp = makeScratch();
+    const bare = makeBare(tmp, gitTestEnv(tmp, "set"));
+
+    // Without a public identity the preview still works, under the git-config
+    // identity, and the summary says a push would need one.
+    const plain = runPublish(publishFrom(), ["--init", "--ref", "HEAD", "--remote", bare], gitTestEnv(tmp, "set"));
+    expect(plain.exitCode).toBe(0);
+    expect(plain.stdout).toContain(`  identity: ${TEST_IDENTITY}`);
+    expect(plain.stdout).toMatch(/^  identity: .+\n  note:    dry run only — a push needs --identity "<Name <email>>" or AGY_HUB_PUBLIC_IDENTITY$/m);
+
+    // With one the summary is as before: no note line at all.
+    const identified = runPublish(publishFrom(), ["--init", "--ref", "HEAD", "--remote", bare, "--identity", PUBLIC_IDENTITY], gitTestEnv(tmp, "set"));
+    expect(identified.exitCode).toBe(0);
+    expect(identified.stdout).toContain(`  identity: ${PUBLIC_IDENTITY}`);
+    expect(identified.stdout).not.toMatch(/^  note:/m);
+  });
+
   test("AGY_HUB_PUBLIC_REMOTE stands in for --remote; an unknown --ref is refused with exit 1", () => {
     const tmp = makeScratch();
     const env = { ...gitTestEnv(tmp, "set"), AGY_HUB_PUBLIC_REMOTE: "unused-for-an-unknown-ref" };
@@ -625,6 +680,9 @@ describe("publication — scripts/publish-snapshot.sh", () => {
     expect(ids.tagger).toBe(TEST_IDENTITY);
     expect(run.stdout).toContain(`  identity: ${TEST_IDENTITY}`);
 
+    // A dry run under the git identity says a push needs a public one.
+    expect(run.stdout).toMatch(/^  note:    dry run only — a push needs --identity "<Name <email>>" or AGY_HUB_PUBLIC_IDENTITY$/m);
+
     // The published tree is exactly the tree of the private checkout's HEAD.
     const checkoutTree = git(publicationSource(), ["ls-tree", "-r", "HEAD"], env);
     expect(git(repo, ["ls-tree", "-r", "HEAD"], env)).toBe(checkoutTree);
@@ -646,7 +704,7 @@ describe("publication — scripts/publish-snapshot.sh", () => {
     // A commit that reached the remote without its tag (a push cut in half):
     // the next run does not commit again, it tags the commit already there.
     git(repo, ["push", "--quiet", bare, "main"], env);
-    const again = runPublish(publishFrom(), ["--ref", "HEAD", "--remote", bare, "--push"], env);
+    const again = runPublish(publishFrom(), ["--ref", "HEAD", "--remote", bare, "--push", "--identity", PUBLIC_IDENTITY], env);
     expect(again.exitCode).toBe(0);
     expect(git(bare, ["rev-list", "--count", "main"], env)).toBe("1");
     expect(git(bare, ["tag", "-l"], env)).toBe(tag);
@@ -659,7 +717,7 @@ describe("publication — scripts/publish-snapshot.sh", () => {
     const bare = makeBare(tmp, env);
     const tag = `v${packageVersion}`;
 
-    const run = runPublish(publishFrom(), ["--init", "--push", "--ref", "HEAD", "--remote", bare], env);
+    const run = runPublish(publishFrom(), ["--init", "--push", "--ref", "HEAD", "--remote", bare, "--identity", PUBLIC_IDENTITY], env);
     expect(run.exitCode).toBe(0);
     expect(run.stdout).toContain(`pushed main and ${tag} to ${bare}`);
     expect(publishTempDirs(tmp)).toEqual([]); // a push leaves nothing behind
@@ -671,7 +729,7 @@ describe("publication — scripts/publish-snapshot.sh", () => {
     const first = git(bare, ["rev-parse", "main"], env);
 
     // The version is on the remote already: refused, and the remote untouched.
-    const again = runPublish(publishFrom(), ["--ref", "HEAD", "--remote", bare, "--push"], env);
+    const again = runPublish(publishFrom(), ["--ref", "HEAD", "--remote", bare, "--push", "--identity", PUBLIC_IDENTITY], env);
     expect(again.exitCode).toBe(1);
     expect(again.stderr).toContain(`${tag} is already published`);
     expect(git(bare, ["rev-parse", "main"], env)).toBe(first);
@@ -679,12 +737,15 @@ describe("publication — scripts/publish-snapshot.sh", () => {
     expect(publishTempDirs(tmp)).toEqual([]);
   });
 
-  test("git identity unset: refused with exit 1 before anything is built, nothing pushed", () => {
+  // The dry-run path of the identity rule: without a git identity even a
+  // preview is refused before anything is built. (A `--push` without identity
+  // never reaches this refusal — it is the usage error of the test above.)
+  test("git identity unset on a dry run without a public identity: refused with exit 1 before anything is built, nothing pushed", () => {
     const tmp = makeScratch();
     const env = gitTestEnv(tmp, "unset");
     const bare = makeBare(tmp, env);
 
-    const run = runPublish(publishFrom(), ["--init", "--push", "--ref", "HEAD", "--remote", bare], env);
+    const run = runPublish(publishFrom(), ["--init", "--ref", "HEAD", "--remote", bare], env);
     expect(run.exitCode).toBe(1);
     expect(run.stderr).toContain("user.name");
     expect(run.stderr).toContain("user.email");
@@ -709,6 +770,9 @@ describe("publication — scripts/publish-snapshot.sh", () => {
     expect(ids.committer).toBe(PUBLIC_IDENTITY);
     expect(ids.tagger).toBe(PUBLIC_IDENTITY);
     expect(run.stdout).toContain(`  identity: ${PUBLIC_IDENTITY}`);
+
+    // A dry run with a public identity carries no "a push needs one" note.
+    expect(run.stdout).not.toMatch(/^  note:/m);
 
     // The override is never written to a git config: the caller's global
     // config is untouched and the release repository's own config does not
@@ -753,13 +817,13 @@ describe("publication — scripts/publish-snapshot.sh", () => {
     const bare = makeBare(tmp, fixture.env);
     const script = join(fixture.dir, "scripts", "publish-snapshot.sh");
 
-    const first = runPublish(publishFrom(), ["--init", "--push", "--ref", "HEAD", "--remote", bare], fixture.env);
+    const first = runPublish(publishFrom(), ["--init", "--push", "--ref", "HEAD", "--remote", bare, "--identity", PUBLIC_IDENTITY], fixture.env);
     expect(first.exitCode).toBe(0);
     const firstCommit = git(bare, ["rev-parse", "main"], fixture.env);
 
     // package.json names the next version, the CHANGELOG does not: refused
     // before any snapshot is built, and the remote is exactly as it was.
-    const mismatch = runPublish(script, ["--ref", fixture.mismatch, "--remote", bare, "--push"], fixture.env);
+    const mismatch = runPublish(script, ["--ref", fixture.mismatch, "--remote", bare, "--push", "--identity", PUBLIC_IDENTITY], fixture.env);
     expect(mismatch.exitCode).toBe(1);
     expect(mismatch.stderr).toContain(`add a CHANGELOG entry for ${nextVersion} first`);
     expect(mismatch.stdout).not.toMatch(/^ok /m);
@@ -768,7 +832,7 @@ describe("publication — scripts/publish-snapshot.sh", () => {
 
     // With the CHANGELOG entry the same kind of ref becomes the second
     // release: one more commit on top of the first, one more tag.
-    const second = runPublish(script, ["--ref", fixture.release, "--remote", bare, "--push"], fixture.env);
+    const second = runPublish(script, ["--ref", fixture.release, "--remote", bare, "--push", "--identity", PUBLIC_IDENTITY], fixture.env);
     expect(second.exitCode).toBe(0);
     expect(second.stdout).toContain(`pushed main and v${nextVersion} to ${bare}`);
     expect(git(bare, ["rev-list", "--count", "main"], fixture.env)).toBe("2");
@@ -786,7 +850,7 @@ describe("publication — scripts/publish-snapshot.sh", () => {
     const bare = makeBare(tmp, fixture.env);
     const script = join(fixture.dir, "scripts", "publish-snapshot.sh");
 
-    const run = runPublish(script, ["--init", "--push", "--ref", fixture.leaky, "--remote", bare], fixture.env);
+    const run = runPublish(script, ["--init", "--push", "--ref", fixture.leaky, "--remote", bare, "--identity", PUBLIC_IDENTITY], fixture.env);
     expect(run.exitCode).toBe(1);
     expect(run.stdout).toMatch(/^FAIL 3\. bun test \.\/test\/examples\.test\.ts$/m);
     expect(run.stdout).toContain("leak.txt");
@@ -801,7 +865,7 @@ describe("publication — scripts/publish-snapshot.sh", () => {
     const bare = makeBare(tmp, fixture.env);
     const script = join(fixture.dir, "scripts", "publish-snapshot.sh");
 
-    const run = runPublish(script, ["--init", "--push", "--ref", fixture.ignored, "--remote", bare], fixture.env);
+    const run = runPublish(script, ["--init", "--push", "--ref", fixture.ignored, "--remote", bare, "--identity", PUBLIC_IDENTITY], fixture.env);
     expect(run.exitCode).toBe(1);
     expect(run.stderr).toContain("staged tree is not the tree");
     expect(run.stdout).toMatch(/^ok   5\. git remote add public <remote>$/m);
@@ -818,7 +882,7 @@ describe("publication — scripts/publish-snapshot.sh", () => {
 
     // Third release: its CHANGELOG section is only `###` lists — the headline
     // falls back to the heading text after the dash.
-    const third = runPublish(script, ["--init", "--push", "--ref", fixture.listsOnly, "--remote", bare], fixture.env);
+    const third = runPublish(script, ["--init", "--push", "--ref", fixture.listsOnly, "--remote", bare, "--identity", PUBLIC_IDENTITY], fixture.env);
     expect(third.exitCode).toBe(0);
     expect(git(bare, ["log", "-1", "--format=%s", "main"], fixture.env)).toBe(`agy-hub ${thirdVersion} — 2026-12-19`);
     expect(git(bare, ["tag", "-l", "--format=%(contents:subject)"], fixture.env)).toBe(`agy-hub ${thirdVersion} — 2026-12-19`);
@@ -827,7 +891,7 @@ describe("publication — scripts/publish-snapshot.sh", () => {
     // bullet's text without the `- `; the `###` subsection is skipped. (Two
     // tags exist now, so the tag subject is read from its ref, not from
     // `tag -l`, which would print one line per tag.)
-    const fourth = runPublish(script, ["--push", "--ref", fixture.bullet, "--remote", bare], fixture.env);
+    const fourth = runPublish(script, ["--push", "--ref", fixture.bullet, "--remote", bare, "--identity", PUBLIC_IDENTITY], fixture.env);
     expect(fourth.exitCode).toBe(0);
     expect(git(bare, ["log", "-1", "--format=%s", "main"], fixture.env)).toBe(`agy-hub ${fourthVersion} — Cron failures are reported in chat.`);
     expect(git(bare, ["tag", "-l", "--format=%(contents:subject)", `v${fourthVersion}`], fixture.env)).toBe(`agy-hub ${fourthVersion} — Cron failures are reported in chat.`);
@@ -837,7 +901,7 @@ describe("publication — scripts/publish-snapshot.sh", () => {
     // Fifth release: the CHANGELOG carries CRLF line ends — the `\r` of the
     // blank line after the heading is not the lead; the headline is the
     // section's lead line, as with LF.
-    const fifth = runPublish(script, ["--push", "--ref", fixture.crlf, "--remote", bare], fixture.env);
+    const fifth = runPublish(script, ["--push", "--ref", fixture.crlf, "--remote", bare, "--identity", PUBLIC_IDENTITY], fixture.env);
     expect(fifth.exitCode).toBe(0);
     expect(git(bare, ["log", "-1", "--format=%s", "main"], fixture.env)).toBe(`agy-hub ${fifthVersion} — A CRLF changelog still has a headline.`);
     expect(git(bare, ["tag", "-l", "--format=%(contents:subject)", `v${fifthVersion}`], fixture.env)).toBe(`agy-hub ${fifthVersion} — A CRLF changelog still has a headline.`);

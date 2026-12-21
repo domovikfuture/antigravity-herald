@@ -16,8 +16,11 @@
 #   3. <tmp>/repo: --init -> git init + git remote add public <remote> (first
 #      publication); else git clone <remote> (it must already have main) and
 #      its tree is replaced by the snapshot
-#   4. one commit + one annotated tag, made with the user's git identity — or
-#      with the public identity (--identity / AGY_HUB_PUBLIC_IDENTITY), which
+#   4. one commit + one annotated tag, made with the public identity
+#      (--identity / AGY_HUB_PUBLIC_IDENTITY) — required for --push: without
+#      one a push is a usage error before anything is built, so no release is
+#      ever published under a git-config identity. Only a dry run may fall
+#      back to the user's git identity, and its summary says so. The identity
 #      reaches the commit and the tag through the git environment of the temp
 #      repository only and is never written to any git config
 #   5. --push: git push public main, then git push public v<version> — never
@@ -50,8 +53,10 @@ Procedure:
      publication); otherwise git clone <remote> — the remote must already
      have main — and its tree is replaced by the snapshot
   4. one commit + one annotated tag v<version>, made with the public identity
-     (--identity / AGY_HUB_PUBLIC_IDENTITY) when one is given, otherwise with
-     your git identity (user.name / user.email; refused when they are unset)
+     (--identity / AGY_HUB_PUBLIC_IDENTITY) — required for --push: without
+     one a push is a usage error before anything is built. A dry run falls
+     back to your git identity (user.name / user.email; refused when they are
+     unset) and its summary notes that a push needs the public identity
   5. --push: git push public main, then git push public v<version> — never
      forced; a rejected push is reported (exit 1). Without --push: a dry run
      that prints a summary and keeps <tmp> (its path is printed)
@@ -68,13 +73,18 @@ Options:
   --ref <ref>      commit, tag or branch to publish (default: main)
   --identity "<Name <email>>"
                    the name and email the release commit and tag are made with
-                   instead of your git identity — keeps a personal email out
-                   of the public commit metadata; or the AGY_HUB_PUBLIC_IDENTITY
-                   variable (the flag wins). Used inside the temp repository
-                   only: never written to a git config, never stored in the
-                   repository. Anything but `Name <email>` is a usage error.
+                   — required for --push, so no release is ever published under
+                   a git-config identity (a GitHub noreply address,
+                   <ID>+<login>@users.noreply.github.com, keeps any real email
+                   out of the public metadata); or the
+                   AGY_HUB_PUBLIC_IDENTITY variable (the flag wins). A dry run
+                   may use your git identity instead — its summary says so.
+                   Used inside the temp repository only: never written to a
+                   git config, never stored in the repository. Anything but
+                   `Name <email>` is a usage error.
   --init           first publication: the public repository is still empty
-  --push           push; without it nothing leaves the machine
+  --push           push (needs the public identity); without it nothing
+                   leaves the machine
   --help, -h       show this help
 
 Nothing is written inside the private checkout; the private history is never pushed.
@@ -171,6 +181,14 @@ if [[ -n "$IDENTITY" ]]; then
   fi
 fi
 
+# A push is made under the public identity, always — never under a git-config
+# one, so nothing from a local configuration reaches the public history. The
+# check sits with the argument checks, before anything is built: a dry run may
+# still preview the release under the git identity (its summary says so below).
+if [[ "$PUSH" == "1" && -z "$PUBLIC_NAME" ]]; then
+  usage_error "--push needs a public identity — give --identity \"<Name <email>>\" (or set AGY_HUB_PUBLIC_IDENTITY); the release commit and tag are published under it"
+fi
+
 ROOT="$(cd "$(dirname -- "$0")/.." && pwd -P)"
 
 # --------------------------------------------------------------------------- #
@@ -263,9 +281,11 @@ trap 'exit 143' TERM
 trap 'echo "error: unexpected failure (exit $?) — nothing was pushed" >&2; exit 1' ERR
 
 # The release is committed under the public identity when one is given;
-# otherwise under the user's git identity, read in the release repository (a
-# fresh clone or init, so only the global/system config counts). The summary
-# names the identity either way, so a dry run shows what a push would publish.
+# otherwise — a dry run only, since a push without one was refused at the
+# arguments — under the user's git identity, read in the release repository
+# (a fresh clone or init, so only the global/system config counts). The
+# summary names the identity either way, so a dry run shows what a push would
+# publish — and, under the git identity, that a push needs the public one.
 if [[ -n "$PUBLIC_NAME" ]]; then
   GIT_NAME="$PUBLIC_NAME"
   GIT_EMAIL="$PUBLIC_EMAIL"
@@ -428,6 +448,12 @@ echo "  tree:    $FILES files, $BYTES bytes"
 echo "  commit:  $COMMIT_ID $SUBJECT"
 echo "  tag:     $TAG ($TAG_ID)"
 echo "  identity: $GIT_NAME <$GIT_EMAIL>"
+# No public identity means a dry run (a push without one was refused at the
+# arguments): the preview was made under the git identity, and a push would
+# not be.
+if [[ -z "$PUBLIC_NAME" ]]; then
+  echo "  note:    dry run only — a push needs --identity \"<Name <email>>\" or AGY_HUB_PUBLIC_IDENTITY"
+fi
 if [[ "$UNCHANGED" == "1" ]]; then
   echo "  note:    the public main already carried this tree — its commit was tagged, not committed again"
 fi
