@@ -1,5 +1,5 @@
-// `agy-hub doctor` (Task 11): one command that tells a user whether their
-// agy-hub installation can work, and what to do when it cannot.
+// `herald doctor` (Task 11): one command that tells a user whether their
+// herald installation can work, and what to do when it cannot.
 //
 // Guarantees:
 // - Every check receives its I/O through `DoctorOptions` (no process.* reads
@@ -16,6 +16,7 @@ import { appConfigSchema, ConfigError, loadConfig, loadSecrets, type AppConfig }
 import { compareSemver, resolveNode24BinDir } from "./acp/env";
 import { AgyAcpRunner, type AgyAcpRunnerOptions } from "./acp/runner";
 import { createRedactingLaunchctlRunner, readLaunchdServiceState, type LaunchdServiceState } from "./service/launchd";
+import { createRedactingSystemctlRunner, readSystemdServiceState, type SystemdServiceState } from "./service/systemd";
 import { redactSecrets, secretValuesOf } from "./redact";
 import { errorMessage } from "./util";
 import { HOOK_DIR_NAME, HOOK_EVENT_NAMES, inspectHookFiles, type HookFileProblem } from "./hooks";
@@ -32,6 +33,7 @@ import {
   soulNearlyFullWarning,
 } from "./memory";
 import { listProposals, proposalsDir } from "./skills/apply";
+import { jobKind } from "./cron/manager";
 import { readCuratorState } from "./skills/curator";
 import { listFrontmatterKeys } from "./skills/frontmatter";
 import { readLedger } from "./skills/ledger";
@@ -44,7 +46,7 @@ import { loadSkillCatalog, type SkillProblem, type SkillRecord, type SkillRoot }
 export type CheckStatus = "ok" | "warn" | "fail" | "skip";
 
 export interface DoctorCheck {
-  /** Stable machine id (bun, node24, agy-binary, agy-acp, config, projects, env-perms, hooks, telegram, sqlite, launchd). */
+  /** Stable machine id (bun, node24, agy-binary, agy-acp, config, projects, cron, env-perms, hooks, telegram, sqlite, launchd|systemd). */
   id: string;
   /** Human label. */
   label: string;
@@ -102,6 +104,8 @@ export interface DoctorOptions {
   telegramGetMe?: (token: string) => Promise<TelegramGetMeResult>;
   /** Default readLaunchdServiceState with a redacting launchctl runner. */
   readLaunchdState?: (opts: { profile: string; osHomeDir: string; secretValues: string[] }) => Promise<LaunchdServiceState>;
+  /** Default readSystemdServiceState with a redacting systemctl runner (Linux only). */
+  readSystemdState?: (opts: { profile: string; osHomeDir: string; secretValues: string[]; env: Record<string, string | undefined> }) => Promise<SystemdServiceState>;
   /** Default: PRAGMA quick_check on <homeDir>/hub.db (no migrations, no writes). */
   quickCheck?: (dbPath: string) => SqliteQuickCheck;
   fetch?: typeof fetch;
@@ -321,7 +325,7 @@ async function checkAcpHandshake(
     status: "fail",
     summary: "`agy acp --stdio` did not complete the initialize/session handshake",
     ...(detail.length > 0 ? { detail } : {}),
-    fix: "Run `agy` once in a terminal to finish first-run setup/login, then try `agy acp --stdio` by hand and re-run `agy-hub doctor`.",
+    fix: "Run `agy` once in a terminal to finish first-run setup/login, then try `agy acp --stdio` by hand and re-run `herald doctor`.",
   };
 }
 
@@ -339,7 +343,7 @@ function checkConfig(opts: DoctorOptions): { check: DoctorCheck; config: ReturnT
         status: "fail",
         summary: "config.json could not be loaded",
         detail: message,
-        fix: `Run \`agy-hub init\` (add --force to overwrite) or fix the lines listed above in ${path.join(opts.homeDir, "config.json")}.`,
+        fix: `Run \`herald init\` (add --force to overwrite) or fix the lines listed above in ${path.join(opts.homeDir, "config.json")}.`,
       },
       config: null,
     };
@@ -359,7 +363,7 @@ function checkProjects(config: ReturnType<typeof loadConfig> | null): DoctorChec
       label: "projects",
       status: "fail",
       summary: "no projects configured (the daemon refuses to start without at least one)",
-      fix: "Add one: `agy-hub project add <slug> --path <repo-dir>`, then start the daemon.",
+      fix: "Add one: `herald project add <slug> --path <repo-dir>`, then start the daemon.",
     };
   }
   const missing = projects.flatMap((project) => project.paths.filter((p) => !existsSync(p)).map((p) => `${project.slug}: ${p}`));
@@ -371,10 +375,48 @@ function checkProjects(config: ReturnType<typeof loadConfig> | null): DoctorChec
       status: "warn",
       summary: `${projects.length} project(s), ${missing.length} path(s) do not exist`,
       detail: `${detail}\nmissing: ${missing.join("; ")}`,
-      fix: "Fix the paths in config.json (or `agy-hub project add` again after --force) so every listed directory exists.",
+      fix: "Fix the paths in config.json (or `herald project add` again after --force) so every listed directory exists.",
     };
   }
   return { id: "projects", label: "projects", status: "ok", summary: `${projects.length} project(s), all paths exist`, detail };
+}
+
+/**
+ * Cron jobs (memory-facts II spec §4.2): a job may name a `project`, and its
+ * prompt runs then get that project's facts appendix. `cron add` refuses an
+ * unknown slug, but a project can leave the config afterwards — such a job
+ * still runs (without its facts), so this is a warning naming the job and both
+ * ways out. No jobs → ok without a detail; an invalid config.json → skip.
+ */
+function checkCronJobs(config: ReturnType<typeof loadConfig> | null): DoctorCheck {
+  if (config === null) {
+    return { id: "cron", label: "cron jobs", status: "skip", summary: "skipped: config.json invalid" };
+  }
+  const jobs = config.config.cronJobs;
+  const line = (job: AppConfig["cronJobs"][number]): string =>
+    `${job.id} -> ${jobKind(job)}${job.project === undefined ? "" : `, project "${job.project}"`}`;
+  if (jobs.length === 0) {
+    return { id: "cron", label: "cron jobs", status: "ok", summary: "no cron jobs" };
+  }
+  const slugs = new Set(config.config.projects.map((project) => project.slug));
+  const stale = jobs.filter((job) => job.project !== undefined && !slugs.has(job.project));
+  if (stale.length > 0) {
+    return {
+      id: "cron",
+      label: "cron jobs",
+      status: "warn",
+      summary: `${jobs.length} job(s), ${stale.length} with a project that is not configured (they still run, without their facts)`,
+      detail: stale.map(line).join("\n"),
+      fix: 'Drop --project from a job (remove its "project" key in config.json, or `herald cron remove <id>` and add it again without --project) or add the project: `herald project add <slug> --path <repo-dir>`.',
+    };
+  }
+  return {
+    id: "cron",
+    label: "cron jobs",
+    status: "ok",
+    summary: `${jobs.length} job(s), every project they name is configured`,
+    detail: jobs.map(line).join("\n"),
+  };
 }
 
 function checkPrivateFiles(opts: DoctorOptions): DoctorCheck {
@@ -391,10 +433,10 @@ function checkPrivateFiles(opts: DoctorOptions): DoctorCheck {
       mode = null;
     }
     if (mode === null) {
-      lines.push(name === ".env" ? `${name}: absent (optional; add TELEGRAM_BOT_TOKEN here)` : `${name}: absent (created by agy-hub init)`);
+      lines.push(name === ".env" ? `${name}: absent (optional; add TELEGRAM_BOT_TOKEN here)` : `${name}: absent (created by herald init)`);
       if (name === "daemon.token") {
         status = worst(status, "warn");
-        fixes.push("Run `agy-hub init` to create daemon.token.");
+        fixes.push("Run `herald init` to create daemon.token.");
       }
       continue;
     }
@@ -449,7 +491,7 @@ function checkHooks(opts: DoctorOptions, config: AppConfig | null): DoctorCheck 
       id: "hooks",
       label: "event hooks",
       status: "skip",
-      summary: "hooks/ absent (created by agy-hub init)",
+      summary: "hooks/ absent (created by herald init)",
       detail: `no directory at ${hooksDir}`,
     };
   }
@@ -521,7 +563,7 @@ function checkMemory(opts: DoctorOptions, config: AppConfig | null): DoctorCheck
   for (const status of memory.files) {
     const file = memoryFileSpec(status.kind).file;
     if (!status.exists) {
-      lines.push(`${file}: absent (agy-hub init writes a commented template)`);
+      lines.push(`${file}: absent (herald init writes a commented template)`);
     } else if (status.unreadable) {
       present += 1;
       problems += 1;
@@ -534,16 +576,16 @@ function checkMemory(opts: DoctorOptions, config: AppConfig | null): DoctorCheck
       present += 1;
       problems += 1;
       lines.push(memoryFileWarning(status));
-      fixes.push(`shorten ${file}: agy-hub memory show --file ${status.kind}, then memory remove "<substring>"`);
+      fixes.push(`shorten ${file}: herald memory show --file ${status.kind}, then memory remove "<substring>"`);
     } else if (isMemoryNearlyFull(status.chars, status.limit)) {
       present += 1;
       near += 1;
       if (status.kind === "soul") {
         lines.push(soulNearlyFullWarning(status));
-        fixes.push(`shorten soul.md: agy-hub memory show --file soul`);
+        fixes.push(`shorten soul.md: herald memory show --file soul`);
       } else {
         lines.push(memoryNearlyFullWarning(status));
-        fixes.push(`run "agy-hub memory consolidate --to ${status.kind}"`);
+        fixes.push(`run "herald memory consolidate --to ${status.kind}"`);
       }
     } else {
       present += 1;
@@ -565,11 +607,11 @@ function checkMemory(opts: DoctorOptions, config: AppConfig | null): DoctorCheck
     } else if (status.truncated) {
       problems += 1;
       lines.push(projectMemoryWarning(status));
-      fixes.push(`shorten ${file}: agy-hub memory show --project ${project.slug}, then memory remove "<substring>" --project ${project.slug}`);
+      fixes.push(`shorten ${file}: herald memory show --project ${project.slug}, then memory remove "<substring>" --project ${project.slug}`);
     } else if (isMemoryNearlyFull(status.chars, status.limit)) {
       near += 1;
       lines.push(projectMemoryNearlyFullWarning(status));
-      fixes.push(`run "agy-hub memory consolidate --project ${project.slug}"`);
+      fixes.push(`run "herald memory consolidate --project ${project.slug}"`);
     } else {
       lines.push(`${file}: ${status.chars}/${status.limit} chars (memory.projectMaxChars)`);
     }
@@ -741,7 +783,7 @@ function checkSkills(opts: DoctorOptions, config: AppConfig | null): DoctorCheck
   const pending = proposals.filter((proposal) => proposal.status === "pending");
   if (pending.length > 0) {
     detailLines.push(`pending skill proposals: ${pending.map((proposal) => proposal.id).join(", ")}`);
-    fixes.push("agy-hub skill proposals list, then agy-hub skill proposals apply <id> | drop <id>");
+    fixes.push("herald skill proposals list, then herald skill proposals apply <id> | drop <id>");
     status = worst(status, "warn");
   }
   if (corruptFiles > 0) {
@@ -808,12 +850,12 @@ function checkCurator(opts: DoctorOptions, config: AppConfig | null, now: number
   const staleProposals = pending.filter((proposal) => now - proposal.ts > PROPOSAL_STALE_SECONDS);
   if (state.paused) {
     detailLines.push("the curator is paused: no automatic sweep runs");
-    fixes.push("agy-hub curator resume");
+    fixes.push("herald curator resume");
     status = worst(status, "warn");
   }
   if (staleProposals.length > 0) {
     detailLines.push(`pending skill proposals older than 7 days: ${staleProposals.map((proposal) => proposal.id).join(", ")}`);
-    fixes.push("agy-hub skill proposals list, then agy-hub skill proposals apply <id> | drop <id>");
+    fixes.push("herald skill proposals list, then herald skill proposals apply <id> | drop <id>");
     status = worst(status, "warn");
   }
   if (curator.staleAfterDays >= curator.archiveAfterDays) {
@@ -918,16 +960,16 @@ function checkSqlite(opts: DoctorOptions): DoctorCheck {
         status: "fail",
         summary: "hub.db failed the integrity check",
         detail: result.detail,
-        fix: "Stop the daemon (`agy-hub service stop`), back up and remove hub.db*, then start again (an empty database is created).",
+        fix: "Stop the daemon (`herald service stop`), back up and remove hub.db*, then start again (an empty database is created).",
       };
 }
 
 export function describeLaunchdState(state: LaunchdServiceState): { status: CheckStatus; state: string; summary: string; fix?: string } {
   if (state.installed === false) {
-    return { status: "warn", state: "not-installed", summary: "launchd agent not installed (daemon must be started by hand with `agy-hub daemon`)", fix: "Run `agy-hub service install` to register the login agent." };
+    return { status: "warn", state: "not-installed", summary: "launchd agent not installed (daemon must be started by hand with `herald daemon`)", fix: "Run `herald service install` to register the login agent." };
   }
   if (!state.loaded) {
-    return { status: "warn", state: "stopped", summary: "installed but stopped (booted out)", fix: "Run `agy-hub service start`." };
+    return { status: "warn", state: "stopped", summary: "installed but stopped (booted out)", fix: "Run `herald service start`." };
   }
   if (state.running) {
     return { status: "ok", state: "running", summary: `running${state.pid !== null ? ` (pid ${state.pid})` : ""}` };
@@ -936,7 +978,7 @@ export function describeLaunchdState(state: LaunchdServiceState): { status: Chec
     status: "fail",
     state: "loaded-not-running",
     summary: `loaded but not running${state.lastExitCode !== null ? ` (last exit code ${state.lastExitCode})` : ""}`,
-    fix: "Inspect `agy-hub logs --lines 200`, fix the cause, then `agy-hub service restart`.",
+    fix: "Inspect `herald logs --lines 200`, fix the cause, then `herald service restart`.",
   };
 }
 
@@ -950,7 +992,7 @@ async function checkLaunchd(
   }
   const osHomeDir = opts.env.HOME?.trim() ?? "";
   if (osHomeDir.length === 0) {
-    return { id: "launchd", label: "launchd service", status: "warn", summary: "$HOME is not set; cannot locate the LaunchAgents plist", fix: "Set $HOME and re-run `agy-hub doctor`." };
+    return { id: "launchd", label: "launchd service", status: "warn", summary: "$HOME is not set; cannot locate the LaunchAgents plist", fix: "Set $HOME and re-run `herald doctor`." };
   }
   const profile = config?.config.profile ?? "default";
   const read = opts.readLaunchdState ?? (async (inner) => readLaunchdServiceState({ profile: inner.profile, osHomeDir: inner.osHomeDir, runLaunchctl: createRedactingLaunchctlRunner(inner.secretValues) }));
@@ -985,6 +1027,88 @@ function redactCheck(check: DoctorCheck, secrets: string[]): DoctorCheck {
   if (check.detail !== undefined) out.detail = redactSecrets(check.detail, secrets);
   if (check.fix !== undefined) out.fix = redactSecrets(check.fix, secrets);
   return out;
+}
+
+/**
+ * `systemd service` check (Linux): the same four states and wording pattern as
+ * `describeLaunchdState`, over `readSystemdServiceState`. A unit that is
+ * enabled but inactive (stopped on purpose) is `stopped`; a unit in any other
+ * non-active state (`failed`, `activating` in a crash loop) is
+ * `loaded-not-running` and fails like a loaded-but-exited launchd agent.
+ */
+export function describeSystemdState(state: SystemdServiceState): { status: CheckStatus; state: string; summary: string; fix?: string } {
+  if (state.installed === false) {
+    return {
+      status: "warn",
+      state: "not-installed",
+      summary: "systemd user unit not installed (daemon must be started by hand with `herald daemon`)",
+      fix: "Run `herald service install` to register the login unit.",
+    };
+  }
+  if (!state.loaded) {
+    return { status: "warn", state: "stopped", summary: "installed but stopped (inactive)", fix: "Run `herald service start`." };
+  }
+  if (state.running) {
+    return { status: "ok", state: "running", summary: `running${state.pid !== null ? ` (pid ${state.pid})` : ""}` };
+  }
+  return {
+    status: "fail",
+    state: "loaded-not-running",
+    summary: `loaded but not running (state ${state.activeState})`,
+    fix: `Inspect \`journalctl --user -u ${state.unit}\` and \`herald logs --lines 200\`, fix the cause, then \`herald service restart\`.`,
+  };
+}
+
+async function checkSystemd(
+  opts: DoctorOptions,
+  config: ReturnType<typeof loadConfig> | null,
+  secretValues: string[],
+): Promise<DoctorCheck> {
+  const osHomeDir = opts.env.HOME?.trim() ?? "";
+  if (osHomeDir.length === 0) {
+    return { id: "systemd", label: "systemd service", status: "warn", summary: "$HOME is not set; cannot locate the systemd user unit", fix: "Set $HOME and re-run `herald doctor`." };
+  }
+  const profile = config?.config.profile ?? "default";
+  // An injected reader is the tool itself; otherwise `systemctl` must be on PATH.
+  if (opts.readSystemdState === undefined && locateOnPath("systemctl", opts.env) === null) {
+    return {
+      id: "systemd",
+      label: "systemd service",
+      status: "warn",
+      summary: "`systemctl` was not found on PATH; the systemd user unit cannot be managed here",
+      fix: "Install systemd, or run the daemon in the foreground with `herald daemon`.",
+    };
+  }
+  const read =
+    opts.readSystemdState ??
+    (async (inner) =>
+      readSystemdServiceState({
+        profile: inner.profile,
+        osHomeDir: inner.osHomeDir,
+        env: inner.env,
+        runSystemctl: createRedactingSystemctlRunner(inner.secretValues),
+      }));
+  let state: SystemdServiceState;
+  try {
+    state = await read({ profile, osHomeDir, secretValues, env: opts.env });
+  } catch (err) {
+    return { id: "systemd", label: "systemd service", status: "warn", summary: `systemctl query failed (${errorMessage(err)})`, fix: "Check that `systemctl --user` works (`systemctl --user status`)." };
+  }
+  const described = describeSystemdState(state);
+  const detail = [
+    `profile ${profile}${state.unitPath !== null ? `, unit ${state.unitPath}` : ""}${state.enabled ? ", enabled at login" : ", not enabled"}`,
+    state.isActive.stderr.trim().length > 0 ? `systemctl: ${state.isActive.stderr.trim()}` : "",
+  ]
+    .filter((line) => line.length > 0)
+    .join("\n");
+  return {
+    id: "systemd",
+    label: "systemd service",
+    status: described.status,
+    summary: described.summary,
+    ...(detail.length > 0 ? { detail } : {}),
+    ...(described.fix !== undefined ? { fix: described.fix } : {}),
+  };
 }
 
 /** Runs every check in order; never throws (a throwing check becomes a fail). */
@@ -1028,6 +1152,7 @@ export async function runDoctor(opts: DoctorOptions): Promise<DoctorResult> {
   add(await guarded("agy-acp", "agy acp handshake", () => checkAcpHandshake(opts, secretValues, agy.status === "ok")));
   add(await guarded("config", "config.json", () => checkConfig(opts).check));
   add(await guarded("projects", "projects", () => checkProjects(config)));
+  add(await guarded("cron", "cron jobs", () => checkCronJobs(config)));
   add(await guarded("env-perms", "private files", () => checkPrivateFiles(opts)));
   add(await guarded("hooks", "event hooks", () => checkHooks(opts, config?.config ?? null)));
   add(await guarded("memory", "persona and memory files", () => checkMemory(opts, config?.config ?? null)));
@@ -1039,7 +1164,13 @@ export async function runDoctor(opts: DoctorOptions): Promise<DoctorResult> {
   );
   add(await guarded("telegram", "Telegram bot", async () => (await checkTelegram(opts, secretRecord)).check));
   add(await guarded("sqlite", "SQLite hub.db", () => checkSqlite(opts)));
-  add(await guarded("launchd", "launchd service", () => checkLaunchd(opts, config, secretValues)));
+  // The login service check follows the platform: the launchd agent on macOS,
+  // the systemd user unit on Linux (replaces the launchd check there).
+  if ((opts.platform ?? process.platform) === "linux") {
+    add(await guarded("systemd", "systemd service", () => checkSystemd(opts, config, secretValues)));
+  } else {
+    add(await guarded("launchd", "launchd service", () => checkLaunchd(opts, config, secretValues)));
+  }
 
   return { checks, ok: checks.every((check) => check.status !== "fail") };
 }
@@ -1052,7 +1183,7 @@ const STATUS_MARK: Record<CheckStatus, string> = { ok: "ok", warn: "WARN", fail:
 
 /** Human-readable report; every line is already secret-free. */
 export function formatDoctorReport(result: DoctorResult): string {
-  const lines: string[] = [`agy-hub doctor — ${result.ok ? "no blocking issues" : "problems found"}`, ""];
+  const lines: string[] = [`herald doctor — ${result.ok ? "no blocking issues" : "problems found"}`, ""];
   for (const check of result.checks) {
     lines.push(`[${STATUS_MARK[check.status].padEnd(4)}] ${check.label}: ${check.summary}`);
     if (check.detail !== undefined) {

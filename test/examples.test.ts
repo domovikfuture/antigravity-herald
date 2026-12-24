@@ -19,7 +19,7 @@ import { loadSkillCatalog } from "../src/skills/store";
 
 const repoRoot = join(import.meta.dir, "..");
 const examplesDir = join(repoRoot, "examples");
-const placeholderHubHome = "/Users/your-user/.agy-hub";
+const placeholderHubHome = "/Users/your-user/.herald";
 
 const tempDirs: string[] = [];
 
@@ -58,7 +58,7 @@ describe("examples/*.config.json", () => {
       const parsed = appConfigSchema.parse(raw);
 
       // loadConfig reads <homeDir>/config.json: copy the example there.
-      const home = mkdtempSync(join(tmpdir(), "agyhub-example-"));
+      const home = mkdtempSync(join(tmpdir(), "herald-example-"));
       tempDirs.push(home);
       mkdirSync(home, { recursive: true });
       writeFileSync(join(home, "config.json"), JSON.stringify(raw));
@@ -116,7 +116,7 @@ describe("examples/skills", () => {
       expect(raw.startsWith("---\n")).toBe(true);
 
       // Copy the skill into a temp home's profile tier and load the catalog there.
-      const home = mkdtempSync(join(tmpdir(), "agyhub-example-skill-"));
+      const home = mkdtempSync(join(tmpdir(), "herald-example-skill-"));
       tempDirs.push(home);
       mkdirSync(join(home, "skills"), { recursive: true, mode: 0o700 });
       cpSync(join(skillsDir, name), join(home, "skills", name), { recursive: true });
@@ -153,7 +153,7 @@ describe("examples/hooks", () => {
   });
 
   test("task_finished.sh parses with /bin/sh, consumes stdin and exits 0 even without osascript", () => {
-    const home = mkdtempSync(join(tmpdir(), "agyhub-example-hook-"));
+    const home = mkdtempSync(join(tmpdir(), "herald-example-hook-"));
     tempDirs.push(home);
     mkdirSync(join(home, "logs"), { recursive: true });
     const payload = JSON.stringify({
@@ -168,9 +168,9 @@ describe("examples/hooks", () => {
       stdin: Buffer.from(`${payload}\n`),
       env: {
         ...process.env,
-        AGY_HUB_EVENT: "task_finished",
-        AGY_HUB_HOME: home,
-        AGY_HUB_HOOK: join(hooksDir, "task_finished.sh"),
+        HERALD_EVENT: "task_finished",
+        HERALD_HOME: home,
+        HERALD_HOOK: join(hooksDir, "task_finished.sh"),
         // No osascript on this PATH: the notification branch is skipped, the
         // journal line is still written and the exit code stays 0.
         PATH: "/bin",
@@ -271,6 +271,21 @@ function trackedFiles(): string[] {
   return listSourceFiles(repoRoot);
 }
 
+/**
+ * Per-test timeout of the tests that list the source tree: the three listing
+ * tests and the two hygiene scans. One spawns git up to four times (the
+ * fixture's `git init` and `git add`, `git rev-parse --show-toplevel`, `git
+ * ls-files`) or walks the tree and reads every tracked file — about 2 s at
+ * ~0.4 s per spawn (a PATH-first `git` wrapper sleeping 0.35 s before every
+ * call, as on a loaded desktop) and 6-7 s during a stall of the machine,
+ * against bun's 5 s default. The publication script runs this file as the
+ * hygiene gate of a release, so a timeout here refuses the release. The
+ * tests that only read and parse a file take milliseconds and keep the
+ * default. The timeout only bounds a run that never returns: it lengthens
+ * a failing test, a passing one does not wait for it.
+ */
+const SOURCE_TREE_TEST_TIMEOUT_MS = 30_000;
+
 describe("tracked-file listing (git checkout or git-archive export)", () => {
   function git(cwd: string, args: string[]): void {
     const result = Bun.spawnSync(["git", ...args], { cwd, stdout: "pipe", stderr: "pipe" });
@@ -284,7 +299,7 @@ describe("tracked-file listing (git checkout or git-archive export)", () => {
   }
 
   test("in a git checkout only the tracked files are listed (untracked and ignored ones are not)", () => {
-    const repo = scratch("agyhub-hygiene-checkout-");
+    const repo = scratch("herald-hygiene-checkout-");
     git(repo, ["init", "--quiet"]);
     writeFileSync(join(repo, ".gitignore"), "ignored.log\n");
     writeFileSync(join(repo, "tracked.txt"), "tracked");
@@ -292,10 +307,10 @@ describe("tracked-file listing (git checkout or git-archive export)", () => {
     writeFileSync(join(repo, "untracked.txt"), "untracked");
     git(repo, ["add", ".gitignore", "tracked.txt"]);
     expect(listSourceFiles(repo)).toEqual([".gitignore", "tracked.txt"]);
-  });
+  }, SOURCE_TREE_TEST_TIMEOUT_MS);
 
   test("in a tree without .git (a git archive export) every file is listed except .git/ and node_modules/", () => {
-    const tree = scratch("agyhub-hygiene-export-");
+    const tree = scratch("herald-hygiene-export-");
     mkdirSync(join(tree, "src"));
     mkdirSync(join(tree, "node_modules", "pkg"), { recursive: true });
     mkdirSync(join(tree, ".git"));
@@ -304,10 +319,10 @@ describe("tracked-file listing (git checkout or git-archive export)", () => {
     writeFileSync(join(tree, "node_modules", "pkg", "index.js"), "x");
     writeFileSync(join(tree, ".git", "config"), "x");
     expect(listSourceFiles(tree)).toEqual(["package.json", "src/a.ts"]);
-  });
+  }, SOURCE_TREE_TEST_TIMEOUT_MS);
 
   test("a tree inside another repository is walked, not mistaken for that repository's checkout", () => {
-    const outer = scratch("agyhub-hygiene-outer-");
+    const outer = scratch("herald-hygiene-outer-");
     git(outer, ["init", "--quiet"]);
     writeFileSync(join(outer, "top.txt"), "top");
     git(outer, ["add", "top.txt"]);
@@ -315,7 +330,7 @@ describe("tracked-file listing (git checkout or git-archive export)", () => {
     mkdirSync(inner);
     writeFileSync(join(inner, "x.md"), "x");
     expect(listSourceFiles(inner)).toEqual(["x.md"]);
-  });
+  }, SOURCE_TREE_TEST_TIMEOUT_MS);
 });
 
 describe("tracked files hygiene", () => {
@@ -325,7 +340,7 @@ describe("tracked files hygiene", () => {
     expect(files).toContain("README.md");
     expect(files).toContain("examples/personal-direct.config.json");
     expect(files).toContain("examples/skills/retry-after-timeout/SKILL.md");
-  });
+  }, SOURCE_TREE_TEST_TIMEOUT_MS);
 
   test("no private, secret or employer strings exist in any tracked file", () => {
     const files = trackedFiles();
@@ -349,5 +364,5 @@ describe("tracked files hygiene", () => {
     expect(scanned).toBeGreaterThan(20);
     // Only locations are printed, never the matched text.
     expect(offenders).toEqual([]);
-  });
+  }, SOURCE_TREE_TEST_TIMEOUT_MS);
 });

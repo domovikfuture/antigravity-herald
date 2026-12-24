@@ -3,7 +3,7 @@
   "configVersion": 1,
   "workspaces": {
     "": {
-      "name": "agy-hub",
+      "name": "antigravity-herald",
       "dependencies": {
         "@agentclientprotocol/sdk": "^2.15.0",
         "croner": "^11.1.0",

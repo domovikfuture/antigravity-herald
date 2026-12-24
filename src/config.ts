@@ -14,13 +14,13 @@ export class ConfigError extends Error {
 
 /**
  * Resolves the default hub home directory:
- * - `AGY_HUB_HOME` env var when set to a non-empty trimmed value,
- * - else `~/.agy-hub`.
+ * - `HERALD_HOME` env var when set to a non-empty trimmed value,
+ * - else `~/.herald`.
  */
 export function defaultHomeDir(): string {
-  const fromEnv = process.env.AGY_HUB_HOME?.trim();
+  const fromEnv = process.env.HERALD_HOME?.trim();
   if (fromEnv !== undefined && fromEnv.length > 0) return fromEnv;
-  return path.join(os.homedir(), ".agy-hub");
+  return path.join(os.homedir(), ".herald");
 }
 
 // ---------------------------------------------------------------------------
@@ -137,6 +137,11 @@ const cronJobSchema = z.object({
   // the defaults (`always`, `false`) are applied at the use site (scheduler).
   scriptCommand: z.string().optional(),
   deliver: z.enum(["always", "on-change", "non-empty", "failure"]).optional(),
+  // A configured `projects[].slug` (memory-facts II spec §4.2): the prompt
+  // jobs of that project get its facts appendix. Validated against the
+  // configured slugs by `cron add` only — a project removed later must not
+  // stop the job (it runs without its facts; `herald doctor` warns).
+  project: z.string().optional(),
   paused: z.boolean().optional(),
 });
 
@@ -372,7 +377,7 @@ export function readDaemonToken(homeDir: string): string | null {
 /**
  * Secret values from `.env` + `daemon.token` WITHOUT validating config.json:
  * redaction must keep working while the config is broken (that is exactly when
- * `agy-hub logs` / `agy-hub doctor` are needed). Malformed .env still throws
+ * `herald logs` / `herald doctor` are needed). Malformed .env still throws
  * ConfigError (from parseEnvFile); callers treat that as "no secrets" (or fall
  * back to readDaemonToken so DAEMON_TOKEN stays masked).
  */
@@ -406,7 +411,7 @@ export function readConfigData(homeDir: string): { data: unknown; configPath: st
   try {
     raw = readFileSync(configPath, "utf8");
   } catch {
-    throw new ConfigError(`Config file not found: ${configPath}. Run agy-hub init to create it.`);
+    throw new ConfigError(`Config file not found: ${configPath}. Run herald init to create it.`);
   }
 
   let data: unknown;
@@ -414,7 +419,7 @@ export function readConfigData(homeDir: string): { data: unknown; configPath: st
     data = JSON.parse(raw);
   } catch (err) {
     throw new ConfigError(
-      `Invalid JSON in ${configPath}: ${(err as Error).message}. Run agy-hub init to create a valid config.`,
+      `Invalid JSON in ${configPath}: ${(err as Error).message}. Run herald init to create a valid config.`,
     );
   }
   return { data, configPath };
@@ -422,14 +427,14 @@ export function readConfigData(homeDir: string): { data: unknown; configPath: st
 
 /**
  * Validates parsed config data against `appConfigSchema`; throws a ConfigError
- * naming the file, the Zod issue paths, and an "agy-hub init" hint. Shared by
+ * naming the file, the Zod issue paths, and a "herald init" hint. Shared by
  * `loadConfig` and `mutateConfig` (config-store).
  */
 export function parseConfigData(data: unknown, configPath: string): AppConfig {
   const parsed = appConfigSchema.safeParse(data);
   if (!parsed.success) {
     throw new ConfigError(
-      `Invalid config in ${configPath}:\n${formatIssues(parsed.error)}\nRun agy-hub init to create a valid config.`,
+      `Invalid config in ${configPath}:\n${formatIssues(parsed.error)}\nRun herald init to create a valid config.`,
     );
   }
   return parsed.data;
@@ -439,7 +444,7 @@ export function parseConfigData(data: unknown, configPath: string): AppConfig {
  * Read-only load of the hub configuration:
  * - `<homeDir>/config.json`: required; missing file / invalid JSON / schema
  *   violations throw a ConfigError naming the file, the Zod issue paths, and
- *   an "agy-hub init" hint. Creates nothing.
+ *   a "herald init" hint. Creates nothing.
  * - `<homeDir>/daemon.token`: optional; non-empty trimmed content becomes
  *   `secrets.DAEMON_TOKEN`.
  */

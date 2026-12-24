@@ -30,7 +30,7 @@ import {
   type HubEvent,
 } from "../src/hub/orchestrator";
 import { buildHubSystemPrompt, MEDIA_PROTOCOL_LINE, renderCronProtocolLine, renderMemoryProtocolLine, renderSearchProtocolLine, systemTimezone } from "../src/hub/prompt";
-import { searchHub, type SearchHit } from "../src/search";
+import { loadFactDocuments, searchHub, type SearchHit, type SearchKind } from "../src/search";
 import { renderChatSkillsProtocol } from "../src/skills/render";
 import type { MemoryFiles } from "../src/memory";
 import { startWsServer, type WsServerHandle } from "../src/channels/ws-server";
@@ -49,7 +49,7 @@ import type { CronJobDefinition } from "../src/cron/scheduler";
 // ---------------------------------------------------------------------------
 
 const SECRET = "super-secret-hub-token-9f2";
-const HUB_CWD = "/tmp/agyhub-hub-tests";
+const HUB_CWD = "/tmp/herald-hub-tests";
 const PROJECT_PATH = "/tmp/demo";
 
 function makeConfig(overrides: { skills?: Record<string, unknown> } = {}): AppConfig {
@@ -709,28 +709,33 @@ describe("hub orchestrator", () => {
 
   test("buildHubSystemPrompt renders profile, projects, CLI and rules deterministically", () => {
     const config = makeConfig();
-    const prompt = buildHubSystemPrompt(config, "/usr/local/bin/agy-hub", {
+    const prompt = buildHubSystemPrompt(config, "/usr/local/bin/herald", {
       workflowTexts: [{ name: "PR Flow", content: "Ship it in small PRs." }],
     });
     expect(prompt).toContain("Profile: tests");
     expect(prompt).toContain("Execution mode: gated");
     expect(prompt).toContain("Hub model: gemini-4-hydrogen-low");
     expect(prompt).toContain(`- demo (demo) branch=main paths=${PROJECT_PATH}`);
-    expect(prompt).toContain('/usr/local/bin/agy-hub task create --project <slug> --title "..."');
+    expect(prompt).toContain('/usr/local/bin/herald task create --project <slug> --title "..."');
     // The approval id (not the task id) is what `task approve` takes; the
     // prompt must spell that out so the agent never passes a task id.
-    expect(prompt).toContain("/usr/local/bin/agy-hub task approve <approval-id> or task deny <approval-id>");
-    expect(prompt).toContain("/usr/local/bin/agy-hub task cancel <task-id>");
-    expect(prompt).toContain("/usr/local/bin/agy-hub task retry <task-id>");
+    expect(prompt).toContain("/usr/local/bin/herald task approve <approval-id> or task deny <approval-id>");
+    expect(prompt).toContain("/usr/local/bin/herald task cancel <task-id>");
+    expect(prompt).toContain("/usr/local/bin/herald task retry <task-id>");
     expect(prompt).not.toContain("task approve <id>");
-    expect(prompt).toContain("/usr/local/bin/agy-hub project list");
+    expect(prompt).toContain("/usr/local/bin/herald project list");
     // Task 21 (chat-ops spec §5.4): the recurring-work protocol line + the
     // system timezone, rendered with the same binary name as the other lines.
-    expect(prompt).toContain(renderCronProtocolLine("/usr/local/bin/agy-hub"));
+    expect(prompt).toContain(renderCronProtocolLine("/usr/local/bin/herald"));
     expect(prompt).toContain(
-      'Recurring work: create a cron job with `/usr/local/bin/agy-hub cron add --id <id> (--cron "<expr>" [--timezone <tz>] | --interval <10m>) --prompt "<self-contained instruction>"`',
+      'Recurring work: create a cron job with `/usr/local/bin/herald cron add --id <id> (--cron "<expr>" [--timezone <tz>] | --interval <10m>) [--project <slug>] --prompt "<self-contained instruction>"`',
     );
-    expect(prompt).toContain("change or stop them with `/usr/local/bin/agy-hub cron pause|resume|remove <id>`");
+    // Task 40 (memory-facts II spec §4.2): the chat protocol line names --project, so a job about
+    // one repository gets its facts; the grammar goes through the same `cron add` parser as the CLI.
+    expect(prompt).toContain(
+      "set --project <slug> when the job is about one configured repository: its facts file then reaches every run;",
+    );
+    expect(prompt).toContain("change or stop them with `/usr/local/bin/herald cron pause|resume|remove <id>`");
     expect(prompt).toContain(`Profile timezone: ${systemTimezone()}`);
     // bun test runs under TZ=UTC; a real zone looks like Europe/Berlin.
     expect(systemTimezone()).toMatch(/^([A-Za-z]+(\/[A-Za-z0-9_+-]+)+|UTC)$/);
@@ -744,23 +749,23 @@ describe("hub orchestrator", () => {
     expect(prompt).toContain("Ship it in small PRs.");
     expect(prompt).not.toContain(SECRET);
     // Deterministic and no workflows section when none are given.
-    expect(prompt).toBe(buildHubSystemPrompt(config, "/usr/local/bin/agy-hub", {
+    expect(prompt).toBe(buildHubSystemPrompt(config, "/usr/local/bin/herald", {
       workflowTexts: [{ name: "PR Flow", content: "Ship it in small PRs." }],
     }));
-    const bare = buildHubSystemPrompt(config, "agy-hub");
-    expect(bare).toContain("agy-hub task list");
+    const bare = buildHubSystemPrompt(config, "herald");
+    expect(bare).toContain("herald task list");
     expect(bare).not.toContain("User workflows");
   });
 
   // Persona and memory (chat-ops spec §7, Task 23).
   test("buildHubSystemPrompt: persona first, user and memory right after the profile lines; empty texts keep it byte-identical", () => {
     const config = makeConfig();
-    const bare = buildHubSystemPrompt(config, "agy-hub");
-    expect(buildHubSystemPrompt(config, "agy-hub", { memory: { persona: "", user: "", memory: "", files: [], warnings: [] } })).toBe(bare);
+    const bare = buildHubSystemPrompt(config, "herald");
+    expect(buildHubSystemPrompt(config, "herald", { memory: { persona: "", user: "", memory: "", files: [], warnings: [] } })).toBe(bare);
     expect(bare).not.toContain("About the user:");
     expect(bare).not.toContain("Hub memory:");
 
-    const withMemory = buildHubSystemPrompt(config, "agy-hub", {
+    const withMemory = buildHubSystemPrompt(config, "herald", {
       memory: {
         persona: "You are a calm, direct assistant.",
         user: "- Prefers short answers",
@@ -769,7 +774,7 @@ describe("hub orchestrator", () => {
         warnings: [],
       },
     });
-    expect(withMemory.startsWith("You are a calm, direct assistant.\n\nYou are the agy-hub assistant")).toBe(true);
+    expect(withMemory.startsWith("You are a calm, direct assistant.\n\nYou are the herald assistant")).toBe(true);
     const profile = withMemory.indexOf("Hub model: ");
     const user = withMemory.indexOf("About the user:\n- Prefers short answers");
     const hubMemory = withMemory.indexOf("Hub memory:\n- Prod runs on port 47310");
@@ -784,7 +789,7 @@ describe("hub orchestrator", () => {
 
   test("buildHubSystemPrompt clamps each memory text to its memory.*MaxChars limit (custom limits too)", () => {
     const config = makeConfig();
-    const prompt = buildHubSystemPrompt(config, "agy-hub", {
+    const prompt = buildHubSystemPrompt(config, "herald", {
       memory: { persona: "P".repeat(1600), user: "U".repeat(2600), memory: "M".repeat(2500), files: [], warnings: [] },
     });
     expect(prompt.startsWith("P".repeat(1500))).toBe(true);
@@ -798,32 +803,32 @@ describe("hub orchestrator", () => {
       projects: [{ slug: "demo", paths: [PROJECT_PATH] }],
       memory: { soulMaxChars: 10, userMaxChars: 4, memoryMaxChars: 2500 },
     });
-    const clamped = buildHubSystemPrompt(small, "agy-hub", {
+    const clamped = buildHubSystemPrompt(small, "herald", {
       memory: { persona: "0123456789ABC", user: "ABCD-EFGH", memory: "", files: [], warnings: [] },
     });
-    expect(clamped.startsWith("0123456789\n\nYou are the agy-hub assistant")).toBe(true);
+    expect(clamped.startsWith("0123456789\n\nYou are the herald assistant")).toBe(true);
     expect(clamped).toContain("About the user:\nABCD\n");
     expect(clamped).not.toContain("EFGH");
   });
 
   test("the memory protocol line (spec §7) is always in the hub prompt, rendered with the CLI name", () => {
-    const prompt = buildHubSystemPrompt(makeConfig(), "/opt/bin/agy-hub");
-    expect(prompt).toContain(renderMemoryProtocolLine("/opt/bin/agy-hub"));
+    const prompt = buildHubSystemPrompt(makeConfig(), "/opt/bin/herald");
+    expect(prompt).toContain(renderMemoryProtocolLine("/opt/bin/herald"));
     expect(prompt).toContain(
-      'save it at once: /opt/bin/agy-hub memory add "<short declarative fact>" [--to user]. Correct an entry with /opt/bin/agy-hub memory patch "<old words>" --with "<new text>"; remove entries that are no longer true (/opt/bin/agy-hub memory remove "<substring>"). For a fact about one project: /opt/bin/agy-hub memory add "<fact>" --project <slug> (it reaches every worker and judge of that project; /opt/bin/agy-hub memory show --project <slug> reads it). Keep the files within their limits (`/opt/bin/agy-hub memory show` prints the size).',
+      'save it at once: /opt/bin/herald memory add "<short declarative fact>" [--to user]. Correct an entry with /opt/bin/herald memory patch "<old words>" --with "<new text>"; remove entries that are no longer true (/opt/bin/herald memory remove "<substring>"). For a fact about one project: /opt/bin/herald memory add "<fact>" --project <slug> (it reaches every worker and judge of that project; /opt/bin/herald memory show --project <slug> reads it). Keep the files within their limits (`/opt/bin/herald memory show` prints the size).',
     );
     // Task 30: the full-file rule (memory-facts spec §3.3) closes the line.
     expect(prompt).toContain(
-      "When memory add refuses because the file is at its limit, run /opt/bin/agy-hub memory consolidate [--to <file>] [--project <slug>] and retry.",
+      "When memory add refuses because the file is at its limit, run /opt/bin/herald memory consolidate [--to <file>] [--project <slug>] and retry.",
     );
-    expect(renderMemoryProtocolLine("/opt/bin/agy-hub").endsWith("memory consolidate [--to <file>] [--project <slug>] and retry.")).toBe(true);
+    expect(renderMemoryProtocolLine("/opt/bin/herald").endsWith("memory consolidate [--to <file>] [--project <slug>] and retry.")).toBe(true);
     // The project facts themselves never enter the hub prompt (memory-facts spec §3.2).
     expect(prompt).not.toContain("Project facts (");
     // It sits in the CLI block, right after the cron line.
-    const cron = prompt.indexOf(renderCronProtocolLine("/opt/bin/agy-hub"));
-    const memory = prompt.indexOf(renderMemoryProtocolLine("/opt/bin/agy-hub"));
+    const cron = prompt.indexOf(renderCronProtocolLine("/opt/bin/herald"));
+    const memory = prompt.indexOf(renderMemoryProtocolLine("/opt/bin/herald"));
     expect(cron).toBeGreaterThan(0);
-    expect(memory).toBe(cron + renderCronProtocolLine("/opt/bin/agy-hub").length + 1);
+    expect(memory).toBe(cron + renderCronProtocolLine("/opt/bin/herald").length + 1);
   });
 
   test("loadMemoryFiles is read on every session start (never on a warm turn) and its warnings reach the log", async () => {
@@ -885,27 +890,27 @@ describe("hub orchestrator", () => {
     // Skills disabled: the chat protocol (Task 16) stays out, so the index
     // tests below stay byte-exact.
     const config = makeConfig({ skills: { enabled: false } });
-    const bare = buildHubSystemPrompt(config, "agy-hub");
+    const bare = buildHubSystemPrompt(config, "herald");
 
     // Undefined / empty / whitespace-only keep today's output byte-identical.
-    expect(buildHubSystemPrompt(config, "agy-hub", {})).toBe(bare);
-    expect(buildHubSystemPrompt(config, "agy-hub", { skillsIndex: "" })).toBe(bare);
-    expect(buildHubSystemPrompt(config, "agy-hub", { skillsIndex: "   \n\t " })).toBe(bare);
+    expect(buildHubSystemPrompt(config, "herald", {})).toBe(bare);
+    expect(buildHubSystemPrompt(config, "herald", { skillsIndex: "" })).toBe(bare);
+    expect(buildHubSystemPrompt(config, "herald", { skillsIndex: "   \n\t " })).toBe(bare);
 
     // A non-blank index is appended verbatim (not trimmed), separated by one
     // blank line, before the file-delivery protocol paragraph (spec §3.7)
     // that always closes the prompt.
     const index = "Skills:\n- alpha — Use when alpha applies.  ";
-    const withIndex = buildHubSystemPrompt(config, "agy-hub", { skillsIndex: index });
+    const withIndex = buildHubSystemPrompt(config, "herald", { skillsIndex: index });
     const bareHead = bare.slice(0, bare.lastIndexOf(MEDIA_PROTOCOL_LINE));
     expect(withIndex).toBe(`${bareHead}${index}\n\n${MEDIA_PROTOCOL_LINE}\n`);
 
     // Order: workflows block first, then the skills index.
-    const both = buildHubSystemPrompt(config, "agy-hub", {
+    const both = buildHubSystemPrompt(config, "herald", {
       workflowTexts: [{ name: "PR Flow", content: "Ship it in small PRs." }],
       skillsIndex: index,
     });
-    const workflowsOnly = buildHubSystemPrompt(config, "agy-hub", {
+    const workflowsOnly = buildHubSystemPrompt(config, "herald", {
       workflowTexts: [{ name: "PR Flow", content: "Ship it in small PRs." }],
     });
     expect(both.indexOf("### PR Flow")).toBeLessThan(both.indexOf("Skills:"));
@@ -920,37 +925,37 @@ describe("hub orchestrator", () => {
     expect(enabled.skills.enabled).toBe(true);
 
     // Under the index, separated by one blank line, using the cliBinPath.
-    const withIndex = buildHubSystemPrompt(enabled, "/usr/local/bin/agy-hub", { skillsIndex: index });
+    const withIndex = buildHubSystemPrompt(enabled, "/usr/local/bin/herald", { skillsIndex: index });
     expect(withIndex).toContain(index);
     expect(withIndex.indexOf(index)).toBeLessThan(withIndex.indexOf("Skills protocol:"));
-    expect(withIndex).toContain("/usr/local/bin/agy-hub skill show <name>");
-    expect(withIndex).toContain("/usr/local/bin/agy-hub skill create --name <kebab-name>");
-    expect(withIndex).toContain("/usr/local/bin/agy-hub skill patch <name> --mode append --file <path>");
+    expect(withIndex).toContain("/usr/local/bin/herald skill show <name>");
+    expect(withIndex).toContain("/usr/local/bin/herald skill create --name <kebab-name>");
+    expect(withIndex).toContain("/usr/local/bin/herald skill patch <name> --mode append --file <path>");
     expect(withIndex.endsWith("\n")).toBe(true);
 
     // Even without any skill the assistant must know how to save the first one.
-    const emptyIndex = buildHubSystemPrompt(enabled, "agy-hub");
+    const emptyIndex = buildHubSystemPrompt(enabled, "herald");
     expect(emptyIndex).toContain("Skills protocol:");
-    expect(emptyIndex).toContain("agy-hub skill create --name <kebab-name>");
-    expect(emptyIndex).toContain("agy-hub skill patch <name> --mode append");
+    expect(emptyIndex).toContain("herald skill create --name <kebab-name>");
+    expect(emptyIndex).toContain("herald skill patch <name> --mode append");
 
     // Disabled: nothing about skills is appended.
-    const disabled = buildHubSystemPrompt(makeConfig({ skills: { enabled: false } }), "agy-hub");
+    const disabled = buildHubSystemPrompt(makeConfig({ skills: { enabled: false } }), "herald");
     expect(disabled).not.toContain("Skills protocol:");
     expect(disabled).not.toContain("skill create --name");
     expect(disabled).not.toContain("skill patch <name>");
 
     // The protocol block is exactly renderChatSkillsProtocol, once, followed
     // by the file-delivery protocol (spec §3.7) that closes every prompt.
-    const protocol = renderChatSkillsProtocol({ cliBinPath: "agy-hub" });
-    const disabledBare = buildHubSystemPrompt(makeConfig({ skills: { enabled: false } }), "agy-hub");
+    const protocol = renderChatSkillsProtocol({ cliBinPath: "herald" });
+    const disabledBare = buildHubSystemPrompt(makeConfig({ skills: { enabled: false } }), "herald");
     const disabledHead = disabledBare.slice(0, disabledBare.lastIndexOf(MEDIA_PROTOCOL_LINE));
     expect(emptyIndex).toBe(`${disabledHead}${protocol}\n\n${MEDIA_PROTOCOL_LINE}\n`);
     expect(emptyIndex.split("Skills protocol:").length).toBe(2);
   });
 
   test("the file-delivery protocol (spec §3.7) is the hub prompt's own final paragraph", () => {
-    const prompt = buildHubSystemPrompt(makeConfig(), "agy-hub", {
+    const prompt = buildHubSystemPrompt(makeConfig(), "herald", {
       workflowTexts: [{ name: "PR Flow", content: "Ship it in small PRs." }],
       skillsIndex: "Skills:\n- alpha — Use when alpha applies.",
     });
@@ -1016,8 +1021,8 @@ describe("hub skills injection", () => {
     await h.orch.handleUserMessage("cli", "hello");
     await h.orch.idle();
     const append = h.runner.startCalls[0]!.systemPromptAppend!;
-    expect(append).toBe(buildHubSystemPrompt(h.config, "agy-hub", { workflowTexts: undefined, skillsIndex: "" }));
-    expect(append).toBe(buildHubSystemPrompt(h.config, "agy-hub"));
+    expect(append).toBe(buildHubSystemPrompt(h.config, "herald", { workflowTexts: undefined, skillsIndex: "" }));
+    expect(append).toBe(buildHubSystemPrompt(h.config, "herald"));
   });
 
   test("/skills posts the rendered index and returns command skills", async () => {
@@ -1493,7 +1498,7 @@ describe("media: attachments and MEDIA: directives", () => {
 
   /** A real 1 KB file on disk so bytes/mime in the turn text are real. */
   function makeFile(name: string): string {
-    const dir = mkdtempSync(join(tmpdir(), "agyhub-media-"));
+    const dir = mkdtempSync(join(tmpdir(), "herald-media-"));
     mediaTempDirs.push(dir);
     const filePath = join(dir, name);
     writeFileSync(filePath, Buffer.alloc(1024, 1));
@@ -1622,7 +1627,7 @@ describe("media: attachments and MEDIA: directives", () => {
   }, 5000);
 
   test("an invalid MEDIA: directive stays verbatim in the content and carries no files", async () => {
-    const missing = "/nonexistent/agyhub-media/shot.png";
+    const missing = "/nonexistent/herald-media/shot.png";
     const h = makeHarness([{ text: `Here.\nMEDIA:${missing}` }]);
     await h.orch.handleUserMessage("cli", "send it");
     await h.orch.idle();
@@ -1653,7 +1658,7 @@ describe("media: attachments and MEDIA: directives", () => {
     expect(withMedia.message.content).toBe(`📎 ${png}`);
     expect(withMedia.files).toEqual([png]);
 
-    // Script output / agy-hub send / task notices call WITHOUT media: the
+    // Script output / herald send / task notices call WITHOUT media: the
     // directive line stays plain text and the event carries no files at all.
     h.orch.postSystemMessage(`MEDIA:${png}`);
     const plain = h.events.filter(
@@ -2046,12 +2051,12 @@ describe("/search (chat-ops spec §8)", () => {
   };
 
   function searchHarness(hits: SearchHit[] | (() => SearchHit[])): Harness & {
-    calls: { query: string; limit: number | undefined }[];
+    calls: { query: string; limit?: number; kinds?: SearchKind[] }[];
   } {
-    const calls: { query: string; limit: number | undefined }[] = [];
+    const calls: { query: string; limit?: number; kinds?: SearchKind[] }[] = [];
     const h = makeHarness([], {
       search: (query, options) => {
-        calls.push({ query, limit: options?.limit });
+        calls.push({ query, ...(options ?? {}) });
         return typeof hits === "function" ? hits() : hits;
       },
     });
@@ -2106,6 +2111,59 @@ describe("/search (chat-ops spec §8)", () => {
     expect(res).toEqual({ ok: true, command: "search", text: 'No hits for "nothing".' });
   });
 
+  // `/search facts <query>` (memory-facts II spec §4.3)
+  const FACTS_HIT: SearchHit = { kind: "facts", id: "memory#2", title: "memory.md", excerpt: "Тесты: «bun» test" };
+
+  test("/search facts <query> asks the dep for the facts kind with the word `facts` removed, and renders one line per facts hit", async () => {
+    const h = searchHarness([FACTS_HIT]);
+    const res = await h.orch.handleCommand("telegram", "/SEARCH   facts   bun test");
+    expect(h.calls).toEqual([{ query: "bun test", limit: SEARCH_CHAT_LIMIT, kinds: ["facts"] }]);
+    expect(res).toEqual({ ok: true, command: "search", text: "facts  memory#2  memory.md  ·  Тесты: «bun» test" });
+    expect(messageEvents(h.events).some((message) => message.content === res.text)).toBe(true);
+    expect(h.factoryCalls()).toBe(0); // no model turn
+    const none = searchHarness([]);
+    expect(await none.orch.handleCommand("cli", "/search facts nothing")).toEqual({ ok: true, command: "search", text: 'No hits for "nothing".' });
+  });
+
+  test("/search facts alone is an ordinary query for the word `facts`; the usage names the facts form", async () => {
+    const h = searchHarness([FACTS_HIT]);
+    await h.orch.handleCommand("cli", "/search facts");
+    expect(h.calls).toEqual([{ query: "facts", limit: SEARCH_CHAT_LIMIT }]);
+    expect(SEARCH_USAGE).toContain("/search facts <query>");
+    expect(SEARCH_USAGE).toContain("/search <query>");
+  });
+
+  test("the real searchHub with loadFactDocuments: /search facts <word> finds the memory files of the home", async () => {
+    const home = mkdtempSync(join(tmpdir(), "herald-orch-facts-"));
+    try {
+      writeFileSync(join(home, "memory.md"), "<!-- notes -->\nТесты: bun test && bun x tsc --noEmit\n");
+      let db: Database | null = null;
+      const config = makeConfig();
+      const h = makeHarness([], {
+        // The daemon's dep shape: facts documents only when the facts kind is asked for.
+        search: (query, options) =>
+          searchHub(
+            db!,
+            { query, limit: options?.limit, kinds: options?.kinds },
+            { facts: options?.kinds?.includes("facts") ? loadFactDocuments(home, config) : undefined },
+          ),
+      });
+      db = h.db;
+      createTask(h.db, { title: "Run bun", body: "", projectSlug: "demo", workflow: "single-pass" }, 1_000);
+      // The default search first: a /search reply is persisted as a chat message, so a later
+      // default search would also find the facts line posted below (chat-ops spec §8, not this card).
+      const plain = await h.orch.handleCommand("cli", "/search bun");
+      expect(plain.ok).toBe(true);
+      expect(plain.text).toMatch(/^1970-01-01  task  t_[0-9a-f]{12}  ready  Run bun  ·  .*«bun»$/);
+      expect(plain.text).not.toContain("facts  ");
+      const res = await h.orch.handleCommand("cli", "/search facts BUN");
+      expect(res.ok).toBe(true);
+      expect(res.text).toBe("facts  memory#1  memory.md  ·  Тесты: «bun» test && «bun» x tsc --noEmit");
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
   test("without a search dep /search answers that it is unavailable", async () => {
     const h = makeHarness([]);
     const res = await h.orch.handleCommand("cli", "/search geo");
@@ -2153,8 +2211,8 @@ describe("/search (chat-ops spec §8)", () => {
   });
 
   test("the §8 search protocol line sits in the hub prompt right after the memory line", () => {
-    expect(renderSearchProtocolLine("agy-hub")).toBe('When the user asks about earlier work or conversations, search first: agy-hub search "<terms>".');
-    const bin = "/usr/local/bin/agy-hub";
+    expect(renderSearchProtocolLine("herald")).toBe('When the user asks about earlier work or conversations, search first: herald search "<terms>".');
+    const bin = "/usr/local/bin/herald";
     const prompt = buildHubSystemPrompt(makeConfig(), bin);
     expect(prompt).toContain(renderSearchProtocolLine(bin));
     const memory = prompt.indexOf(renderMemoryProtocolLine(bin));

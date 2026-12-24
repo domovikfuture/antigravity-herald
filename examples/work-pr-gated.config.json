@@ -20,7 +20,7 @@
   "execution": {
     "mode": "gated",
     "maxJudgeRounds": 2,
-    "finalizerCommand": "/Users/your-user/.agy-hub/scripts/open-pr.sh"
+    "finalizerCommand": "/Users/your-user/.herald/scripts/open-pr.sh"
   },
   "guardrails": {
     "autoAllowReadInsideWorkspace": true,
@@ -37,7 +37,7 @@
       "name": "Backend service",
       "paths": ["/Users/your-user/src/backend"],
       "defaultBranch": "main",
-      "workflowFile": "/Users/your-user/.agy-hub/workflows/pr-gated.md"
+      "workflowFile": "/Users/your-user/.herald/workflows/pr-gated.md"
     },
     {
       "slug": "web",
@@ -51,7 +51,7 @@
       "id": "ci-nightly",
       "cron": "0 7 * * 1-5",
       "timezone": "Europe/Berlin",
-      "monitorCommand": "/Users/your-user/.agy-hub/scripts/ci-status.sh",
+      "monitorCommand": "/Users/your-user/.herald/scripts/ci-status.sh",
       "prompt": "Summarize what changed in the CI status report. Call out failed jobs and likely causes. Keep it under 10 lines."
     },
     {

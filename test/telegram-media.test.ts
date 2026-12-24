@@ -21,7 +21,7 @@ import type { HandleResult, HubEvent, HubListener, HubOrchestrator, HubSource } 
 // ---------------------------------------------------------------------------
 
 const TOKEN = "123456:TEST-TOKEN-xyz";
-const BOT_USERNAME = "agy_hub_test_bot";
+const BOT_USERNAME = "herald_test_bot";
 const BOT_INFO = {
   id: 42,
   is_bot: true as const,
@@ -59,7 +59,7 @@ function makeTempDir(prefix: string): string {
 
 /** Writes a fixture file into a per-test temp dir and returns its path. */
 function writeFixture(name: string, bytes: Uint8Array = PNG_BYTES): string {
-  const dir = makeTempDir("agyhub-tg-media-fixture-");
+  const dir = makeTempDir("herald-tg-media-fixture-");
   const filePath = join(dir, name);
   writeFileSync(filePath, bytes);
   return filePath;
@@ -380,7 +380,7 @@ function makeHarness(options: HarnessOptions = {}): Harness {
   const db = openDatabase(":memory:");
   activeDb = db;
   const hub = new FakeHub();
-  const home = makeTempDir("agyhub-tg-media-home-");
+  const home = makeTempDir("herald-tg-media-home-");
   const inboxDir = options.inboxDir ?? join(home, "inbox");
   const bot = new Bot(TOKEN, { botInfo: { ...BOT_INFO } });
   const mock = new TelegramMock();

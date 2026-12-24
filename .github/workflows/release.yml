@@ -1,0 +1,287 @@
+# Release workflow (distribution spec §4.2): every `v*` tag — pushed by
+# scripts/publish-snapshot.sh — becomes one GitHub Release.
+#
+#   gates    the ci.yml gates, and the tag must be `v<package.json version>`
+#   build    the standalone executable for four targets (scripts/build-binary.sh),
+#            one archive per target: herald-<asset>.zip (macOS) or
+#            herald-<asset>.tar.gz (Linux), each holding the directory
+#            herald-<asset>/ (herald, examples/, README.md, LICENSE, CHANGELOG.md)
+#   release  the four archives, SHA256SUMS and the CHANGELOG section as the notes;
+#            the macOS archives are signed and notarized when the Apple secrets
+#            are configured on the repository, and published unsigned otherwise
+#   npm      the npm package antigravity-herald: the tarball Bun packs from the
+#            `files` whitelist, published with provenance
+#   tap      the Homebrew tap: the archives of the new Release are hashed and
+#            scripts/render-formula.ts turns the hashes into the tap's
+#            Formula/herald.rb, committed as `herald <version>`
+#
+# The Apple secrets are read by the signing step of `release` only, the npm token
+# by the publish step of `npm` only, the Homebrew tap token by the checkout of
+# the tap repository in `tap` only; ci.yml stays secret-free. Nothing here
+# publishes outside a `v*` tag push.
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+# bash -eo pipefail for every run step (the unspecified default has no pipefail).
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  gates:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      # First, before anything is installed or built: the tag is the version
+      # package.json names (`v1.2.3` needs "version": "1.2.3").
+      - name: The tag names the package.json version
+        run: test "${GITHUB_REF_NAME}" = "v$(jq -r .version package.json)"
+      - uses: oven-sh/setup-bun@v2
+      - run: bun install --frozen-lockfile
+      - run: bun test
+      - run: bun x tsc --noEmit
+      - run: bun x tsc --noEmit --noUnusedLocals --noUnusedParameters
+
+  build:
+    needs: gates
+    strategy:
+      # A failing target must not cancel the others: every archive is needed
+      # for the release, so all four results are worth seeing.
+      fail-fast: false
+      matrix:
+        include:
+          # One native runner per target. When GitHub retires a label, replace
+          # it with its current equivalent from https://github.com/actions/runner-images
+          # — it must still match the target's CPU (arm64 or x64), else the
+          # smoke test below is skipped and an untested archive ships.
+          - runner: macos-latest
+            target: bun-darwin-arm64
+            asset: darwin-arm64
+          - runner: macos-15-intel
+            target: bun-darwin-x64
+            asset: darwin-x64
+          - runner: ubuntu-latest
+            target: bun-linux-x64
+            asset: linux-x64
+          - runner: ubuntu-24.04-arm
+            target: bun-linux-arm64
+            asset: linux-arm64
+    name: build ${{ matrix.asset }}
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: oven-sh/setup-bun@v2
+      - run: bun install --frozen-lockfile
+      - name: Build herald-${{ matrix.asset }}/
+        run: scripts/build-binary.sh --target "${{ matrix.target }}" --out "herald-${{ matrix.asset }}"
+      - name: Smoke test (the binary answers --version where it runs natively)
+        # Linux reports an ARM64 CPU as aarch64, macOS as arm64 (x86_64 is the
+        # same word on both): normalised, the comparison below is exact.
+        run: |
+          machine="$(uname -m)"
+          case "$machine" in
+            aarch64) machine=arm64 ;;
+          esac
+          case "${{ matrix.asset }}" in
+            *-arm64) expected=arm64 ;;
+            *-x64) expected=x86_64 ;;
+          esac
+          if [ "$machine" != "$expected" ]; then
+            echo "skipped: herald-${{ matrix.asset }} does not run on $(uname -m)"
+            exit 0
+          fi
+          version="$(jq -r .version package.json)"
+          output="$(./herald-${{ matrix.asset }}/herald --version)"
+          echo "$output"
+          echo "$output" | grep -F "\"version\":\"$version\""
+      - name: Archive
+        # ditto keeps herald-<asset>/ as the archive root and the file modes;
+        # --norsrc leaves extended attributes out (no ._* AppleDouble files).
+        run: |
+          case "${{ matrix.asset }}" in
+            darwin-*) ditto -c -k --norsrc --keepParent "herald-${{ matrix.asset }}" "herald-${{ matrix.asset }}.zip" ;;
+            linux-*) tar -czf "herald-${{ matrix.asset }}.tar.gz" "herald-${{ matrix.asset }}" ;;
+          esac
+      - uses: actions/upload-artifact@v4
+        with:
+          name: herald-${{ matrix.asset }}
+          path: herald-${{ matrix.asset }}.*
+          if-no-files-found: error
+
+  release:
+    needs: [gates, build]
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: herald-*
+          path: dist
+          merge-multiple: true
+      - name: Sign and notarize the macOS archives (only when the Apple secrets are configured)
+        if: ${{ secrets.APPLE_CERTIFICATE_BASE64 != '' }}
+        env:
+          APPLE_CERTIFICATE_BASE64: ${{ secrets.APPLE_CERTIFICATE_BASE64 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+        run: |
+          # The certificate lives in a temporary keychain that exists for this
+          # step only: created unlocked (nobody can answer a prompt on a
+          # runner), put first on the keychain search list so codesign finds
+          # the identity, deleted again — with the search list restored — on
+          # every exit. No secret is echoed.
+          keychain="$RUNNER_TEMP/signing.keychain-db"
+          password="$(uuidgen)"
+          before="$(security list-keychains -d user | tr -d '"')"
+          restore() {
+            security delete-keychain "$keychain" >/dev/null 2>&1 || true
+            # shellcheck disable=SC2086
+            security list-keychains -d user -s $before >/dev/null 2>&1 || true
+          }
+          trap restore EXIT
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          # shellcheck disable=SC2086
+          security list-keychains -d user -s "$keychain" $before
+          certificate="$RUNNER_TEMP/certificate.p12"
+          printf '%s' "$APPLE_CERTIFICATE_BASE64" | base64 --decode > "$certificate"
+          security import "$certificate" -k "$keychain" -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          rm -f "$certificate"
+          # codesign may use the private key without a confirmation dialog.
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain" >/dev/null
+          for archive in dist/herald-darwin-*.zip; do
+            dir="${archive%.zip}"
+            rm -rf "$dir"
+            ditto -x -k "$archive" dist
+            codesign --force --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$dir/herald"
+            codesign --verify --strict "$dir/herald"
+            rm -f "$archive"
+            ditto -c -k --norsrc --keepParent "$dir" "$archive"
+            rm -rf "$dir"
+            # --wait ends the step with a failure when Apple does not accept the archive.
+            xcrun notarytool submit "$archive" --wait \
+              --apple-id "$APPLE_ID" --password "$APPLE_APP_SPECIFIC_PASSWORD" --team-id "$APPLE_TEAM_ID"
+          done
+      - name: Checksums
+        working-directory: dist
+        run: shasum -a 256 herald-*.zip herald-*.tar.gz > SHA256SUMS
+      - name: Release notes (the tag's CHANGELOG section)
+        working-directory: dist
+        run: >-
+          "$GITHUB_WORKSPACE/scripts/release-notes.sh" "${GITHUB_REF_NAME#v}" > notes.md
+      - name: GitHub Release
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+        # --verify-tag: the release is attached to the pushed tag, never to a
+        # tag this workflow would create.
+        run: |
+          gh release create "$GITHUB_REF_NAME" --verify-tag \
+            --title "$("$GITHUB_WORKSPACE/scripts/release-notes.sh" --subject "${GITHUB_REF_NAME#v}")" \
+            --notes-file notes.md herald-*.zip herald-*.tar.gz SHA256SUMS
+
+  # The npm package, beside `release` (it needs the gates only). Bun packs the
+  # tarball from the `files` whitelist — the file list is printed here, the
+  # same listing test/package-json.test.ts pins — and npm uploads the package
+  # to the registry with a provenance signature. The signature is made with
+  # the OIDC token of the run, so this job — the only one — grants
+  # `id-token: write`; a job-level permissions block replaces the
+  # workflow-level one, hence the explicit `contents: read` its checkout needs.
+  # The npm token is a repository secret: missing or invalid, this job fails
+  # after the tag was pushed and the GitHub Release exists — fix the secret and
+  # re-run this job alone.
+  npm:
+    needs: gates
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: oven-sh/setup-bun@v2
+      - run: bun install --frozen-lockfile
+      - name: Pack the tarball (its file list is printed)
+        run: bun pm pack
+      # setup-node writes the .npmrc that points npm at the public registry; it
+      # takes the credentials from the environment at publish time.
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      - name: Publish to npm (with provenance)
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        # --access public: the package has no scope and is published under its
+        # bare name the first time; --provenance: the registry keeps the signed
+        # statement of which commit and workflow built the tarball — it requires
+        # package.json "repository" to name this repository.
+        run: npm publish --access public --provenance
+
+  # The Homebrew tap (distribution spec §4.5). After the Release exists, its
+  # four archives are downloaded and hashed — the macOS ones are final only
+  # now, after the signing step — and scripts/render-formula.ts turns the
+  # hashes into the tap's Formula/herald.rb, committed as `herald <version>`
+  # and pushed to domovikfuture/homebrew-tap. The renderer uses Node's
+  # built-in modules only, so nothing is installed for it. The tap token is a
+  # fine-grained one with access to that repository only: it reaches the
+  # tap's checkout — and through it the push — and is never echoed. Without
+  # it, or without the permission, this job fails after the Release and the
+  # npm package exist: fix the secret and re-run this job alone. A tap that
+  # already carries this version's formula is left as it is. The job grants
+  # itself `contents: read` only — the checkout of this repository and the
+  # download of the Release need nothing more; the push to the tap is the
+  # tap token's, never the run token's.
+  tap:
+    needs: release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - uses: oven-sh/setup-bun@v2
+      - name: Download the release archives
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release download "$GITHUB_REF_NAME" --pattern 'herald-*' --dir archives
+      - uses: actions/checkout@v7
+        id: tap
+        with:
+          repository: domovikfuture/homebrew-tap
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          path: tap
+      - name: Render Formula/herald.rb
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          sha256() { shasum -a 256 "archives/$1" | awk '{print $1}'; }
+          mkdir -p tap/Formula
+          bun run scripts/render-formula.ts --version "$version" \
+            --darwin-arm64 "$(sha256 herald-darwin-arm64.zip)" \
+            --darwin-x64 "$(sha256 herald-darwin-x64.zip)" \
+            --linux-arm64 "$(sha256 herald-linux-arm64.tar.gz)" \
+            --linux-x64 "$(sha256 herald-linux-x64.tar.gz)" > tap/Formula/herald.rb
+      - name: Commit and push the formula
+        working-directory: tap
+        env:
+          TAP_REF: ${{ steps.tap.outputs.ref }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/herald.rb
+          # A tap that already carries this version's formula has nothing to commit.
+          if ! git diff --cached --quiet; then
+            git commit -m "herald $version"
+          fi
+          git push origin "HEAD:$TAP_REF"
+          git log --oneline -1

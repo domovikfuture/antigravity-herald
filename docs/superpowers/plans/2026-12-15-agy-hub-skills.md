@@ -1,5 +1,7 @@
 # `agy-hub` Skills Implementation Plan (Tasks 13–18)
 
+*Renamed 2026-12-21: this project is now `herald` (npm package `antigravity-herald`); "agy-hub" below means herald.*
+
 > **For agentic workers:** Execute one task per Kanban card, task-by-task, following TDD
 > (`test` → `fail` → `implement` → `pass` → `commit`). Each task lands as one clean
 > merge into local `main` and removes its worktree, so the next task branches from an

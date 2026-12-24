@@ -1,5 +1,5 @@
 #!/usr/bin/env bun
-// agy-hub command line interface. Every logic path receives its I/O through
+// herald command line interface. Every logic path receives its I/O through
 // `CliIO` (no process.* global reads inside the logic), so the whole CLI runs
 // in-process under tests with fake streams/fetch/launchctl. Machine-readable
 // commands print compact JSON to stdout; human errors go to stderr as
@@ -20,7 +20,7 @@ import {
   type ProjectConfig,
 } from "./config";
 import { openDatabase, withSqliteRetry } from "./db";
-import { formatSearchHit, SearchError, searchHub, type SearchHit } from "./search";
+import { formatSearchHit, loadFactDocuments, SearchError, searchFacts, searchHub, type SearchHit } from "./search";
 import {
   appendMessage,
   blockTask,
@@ -49,13 +49,29 @@ import {
   installLaunchdService,
   launchctlServiceAction,
   readLaunchdServiceState,
+  renderLaunchdPlist,
   uninstallLaunchdService,
   type LaunchctlResult,
   type LaunchctlRunner,
   type LaunchctlServiceAction,
 } from "./service/launchd";
+import { serviceStateName, sourceServiceCommand, standaloneServiceCommand, type ServiceCommand } from "./service/command";
+import {
+  createRedactingSystemctlRunner,
+  installSystemdService,
+  readSystemdServiceState,
+  renderSystemdUnit,
+  systemctlServiceAction,
+  systemdUnitName,
+  systemdUnitPath,
+  uninstallSystemdService,
+  writeSystemdUnit,
+  type SystemctlRunner,
+  type SystemdUnitOptions,
+} from "./service/systemd";
+import { detectStandalone, examplesDir } from "./paths";
 import { buildCronSchedulerForConfig, runDaemon } from "./daemon";
-import { formatDoctorReport, runDoctor, type DoctorOptions } from "./doctor";
+import { formatDoctorReport, locateOnPath, runDoctor, type DoctorOptions } from "./doctor";
 import { findProjectByPath, findRepoRoot, loadSkillCatalog, resolveSkill, type SkillRecord } from "./skills/store";
 import { readLedger } from "./skills/ledger";
 import { readUsage, readUsageEvents, recordUsage, usageEventsPath } from "./skills/usage";
@@ -90,6 +106,7 @@ import {
   type MemoryFileStatus,
   type ProjectMemoryStatus,
 } from "./memory";
+import { exportMemoryFiles, hermesMemoriesDir, parseHermesProfile, runMemoryImport, type MemoryImportTargetResult } from "./memory/hermes";
 import {
   archiveSkill,
   listArchivedSkills,
@@ -123,7 +140,7 @@ import { defaultHermesSkillsDir, formatImportLine, importSkills, type ImportResu
 // Constants & small pure helpers
 // ---------------------------------------------------------------------------
 
-/** Hub version (`agy-hub --version`, the `daemon_started` hook payload). */
+/** Hub version (`herald --version`, the `daemon_started` hook payload). */
 export { CLI_VERSION };
 
 const TASK_STATUSES: readonly TaskStatus[] = [
@@ -139,7 +156,15 @@ const TASK_STATUSES: readonly TaskStatus[] = [
 
 const WORKFLOWS: readonly TaskWorkflow[] = ["gated", "single-pass"] as const;
 
-const SERVICE_ACTIONS = ["install", "uninstall", "start", "stop", "restart", "status"] as const;
+const SERVICE_ACTIONS = ["install", "uninstall", "start", "stop", "restart", "status", "print"] as const;
+/** Service managers `herald service` works with; `--init` picks one, the default is the platform's own. */
+const SERVICE_INITS = ["launchd", "systemd"] as const;
+export type ServiceInit = (typeof SERVICE_INITS)[number];
+
+/** The init system `service` uses without `--init`: launchd on macOS, the systemd user unit on Linux. */
+export function defaultServiceInit(platform: string): ServiceInit {
+  return platform === "linux" ? "systemd" : "launchd";
+}
 
 const PROJECT_SLUG_PATTERN = /^[a-z0-9][a-z0-9._-]*$/;
 
@@ -270,9 +295,13 @@ export interface CliIO {
   stdout: NodeJS.WriteStream;
   stderr: NodeJS.WriteStream;
   env: Record<string, string | undefined>;
+  /** Default process.platform; picks the default `service` init system (launchd / systemd). */
+  platform?: string;
   isTTY?: boolean;
   fetch?: typeof fetch;
   runLaunchctl?: LaunchctlRunner;
+  /** Injectable `systemctl --user <args>` runner for `herald service` (`--init systemd`). */
+  runSystemctl?: SystemctlRunner;
   /** Injectable `agy <args>` runner for the `usage` command. */
   runUsage?: (args: string[]) => Promise<LaunchctlResult>;
   now?: () => number;
@@ -282,42 +311,62 @@ export interface CliIO {
   bunPath?: string;
   /** Absolute CLI script path for the launchd plist; computed by defaultCliIO. */
   cliScriptPath?: string;
-  /** Injectable `agy-hub init` template loader; default reads `examples/<name>.config.json`. */
+  /**
+   * Injectable `herald init` template loader; default reads
+   * `<examples dir>/<name>.config.json` (src/paths.ts `examplesDir`).
+   */
   loadTemplate?: (name: string) => unknown;
-  /** Directory holding the example workflow files copied by `init`; default `examples/workflows`. */
-  exampleWorkflowsDir?: string;
-  /** Directory holding the example skills seeded into `<home>/skills` by `init`; default `examples/skills`. */
-  exampleSkillsDir?: string;
+  /**
+   * Directory holding the example workflow files copied by `init`. A string,
+   * or a thunk resolved when `init` runs: the default is `<examples
+   * dir>/workflows`, found next to the standalone executable or in the source
+   * tree, so it must not be resolved before `init` needs it.
+   */
+  exampleWorkflowsDir?: string | (() => string);
+  /** Like `exampleWorkflowsDir`, for the example skills seeded into `<home>/skills`; default `<examples dir>/skills`. */
+  exampleSkillsDir?: string | (() => string);
   /** Working directory used to discover the repo skill tier (`<repo>/.agents/skills`); default `process.cwd()`. */
   cwd?: string;
-  /** Injected effects for `agy-hub doctor` (handshake, Telegram, launchd, sqlite fakes). */
+  /** Injected effects for `herald doctor` (handshake, Telegram, launchd, sqlite fakes). */
   doctorDeps?: Partial<DoctorOptions>;
   /**
-   * Injectable runner for `agy-hub memory consolidate` (tests script the
+   * Injectable runner for `herald memory consolidate` (tests script the
    * session); default: one ephemeral read-only agy runner on models.curator.
    */
   memoryRunnerFactory?: () => AgentRunner;
 }
 
-/** Reads `examples/<name>.config.json` next to the CLI source (the `init --template` loader). */
-function loadExampleTemplate(name: string): unknown {
-  return JSON.parse(readFileSync(path.resolve(import.meta.dir, "..", "examples", `${name}.config.json`), "utf8"));
+/**
+ * Reads `examples/<name>.config.json` (the `init --template` loader) from the
+ * examples directory `examplesDir(env)` resolves: `$HERALD_EXAMPLES_DIR`, the
+ * source tree, or next to the standalone executable.
+ */
+function loadExampleTemplate(name: string, env: Record<string, string | undefined>): unknown {
+  return JSON.parse(readFileSync(path.join(examplesDir(env), `${name}.config.json`), "utf8"));
+}
+
+/** Resolves a `string | (() => string)` CliIO directory field. */
+function dirOf(value: string | (() => string) | undefined): string | undefined {
+  return typeof value === "function" ? value() : value;
 }
 
 /** Builds the real process-backed CliIO. */
 export function defaultCliIO(): CliIO {
+  const env = process.env as Record<string, string | undefined>;
   return {
     stdin: process.stdin,
     stdout: process.stdout,
     stderr: process.stderr,
-    env: process.env as Record<string, string | undefined>,
+    env,
     isTTY: process.stdout.isTTY ?? false,
     uid: typeof process.getuid === "function" ? process.getuid() : undefined,
     bunPath: process.execPath,
     cliScriptPath: path.resolve(import.meta.dir, "cli.ts"),
-    loadTemplate: loadExampleTemplate,
-    exampleWorkflowsDir: path.resolve(import.meta.dir, "..", "examples", "workflows"),
-    exampleSkillsDir: path.resolve(import.meta.dir, "..", "examples", "skills"),
+    // The examples dir is resolved lazily (only `init` reads it): a standalone
+    // executable must still run every other command when examples/ is missing.
+    loadTemplate: (name) => loadExampleTemplate(name, env),
+    exampleWorkflowsDir: () => path.join(examplesDir(env), "workflows"),
+    exampleSkillsDir: () => path.join(examplesDir(env), "skills"),
     cwd: process.cwd(),
   };
 }
@@ -328,9 +377,9 @@ export function defaultCliIO(): CliIO {
 
 export function helpText(): string {
   return [
-    `agy-hub ${CLI_VERSION} — orchestrator daemon and CLI backed by agy acp --stdio`,
+    `herald ${CLI_VERSION} — orchestrator daemon and CLI backed by agy acp --stdio`,
     "",
-    "Usage: agy-hub [--home <dir>] <command> [args] [flags]",
+    "Usage: herald [--home <dir>] <command> [args] [flags]",
     "",
     "Commands:",
     "  init [--non-interactive] [--force] [--profile <name>] [--mode gated|single-pass]",
@@ -343,12 +392,13 @@ export function helpText(): string {
     "  doctor [--json]",
     "      Check Bun, Node >= 24, the agy CLI + live `agy acp` handshake, config.json,",
     "      .env/daemon.token permissions, Telegram getMe, hub.db integrity and the launchd",
-    "      service; prints actionable fixes. Exit 1 when any check fails.",
+    "      service (the systemd user unit on Linux); prints actionable fixes. Exit 1 when",
+    "      any check fails.",
     "  logs [--task <id>] [--lines <n>] [--json]",
     "      Tail logs/daemon.log + daemon.err.log (default 100 lines, secrets redacted),",
     "      or the event/message timeline of one task with --task.",
     "  daemon [--home <dir>]",
-    "      Run the agy-hub daemon (unified chat, kanban dispatcher, cron, ws server).",
+    "      Run the herald daemon (unified chat, kanban dispatcher, cron, ws server).",
     "  chat [--home <dir>]",
     "      Connect the interactive terminal chat to the running daemon.",
     "  task create --project <slug> --title <t> [--body <b>] [--workflow gated|single-pass]",
@@ -362,14 +412,15 @@ export function helpText(): string {
     "  task approve <approval-id>",
     "  task deny <approval-id>",
     "      Resolve a pending permission prompt; <approval-id> is the id shown in",
-    "      `agy-hub chat` / Telegram (not the task id). Needs the running daemon.",
+    "      `herald chat` / Telegram (not the task id). Needs the running daemon.",
     "  project add <slug> --path <p> [--name <n>] [--default-branch <b>] [--workflow-file <f>]",
     "  project list",
     "  cron add --id <id> (--cron \"<expr>\" [--timezone <tz>] | --interval <N[s|m|h|d]>)",
-    "               (--prompt \"<text>\" | --monitor-command \"<cmd>\" [--prompt \"<text>\"] | --script-command \"<cmd>\") [--deliver <mode>] [--paused]",
+    "               (--prompt \"<text>\" | --monitor-command \"<cmd>\" [--prompt \"<text>\"] | --script-command \"<cmd>\") [--deliver <mode>] [--paused] [--project <slug>]",
     "      Add a job to config.json atomically (validated first), then ask the running daemon to",
     "      hot-reload its cron jobs; with the daemon down: note: daemon not running — the change",
     "      applies on its next start. Ids match [a-z0-9][a-z0-9._-]*; intervals look like 10m, 2h, 1d.",
+    "      --project names a configured project: its facts file reaches every prompt run of the job.",
     "  cron remove <id> | pause <id> | resume <id>",
     "      Remove a job or toggle its paused flag (same atomic rewrite + best-effort reload).",
     "  cron list",
@@ -384,11 +435,11 @@ export function helpText(): string {
     "      projects/<slug>/memory.md (created from a commented template, 0600): the facts every worker",
     "      and judge of that project gets. Exact duplicates and an entry that would exceed the file's",
     "      limit are refused with exit 1. Reserved for the hub session",
-    "      (refused under AGY_HUB_ROLE=worker|judge|reflector|curator).",
+    "      (refused under HERALD_ROLE=worker|judge|reflector|curator).",
     "  memory patch \"<old>\" --with \"<new>\" [--to user|memory] [--project <slug>]",
     "      Replace the one entry of user.md or memory.md (default: memory) containing <old> with",
     "      `- <new>`; no match, 2+ matches, an already saved <new> and an over-limit result exit 1.",
-    "      Reserved for the hub session like add (refused under AGY_HUB_ROLE=worker|judge|reflector|curator).",
+    "      Reserved for the hub session like add (refused under HERALD_ROLE=worker|judge|reflector|curator).",
     "  memory remove \"<substring>\" [--to user|memory] [--project <slug>]",
     "      Remove every entry containing the substring (exit 1 when none matches).",
     "  memory consolidate [--to user|memory] [--project <slug>] [--dry-run]",
@@ -397,12 +448,26 @@ export function helpText(): string {
     "      file up, writes the ledger entry and the file atomically. Undo with",
     "      skill rollback memory/<kind> --entry <ledger-id> (kind: user, memory, project/<slug>).",
     "      --dry-run prints the result and writes nothing. Reserved for the hub session like add",
-    "      (refused under AGY_HUB_ROLE=worker|judge|reflector|curator).",
+    "      (refused under HERALD_ROLE=worker|judge|reflector|curator).",
     "  memory path [--file soul|user|memory] [--project <slug>]",
     "      Print the file path(s) in the hub home; --project <slug> prints that project's facts file.",
-    '  search "<query>" [--limit 20] [--tasks|--chat] [--since <YYYY-MM-DD>] [--json]',
+    "  memory import --from-hermes [--hermes-profile <name>] [--to project:<slug>] [--dry-run]",
+    "      Merge Hermes' memory into the fact files, never overwriting: USER.md -> user.md and",
+    "      MEMORY.md -> memory.md from ~/.hermes/memories (or ~/.hermes/profiles/<name>/memories), or",
+    "      with --to project:<slug> MEMORY.md -> that project's facts file. Entries land in source",
+    "      order under the file's limit, duplicates are skipped, the first over-limit entry stops",
+    "      that file; one ledger entry per changed file (undo: skill rollback memory/<kind>).",
+    "      Exit 1 when something was not imported (limit) or the source is missing.",
+    "  memory export --to-dir <dir> [--project <slug>] [--force]",
+    "      Write the fact files in Hermes' format — USER.md and MEMORY.md (plus <slug>/MEMORY.md with",
+    "      --project), entries joined by § lines — for ~/.hermes/memories; never overwrites without",
+    "      --force and warns when a file exceeds Hermes' budget (USER.md 1375, MEMORY.md 2200 chars).",
+    "      Both verbs are reserved for the hub session like add (refused under HERALD_ROLE=worker|judge|reflector|curator).",
+    '  search "<query>" [--limit 20] [--tasks|--chat|--facts] [--since <YYYY-MM-DD>] [--json]',
     "      Full-text search over tasks and chat history, best match first:",
     "      one line per hit — date, kind, task id + status + title or message role + source, excerpt.",
+    "      --facts scans the memory files instead (user.md, memory.md, every project's facts file):",
+    "      facts  <id>  <title>  ·  <excerpt>; needs no hub.db; --since does not apply to facts.",
     '  send "<text>" [--ask] [--json]',
     "      Post a notice to the running daemon's chat (terminal + Telegram) without a model turn;",
     "      --ask posts it as a user turn instead. Exit 1 when the daemon is not running.",
@@ -428,21 +493,26 @@ export function helpText(): string {
     "  skill rollback <name> [--entry <ledger-id>] [--scope … --project <slug>]",
     "      Skills the hub has learned: index, full text, validation, ledger. Writing (create,",
     "      patch, enable|disable, move, export, import, rollback, proposals) is reserved for the hub session",
-    "      (refused under AGY_HUB_ROLE=worker|judge|reflector|curator).",
+    "      (refused under HERALD_ROLE=worker|judge|reflector|curator).",
     "  curator status | usage | run [--no-consolidate] | pause | resume",
     "  curator pin <name> | unpin <name> | archive <name> | restore <name> [--project <slug>] | prune",
     "      Skills curator: stale report, telemetry, a manual sweep (archive + consolidation),",
     "      pin, archive / restore, backup pruning. Reserved for the hub session (refused under",
-    "      AGY_HUB_ROLE=worker|judge|reflector|curator).",
+    "      HERALD_ROLE=worker|judge|reflector|curator).",
     "  usage",
     "      Show `agy usage` output (secrets redacted).",
-    "  service install|uninstall|start|stop|restart|status [--profile <p>] [--bun <path>]",
-    "         [--cli <path>] [--path <dir>]...",
-    "      Manage the macOS launchd user agent. stop = bootout (stays installed,",
-    "      status: \"stopped\"); start = kickstart when loaded, bootstrap when not.",
+    "  service install|uninstall|start|stop|restart|status|print [--profile <p>] [--bun <path>]",
+    "         [--cli <path>] [--path <dir>]... [--init launchd|systemd]",
+    "      Manage the login service: the macOS launchd user agent (default on macOS) or",
+    "      the Linux systemd user unit (default on Linux; --init overrides). stop = bootout",
+    "      on macOS (stays installed, status: \"stopped\"); start = kickstart when loaded,",
+    "      bootstrap when not; systemd: systemctl --user start|stop|restart. print renders",
+    "      the plist or unit `install` would write to stdout and writes nothing. A",
+    "      standalone executable runs itself as the daemon; a source install runs",
+    "      `<--bun> run <--cli> daemon`.",
     "",
     "Global flags:",
-    "  --home <dir>   Hub home directory (default: $AGY_HUB_HOME or ~/.agy-hub)",
+    "  --home <dir>   Hub home directory (default: $HERALD_HOME or ~/.herald)",
     "  --help, -h     Show this help",
     "  --version      Show version",
     "",
@@ -453,11 +523,11 @@ export function helpText(): string {
 // Shared command plumbing
 // ---------------------------------------------------------------------------
 
-/** `--home` flag > $AGY_HUB_HOME > defaultHomeDir(). */
+/** `--home` flag > $HERALD_HOME > defaultHomeDir(). */
 function resolveHubHome(io: CliIO, flags: Record<string, string[]>): string {
   const flag = flags.home?.[0]?.trim();
   if (flag !== undefined && flag.length > 0) return expandHome(flag, io.env);
-  const envHome = io.env.AGY_HUB_HOME?.trim();
+  const envHome = io.env.HERALD_HOME?.trim();
   if (envHome !== undefined && envHome.length > 0) return envHome;
   return defaultHomeDir();
 }
@@ -484,12 +554,12 @@ function parseProjectPair(raw: string): ProjectPair {
   return { slug, rawPath };
 }
 
-/** `agy-hub init --template <name>` choices: shipped example configs. */
+/** `herald init --template <name>` choices: shipped example configs. */
 export const INIT_TEMPLATES = ["personal-direct", "work-pr-gated", "none"] as const;
 export type InitTemplate = (typeof INIT_TEMPLATES)[number];
 
 /** Placeholder hub home used inside examples/*.config.json; rewritten to the real hub home on init. */
-export const TEMPLATE_HOME_PLACEHOLDER = "/Users/your-user/.agy-hub";
+export const TEMPLATE_HOME_PLACEHOLDER = "/Users/your-user/.herald";
 
 function cloneJson<T>(value: T): T {
   return JSON.parse(JSON.stringify(value)) as T;
@@ -549,8 +619,7 @@ export function mergeInitTemplate(
 }
 
 /** Copies the example workflow files into `<home>/workflows` (never overwrites). Returns the new paths. */
-function copyExampleWorkflows(io: CliIO, home: string): string[] {
-  const sourceDir = io.exampleWorkflowsDir;
+function copyExampleWorkflows(sourceDir: string | undefined, home: string): string[] {
   if (sourceDir === undefined || !existsSync(sourceDir)) return [];
   const targetDir = path.join(home, "workflows");
   mkdirSync(targetDir, { recursive: true });
@@ -602,11 +671,11 @@ function copySkillTree(sourceDir: string, targetDir: string): void {
 /**
  * Seeds the example skills into `<home>/skills`: only when that directory holds NO entry
  * that is a directory with a SKILL.md (dot-entries ignored), every sub-directory of
- * `io.exampleSkillsDir` is copied recursively (dirs 0700, files 0600, never overwriting).
+ * `sourceDir` (default: `io.exampleSkillsDir`, thunk included) is copied recursively
+ * (dirs 0700, files 0600, never overwriting).
  * Returns the seeded skill names sorted; [] when nothing was copied.
  */
-export function seedExampleSkills(io: CliIO, home: string): string[] {
-  const sourceDir = io.exampleSkillsDir;
+export function seedExampleSkills(io: CliIO, home: string, sourceDir: string | undefined = dirOf(io.exampleSkillsDir)): string[] {
   if (sourceDir === undefined || !existsSync(sourceDir)) return [];
   const targetDir = path.join(home, "skills");
   if (hasSeededSkill(targetDir)) return [];
@@ -623,6 +692,24 @@ export function seedExampleSkills(io: CliIO, home: string): string[] {
     seeded.push(entry.name);
   }
   return seeded.sort();
+}
+
+/** `init`'s example sources with the CliIO defaults resolved (directory thunks called). */
+interface InitExamples {
+  /** `--template` loader: the injected one, else `<examples dir>/<name>.config.json` (resolved when called). */
+  loadTemplate: (name: string) => unknown;
+  /** Source directory of the workflow files; undefined copies nothing. */
+  workflowsDir: string | undefined;
+  /** Source directory of the example skills; undefined seeds nothing. */
+  skillsDir: string | undefined;
+}
+
+function resolveInitExamples(io: CliIO): InitExamples {
+  return {
+    loadTemplate: io.loadTemplate ?? ((name) => loadExampleTemplate(name, io.env)),
+    workflowsDir: dirOf(io.exampleWorkflowsDir),
+    skillsDir: dirOf(io.exampleSkillsDir),
+  };
 }
 
 async function cmdInit(io: CliIO, flags: Record<string, string[]>, home: string): Promise<number> {
@@ -720,11 +807,22 @@ async function cmdInit(io: CliIO, flags: Record<string, string[]>, home: string)
     }
   }
 
+  // The examples directory is resolved before anything is written: a standalone
+  // executable without examples/ next to it fails here, naming the expected
+  // directories, instead of after half of the home was created.
+  let examples: InitExamples;
+  try {
+    examples = resolveInitExamples(io);
+  } catch (err) {
+    io.stderr.write(`error: cannot resolve the examples directory: ${errorMessage(err)}\n`);
+    return 1;
+  }
+
   ensureUserDirs(home);
 
   // Seed the example skills into the fresh skills/ directory (a home that
   // already has a skill keeps exactly what it has).
-  const seededSkills = seedExampleSkills(io, home);
+  const seededSkills = seedExampleSkills(io, home, examples.skillsDir);
   // Persona / user / memory files (chat-ops spec §7): commented templates, one
   // per missing file; a file the user already wrote is never touched.
   const memoryFiles = writeMemoryTemplates(home);
@@ -735,7 +833,7 @@ async function cmdInit(io: CliIO, flags: Record<string, string[]>, home: string)
   let templateRaw: Record<string, unknown> | null = null;
   if (templateName !== "none") {
     try {
-      const loaded = (io.loadTemplate ?? loadExampleTemplate)(templateName);
+      const loaded = examples.loadTemplate(templateName);
       if (loaded === null || typeof loaded !== "object" || Array.isArray(loaded)) {
         throw new Error("template is not a JSON object");
       }
@@ -769,7 +867,8 @@ async function cmdInit(io: CliIO, flags: Record<string, string[]>, home: string)
   // is guaranteed valid; projects become { slug, paths, defaultBranch }.
   const parsed = appConfigSchema.parse(merged);
   writeFileSync(configPath, `${JSON.stringify(parsed, null, 2)}\n`);
-  const copiedWorkflows = copyExampleWorkflows(io, home);
+  const copiedWorkflows = copyExampleWorkflows(examples.workflowsDir, home);
+  const serviceInit = defaultServiceInit(io.platform ?? process.platform);
 
   printJson(io.stdout, {
     homeDir: home,
@@ -783,10 +882,12 @@ async function cmdInit(io: CliIO, flags: Record<string, string[]>, home: string)
     seededSkills,
     memoryFiles,
     nextSteps: [
-      "Run: agy-hub doctor           (checks Bun, Node 24, agy acp handshake, config, .env permissions, Telegram, hub.db, launchd)",
+      `Run: herald doctor           (checks Bun, Node 24, agy acp handshake, config, .env permissions, Telegram, hub.db, ${serviceInit === "systemd" ? "systemd" : "launchd"})`,
       `Put TELEGRAM_BOT_TOKEN=<your-bot-token> into ${path.join(home, ".env")} (keep the file private, mode 0600).`,
-      "Run: agy-hub service install   (register the macOS launchd user agent)",
-      "Run: agy-hub chat              (open the terminal chat)",
+      serviceInit === "systemd"
+        ? "Run: herald service install   (register the systemd user unit)"
+        : "Run: herald service install   (register the macOS launchd user agent)",
+      "Run: herald chat              (open the terminal chat)",
     ],
   });
   return 0;
@@ -801,7 +902,7 @@ function requireDaemonToken(io: CliIO, home: string): string | null {
   const token = loadSecrets(home).DAEMON_TOKEN;
   if (token === undefined || token.length === 0) {
     io.stderr.write(
-      `error: daemon token not found at ${path.join(home, "daemon.token")}; run "agy-hub init" first\n`,
+      `error: daemon token not found at ${path.join(home, "daemon.token")}; run "herald init" first\n`,
     );
     return null;
   }
@@ -827,7 +928,7 @@ async function cmdTaskApproval(
   id: string | undefined,
 ): Promise<number> {
   if (id === undefined || id.length === 0) {
-    io.stderr.write(`error: missing approval id (usage: task ${allow ? "approve" : "deny"} <approval-id>; the id is the one shown in agy-hub chat / Telegram)\n`);
+    io.stderr.write(`error: missing approval id (usage: task ${allow ? "approve" : "deny"} <approval-id>; the id is the one shown in herald chat / Telegram)\n`);
     return 1;
   }
   const token = requireDaemonToken(io, home);
@@ -846,7 +947,7 @@ async function cmdTaskApproval(
     });
   } catch {
     io.stderr.write(
-      `error: daemon unreachable at 127.0.0.1:${port} (is "agy-hub daemon" running?)\n`,
+      `error: daemon unreachable at 127.0.0.1:${port} (is "herald daemon" running?)\n`,
     );
     return 1;
   }
@@ -1088,7 +1189,7 @@ function projectAdd(
   try {
     rawText = readFileSync(configPath, "utf8");
   } catch {
-    io.stderr.write(`error: config file not found: ${configPath}. Run agy-hub init first.\n`);
+    io.stderr.write(`error: config file not found: ${configPath}. Run herald init first.\n`);
     return 1;
   }
   let raw: unknown;
@@ -1277,7 +1378,7 @@ function resolveArchivedSkill(
 }
 
 /**
- * `agy-hub curator status | usage | run [--no-consolidate] | pause | resume |
+ * `herald curator status | usage | run [--no-consolidate] | pause | resume |
  * pin <name> | unpin <name> | archive <name> | restore <name> | prune`
  * (spec §9, §12). Reserved for the user's terminal like the skill writes: under
  * a hub role nothing runs, not even the read-only reports, so the curator
@@ -1296,7 +1397,7 @@ async function cmdCurator(
     return 1;
   }
   if (isHubRole(io.env)) {
-    io.stderr.write(`error: curator commands are reserved for the hub session (AGY_HUB_ROLE=${currentRole(io.env)})\n`);
+    io.stderr.write(`error: curator commands are reserved for the hub session (HERALD_ROLE=${currentRole(io.env)})\n`);
     return 1;
   }
   const { config, secrets } = loadConfig(home);
@@ -1352,7 +1453,7 @@ async function cmdCurator(
     const state = setCuratorPaused(home, sub === "pause");
     io.stdout.write(
       sub === "pause"
-        ? "curator paused: no automatic sweep runs until `agy-hub curator resume`\n"
+        ? "curator paused: no automatic sweep runs until `herald curator resume`\n"
         : "curator resumed: the next sweep runs at the next idle window\n",
     );
     if (!curator.enabled) io.stdout.write("note: skills.curator.enabled is false in config.json — the scheduler stays off\n");
@@ -1458,7 +1559,7 @@ function formatTimelineLine(entry: TimelineEntry): string {
 }
 
 /**
- * `agy-hub logs [--task <id>] [--lines N] [--json]`
+ * `herald logs [--task <id>] [--lines N] [--json]`
  * - without `--task`: tail of `logs/daemon.log` + `logs/daemon.err.log` (launchd output);
  * - with `--task`: the task's event/message timeline from hub.db.
  * Every emitted line is redacted with the configured secret values.
@@ -1510,7 +1611,7 @@ async function cmdLogs(io: CliIO, flags: Record<string, string[]>, home: string)
     .filter((filePath) => existsSync(filePath));
   if (files.length === 0) {
     io.stderr.write(
-      `error: no log files under ${path.join(home, "logs")} (launchd writes daemon.log/daemon.err.log there; run "agy-hub service install", or start the daemon in the foreground with "agy-hub daemon")\n`,
+      `error: no log files under ${path.join(home, "logs")} (launchd writes daemon.log/daemon.err.log there; run "herald service install", or start the daemon in the foreground with "herald daemon")\n`,
     );
     return 1;
   }
@@ -1528,7 +1629,7 @@ async function cmdLogs(io: CliIO, flags: Record<string, string[]>, home: string)
   return 0;
 }
 
-/** `agy-hub doctor [--json]`: prints the health report; exit 1 when any check fails. */
+/** `herald doctor [--json]`: prints the health report; exit 1 when any check fails. */
 async function cmdDoctor(io: CliIO, flags: Record<string, string[]>, home: string): Promise<number> {
   const result = await runDoctor({
     homeDir: home,
@@ -1573,8 +1674,9 @@ function cmdProject(
 const CRON_DELIVER_MODES = ["always", "on-change", "non-empty", "failure"] as const;
 const CRON_MUTATING_SUBS = new Set(["add", "remove", "pause", "resume"]);
 const CRON_ADD_USAGE =
-  'usage: agy-hub cron add --id <id> (--cron "<expr>" [--timezone <tz>] | --interval <N[s|m|h|d]>) ' +
-  '(--prompt "<text>" | --monitor-command "<cmd>" [--prompt "<text>"] | --script-command "<cmd>") [--deliver <mode>] [--paused]';
+  'usage: herald cron add --id <id> (--cron "<expr>" [--timezone <tz>] | --interval <N[s|m|h|d]>) ' +
+  '(--prompt "<text>" | --monitor-command "<cmd>" [--prompt "<text>"] | --script-command "<cmd>") [--deliver <mode>] [--paused] ' +
+  '[--project <slug>]';
 
 /** Raw `cronJobs[]` entries of the on-disk object (unknown keys survive rewrites). */
 type RawCronJob = Record<string, unknown>;
@@ -1599,12 +1701,15 @@ function parseSinceDate(raw: string): number | null {
 }
 
 /**
- * `agy-hub search "<query>" [--limit 20] [--tasks|--chat] [--since <YYYY-MM-DD>] [--json]`
+ * `herald search "<query>" [--limit 20] [--tasks|--chat|--facts] [--since <YYYY-MM-DD>] [--json]`
  * — full-text search over tasks and chat history (chat-ops spec §8) through
  * the daemon's database (WAL, so it may be open elsewhere). One line per hit:
  * date, kind, task id + status + title or message role + source, excerpt;
- * `--json` prints `{ query, hits }`. Exit 1 on a usage error, an empty query
- * or a hub home without a database yet.
+ * `--json` prints `{ query, hits }`. `--facts` (memory-facts II spec §4.3)
+ * scans the memory files instead — user.md, memory.md and every configured
+ * project's facts file — and needs no database; `--since` does not apply to
+ * facts (entries carry no timestamp). Exit 1 on a usage error, an empty query
+ * or, without `--facts`, a hub home without a database yet.
  */
 function cmdSearch(
   io: CliIO,
@@ -1612,7 +1717,7 @@ function cmdSearch(
   positionals: string[],
   home: string,
 ): number {
-  const usage = 'usage: agy-hub search "<query>" [--limit 20] [--tasks|--chat] [--since <YYYY-MM-DD>] [--json]';
+  const usage = 'usage: herald search "<query>" [--limit 20] [--tasks|--chat|--facts] [--since <YYYY-MM-DD>] [--json]';
   const query = positionals.slice(1).join(" ").trim();
   if (query.length === 0) {
     io.stderr.write(`error: missing query (${usage})\n`);
@@ -1620,8 +1725,16 @@ function cmdSearch(
   }
   const tasksOnly = flags.tasks !== undefined;
   const chatOnly = flags.chat !== undefined;
-  if (tasksOnly && chatOnly) {
-    io.stderr.write("error: --tasks and --chat are exclusive\n");
+  const factsOnly = flags.facts !== undefined;
+  const kinds = [
+    ["--tasks", tasksOnly],
+    ["--chat", chatOnly],
+    ["--facts", factsOnly],
+  ]
+    .filter(([, on]) => on)
+    .map(([name]) => name);
+  if (kinds.length > 1) {
+    io.stderr.write(`error: ${kinds.slice(0, -1).join(", ")} and ${kinds.at(-1)} are exclusive\n`);
     return 1;
   }
   let limit = 20;
@@ -1643,20 +1756,27 @@ function cmdSearch(
     }
   }
   const dbPath = path.join(home, "hub.db");
-  if (!existsSync(dbPath)) {
+  // A facts-only search reads the memory files, not the database: it also works
+  // in a home whose daemon never started (no hub.db yet) and creates nothing.
+  if (!factsOnly && !existsSync(dbPath)) {
     io.stderr.write(`error: no hub database at ${dbPath} — nothing to search yet\n`);
     return 1;
   }
+  // The project list comes from the config read afresh (a broken config surfaces through runCli's `error:` line).
+  const facts = factsOnly ? loadFactDocuments(home, loadConfig(home).config) : undefined;
 
   let hits: SearchHit[];
-  const db = openDatabase(dbPath);
+  const db = existsSync(dbPath) ? openDatabase(dbPath) : null;
   try {
-    hits = searchHub(db, { query, limit, kinds: tasksOnly ? ["tasks"] : chatOnly ? ["messages"] : undefined, since });
+    hits =
+      db === null
+        ? searchFacts(facts ?? [], { query, limit })
+        : searchHub(db, { query, limit, kinds: tasksOnly ? ["tasks"] : chatOnly ? ["messages"] : factsOnly ? ["facts"] : undefined, since }, { facts });
   } catch (err) {
     io.stderr.write(`error: ${err instanceof SearchError ? err.message : errorMessage(err)}\n`);
     return 1;
   } finally {
-    db.close();
+    db?.close();
   }
 
   if (flags.json !== undefined) {
@@ -1693,7 +1813,7 @@ async function cmdCron(
   if (CRON_MUTATING_SUBS.has(sub as string)) {
     let code: number;
     try {
-      code = mutateCronJob(io, flags, positionals, sub as string, home, config.cronJobs);
+      code = mutateCronJob(io, flags, positionals, sub as string, home, config.cronJobs, config.projects.map((project) => project.slug));
     } catch (err) {
       if (err instanceof ConfigError) {
         io.stderr.write(`error: ${errorMessage(err)}\n`);
@@ -1794,6 +1914,8 @@ function mutateCronJob(
   sub: string,
   home: string,
   existing: AppConfig["cronJobs"],
+  /** Configured `projects[].slug` values: `--project` must name one of them (memory-facts II spec §4.2). */
+  projectSlugs: readonly string[],
 ): number {
   const ids = existing.map((job) => job.id);
 
@@ -1817,6 +1939,7 @@ function mutateCronJob(
         cron: flagValue(flags, "cron", true),
         timezone: flagValue(flags, "timezone", true),
         interval,
+        project: flagValue(flags, "project", true),
         prompt: flagValue(flags, "prompt"),
         monitorCommand: flagValue(flags, "monitor-command"),
         scriptCommand: flagValue(flags, "script-command"),
@@ -1824,6 +1947,8 @@ function mutateCronJob(
         paused: flags.paused !== undefined,
       },
       ids,
+      undefined,
+      projectSlugs,
     );
     if (!built.ok) {
       io.stderr.write(`error: invalid cron job\n${built.problems.map((problem) => `- ${problem}`).join("\n")}\n`);
@@ -1930,7 +2055,7 @@ async function reloadDaemonCron(io: CliIO, wsPort: number, home: string): Promis
 // ---------------------------------------------------------------------------
 
 /**
- * `agy-hub send "<text>" [--ask] [--json]` — posts to the running daemon:
+ * `herald send "<text>" [--ask] [--json]` — posts to the running daemon:
  * default → POST /api/notice (a redacted system message, NO model turn);
  * `--ask` → POST /api/messages (a user turn from `cli`). Media directives are
  * never honoured by either path (spec §3.2).
@@ -1943,7 +2068,7 @@ async function cmdSend(
 ): Promise<number> {
   const text = positionals.slice(1).join(" ").trim();
   if (text.length === 0) {
-    io.stderr.write('error: missing text (usage: agy-hub send "<text>" [--ask] [--json])\n');
+    io.stderr.write('error: missing text (usage: herald send "<text>" [--ask] [--json])\n');
     return 1;
   }
   const token = requireDaemonToken(io, home);
@@ -1964,7 +2089,7 @@ async function cmdSend(
       signal: AbortSignal.timeout(10_000),
     });
   } catch {
-    io.stderr.write("error: daemon is not running (try: agy-hub service start)\n");
+    io.stderr.write("error: daemon is not running (try: herald service start)\n");
     return 1;
   }
 
@@ -2033,7 +2158,7 @@ function problemMatchesScope(problem: { id: string }, scope: string): boolean {
 }
 
 /**
- * `--project <slug>` > a configured project named by $AGY_HUB_PROJECT > undefined.
+ * `--project <slug>` > a configured project named by $HERALD_PROJECT > undefined.
  * Prints the unknown-project error and returns null when --project names no configured slug.
  */
 function resolveSkillProject(
@@ -2051,7 +2176,7 @@ function resolveSkillProject(
     }
     return project;
   }
-  const envSlug = io.env.AGY_HUB_PROJECT?.trim() ?? "";
+  const envSlug = io.env.HERALD_PROJECT?.trim() ?? "";
   if (envSlug.length > 0) {
     return config.projects.find((candidate) => candidate.slug === envSlug);
   }
@@ -2104,7 +2229,7 @@ function resolveWriteScope(io: CliIO, flags: Record<string, string[]>): "profile
   return raw;
 }
 
-/** The skill a write command names: `--project` > `$AGY_HUB_PROJECT` > repo tier (cwd) > profile > any project tier. */
+/** The skill a write command names: `--project` > `$HERALD_PROJECT` > repo tier (cwd) > profile > any project tier. */
 function resolveSkillForWrite(io: CliIO, home: string, config: AppConfig, flags: Record<string, string[]>, name: string): SkillRecord | null {
   const projectSlug = flags.project?.[0]?.trim();
   const resolve = (project: string | undefined): SkillRecord | undefined =>
@@ -2117,7 +2242,7 @@ function resolveSkillForWrite(io: CliIO, home: string, config: AppConfig, flags:
       env: io.env,
     });
   let skill = resolve(projectSlug !== undefined && projectSlug.length > 0 ? projectSlug : undefined);
-  if (skill === undefined && (projectSlug === undefined || projectSlug.length === 0) && (io.env.AGY_HUB_PROJECT ?? "").trim().length === 0) {
+  if (skill === undefined && (projectSlug === undefined || projectSlug.length === 0) && (io.env.HERALD_PROJECT ?? "").trim().length === 0) {
     // Not in the profile or cwd's repo tier: look through the project tiers so
     // `skill move <name> --to profile` finds a skill that lives in a project.
     for (const project of config.projects) {
@@ -2340,8 +2465,22 @@ function cmdSkillProposals(io: CliIO, flags: Record<string, string[]>, positiona
 // memory commands
 // ---------------------------------------------------------------------------
 
-const MEMORY_SUBCOMMANDS = ["show", "add", "patch", "remove", "consolidate", "path"] as const;
+const MEMORY_SUBCOMMANDS = ["show", "add", "patch", "remove", "consolidate", "import", "export", "path"] as const;
 const MEMORY_WRITE_SUBCOMMANDS: ReadonlySet<string> = new Set(["add", "patch", "remove", "consolidate"]);
+/** The verbs that refuse under a hub role before touching anything: the write verbs plus the Hermes import/export pair (memory-facts II spec §4.4). */
+const MEMORY_HUB_ONLY_SUBCOMMANDS: ReadonlySet<string> = new Set([...MEMORY_WRITE_SUBCOMMANDS, "import", "export"]);
+
+/** Usage line of `memory import` (memory-facts II spec §4.4), shared by its usage errors. */
+const MEMORY_IMPORT_USAGE = "memory import --from-hermes [--hermes-profile <name>] [--to project:<slug>] [--dry-run]";
+
+/** Usage line of `memory export`, shared by its usage errors. */
+const MEMORY_EXPORT_USAGE = "memory export --to-dir <dir> [--project <slug>] [--force]";
+
+/** The flags `memory import` takes (besides the global `--home`); any other flag is a usage error. */
+const MEMORY_IMPORT_FLAGS: ReadonlySet<string> = new Set(["home", "from-hermes", "hermes-profile", "to", "dry-run"]);
+
+/** The flags `memory export` takes; any other flag is a usage error. */
+const MEMORY_EXPORT_FLAGS: ReadonlySet<string> = new Set(["home", "to-dir", "project", "force"]);
 
 /** Usage line of a write verb (`add`, `patch`, `remove`, `consolidate`), shared by its usage errors. */
 function memoryWriteUsage(sub: string): string {
@@ -2391,7 +2530,7 @@ function readMemoryRaw(filePath: string): string | undefined {
 /** One line per file for `memory show`: `<file>  <chars>/<limit> chars (memory.<key>)` plus its state. */
 function memoryShowHeader(status: MemoryFileStatus): string {
   const file = memoryFileSpec(status.kind).file;
-  if (!status.exists) return `${file}  absent (agy-hub init writes a commented template)`;
+  if (!status.exists) return `${file}  absent (herald init writes a commented template)`;
   if (status.unreadable) return `${file}  unreadable (check its permissions) — nothing is injected`;
   const base = `${file}  ${status.chars}/${status.limit} chars (memory.${memoryFileSpec(status.kind).limitKey})`;
   if (status.truncated) return `${base} — over the limit: the hub and cron prompts get only the first ${status.limit}`;
@@ -2402,7 +2541,7 @@ function memoryShowHeader(status: MemoryFileStatus): string {
 /** The same line for a project facts file (`memory show` lists one per existing file). */
 function memoryProjectShowHeader(status: ProjectMemoryStatus): string {
   const file = projectMemoryFileLabel(status.slug);
-  if (!status.exists) return `${file}  absent (agy-hub memory add "<fact>" --project ${status.slug} creates it)`;
+  if (!status.exists) return `${file}  absent (herald memory add "<fact>" --project ${status.slug} creates it)`;
   if (status.unreadable) return `${file}  unreadable (check its permissions) — nothing is injected`;
   const base = `${file}  ${status.chars}/${status.limit} chars (memory.projectMaxChars)`;
   if (status.truncated) return `${base} — over the limit: the worker and judge prompts get only the first ${status.limit}`;
@@ -2422,15 +2561,17 @@ function memoryShowBlock(status: MemoryFileStatus | ProjectMemoryStatus, header:
 }
 
 /**
- * `agy-hub memory show|add|patch|remove|consolidate|path [--project <slug>]`: the persona,
- * user and memory files in the hub home (chat-ops spec §7; memory-facts spec
- * §3.1 for `patch`, §3.2 for the project facts file `projects/<slug>/memory.md`
- * every `--project` verb works on instead, §3.3 for `consolidate`). `show` and
- * `path` read from every session; `add`, `patch`, `remove` and `consolidate`
- * refuse to run under a hub role (worker, judge, reflector, curator) before
- * touching anything — with or without `--project` — refuse `--file` (a flag
- * of the read verbs; the file is picked with `--to`) as a usage error, then
- * rewrite the file atomically. Exit 1 on every refusal and usage error.
+ * `herald memory show|add|patch|remove|consolidate|path [--project <slug>]`
+ * (chat-ops spec §7; memory-facts spec §3.1 for `patch`, §3.2 for the project
+ * facts file `projects/<slug>/memory.md` every `--project` verb works on
+ * instead, §3.3 for `consolidate`; the Hermes pair `import` / `export` goes
+ * to its own parsers right after the role guard — memory-facts II spec §4.4).
+ * `show` and `path` read from every session; `add`, `patch`, `remove`,
+ * `consolidate`, `import` and `export` refuse to run under a hub role
+ * (worker, judge, reflector, curator) before touching anything — with or
+ * without `--project` — refuse `--file` (a flag of the read verbs; the file
+ * is picked with `--to`) as a usage error, then rewrite the file atomically.
+ * Exit 1 on every refusal and usage error.
  */
 async function cmdMemory(
   io: CliIO,
@@ -2443,10 +2584,15 @@ async function cmdMemory(
     io.stderr.write(`error: unknown memory subcommand "${sub}". Known: ${MEMORY_SUBCOMMANDS.join(", ")}\n`);
     return 1;
   }
-  if (MEMORY_WRITE_SUBCOMMANDS.has(sub) && isHubRole(io.env)) {
-    io.stderr.write(`error: memory writes are reserved for the hub session (AGY_HUB_ROLE=${currentRole(io.env)})\n`);
+  if (MEMORY_HUB_ONLY_SUBCOMMANDS.has(sub) && isHubRole(io.env)) {
+    io.stderr.write(`error: memory writes are reserved for the hub session (HERALD_ROLE=${currentRole(io.env)})\n`);
     return 1;
   }
+  // The Hermes pair parses its own flags (`--to project:<slug>` is not a
+  // `--to user|memory` value, `--project` belongs to export only), so it runs
+  // before the shared --project / --file / --to handling.
+  if (sub === "import") return cmdMemoryImport(io, flags, positionals, home);
+  if (sub === "export") return cmdMemoryExport(io, flags, positionals, home);
   const { config } = loadConfig(home); // a broken config surfaces through runCli's `error:` line
   const parsedProject = parseMemoryProject(flags.project?.[0], config);
   if (parsedProject.error !== undefined) {
@@ -2602,7 +2748,7 @@ async function cmdMemory(
 }
 
 /**
- * `agy-hub memory consolidate [--to user|memory] [--project <slug>] [--dry-run]`
+ * `herald memory consolidate [--to user|memory] [--project <slug>] [--dry-run]`
  * (memory-facts spec §3.3): when a fact file is at its limit, one ephemeral
  * read-only agy session proposes a shorter entry list; consolidateMemory
  * validates it with deterministic rules, backs the file up, writes the ledger
@@ -2610,7 +2756,7 @@ async function cmdMemory(
  * `--project` / `--to` combination checks already happened in cmdMemory.
  * `--to soul` is refused here: soul.md is persona prose, not entries. The
  * session is the reflector's setup with the curator model and role
- * (models.curator, AGY_HUB_ROLE=curator, cwd = the hub home, no tools) and is
+ * (models.curator, HERALD_ROLE=curator, cwd = the hub home, no tools) and is
  * bounded by memory.consolidateTimeoutSec; the runner is closed in every case,
  * and its failures reach the user as `consolidate: session failed: <error>`
  * with the file untouched.
@@ -2675,6 +2821,218 @@ async function cmdMemoryConsolidate(
   } finally {
     await runner.close();
   }
+}
+
+/** The flags of a Hermes-pair verb that it does not take (every other flag of the command is a usage error). */
+function unexpectedMemoryFlags(flags: Record<string, string[]>, allowed: ReadonlySet<string>): string | undefined {
+  return Object.keys(flags).find((name) => !allowed.has(name));
+}
+
+/** `herald memory consolidate --to <kind>` or `--project <slug>`, whichever makes room in the file a label names. */
+function memoryConsolidateFix(label: string): string {
+  const project = label.match(/^projects\/([^/]+)\/memory\.md$/);
+  return project === null ? `--to ${label === "user.md" ? "user" : "memory"}` : `--project ${project[1]}`;
+}
+
+/** The report line of one import target (stdout, dry run and real run alike); the per-entry lines follow separately. */
+function memoryImportLine(result: MemoryImportTargetResult, dryRun: boolean): string {
+  switch (result.status) {
+    case "missing":
+      return `${result.label}: source not found — ${result.sourcePath}`;
+    case "unreadable":
+      return `${result.label}: source unreadable — ${result.sourcePath}`;
+    case "target-unreadable":
+      return `${result.label}: not imported — ${result.path} cannot be read (check its permissions; nothing was changed)`;
+    default:
+      break;
+  }
+  if (result.added.length === 0 && result.notAdded.length === 0) {
+    return `${result.label}: nothing to add (duplicates ${result.skippedDuplicates}) — from ${result.sourcePath}`;
+  }
+  const counts =
+    `${result.added.length} added (${result.beforeChars} → ${result.afterChars} chars of ${result.limit}), ` +
+    `duplicates ${result.skippedDuplicates}, not added ${result.notAdded.length}`;
+  if (result.error !== undefined) return `${result.label}: ${counts} — from ${result.sourcePath}`;
+  if (dryRun) return `would import into ${result.label}: ${counts} — from ${result.sourcePath}`;
+  // A real run that landed nothing (the very first entry did not fit): no ledger id, no "would".
+  if (result.ledgerId === undefined) return `${result.label}: nothing imported (${counts}) — from ${result.sourcePath}`;
+  return `imported into ${result.label}: ${counts} — from ${result.sourcePath}, ledger ${result.ledgerId}`;
+}
+
+/**
+ * `herald memory import --from-hermes [--hermes-profile <name>] [--to project:<slug>] [--dry-run]`
+ * (memory-facts II spec §4.4): merge Hermes' memory files into the fact files
+ * — `USER.md` → `user.md`, `MEMORY.md` → `memory.md` or, with `--to
+ * project:<slug>`, that project's facts file. Merge-only: every entry goes
+ * through `appendMemoryFact` with the limits of `memory add`, duplicates are
+ * skipped, the first over-limit entry stops its file and the rest is
+ * reported; one ledger entry + single-file backup per changed file, so
+ * `skill rollback memory/<kind> --entry <id>` restores the pre-import text.
+ * The hub-role refusal already happened in cmdMemory. Every flag other than
+ * the four of the verb is a usage error (`--project` would otherwise import
+ * into `memory.md` while the user meant a project). Per target one report
+ * line on stdout plus `  + <fact>` / `  not added: <fact>` lines, and an
+ * `error:` line on stderr for a missing source, a limit or a write failure.
+ * Exit 0 when everything landed or was a duplicate, else 1 — a dry run
+ * predicts the same exit code and writes nothing.
+ */
+function cmdMemoryImport(io: CliIO, flags: Record<string, string[]>, positionals: string[], home: string): number {
+  const usage = MEMORY_IMPORT_USAGE;
+  const stray = positionals[2];
+  if (stray !== undefined) {
+    io.stderr.write(`error: unexpected argument "${stray}" (usage: ${usage})\n`);
+    return 1;
+  }
+  // A boolean flag: a value means parseArgs swallowed the next token (`--from-hermes extra`).
+  const fromHermes = flags["from-hermes"]?.[0];
+  if (fromHermes === undefined) {
+    io.stderr.write(`error: memory import needs --from-hermes (usage: ${usage})\n`);
+    return 1;
+  }
+  if (fromHermes !== "true") {
+    io.stderr.write(`error: --from-hermes takes no value (usage: ${usage})\n`);
+    return 1;
+  }
+  const unexpected = unexpectedMemoryFlags(flags, MEMORY_IMPORT_FLAGS);
+  if (unexpected !== undefined) {
+    io.stderr.write(`error: unexpected --${unexpected} (usage: ${usage})\n`);
+    return 1;
+  }
+  const parsedProfile = parseHermesProfile(flags["hermes-profile"]?.[0]);
+  if (parsedProfile.error !== undefined) {
+    io.stderr.write(`error: ${parsedProfile.error}\n`);
+    return 1;
+  }
+  let toProject: string | undefined;
+  const rawTo = flags.to?.[0];
+  if (rawTo !== undefined) {
+    const slug = rawTo.startsWith("project:") ? rawTo.slice("project:".length) : "";
+    if (slug.length === 0) {
+      io.stderr.write(`error: --to takes project:<slug> (usage: ${usage})\n`);
+      return 1;
+    }
+    toProject = slug;
+  }
+  const { config } = loadConfig(home);
+  const parsedProject = parseMemoryProject(toProject, config);
+  if (parsedProject.error !== undefined) {
+    io.stderr.write(`${parsedProject.error}\n`);
+    return 1;
+  }
+  const dryRun = flags["dry-run"] !== undefined;
+  const results = runMemoryImport({
+    homeDir: home,
+    config,
+    sourceDir: hermesMemoriesDir(io.env, parsedProfile.profile),
+    ...(toProject === undefined ? {} : { toProject }),
+    dryRun,
+  });
+  let ok = true;
+  for (const result of results) {
+    io.stdout.write(`${memoryImportLine(result, dryRun)}\n`);
+    for (const fact of result.added) io.stdout.write(`  + ${fact}\n`);
+    for (const fact of result.notAdded) io.stdout.write(`  not added: ${fact}\n`);
+    if (result.status === "missing") {
+      io.stderr.write(`error: Hermes memory file not found: ${result.sourcePath}\n`);
+      ok = false;
+    } else if (result.status === "unreadable") {
+      io.stderr.write(`error: cannot read ${result.sourcePath} (check its permissions)\n`);
+      ok = false;
+    } else if (result.status === "target-unreadable") {
+      io.stderr.write(`error: cannot read ${result.path} (check its permissions; nothing was changed)\n`);
+      ok = false;
+    } else if (result.error !== undefined) {
+      io.stderr.write(`error: import into ${result.label} failed: ${result.error}\n`);
+      ok = false;
+    } else if (result.notAdded.length > 0) {
+      const count = result.notAdded.length;
+      io.stderr.write(
+        `error: ${result.label} is at its limit: ${count} ${count === 1 ? "entry" : "entries"} not imported — ` +
+          `run "herald memory consolidate ${memoryConsolidateFix(result.label)}" and import again\n`,
+      );
+      ok = false;
+    }
+  }
+  return ok ? 0 : 1;
+}
+
+/**
+ * `herald memory export --to-dir <dir> [--project <slug>] [--force]`
+ * (memory-facts II spec §4.4): write the fact files in Hermes' format —
+ * `user.md` → `<dir>/USER.md`, `memory.md` → `<dir>/MEMORY.md`, and with
+ * `--project` that project's facts file → `<dir>/<slug>/MEMORY.md` — with the
+ * entries comment-stripped and joined by `§` lines, ready to be copied into
+ * `~/.hermes/memories/` (Hermes has no import command). A file with no
+ * entries is not written; an existing target is refused without `--force`
+ * (nothing is written when any target exists); a file over Hermes' budget
+ * (USER.md 1375, MEMORY.md 2200 chars) gets a `warning:` line with its char
+ * count. One line per file on stdout; exit 1 only for a refusal or a write
+ * failure. The hub-role refusal already happened in cmdMemory.
+ */
+function cmdMemoryExport(io: CliIO, flags: Record<string, string[]>, positionals: string[], home: string): number {
+  const usage = MEMORY_EXPORT_USAGE;
+  const stray = positionals[2];
+  if (stray !== undefined) {
+    io.stderr.write(`error: unexpected argument "${stray}" (usage: ${usage})\n`);
+    return 1;
+  }
+  const unexpected = unexpectedMemoryFlags(flags, MEMORY_EXPORT_FLAGS);
+  if (unexpected !== undefined) {
+    io.stderr.write(`error: unexpected --${unexpected} (usage: ${usage})\n`);
+    return 1;
+  }
+  const rawDir = flags["to-dir"]?.[0]?.trim() ?? "";
+  if (rawDir.length === 0) {
+    io.stderr.write(`error: memory export needs --to-dir <dir> (usage: ${usage})\n`);
+    return 1;
+  }
+  const { config } = loadConfig(home);
+  const parsedProject = parseMemoryProject(flags.project?.[0], config);
+  if (parsedProject.error !== undefined) {
+    io.stderr.write(`${parsedProject.error}\n`);
+    return 1;
+  }
+  const project = parsedProject.project;
+  const results = exportMemoryFiles({
+    homeDir: home,
+    config,
+    toDir: expandHome(rawDir, io.env),
+    ...(project === undefined ? {} : { project: project.slug }),
+    force: flags.force !== undefined,
+  });
+  let ok = true;
+  for (const result of results) {
+    const target = path.resolve(result.target);
+    switch (result.status) {
+      case "exported":
+        io.stdout.write(
+          `exported ${result.sourceLabel} → ${target} (${result.entries} ${result.entries === 1 ? "entry" : "entries"}, ${result.chars} chars)\n`,
+        );
+        if (result.overBudget) {
+          io.stderr.write(
+            `warning: ${target} is ${result.chars} chars, over Hermes' budget of ${result.budget} — ` +
+              `shorten ${result.sourceLabel} (herald memory consolidate ${memoryConsolidateFix(result.sourceLabel)}) ` +
+              `before copying the file into ~/.hermes/memories/\n`,
+          );
+        }
+        break;
+      case "empty":
+        io.stdout.write(`nothing to export from ${result.sourceLabel} (${result.reason}) — ${target} not written\n`);
+        break;
+      case "blocked":
+        io.stdout.write(`${result.sourceLabel} → ${target} not written: the export was refused (pass --force to overwrite)\n`);
+        break;
+      case "exists":
+        io.stderr.write(`error: ${target} exists — pass --force to overwrite\n`);
+        ok = false;
+        break;
+      case "error":
+        io.stderr.write(`error: export of ${result.sourceLabel} to ${target} failed: ${result.error}\n`);
+        ok = false;
+        break;
+    }
+  }
+  return ok ? 0 : 1;
 }
 
 /** `--file` / `--to` value resolved against the allowed kinds; `error` text on a bad value. */
@@ -2745,7 +3103,7 @@ function cmdSkillImport(io: CliIO, flags: Record<string, string[]>, home: string
 }
 
 /**
- * `agy-hub skill …`: `list|show|validate|log|proposals list` read from every
+ * `herald skill …`: `list|show|validate|log|proposals list` read from every
  * session; every mutating subcommand (`create|patch|enable|disable|move|
  * export|import|rollback|proposals apply|drop`) refuses to run under a hub role
  * (spec §8 "Roles") before touching anything. The repo tier is discovered from
@@ -2765,7 +3123,7 @@ async function cmdSkill(
   }
   const mutating = SKILL_WRITE_SUBCOMMANDS.has(sub) || (proposalsSub !== undefined && proposalsSub !== "list" && proposalsSub !== "");
   if (mutating && isHubRole(io.env)) {
-    io.stderr.write(`error: skill writes are reserved for the hub session (AGY_HUB_ROLE=${currentRole(io.env)})\n`);
+    io.stderr.write(`error: skill writes are reserved for the hub session (HERALD_ROLE=${currentRole(io.env)})\n`);
     return 1;
   }
   const { config } = loadConfig(home); // a broken config surfaces through runCli's `error:` line
@@ -2976,16 +3334,19 @@ async function cmdService(
     return 1;
   }
 
+  // `--init` names the service manager for every action; without it the
+  // platform decides (launchd on macOS, systemd on Linux).
+  const init = flags.init?.[0]?.trim() || defaultServiceInit(io.platform ?? process.platform);
+  if (!(SERVICE_INITS as readonly string[]).includes(init)) {
+    io.stderr.write(`error: --init must be ${SERVICE_INITS.join(" or ")}\n`);
+    return 1;
+  }
+
   const osHome = io.env.HOME?.trim();
   if (osHome === undefined || osHome.length === 0) {
     io.stderr.write("error: cannot determine the OS home directory (set $HOME)\n");
     return 1;
   }
-  // Secrets are redacted from every launchctl byte. They come from .env +
-  // daemon.token alone, so redaction keeps working while config.json is
-  // broken and before `init` wrote one (`--profile` may be used that early).
-  const redactionSecrets = loadRedactionSecrets(home);
-  const runLaunchctl = io.runLaunchctl ?? createRedactingLaunchctlRunner(redactionSecrets);
 
   // `--profile` skips config loading (works before init); otherwise the
   // profile comes from config.json (required for install).
@@ -3002,23 +3363,62 @@ async function cmdService(
     }
   }
 
-  if (action === "install") {
-    const bunPath = flags.bun?.[0]?.trim() || io.bunPath;
-    if (bunPath === undefined || bunPath.length === 0) {
-      io.stderr.write("error: cannot determine the bun executable (pass --bun <path>)\n");
+  // `print` renders what `install` would write and stops: no launchctl, no
+  // systemctl, no file, nothing under either home.
+  if (action === "print") {
+    const command = resolveServiceCommand(io, flags, home);
+    if (typeof command === "string") {
+      io.stderr.write(`error: ${command}\n`);
       return 1;
     }
-    const cliScriptPath = flags.cli?.[0]?.trim() || io.cliScriptPath;
-    if (cliScriptPath === undefined || cliScriptPath.length === 0) {
-      io.stderr.write("error: cannot determine the CLI script path (pass --cli <path>)\n");
+    if (init === "systemd") {
+      io.stdout.write(
+        renderSystemdUnit({
+          osHomeDir: osHome,
+          hubHomeDir: home,
+          profile,
+          nodeBinDir: resolveNode24BinDir(),
+          extraEnvPaths: collectList(flags, "path"),
+          env: io.env,
+          command,
+        }),
+      );
+      return 0;
+    }
+    io.stdout.write(
+      renderLaunchdPlist({
+        osHomeDir: osHome,
+        hubHomeDir: home,
+        profile,
+        nodeBinDir: resolveNode24BinDir(),
+        extraEnvPaths: collectList(flags, "path"),
+        command,
+      }),
+    );
+    return 0;
+  }
+
+  if (init === "systemd") {
+    return cmdSystemdService(io, action as SystemdServiceAction, osHome, profile, home, flags);
+  }
+
+  // Secrets are redacted from every launchctl byte. They come from .env +
+  // daemon.token alone, so redaction keeps working while config.json is
+  // broken and before `init` wrote one (`--profile` may be used that early).
+  const redactionSecrets = loadRedactionSecrets(home);
+  const runLaunchctl = io.runLaunchctl ?? createRedactingLaunchctlRunner(redactionSecrets);
+
+  if (action === "install") {
+    const command = resolveServiceCommand(io, flags, home);
+    if (typeof command === "string") {
+      io.stderr.write(`error: ${command}\n`);
       return 1;
     }
     const result = await installLaunchdService({
       osHomeDir: osHome,
       hubHomeDir: home,
       profile,
-      bunPath,
-      cliScriptPath,
+      command,
       nodeBinDir: resolveNode24BinDir(),
       extraEnvPaths: collectList(flags, "path"),
       ...(runLaunchctl !== undefined ? { runLaunchctl } : {}),
@@ -3059,16 +3459,8 @@ async function cmdService(
       osHomeDir: osHome,
       ...(runLaunchctl !== undefined ? { runLaunchctl } : {}),
     });
-    const serviceState =
-      state.installed === false
-        ? "not-installed"
-        : !state.loaded
-          ? "stopped"
-          : state.running
-            ? "running"
-            : "loaded-not-running";
     printJson(io.stdout, {
-      state: serviceState,
+      state: serviceStateName(state),
       installed: state.installed,
       loaded: state.loaded,
       running: state.running,
@@ -3097,6 +3489,137 @@ async function cmdService(
   return result.code === 0 ? 0 : 1;
 }
 
+/** Every `service` action but `print`: each needs the platform tool. */
+type SystemdServiceAction = Exclude<(typeof SERVICE_ACTIONS)[number], "print">;
+
+/**
+ * The daemon command `service print` / `install` writes: a standalone
+ * executable starts itself, a source install runs `bun run cli.ts`. The
+ * executable is `io.bunPath` (process.execPath; `--bun` only names the
+ * program of a source install). Returns the error text when a path is missing.
+ */
+function resolveServiceCommand(io: CliIO, flags: Record<string, string[]>, home: string): ServiceCommand | string {
+  const execPath = io.bunPath ?? process.execPath;
+  if (detectStandalone(execPath)) return standaloneServiceCommand(execPath, home);
+  const bunPath = flags.bun?.[0]?.trim() || io.bunPath;
+  if (bunPath === undefined || bunPath.length === 0) {
+    return "cannot determine the bun executable (pass --bun <path>)";
+  }
+  const cliScriptPath = flags.cli?.[0]?.trim() || io.cliScriptPath;
+  if (cliScriptPath === undefined || cliScriptPath.length === 0) {
+    return "cannot determine the CLI script path (pass --cli <path>)";
+  }
+  return sourceServiceCommand(bunPath, cliScriptPath, home);
+}
+
+/**
+ * The systemd half of `herald service`: the default on Linux, everywhere
+ * with `--init systemd`. The same verbs as the launchd half over a user unit
+ * (`~/.config/systemd/user/herald-<profile>.service`, or under
+ * `$XDG_CONFIG_HOME`). Every systemctl byte goes through the redacting
+ * runner. Without `systemctl` on PATH only `print` works: `install` still
+ * writes the unit file (so it can be reviewed or copied to a Linux box) and
+ * every action refuses with the unit path and the command to run by hand.
+ */
+async function cmdSystemdService(
+  io: CliIO,
+  action: SystemdServiceAction,
+  osHome: string,
+  profile: string,
+  home: string,
+  flags: Record<string, string[]>,
+): Promise<number> {
+  const redactionSecrets = loadRedactionSecrets(home);
+  const runSystemctl =
+    io.runSystemctl ??
+    (locateOnPath("systemctl", io.env) !== null ? createRedactingSystemctlRunner(redactionSecrets) : undefined);
+  const unit = systemdUnitName(profile);
+  const unitPath = systemdUnitPath(osHome, profile, io.env);
+  const refuse = (fix: string): number => {
+    io.stderr.write(
+      `error: systemctl --user is not available on this machine — the unit file is at ${unitPath}; run: ${fix}\n`,
+    );
+    return 1;
+  };
+
+  if (action === "install") {
+    const command = resolveServiceCommand(io, flags, home);
+    if (typeof command === "string") {
+      io.stderr.write(`error: ${command}\n`);
+      return 1;
+    }
+    const definition: SystemdUnitOptions = {
+      osHomeDir: osHome,
+      hubHomeDir: home,
+      profile,
+      nodeBinDir: resolveNode24BinDir(),
+      extraEnvPaths: collectList(flags, "path"),
+      env: io.env,
+      command,
+    };
+    if (runSystemctl === undefined) {
+      writeSystemdUnit(definition);
+      return refuse(`systemctl --user daemon-reload && systemctl --user enable --now ${unit}`);
+    }
+    const result = await installSystemdService({ ...definition, runSystemctl });
+    printJson(io.stdout, {
+      installed: true,
+      unit: result.unit,
+      unitPath: result.unitPath,
+      daemonReload: result.daemonReload,
+      enable: result.enable,
+      restart: result.restart,
+    });
+    // A daemon that was running keeps its old definition until the restart
+    // lands (`enable --now` does not restart an active unit): report it.
+    return result.restart !== null && result.restart.code !== 0 ? 1 : 0;
+  }
+
+  if (runSystemctl === undefined) {
+    return refuse(action === "uninstall" ? `systemctl --user disable --now ${unit}` : `systemctl --user ${action} ${unit}`);
+  }
+
+  if (action === "uninstall") {
+    const result = await uninstallSystemdService({ osHomeDir: osHome, profile, env: io.env, runSystemctl });
+    printJson(io.stdout, {
+      uninstalled: true,
+      unit: result.unit,
+      unitPath: result.unitPath,
+      disable: result.disable,
+      removed: result.removed,
+      daemonReload: result.daemonReload,
+    });
+    return 0;
+  }
+
+  if (action === "status") {
+    const state = await readSystemdServiceState({ profile, osHomeDir: osHome, env: io.env, runSystemctl });
+    printJson(io.stdout, {
+      state: state.state,
+      installed: state.installed,
+      loaded: state.loaded,
+      running: state.running,
+      pid: state.pid,
+      enabled: state.enabled,
+      activeState: state.activeState,
+      unitPath: state.unitPath,
+      isEnabled: { code: state.isEnabled.code, stdout: state.isEnabled.stdout, stderr: state.isEnabled.stderr },
+      isActive: { code: state.isActive.code, stdout: state.isActive.stdout, stderr: state.isActive.stderr },
+    });
+    return 0;
+  }
+
+  const result = await systemctlServiceAction(action, { profile, runSystemctl });
+  printJson(io.stdout, {
+    ok: result.code === 0,
+    action,
+    method: result.method,
+    loaded: result.loaded,
+    stdout: result.stdout,
+    stderr: result.stderr,
+  });
+  return result.code === 0 ? 0 : 1;
+}
 // ---------------------------------------------------------------------------
 // runCli
 // ---------------------------------------------------------------------------
@@ -3125,6 +3648,7 @@ export const VALUE_FLAGS: ReadonlySet<string> = new Set([
   "scope",
   "bun",
   "cli",
+  "init",
   "lines",
   "task",
   "description",
@@ -3158,7 +3682,7 @@ export async function runCli(argv: string[], io: CliIO): Promise<number> {
   const { flags } = parsed;
 
   if (flags.version !== undefined) {
-    printJson(io.stdout, { name: "agy-hub", version: CLI_VERSION });
+    printJson(io.stdout, { name: "antigravity-herald", version: CLI_VERSION });
     return 0;
   }
   if (parsed.positionals.length === 0 || flags.help !== undefined || flags.h !== undefined) {
@@ -3204,7 +3728,7 @@ export async function runCli(argv: string[], io: CliIO): Promise<number> {
         return await cmdService(io, flags, parsed.positionals, home);
       default:
         io.stderr.write(
-          `error: unknown command "${command}" (run "agy-hub --help" for the command list)\n`,
+          `error: unknown command "${command}" (run "herald --help" for the command list)\n`,
         );
         return 1;
     }

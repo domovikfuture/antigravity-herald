@@ -62,6 +62,9 @@ function fixture(path = ":memory:", options: { fts5?: boolean } = {}): Fixture {
 const LIKE = { fts5: () => false };
 const ids = (hits: SearchHit[]): string[] => hits.map((hit) => `${hit.kind}:${hit.id}`);
 const both = (...ids: string[]): string[] => [...ids].sort();
+/** The database hits of a result: this file's fixtures have no facts hits, so every hit carries score/createdAt. */
+type DbHit = Exclude<SearchHit, { kind: "facts" }>;
+const dbHits = (hits: SearchHit[]): DbHit[] => hits.filter((hit): hit is DbHit => hit.kind !== "facts");
 
 describe("query sanitising", () => {
   test("tokens: whitespace split, quotes stripped, nothing left without a letter/digit/underscore", () => {
@@ -145,7 +148,7 @@ describe("searchHub — FTS5 strategy", () => {
 
   test("ranks are finite bm25 values; a shorter, newer document with the same word outranks an older one", () => {
     const { db } = fixture();
-    for (const hit of searchHub(db, { query: "крона" })) expect(Number.isFinite(hit.score)).toBe(true);
+    for (const hit of dbHits(searchHub(db, { query: "крона" }))) expect(Number.isFinite(hit.score)).toBe(true);
     appendMessage(db, { role: "user", source: "cli", content: "крона ещё раз" }, 4000);
     const hits = searchHub(db, { query: "крона", kinds: ["messages"] });
     expect(ids(hits)).toEqual(["messages:5", "messages:3"]);
@@ -155,7 +158,7 @@ describe("searchHub — FTS5 strategy", () => {
     const { db } = fixture();
     appendMessage(db, { role: "user", source: "cli", content: "zebraquux" }, 100); // older, 1 token
     appendMessage(db, { role: "user", source: "cli", content: `zebraquux ${"filler ".repeat(80)}end` }, 9000); // newer, 82 tokens
-    const hits = searchHub(db, { query: "zebraquux", kinds: ["messages"] });
+    const hits = dbHits(searchHub(db, { query: "zebraquux", kinds: ["messages"] }));
     expect(ids(hits)).toEqual(["messages:5", "messages:6"]); // the older short one first
     expect(hits[0]!.score).toBeLessThan(hits[1]!.score);
     // The scan strategy has no relevance signal and stays newest first for the same rows.
@@ -170,7 +173,7 @@ describe("searchHub — LIKE strategy (no FTS5)", () => {
     const { db } = fixture();
     for (const query of QUERIES) {
       const fts = searchHub(db, { query });
-      const like = searchHub(db, { query }, LIKE);
+      const like = dbHits(searchHub(db, { query }, LIKE));
       expect([...ids(like)].sort()).toEqual([...ids(fts)].sort());
       for (const hit of like) {
         expect(hit.score).toBe(0);
@@ -189,7 +192,7 @@ describe("searchHub — LIKE strategy (no FTS5)", () => {
   });
 
   test("a database opened without FTS5 uses the scan without an explicit probe", () => {
-    const dir = mkdtempSync(join(tmpdir(), "agyhub-search-"));
+    const dir = mkdtempSync(join(tmpdir(), "herald-search-"));
     tempDirs.push(dir);
     const { db, geoTask, rusTask } = fixture(join(dir, "hub.db"), { fts5: false });
     expect(ids(searchHub(db, { query: "geo-bloc", kinds: ["tasks"] }))).toEqual([`tasks:${geoTask}`]);
@@ -197,7 +200,7 @@ describe("searchHub — LIKE strategy (no FTS5)", () => {
   });
 
   test("a probe that says FTS5 but an index that cannot be queried falls back to the scan, never to zero hits", () => {
-    const dir = mkdtempSync(join(tmpdir(), "agyhub-search-"));
+    const dir = mkdtempSync(join(tmpdir(), "herald-search-"));
     tempDirs.push(dir);
     // No FTS tables exist, yet the injected probe claims they do: the MATCH query throws.
     const { db, geoTask } = fixture(join(dir, "hub.db"), { fts5: false });
@@ -205,7 +208,7 @@ describe("searchHub — LIKE strategy (no FTS5)", () => {
     expect([...ids(searchHub(db, { query: "geo-block" }, lying))].sort()).toEqual(both(`messages:1`, `tasks:${geoTask}`));
     expect(ids(searchHub(db, { query: "ГЕОБЛОК" }, lying))).toEqual(["messages:2"]);
     expect(searchHub(db, { query: "geo nothing" }, lying)).toEqual([]);
-    for (const hit of searchHub(db, { query: "geo-block" }, lying)) expect(hit.score).toBe(0);
+    for (const hit of dbHits(searchHub(db, { query: "geo-block" }, lying))) expect(hit.score).toBe(0);
   });
 
   test("the scan excerpt is a window around the match with the match in «…»", () => {

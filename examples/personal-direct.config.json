@@ -38,14 +38,14 @@
       "name": "Side project",
       "paths": ["/Users/your-user/src/side-project"],
       "defaultBranch": "main",
-      "workflowFile": "/Users/your-user/.agy-hub/workflows/personal-direct.md"
+      "workflowFile": "/Users/your-user/.herald/workflows/personal-direct.md"
     }
   ],
   "cronJobs": [
     {
       "id": "site-check",
       "intervalSec": 3600,
-      "monitorCommand": "/Users/your-user/.agy-hub/scripts/site-check.sh",
+      "monitorCommand": "/Users/your-user/.herald/scripts/site-check.sh",
       "prompt": "The site health check output changed. Summarize the difference in two sentences and say whether it looks like an outage."
     }
   ]

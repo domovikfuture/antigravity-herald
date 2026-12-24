@@ -1,4 +1,4 @@
-// Offline mock of the "Antigravity ACP Server" used by the agy-hub tests.
+// Offline mock of the "Antigravity ACP Server" used by the herald tests.
 //
 // Built with the SAME @agentclientprotocol/sdk app API the runner uses, served
 // over stdio (newline-delimited JSON-RPC). Every wire shape below was

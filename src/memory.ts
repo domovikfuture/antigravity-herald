@@ -70,6 +70,37 @@ export function memoryContributionChars(raw: string): number {
 }
 
 /**
+ * The comparison form of a fact or an entry line, shared by every dedupe
+ * that is looser than `appendMemoryFact`'s exact match (the reflector's
+ * project fact, the Hermes import): HTML comments removed, lower-cased,
+ * whitespace collapsed, an entry bullet `- ` and trailing dots dropped.
+ * `" - Prefers short answers."` and `"prefers short answers"` both give
+ * `"prefers short answers"`; a line that normalises to `""` (comment-only,
+ * blank, a bare dash) never matches anything.
+ */
+export function normalizeMemoryFact(text: string): string {
+  return stripHtmlComments(text).toLowerCase().replace(/\s+/g, " ").trim().replace(/^-\s*/, "").replace(/\.+$/, "").trim();
+}
+
+/**
+ * True when `fact` repeats an entry of `raw` under normalizeMemoryFact:
+ * containment in either direction, so an entry line `"- x"` and the fact
+ * `"x"` are the same truth, as are a longer saved entry and a shorter new
+ * fact it already contains. Empty comparison forms never match.
+ */
+export function isDuplicateMemoryFact(fact: string, raw: string): boolean {
+  const normalizedFact = normalizeMemoryFact(fact);
+  if (normalizedFact === "") return false;
+  for (const entry of memoryEntryLines(raw)) {
+    const normalizedEntry = normalizeMemoryFact(entry);
+    if (normalizedEntry !== "" && (normalizedEntry.includes(normalizedFact) || normalizedFact.includes(normalizedEntry))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
  * At most `limit` chars of `text` (the first `limit`, then trimmed); shorter
  * text is returned trimmed. The cut never splits a UTF-16 surrogate pair: when
  * the last kept code unit is a high surrogate it is dropped too.
@@ -143,7 +174,7 @@ export function memoryFileWarning(status: MemoryFileStatus): string {
   return (
     `${spec.file} is ${status.chars} chars after comments, over its limit of ${status.limit}` +
     ` (memory.${spec.limitKey}); the prompts get only the first ${status.limit}` +
-    ` — run "agy-hub memory show" and shorten it`
+    ` — run "herald memory show" and shorten it`
   );
 }
 
@@ -163,14 +194,14 @@ Keep the file within memory.soulMaxChars (default 1500 chars).
 user.md: the user — role, preferences, standing conventions.
 This comment is ignored; replace it with your profile text.
 Keep the file within memory.userMaxChars (default 2500 chars).
-Add a line any time: agy-hub memory add "<fact>" --to user
+Add a line any time: herald memory add "<fact>" --to user
 -->
 `,
   memory: `<!--
 memory.md: environment facts and conventions that hold in every session.
 This comment is ignored; replace it with your notes.
 Keep the file within memory.memoryMaxChars (default 2500 chars).
-Add a line any time: agy-hub memory add "<fact>"
+Add a line any time: herald memory add "<fact>"
 -->
 `,
 };
@@ -435,7 +466,7 @@ export const PROJECT_MEMORY_TEMPLATE = `<!--
 projects/<slug>/memory.md: what is true about this repository in every task — build, test and release commands, conventions, pitfalls.
 This comment is ignored; replace it with your entries.
 Keep the file within memory.projectMaxChars (default 1500 chars).
-Add a line any time: agy-hub memory add "<fact>" --project <slug>
+Add a line any time: herald memory add "<fact>" --project <slug>
 -->
 `;
 
@@ -511,7 +542,7 @@ export function projectMemoryWarning(status: ProjectMemoryStatus): string {
   return (
     `${projectMemoryFileLabel(status.slug)} is ${status.chars} chars after comments, over its limit of ${status.limit}` +
     ` (memory.projectMaxChars); the worker and judge prompts get only the first ${status.limit}` +
-    ` — run "agy-hub memory show --project ${status.slug}" and shorten it`
+    ` — run "herald memory show --project ${status.slug}" and shorten it`
   );
 }
 
@@ -543,7 +574,7 @@ export function memoryNearlyFullWarning(status: MemoryFileStatus): string {
   const spec = memoryFileSpec(status.kind);
   return (
     `${spec.file} is at ${status.chars}/${status.limit} chars (${memoryPercentOf(status.chars, status.limit)} % of memory.${spec.limitKey}); ` +
-    `run "agy-hub memory consolidate --to ${status.kind}" before it fills up`
+    `run "herald memory consolidate --to ${status.kind}" before it fills up`
   );
 }
 
@@ -552,7 +583,7 @@ export function projectMemoryNearlyFullWarning(status: ProjectMemoryStatus): str
   return (
     `${projectMemoryFileLabel(status.slug)} is at ${status.chars}/${status.limit} chars` +
     ` (${memoryPercentOf(status.chars, status.limit)} % of memory.projectMaxChars); ` +
-    `run "agy-hub memory consolidate --project ${status.slug}" before it fills up`
+    `run "herald memory consolidate --project ${status.slug}" before it fills up`
   );
 }
 

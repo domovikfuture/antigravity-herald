@@ -19,7 +19,7 @@ import { mutateConfig } from "../src/config-store";
 const tempDirs: string[] = [];
 
 function makeTempHome(): string {
-  const dir = mkdtempSync(join(tmpdir(), "agyhub-cfg-store-"));
+  const dir = mkdtempSync(join(tmpdir(), "herald-cfg-store-"));
   tempDirs.push(dir);
   return dir;
 }

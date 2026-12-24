@@ -1,6 +1,6 @@
 // Task 15: the single skills write path (src/skills/apply.ts) — spec §8 steps
 // 1-6, the fallbacks, applyOps, move / export / rollback, proposals. Temp hub
-// homes only; no real ~/.agy-hub.
+// homes only; no real ~/.herald.
 
 import { afterAll, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -34,7 +34,7 @@ import type { SkillRecord } from "../src/skills/store";
 
 const tempDirs: string[] = [];
 function tempHome(): string {
-  const dir = mkdtempSync(join(tmpdir(), "agyhub-apply-"));
+  const dir = mkdtempSync(join(tmpdir(), "herald-apply-"));
   tempDirs.push(dir);
   writeFileSync(join(dir, "config.json"), JSON.stringify({ profile: "test", wsPort: 47399, projects: [{ slug: "web", paths: [join(dir, "web")] }] }));
   return dir;

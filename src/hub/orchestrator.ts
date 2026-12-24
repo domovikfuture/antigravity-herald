@@ -23,7 +23,7 @@ import { runAgyUsage } from "../acp/usage";
 import { buildHubSystemPrompt, type HubWorkflowText } from "./prompt";
 import type { MemoryFiles } from "../memory";
 import { formatInterval, parseInterval, type CronControl } from "../cron/manager";
-import { formatSearchHit, type SearchHit } from "../search";
+import { formatSearchHit, type SearchHit, type SearchKind } from "../search";
 import {
   DEFAULT_MAX_ATTACHMENT_BYTES,
   type Attachment,
@@ -94,7 +94,7 @@ export interface HubDeps {
   /**
    * Persona / user / memory files (chat-ops spec §7): evaluated whenever a hub
    * session is started or loaded (never on a warm turn), so a fact saved with
-   * `agy-hub memory add` reaches the next hub session without a restart.
+   * `herald memory add` reaches the next hub session without a restart.
    * Truncation warnings from the loader go to `log`.
    */
   loadMemoryFiles?: () => MemoryFiles;
@@ -107,10 +107,11 @@ export interface HubDeps {
   cron?: CronControl;
   /**
    * `/search` (chat-ops spec §8): full-text search over tasks and chat
-   * history (`searchHub` on the daemon's database). Absent → `/search`
-   * answers that it is unavailable.
+   * history (`searchHub` on the daemon's database); `/search facts <query>`
+   * asks for the `facts` kind instead (memory-facts II spec §4.3 — the memory
+   * files, `kinds: ["facts"]`). Absent → `/search` answers that it is unavailable.
    */
-  search?: (query: string, options?: { limit?: number }) => SearchHit[];
+  search?: (query: string, options?: { limit?: number; kinds?: SearchKind[] }) => SearchHit[];
   /** Optional Kanban dispatcher; its approval_needed events are re-emitted. */
   dispatcher?: HubDispatcher;
   /** Default: spawns `agy usage` with a sanitized environment. */
@@ -170,7 +171,12 @@ export const LOOP_USAGE = [
 export const SEARCH_CHAT_LIMIT = 8;
 
 /** `/search` usage text (chat-ops spec §8); also the reply to a bare `/search`. */
-export const SEARCH_USAGE = `Usage: /search <query> — full-text search over tasks and chat history (top ${SEARCH_CHAT_LIMIT} hits).`;
+export const SEARCH_USAGE =
+  `Usage: /search <query> — full-text search over tasks and chat history (top ${SEARCH_CHAT_LIMIT} hits); ` +
+  "/search facts <query> — over user.md, memory.md and every project's facts.";
+
+/** The `/search facts <query>` keyword: `facts` followed by whitespace and a query (case-insensitive); a bare `facts` is an ordinary query word. */
+const FACTS_KEYWORD = /^facts\s+/i;
 
 /** `<id>` part of a loop job: up to four lowercase words of the text (≤ 32 chars, whole words only), else `run`. */
 export function loopSlug(text: string): string {
@@ -368,7 +374,7 @@ export class HubOrchestrator {
   /**
    * Persists a system/assistant message. `media: true` (spec §3.2) honours
    * `MEDIA:` directives — ONLY for cron prompt-job output; script output,
-   * `agy-hub send` and task notices must call without it.
+   * `herald send` and task notices must call without it.
    */
   postSystemMessage(text: string, options?: { media?: boolean }): StoredMessage {
     const safe = redactSecrets(text, this.secrets);
@@ -663,7 +669,7 @@ export class HubOrchestrator {
     // index and the memory files are read from disk here, so each new hub
     // session sees their current state and a warm turn costs no file reads.
     const memory = this.loadMemoryFilesForPrompt();
-    const systemPromptAppend = buildHubSystemPrompt(this.deps.config, this.deps.cliBinPath ?? "agy-hub", {
+    const systemPromptAppend = buildHubSystemPrompt(this.deps.config, this.deps.cliBinPath ?? "herald", {
       workflowTexts: this.deps.workflowTexts,
       skillsIndex: this.deps.skillsIndex?.(),
       memory,
@@ -938,7 +944,11 @@ export class HubOrchestrator {
   /**
    * `/search` (chat-ops spec §8): `/search <query>` answers with the top
    * `SEARCH_CHAT_LIMIT` hits, one line each, without a model turn; a bare
-   * `/search` prints the usage. Never throws; a failing search is a ⚠️ line.
+   * `/search` prints the usage. `/search facts <query>` (memory-facts II spec
+   * §4.3) asks the dep for the `facts` kind — the memory files instead of the
+   * database; the word `facts` counts as the keyword only when a query
+   * follows it, so `/search facts` alone searches for the word "facts".
+   * Never throws; a failing search is a ⚠️ line.
    */
   private commandSearch(cmd: string): HandleResult {
     // The reply echoes stored task text and chat messages: redact like /tasks does.
@@ -947,15 +957,17 @@ export class HubOrchestrator {
       this.postSystemMessage(safe);
       return reason === undefined ? { ok, command: "search", text: safe } : { ok, command: "search", text: safe, reason };
     };
-    const query = stripCommandWord(cmd).trim();
-    if (query.length === 0) return reply(SEARCH_USAGE, false, "empty");
+    const rest = stripCommandWord(cmd).trim();
+    if (rest.length === 0) return reply(SEARCH_USAGE, false, "empty");
+    const factsOnly = FACTS_KEYWORD.test(rest);
+    const query = factsOnly ? rest.replace(FACTS_KEYWORD, "") : rest;
     const search = this.deps.search;
     if (search === undefined) {
       return reply("/search is unavailable: this hub has no search index.", false, "invalid");
     }
     let hits: SearchHit[];
     try {
-      hits = search(query, { limit: SEARCH_CHAT_LIMIT });
+      hits = search(query, factsOnly ? { limit: SEARCH_CHAT_LIMIT, kinds: ["facts"] } : { limit: SEARCH_CHAT_LIMIT });
     } catch (err) {
       return reply(`⚠️ search failed: ${describeError(err)}`, false, "invalid");
     }

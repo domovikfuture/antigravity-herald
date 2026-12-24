@@ -47,11 +47,15 @@ export const MEDIA_PROTOCOL_LINE =
 /**
  * Recurring-work protocol text (chat-ops spec §5.4): how the assistant creates
  * and manages cron jobs from a chat message. Rendered with the same binary
- * name the other CLI lines use (`agy-hub` in the daemon).
+ * name the other CLI lines use (`herald` in the daemon). `--project <slug>`
+ * (memory-facts II spec §4.2) goes through the same `cron add` parser as the
+ * terminal: a prompt job that names a configured project gets its facts
+ * appendix on every run.
  */
 export function renderCronProtocolLine(cliBinPath: string): string {
   return (
-    `Recurring work: create a cron job with \`${cliBinPath} cron add --id <id> (--cron "<expr>" [--timezone <tz>] | --interval <10m>) --prompt "<self-contained instruction>"\`; ` +
+    `Recurring work: create a cron job with \`${cliBinPath} cron add --id <id> (--cron "<expr>" [--timezone <tz>] | --interval <10m>) [--project <slug>] --prompt "<self-contained instruction>"\`; ` +
+    `set --project <slug> when the job is about one configured repository: its facts file then reaches every run; ` +
     `show jobs with \`${cliBinPath} cron list\`; change or stop them with \`${cliBinPath} cron pause|resume|remove <id>\`.`
   );
 }
@@ -120,7 +124,7 @@ export function buildHubSystemPrompt(
     lines.push(persona);
     lines.push("");
   }
-  lines.push("You are the agy-hub assistant in a single unified chat room.");
+  lines.push("You are the herald assistant in a single unified chat room.");
   lines.push(
     "The same person talks to you from two surfaces: Terminal (cli) and Telegram (telegram).",
   );
@@ -152,7 +156,7 @@ export function buildHubSystemPrompt(
   }
 
   lines.push("");
-  lines.push("agy-hub CLI:");
+  lines.push("herald CLI:");
   lines.push(`Create a background task: ${cliBinPath} task create --project <slug> --title "..." [--body "..."]`);
   lines.push(`List tasks: ${cliBinPath} task list`);
   lines.push(`Show one task: ${cliBinPath} task show <id>`);

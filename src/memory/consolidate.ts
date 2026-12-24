@@ -1,4 +1,4 @@
-// Memory-facts spec §3.3 — `agy-hub memory consolidate`. When a memory fact
+// Memory-facts spec §3.3 — `herald memory consolidate`. When a memory fact
 // file (user.md, memory.md or projects/<slug>/memory.md) is at its limit, one
 // ephemeral READ-ONLY model session proposes a shorter entry list. Everything
 // else here is deterministic: the proposal is validated against fixed rules
@@ -36,8 +36,8 @@ export const CONSOLIDATE_END = "MEMORY>>>";
  * touches files, so a confused model cannot damage the hub home.
  */
 export const CONSOLIDATE_SYSTEM_PROMPT_APPEND = [
-  "You are the agy-hub curator consolidating one memory fact file.",
-  "This session is read-only: do not run tools, do not read or write files, do not run agy-hub commands — everything you need is in the user message.",
+  "You are the herald curator consolidating one memory fact file.",
+  "This session is read-only: do not run tools, do not read or write files, do not run herald commands — everything you need is in the user message.",
   "Answer with the new entry list between <<<MEMORY and MEMORY>>> and nothing else: no prose, no Markdown fences, no comments.",
 ].join("\n");
 
@@ -68,6 +68,16 @@ export function isMemorySkillId(value: string): boolean {
   if (value === "memory/user" || value === "memory/memory") return true;
   return /^memory\/project\/[^/]+$/.test(value);
 }
+
+/**
+ * The ledger actions whose entry carries a single-file backup of a fact file
+ * that `skill rollback memory/<kind>` restores: `memory_consolidate` (before
+ * a consolidation), `learn` (before the reflector appends a project fact),
+ * `import` (before `memory import --from-hermes` appends entries) and
+ * `rollback` (before a rollback rewrites the file). A skill `import` never
+ * matches: its skill id is a skill id, never `memory/…`.
+ */
+const RESTORABLE_MEMORY_ACTIONS: ReadonlySet<string> = new Set(["memory_consolidate", "learn", "import", "rollback"]);
 
 /** The "what the file is for" line of the prompt — it tells the model which facts may be dropped and which must stay. */
 export function consolidatePurpose(kindLabel: string): string {
@@ -335,7 +345,7 @@ export async function consolidateMemory(input: ConsolidateInput): Promise<Consol
       ledgerId,
       error:
         `consolidate: write failed: ${errorMessage(err)} — the previous text is in its backup; ` +
-        `run "agy-hub skill rollback ${skillId} --entry ${ledgerId}" to restore it`,
+        `run "herald skill rollback ${skillId} --entry ${ledgerId}" to restore it`,
     };
   }
   return {
@@ -394,9 +404,12 @@ export async function runConsolidateSession(
 }
 
 /**
- * `agy-hub skill rollback memory/<kind> [--entry <id>]`: restore a single-file
- * backup of a fact file. The backup record carries the target path, so no path
- * is re-derived here. Before overwriting, the CURRENT text is snapshotted as a
+ * `herald skill rollback memory/<kind> [--entry <id>]`: restore a single-file
+ * backup of a fact file — the snapshot taken before a `memory consolidate`,
+ * before the reflector appended a project fact (`learn`) or before
+ * `memory import --from-hermes` appended entries (`import`). The backup record
+ * carries the target path, so no path is re-derived here. Before overwriting,
+ * the CURRENT text is snapshotted as a
  * `rollback` backup, so a rollback can itself be rolled back; a missing file
  * (or unreadable) has nothing to snapshot and its rollback has no `backup`.
  * Throws on every refusal — the CLI turns that into exit 1.
@@ -412,9 +425,7 @@ export function rollbackMemoryFile(
   }
   const { entries } = readLedger(homeDir);
   const restorable = (entry: LedgerEntry): boolean =>
-    entry.skillId === skillId &&
-    entry.backup !== undefined &&
-    (entry.action === "memory_consolidate" || entry.action === "rollback");
+    entry.skillId === skillId && entry.backup !== undefined && RESTORABLE_MEMORY_ACTIONS.has(entry.action);
   let entry: LedgerEntry | undefined;
   if (entryId !== undefined) {
     entry = entries.find((candidate) => candidate.id === entryId);

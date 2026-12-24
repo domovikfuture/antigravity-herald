@@ -1,4 +1,4 @@
-// `agy usage` spawn shared by `agy-hub usage` (src/cli.ts) and the hub's
+// `agy usage` spawn shared by `herald usage` (src/cli.ts) and the hub's
 // `/usage` chat command (src/hub/orchestrator.ts): one implementation so both
 // surfaces always use the same sanitized environment and output capture.
 

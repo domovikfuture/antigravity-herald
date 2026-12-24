@@ -20,7 +20,7 @@
 // replaced by a test identity so the runs do not depend on it. The tests pin
 // the release headline rule — the headline is the first line of the version's
 // CHANGELOG section body, the heading text when the body has none — and the
-// public identity override (`--identity` / `AGY_HUB_PUBLIC_IDENTITY`), which
+// public identity override (`--identity` / `HERALD_PUBLIC_IDENTITY`), which
 // is never written to any git config. A push requires that identity (a usage
 // error without one); only a dry run may fall back to the git identity, and
 // its summary says so.
@@ -91,10 +91,28 @@ const scratchDirs: string[] = [];
 
 /** An empty directory the script may use as TMPDIR, removed with the others afterwards. */
 function makeScratch(): string {
-  const dir = mkdtempSync(join(tmpdir(), "agyhub-release-"));
+  const dir = mkdtempSync(join(tmpdir(), "herald-release-"));
   scratchDirs.push(dir);
   return dir;
 }
+
+/**
+ * Per-test timeout of the publication tests that run the script for real
+ * against a local bare repository — and of the afterAll that removes what
+ * they leave behind. One run spawns git about 35 times — the four reads of
+ * the checkout, the snapshot archive, the eleven calls of the hygiene test
+ * inside the snapshot, the release repository (init or clone, the tree
+ * check, the commit, the tag, the pushes) and the listing of the summary —
+ * and a test adds its own bare repository and verification calls: the
+ * slowest test here awaits three runs and spawns git about 110 times, 52 s
+ * at ~0.4 s per spawn (a PATH-first `git` wrapper sleeping 0.35 s before
+ * every call, as on a loaded desktop), against bun's 5 s default. Twice
+ * that: the timeout only bounds a run that never returns — it lengthens a
+ * failing test, a passing one does not wait for it. The tests that stop
+ * before anything is built (usage errors, an unknown ref) spawn no git or up
+ * to three times (under 1.5 s the same way) and keep the default.
+ */
+const PUBLISH_TEST_TIMEOUT_MS = 120_000;
 
 function runScript(args: string[], tmp: string): { exitCode: number; stdout: string; stderr: string } {
   const run = Bun.spawnSync([smokeScript, ...args], {
@@ -106,11 +124,14 @@ function runScript(args: string[], tmp: string): { exitCode: number; stdout: str
   return { exitCode: run.exitCode, stdout: run.stdout.toString(), stderr: run.stderr.toString() };
 }
 
+// The publication dry runs keep their work directory, an installed
+// node_modules inside each: about a second to remove on an idle desktop,
+// ten at a load average of 18 — more than bun's 5 s default for a hook.
 afterAll(() => {
   for (const dir of scratchDirs.splice(0)) {
     rmSync(dir, { recursive: true, force: true });
   }
-});
+}, PUBLISH_TEST_TIMEOUT_MS);
 
 describe("release check — scripts/release-smoke.sh", () => {
   test("exists, is executable (the 0o755 bits) and starts with the strict bash prologue", () => {
@@ -241,12 +262,12 @@ let publishRoot: string | null = null;
 function publicationSource(): string {
   if (publishRoot !== null) return publishRoot;
   if (existsSync(join(repoRoot, ".git"))) return (publishRoot = repoRoot);
-  const dir = mkdtempSync(join(tmpdir(), "agyhub-source-"));
+  const dir = mkdtempSync(join(tmpdir(), "herald-source-"));
   cpSync(repoRoot, dir, {
     recursive: true,
     filter: (src) => !/(?:^|\/)(?:\.git|node_modules|\.worktrees)(?:\/|$)/.test(src),
   });
-  const env = gitTestEnv(mkdtempSync(join(tmpdir(), "agyhub-source-env-")), "set");
+  const env = gitTestEnv(mkdtempSync(join(tmpdir(), "herald-source-env-")), "set");
   git(dir, ["init", "--quiet"], env);
   git(dir, ["add", "-A"], env);
   git(dir, ["commit", "--quiet", "-m", "fixture: the exported tree"], env);
@@ -258,7 +279,7 @@ function publishFrom(): string {
 const packageVersion = (JSON.parse(readFileSync(join(repoRoot, "package.json"), "utf8")) as { version: string }).version;
 
 /**
- * The commit subject the script must produce: `agy-hub <version> — <headline>`,
+ * The commit subject the script must produce: `herald <version> — <headline>`,
  * where the headline is the first non-blank line of the released version's
  * CHANGELOG section body — the lines after its `## [<version>]` heading, up to
  * the next `## [` heading or the section's first `###` subsection — with a
@@ -282,7 +303,7 @@ function expectedReleaseSubject(): string {
     lead === undefined
       ? heading.replace(/^## \[[^\]]+\]/, "").replace(/^\s*[-—–]\s*/, "").trimEnd()
       : lead.replace(/^\s*-\s+/, "").trim();
-  return headline.length > 0 ? `agy-hub ${packageVersion} — ${headline}` : `agy-hub ${packageVersion}`;
+  return headline.length > 0 ? `herald ${packageVersion} — ${headline}` : `herald ${packageVersion}`;
 }
 
 /** The next patch version after `version`: 0.1.0 -> 0.1.1. */
@@ -295,12 +316,22 @@ const nextVersion = nextPatch(packageVersion);
 const thirdVersion = nextPatch(nextVersion);
 const fourthVersion = nextPatch(thirdVersion);
 const fifthVersion = nextPatch(fourthVersion);
+const sixthVersion = nextPatch(fifthVersion);
 
-const DROPPED_ENV_KEYS = new Set(["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_CONFIG_COUNT", "AGY_HUB_PUBLIC_REMOTE", "AGY_HUB_PUBLIC_IDENTITY"]);
+/**
+ * The filler bullets of the big-changelog fixture (the sixth release). Each
+ * line is 86 bytes, so 4000 of them make the released history about 336 KB —
+ * larger than any pipe buffer (macOS: 16 KB, growing to 64 KB; Linux: 64 KB)
+ * with a wide margin, so the writer of a pipe is still busy when the reader
+ * exits at the top released heading.
+ */
+const BIG_CHANGELOG_BULLETS = 4000;
+
+const DROPPED_ENV_KEYS = new Set(["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_CONFIG_COUNT", "HERALD_PUBLIC_REMOTE", "HERALD_PUBLIC_IDENTITY"]);
 const DROPPED_ENV_PREFIXES = ["GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_", "GIT_AUTHOR_", "GIT_COMMITTER_"];
 
-/** The git identity of every test run: agy-hub release test <release-test@example.invalid>. */
-const TEST_IDENTITY_NAME = "agy-hub release test";
+/** The git identity of every test run: herald release test <release-test@example.invalid>. */
+const TEST_IDENTITY_NAME = "herald release test";
 const TEST_IDENTITY_EMAIL = "release-test@example.invalid";
 const TEST_IDENTITY = `${TEST_IDENTITY_NAME} <${TEST_IDENTITY_EMAIL}>`;
 /** A public identity for the override tests — the reserved `.invalid` TLD, like the test identity. */
@@ -355,7 +386,7 @@ function makeBare(tmp: string, env: Record<string, string>): string {
 
 /** The temp directories a publish run left under `tmp`. */
 function publishTempDirs(tmp: string): string[] {
-  return readdirSync(tmp).filter((name) => name.startsWith("agy-hub-publish."));
+  return readdirSync(tmp).filter((name) => name.startsWith("herald-publish."));
 }
 
 interface CloneFixture {
@@ -375,6 +406,8 @@ interface CloneFixture {
   ignored: string;
   /** A file the hygiene test rejects: the publication must stop. */
   leaky: string;
+  /** The sixth release — the released history below its heading is larger than any pipe buffer: thousands of filler bullets in the oldest section. */
+  big: string;
 }
 
 let cloneFixture: CloneFixture | null = null;
@@ -450,7 +483,30 @@ function releases(tmp: string): CloneFixture {
   writeFileSync(join(dir, "leak.txt"), `token sk-${"a".repeat(20)}\n`);
   const leaky = commit("a file the hygiene test rejects");
 
-  cloneFixture = { dir, env, mismatch, release, listsOnly, bullet, crlf, ignored, leaky };
+  // The sixth release: the released history below the top released heading is
+  // larger than any pipe buffer — thousands of filler bullets in the oldest
+  // section. A `printf … | awk` whose awk exits at that heading (both
+  // extraction rules do) still has the bulk to write at that moment: the
+  // writer takes SIGPIPE and the pipeline fails under `set -o pipefail`
+  // (exit 141). The bulk must sit BELOW the exit point — above it the writer
+  // has finished by the time awk exits (measured: 332 KB above passes, 130 KB
+  // below fails every time). LF line ends again: the size is under test. The
+  // hygiene offender and the ignored file of the two refs above are gone
+  // again — this snapshot must pass the hygiene test and the tree check.
+  rmSync(join(dir, "leak.txt"));
+  rmSync(join(dir, "tracked-but-ignored.log"));
+  const changelogPath = join(dir, "CHANGELOG.md");
+  writeFileSync(changelogPath, readFileSync(changelogPath, "utf8").replace(/\r\n/g, "\n"));
+  bump(fifthVersion, sixthVersion);
+  addSection(sixthVersion, "2026-12-22", "A CHANGELOG larger than any pipe buffer still has a headline.");
+  const filler = Array.from(
+    { length: BIG_CHANGELOG_BULLETS },
+    (_, index) => `- Older release filler entry ${String(index).padStart(4, "0")}: the published history, nothing to extract here.\n`,
+  ).join("");
+  appendFileSync(changelogPath, filler);
+  const big = commit("the sixth release: a released history larger than any pipe buffer");
+
+  cloneFixture = { dir, env, mismatch, release, listsOnly, bullet, crlf, ignored, leaky, big };
   return cloneFixture;
 }
 
@@ -524,10 +580,10 @@ describe("publication — scripts/publish-snapshot.sh", () => {
     for (
       const token of [
         "--remote <url>",
-        "AGY_HUB_PUBLIC_REMOTE",
+        "HERALD_PUBLIC_REMOTE",
         "--ref <ref>",
         `--identity "<Name <email>>"`,
-        "AGY_HUB_PUBLIC_IDENTITY",
+        "HERALD_PUBLIC_IDENTITY",
         "--init",
         "--push",
         "--help",
@@ -565,13 +621,13 @@ describe("publication — scripts/publish-snapshot.sh", () => {
     expect(publishTempDirs(tmp)).toEqual([]);
   });
 
-  test("a malformed public identity (--identity or AGY_HUB_PUBLIC_IDENTITY) is a usage error (exit 2) before anything is built", () => {
+  test("a malformed public identity (--identity or HERALD_PUBLIC_IDENTITY) is a usage error (exit 2) before anything is built", () => {
     const tmp = makeScratch();
     const env = gitTestEnv(tmp, "set");
 
     const malformed = ["No Brackets", "Name <not-an-email>", "Name <a@b> extra", " <a@b>", "Name <a b@c.d>"];
     const flagged = malformed.map((sample) => runPublish(publishFrom(), ["--remote", "unused", "--identity", sample], env));
-    const fromEnv = runPublish(publishFrom(), ["--remote", "unused"], { ...env, AGY_HUB_PUBLIC_IDENTITY: "nope at all" });
+    const fromEnv = runPublish(publishFrom(), ["--remote", "unused"], { ...env, HERALD_PUBLIC_IDENTITY: "nope at all" });
 
     for (const run of [...flagged, fromEnv]) {
       expect(run.exitCode).toBe(2);
@@ -582,7 +638,7 @@ describe("publication — scripts/publish-snapshot.sh", () => {
     expect(publishTempDirs(tmp)).toEqual([]);
   });
 
-  test("--push without a public identity (--identity or AGY_HUB_PUBLIC_IDENTITY) is a usage error (exit 2) before anything is built: no temp dir, the remote untouched", () => {
+  test("--push without a public identity (--identity or HERALD_PUBLIC_IDENTITY) is a usage error (exit 2) before anything is built: no temp dir, the remote untouched", () => {
     const tmp = makeScratch();
     const env = gitTestEnv(tmp, "set");
     // The git-config identity IS set here: it must not be used for a push.
@@ -595,7 +651,7 @@ describe("publication — scripts/publish-snapshot.sh", () => {
       const run = runPublish(publishFrom(), args, env);
       expect(run.exitCode).toBe(2);
       expect(run.stderr).toContain(
-        '--push needs a public identity — give --identity "<Name <email>>" (or set AGY_HUB_PUBLIC_IDENTITY); the release commit and tag are published under it',
+        '--push needs a public identity — give --identity "<Name <email>>" (or set HERALD_PUBLIC_IDENTITY); the release commit and tag are published under it',
       );
       expect(run.stderr).toContain("usage: scripts/publish-snapshot.sh");
       expect(run.stdout).not.toMatch(/^ok /m);
@@ -626,18 +682,18 @@ describe("publication — scripts/publish-snapshot.sh", () => {
     const plain = runPublish(publishFrom(), ["--init", "--ref", "HEAD", "--remote", bare], gitTestEnv(tmp, "set"));
     expect(plain.exitCode).toBe(0);
     expect(plain.stdout).toContain(`  identity: ${TEST_IDENTITY}`);
-    expect(plain.stdout).toMatch(/^  identity: .+\n  note:    dry run only — a push needs --identity "<Name <email>>" or AGY_HUB_PUBLIC_IDENTITY$/m);
+    expect(plain.stdout).toMatch(/^  identity: .+\n  note:    dry run only — a push needs --identity "<Name <email>>" or HERALD_PUBLIC_IDENTITY$/m);
 
     // With one the summary is as before: no note line at all.
     const identified = runPublish(publishFrom(), ["--init", "--ref", "HEAD", "--remote", bare, "--identity", PUBLIC_IDENTITY], gitTestEnv(tmp, "set"));
     expect(identified.exitCode).toBe(0);
     expect(identified.stdout).toContain(`  identity: ${PUBLIC_IDENTITY}`);
     expect(identified.stdout).not.toMatch(/^  note:/m);
-  });
+  }, PUBLISH_TEST_TIMEOUT_MS);
 
-  test("AGY_HUB_PUBLIC_REMOTE stands in for --remote; an unknown --ref is refused with exit 1", () => {
+  test("HERALD_PUBLIC_REMOTE stands in for --remote; an unknown --ref is refused with exit 1", () => {
     const tmp = makeScratch();
-    const env = { ...gitTestEnv(tmp, "set"), AGY_HUB_PUBLIC_REMOTE: "unused-for-an-unknown-ref" };
+    const env = { ...gitTestEnv(tmp, "set"), HERALD_PUBLIC_REMOTE: "unused-for-an-unknown-ref" };
 
     const run = runPublish(publishFrom(), ["--ref", "no-such-ref-for-the-test"], env);
     expect(run.exitCode).toBe(1);
@@ -660,7 +716,7 @@ describe("publication — scripts/publish-snapshot.sh", () => {
     // Kept for inspection: the path is printed and lands under TMPDIR.
     const kept = /^kept: (.+)$/m.exec(run.stdout)?.[1];
     expect(kept).toBeDefined();
-    expect(kept!.startsWith(`${tmp}/agy-hub-publish.`)).toBe(true);
+    expect(kept!.startsWith(`${tmp}/herald-publish.`)).toBe(true);
     expect(publishTempDirs(tmp)).toEqual([kept!.slice(tmp.length + 1)]);
     const repo = join(kept!, "repo");
 
@@ -681,7 +737,7 @@ describe("publication — scripts/publish-snapshot.sh", () => {
     expect(run.stdout).toContain(`  identity: ${TEST_IDENTITY}`);
 
     // A dry run under the git identity says a push needs a public one.
-    expect(run.stdout).toMatch(/^  note:    dry run only — a push needs --identity "<Name <email>>" or AGY_HUB_PUBLIC_IDENTITY$/m);
+    expect(run.stdout).toMatch(/^  note:    dry run only — a push needs --identity "<Name <email>>" or HERALD_PUBLIC_IDENTITY$/m);
 
     // The published tree is exactly the tree of the private checkout's HEAD.
     const checkoutTree = git(publicationSource(), ["ls-tree", "-r", "HEAD"], env);
@@ -706,10 +762,13 @@ describe("publication — scripts/publish-snapshot.sh", () => {
     git(repo, ["push", "--quiet", bare, "main"], env);
     const again = runPublish(publishFrom(), ["--ref", "HEAD", "--remote", bare, "--push", "--identity", PUBLIC_IDENTITY], env);
     expect(again.exitCode).toBe(0);
+    // That push carries the "already carried" note and never the dry-run one.
+    expect(again.stdout).toMatch(/^  note:    the public main already carried this tree/m);
+    expect(again.stdout).not.toMatch(/^  note:    dry run only/m);
     expect(git(bare, ["rev-list", "--count", "main"], env)).toBe("1");
     expect(git(bare, ["tag", "-l"], env)).toBe(tag);
     expect(git(bare, ["rev-parse", `${tag}^{commit}`], env)).toBe(commitId);
-  });
+  }, PUBLISH_TEST_TIMEOUT_MS);
 
   test("--push --init: the bare repository gets main and the annotated tag; a re-run of the same version is refused", () => {
     const tmp = makeScratch();
@@ -720,6 +779,9 @@ describe("publication — scripts/publish-snapshot.sh", () => {
     const run = runPublish(publishFrom(), ["--init", "--push", "--ref", "HEAD", "--remote", bare, "--identity", PUBLIC_IDENTITY], env);
     expect(run.exitCode).toBe(0);
     expect(run.stdout).toContain(`pushed main and ${tag} to ${bare}`);
+    // A push never carries the dry-run note — the summary keys it on the dry
+    // run itself, not only on the missing identity.
+    expect(run.stdout).not.toMatch(/^  note:    dry run only/m);
     expect(publishTempDirs(tmp)).toEqual([]); // a push leaves nothing behind
 
     expect(git(bare, ["rev-parse", "--verify", "refs/heads/main"], env)).toMatch(/^[0-9a-f]{40}$/);
@@ -735,7 +797,7 @@ describe("publication — scripts/publish-snapshot.sh", () => {
     expect(git(bare, ["rev-parse", "main"], env)).toBe(first);
     expect(git(bare, ["tag", "-l"], env)).toBe(tag);
     expect(publishTempDirs(tmp)).toEqual([]);
-  });
+  }, PUBLISH_TEST_TIMEOUT_MS);
 
   // The dry-run path of the identity rule: without a git identity even a
   // preview is refused before anything is built. (A `--push` without identity
@@ -752,11 +814,11 @@ describe("publication — scripts/publish-snapshot.sh", () => {
     expect(run.stdout).not.toMatch(/^ok /m);
     expect(git(bare, ["for-each-ref"], env)).toBe("");
     expect(publishTempDirs(tmp)).toEqual([]);
-  });
+  }, PUBLISH_TEST_TIMEOUT_MS);
 
-  test("AGY_HUB_PUBLIC_IDENTITY: the commit and the tag carry exactly the public identity, the git config identity is not needed and nothing is written to any config", () => {
+  test("HERALD_PUBLIC_IDENTITY: the commit and the tag carry exactly the public identity, the git config identity is not needed and nothing is written to any config", () => {
     const tmp = makeScratch();
-    const env = { ...gitTestEnv(tmp, "set"), AGY_HUB_PUBLIC_IDENTITY: PUBLIC_IDENTITY };
+    const env = { ...gitTestEnv(tmp, "set"), HERALD_PUBLIC_IDENTITY: PUBLIC_IDENTITY };
     const bare = makeBare(tmp, env);
     const gitconfigBefore = readFileSync(join(tmp, "gitconfig"), "utf8");
 
@@ -781,11 +843,11 @@ describe("publication — scripts/publish-snapshot.sh", () => {
     expect(gitconfigAfter).toBe(gitconfigBefore);
     expect(gitconfigAfter).not.toContain("public-maintainer");
     expect(readFileSync(join(repo, ".git", "config"), "utf8")).not.toContain("public-maintainer");
-  });
+  }, PUBLISH_TEST_TIMEOUT_MS);
 
   test("the public identity replaces the git identity entirely: with no git config identity the release is still made, pushed, and carries only the public identity", () => {
     const tmp = makeScratch();
-    const env = { ...gitTestEnv(tmp, "unset"), AGY_HUB_PUBLIC_IDENTITY: PUBLIC_IDENTITY };
+    const env = { ...gitTestEnv(tmp, "unset"), HERALD_PUBLIC_IDENTITY: PUBLIC_IDENTITY };
     const bare = makeBare(tmp, env);
 
     const run = runPublish(publishFrom(), ["--init", "--push", "--ref", "HEAD", "--remote", bare], env);
@@ -795,12 +857,12 @@ describe("publication — scripts/publish-snapshot.sh", () => {
     expect(ids.committer).toBe(PUBLIC_IDENTITY);
     expect(ids.tagger).toBe(PUBLIC_IDENTITY);
     expect(publishTempDirs(tmp)).toEqual([]);
-  });
+  }, PUBLISH_TEST_TIMEOUT_MS);
 
-  test("--identity wins over AGY_HUB_PUBLIC_IDENTITY", () => {
+  test("--identity wins over HERALD_PUBLIC_IDENTITY", () => {
     const tmp = makeScratch();
     const flagIdentity = "Flag Identity <flag-identity@example.invalid>";
-    const env = { ...gitTestEnv(tmp, "set"), AGY_HUB_PUBLIC_IDENTITY: PUBLIC_IDENTITY };
+    const env = { ...gitTestEnv(tmp, "set"), HERALD_PUBLIC_IDENTITY: PUBLIC_IDENTITY };
     const bare = makeBare(tmp, env);
 
     const run = runPublish(publishFrom(), ["--init", "--push", "--ref", "HEAD", "--remote", bare, "--identity", flagIdentity], env);
@@ -809,7 +871,7 @@ describe("publication — scripts/publish-snapshot.sh", () => {
     expect(ids.author).toBe(flagIdentity);
     expect(ids.committer).toBe(flagIdentity);
     expect(ids.tagger).toBe(flagIdentity);
-  });
+  }, PUBLISH_TEST_TIMEOUT_MS);
 
   test("CHANGELOG/version mismatch: exit 1, nothing pushed; the fixed ref appends a second commit and tag", () => {
     const tmp = makeScratch();
@@ -839,10 +901,10 @@ describe("publication — scripts/publish-snapshot.sh", () => {
     expect(git(bare, ["tag", "-l"], fixture.env)).toBe(`v${packageVersion}\nv${nextVersion}`);
     expect(git(bare, ["rev-parse", `v${packageVersion}^{commit}`], fixture.env)).toBe(firstCommit);
     expect(git(bare, ["rev-parse", "main^"], fixture.env)).toBe(firstCommit);
-    expect(git(bare, ["log", "-1", "--format=%s", "main"], fixture.env)).toBe(`agy-hub ${nextVersion} — A docs change.`);
-    expect(git(bare, ["tag", "-l", "--format=%(contents:subject)", `v${nextVersion}`], fixture.env)).toBe(`agy-hub ${nextVersion} — A docs change.`);
+    expect(git(bare, ["log", "-1", "--format=%s", "main"], fixture.env)).toBe(`herald ${nextVersion} — A docs change.`);
+    expect(git(bare, ["tag", "-l", "--format=%(contents:subject)", `v${nextVersion}`], fixture.env)).toBe(`herald ${nextVersion} — A docs change.`);
     expect(git(bare, ["ls-tree", "-r", "main"], fixture.env)).toBe(git(fixture.dir, ["ls-tree", "-r", fixture.release], fixture.env));
-  });
+  }, PUBLISH_TEST_TIMEOUT_MS);
 
   test("a red hygiene test in the snapshot stops the publication: exit 1, nothing committed or pushed", () => {
     const tmp = makeScratch();
@@ -857,7 +919,7 @@ describe("publication — scripts/publish-snapshot.sh", () => {
     expect(run.stdout).not.toMatch(/^(ok   [4-9]|pushed)/m);
     expect(git(bare, ["for-each-ref"], fixture.env)).toBe("");
     expect(publishTempDirs(tmp)).toEqual([]);
-  });
+  }, PUBLISH_TEST_TIMEOUT_MS);
 
   test("a tracked file the snapshot's own .gitignore would hide is refused: the release tree is the commit's tree exactly", () => {
     const tmp = makeScratch();
@@ -872,7 +934,7 @@ describe("publication — scripts/publish-snapshot.sh", () => {
     expect(run.stdout).not.toMatch(/^(ok   [6-9]|pushed)/m);
     expect(git(bare, ["for-each-ref"], fixture.env)).toBe("");
     expect(publishTempDirs(tmp)).toEqual([]);
-  });
+  }, PUBLISH_TEST_TIMEOUT_MS);
 
   test("the release headline comes from the CHANGELOG section body: a ### lists-only section falls back to the heading text, a bullet lead is stripped of its dash, CRLF line ends change nothing", () => {
     const tmp = makeScratch();
@@ -884,8 +946,8 @@ describe("publication — scripts/publish-snapshot.sh", () => {
     // falls back to the heading text after the dash.
     const third = runPublish(script, ["--init", "--push", "--ref", fixture.listsOnly, "--remote", bare, "--identity", PUBLIC_IDENTITY], fixture.env);
     expect(third.exitCode).toBe(0);
-    expect(git(bare, ["log", "-1", "--format=%s", "main"], fixture.env)).toBe(`agy-hub ${thirdVersion} — 2026-12-19`);
-    expect(git(bare, ["tag", "-l", "--format=%(contents:subject)"], fixture.env)).toBe(`agy-hub ${thirdVersion} — 2026-12-19`);
+    expect(git(bare, ["log", "-1", "--format=%s", "main"], fixture.env)).toBe(`herald ${thirdVersion} — 2026-12-19`);
+    expect(git(bare, ["tag", "-l", "--format=%(contents:subject)"], fixture.env)).toBe(`herald ${thirdVersion} — 2026-12-19`);
 
     // Fourth release: its section lead is a bullet — the headline is the
     // bullet's text without the `- `; the `###` subsection is skipped. (Two
@@ -893,8 +955,8 @@ describe("publication — scripts/publish-snapshot.sh", () => {
     // `tag -l`, which would print one line per tag.)
     const fourth = runPublish(script, ["--push", "--ref", fixture.bullet, "--remote", bare, "--identity", PUBLIC_IDENTITY], fixture.env);
     expect(fourth.exitCode).toBe(0);
-    expect(git(bare, ["log", "-1", "--format=%s", "main"], fixture.env)).toBe(`agy-hub ${fourthVersion} — Cron failures are reported in chat.`);
-    expect(git(bare, ["tag", "-l", "--format=%(contents:subject)", `v${fourthVersion}`], fixture.env)).toBe(`agy-hub ${fourthVersion} — Cron failures are reported in chat.`);
+    expect(git(bare, ["log", "-1", "--format=%s", "main"], fixture.env)).toBe(`herald ${fourthVersion} — Cron failures are reported in chat.`);
+    expect(git(bare, ["tag", "-l", "--format=%(contents:subject)", `v${fourthVersion}`], fixture.env)).toBe(`herald ${fourthVersion} — Cron failures are reported in chat.`);
     expect(git(bare, ["rev-list", "--count", "main"], fixture.env)).toBe("2");
     expect(git(bare, ["tag", "-l"], fixture.env)).toBe(`v${thirdVersion}\nv${fourthVersion}`);
 
@@ -903,8 +965,75 @@ describe("publication — scripts/publish-snapshot.sh", () => {
     // section's lead line, as with LF.
     const fifth = runPublish(script, ["--push", "--ref", fixture.crlf, "--remote", bare, "--identity", PUBLIC_IDENTITY], fixture.env);
     expect(fifth.exitCode).toBe(0);
-    expect(git(bare, ["log", "-1", "--format=%s", "main"], fixture.env)).toBe(`agy-hub ${fifthVersion} — A CRLF changelog still has a headline.`);
-    expect(git(bare, ["tag", "-l", "--format=%(contents:subject)", `v${fifthVersion}`], fixture.env)).toBe(`agy-hub ${fifthVersion} — A CRLF changelog still has a headline.`);
+    expect(git(bare, ["log", "-1", "--format=%s", "main"], fixture.env)).toBe(`herald ${fifthVersion} — A CRLF changelog still has a headline.`);
+    expect(git(bare, ["tag", "-l", "--format=%(contents:subject)", `v${fifthVersion}`], fixture.env)).toBe(`herald ${fifthVersion} — A CRLF changelog still has a headline.`);
     expect(git(bare, ["rev-list", "--count", "main"], fixture.env)).toBe("3");
+  }, PUBLISH_TEST_TIMEOUT_MS);
+
+  test("the CHANGELOG is read by path inside awk — never piped into it: under `set -o pipefail` an awk that exits early could SIGPIPE the writer once the file outgrows the pipe buffer", () => {
+    // The usage text and the comments are dropped: the pin is on the code.
+    const code = readFileSync(publishScript, "utf8")
+      .replace(/cat <<'USAGE'\n[\s\S]*?\nUSAGE\n/, "")
+      .split("\n")
+      .filter((line) => !line.trimStart().startsWith("#"))
+      .join("\n");
+    expect(code).not.toContain("| awk");
+    // Every awk of the script reads a file: both CHANGELOG extractions — the
+    // top released heading and the headline — and the tree listing of the
+    // summary take their operand by path.
+    expect(code).toContain(`HEADING="$(awk '/^## \\[Unreleased\\]/ {next} /^## \\[/ {print; exit}' "$CHANGELOG_FILE")"`);
+    expect(code).toContain(`in_section && /[^ \\t]/ { print; exit }\n' "$CHANGELOG_FILE")"`);
+    expect(code).toContain(`END {print files, bytes}' "$TREE_FILE")"`);
+    // The files the rules read are the committed bytes, written before they run.
+    expect(code.indexOf('>"$CHANGELOG_FILE"')).toBeGreaterThan(-1);
+    expect(code.indexOf('>"$CHANGELOG_FILE"')).toBeLessThan(code.indexOf(`HEADING="$(awk `));
+    expect(code.indexOf('>"$TREE_FILE"')).toBeLessThan(code.indexOf(`END {print files, bytes}' "$TREE_FILE"`));
   });
+
+  test("a CHANGELOG.md whose released history is larger than any pipe buffer still publishes: the bulk sits below the top released heading, and the dry run reaches its summary with the right subject", () => {
+    const tmp = makeScratch();
+    const fixture = releases(tmp);
+    const bare = makeBare(tmp, fixture.env);
+    const script = join(fixture.dir, "scripts", "publish-snapshot.sh");
+    const changelog = readFileSync(join(fixture.dir, "CHANGELOG.md"), "utf8");
+
+    // Both extraction rules exit at the top released heading (the heading rule
+    // there, the headline rule a few lines later), and the published history
+    // below it is larger than any pipe buffer: a `printf … | awk` still has
+    // the bulk to write when awk exits — the writer takes SIGPIPE and the
+    // pipeline fails under `set -o pipefail` (exit 141). The fixture pins the
+    // shape, not just the size: the bulk must sit below the exit point.
+    const headingOffset = changelog.indexOf(`## [${sixthVersion}]`);
+    expect(headingOffset).toBeGreaterThan(0);
+    expect(headingOffset).toBeLessThan(16 * 1024);
+    expect(Buffer.byteLength(changelog) - headingOffset).toBeGreaterThan(300 * 1024);
+    expect(changelog.endsWith("- Older release filler entry 3999: the published history, nothing to extract here.\n")).toBe(true);
+
+    // The first release fills the remote; the big one is the release after it,
+    // cloned from the remote like every release after the first.
+    const first = runPublish(publishFrom(), ["--init", "--push", "--ref", "HEAD", "--remote", bare, "--identity", PUBLIC_IDENTITY], fixture.env);
+    expect(first.exitCode).toBe(0);
+
+    const run = runPublish(script, ["--ref", fixture.big, "--remote", bare], fixture.env);
+    expect(run.exitCode).toBe(0);
+    expect(run.stderr).not.toContain("unexpected failure");
+    expect(run.stdout).toMatch(/^dry run — nothing was pushed$/m);
+    const subject = `herald ${sixthVersion} — A CHANGELOG larger than any pipe buffer still has a headline.`;
+    const kept = /^kept: (.+)$/m.exec(run.stdout)?.[1];
+    expect(kept).toBeDefined();
+    const repo = join(kept!, "repo");
+    expect(git(repo, ["log", "-1", "--format=%s"], fixture.env)).toBe(subject);
+    expect(git(repo, ["tag", "-l", "--format=%(contents:subject)", `v${sixthVersion}`], fixture.env)).toBe(subject);
+    const commitId = git(repo, ["rev-parse", "HEAD"], fixture.env);
+    expect(run.stdout).toContain(`  commit:  ${commitId} ${subject}`);
+    expect(git(repo, ["rev-list", "--count", "HEAD"], fixture.env)).toBe("2");
+
+    // The bytes the rules read are the committed CHANGELOG.md — kept with the
+    // work directory of a dry run, available for inspection.
+    expect(readFileSync(join(kept!, "changelog.md"), "utf8")).toBe(changelog);
+
+    // A dry run pushes nothing: the remote still holds the first release only.
+    expect(git(bare, ["rev-list", "--count", "main"], fixture.env)).toBe("1");
+    expect(git(bare, ["tag", "-l"], fixture.env)).toBe(`v${packageVersion}`);
+  }, PUBLISH_TEST_TIMEOUT_MS);
 });

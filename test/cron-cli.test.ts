@@ -1,4 +1,4 @@
-// Task 21 (chat-ops spec §5.1): `agy-hub cron add|remove|pause|resume` — the
+// Task 21 (chat-ops spec §5.1): `herald cron add|remove|pause|resume` — the
 // atomic config rewrite through mutateConfig and the best-effort
 // `POST /api/cron/reload` (a mocked `io.fetch`; nothing listens on a port).
 
@@ -43,11 +43,11 @@ function makeIO(overrides: Partial<CliIO> = {}): FakeIO {
     stdin: process.stdin,
     stdout: stream(outChunks),
     stderr: stream(errChunks),
-    env: { HOME: makeTempDir("agyhub-croncli-home-") },
+    env: { HOME: makeTempDir("herald-croncli-home-") },
     isTTY: false,
     uid: typeof process.getuid === "function" ? process.getuid() : 501,
     bunPath: "/fake/bun",
-    cliScriptPath: "/fake/agy-hub/src/cli.ts",
+    cliScriptPath: "/fake/herald/src/cli.ts",
     out: () => outChunks.join(""),
     err: () => errChunks.join(""),
   };
@@ -86,7 +86,7 @@ function mockFetch(script?: (url: string, init: RequestInit) => Response | Promi
 
 describe("runCli cron add", () => {
   test("add --interval 10m --prompt writes the job atomically, prints it as JSON and notes the daemon is down", async () => {
-    const home = makeTempDir("agyhub-croncli1-");
+    const home = makeTempDir("herald-croncli1-");
     const configPath = writeConfig(home);
     const io = makeIO();
     const code = await runCli(["--home", home, "cron", "add", "--id", "brief", "--interval", "10m", "--prompt", "Summarize the day"], io);
@@ -100,7 +100,7 @@ describe("runCli cron add", () => {
   });
 
   test("add with a token but a refused connection prints the same note and exits 0", async () => {
-    const home = makeTempDir("agyhub-croncli2-");
+    const home = makeTempDir("herald-croncli2-");
     writeConfig(home);
     writeToken(home);
     const io = makeIO({
@@ -115,7 +115,7 @@ describe("runCli cron add", () => {
   });
 
   test("add with a running daemon POSTs /api/cron/reload with the bearer token and reports the reload", async () => {
-    const home = makeTempDir("agyhub-croncli3-");
+    const home = makeTempDir("herald-croncli3-");
     writeConfig(home);
     writeToken(home, "secret_token_xyz");
     const { fetch, calls } = mockFetch();
@@ -131,7 +131,7 @@ describe("runCli cron add", () => {
   });
 
   test("a reload the daemon rejects (HTTP 400) is a note with the server error, exit 0, the job stays on disk", async () => {
-    const home = makeTempDir("agyhub-croncli4-");
+    const home = makeTempDir("herald-croncli4-");
     writeConfig(home);
     writeToken(home);
     const io = makeIO({
@@ -145,7 +145,7 @@ describe("runCli cron add", () => {
   });
 
   test("add --cron with --timezone, add --script-command with --deliver/--paused, and --monitor-command", async () => {
-    const home = makeTempDir("agyhub-croncli5-");
+    const home = makeTempDir("herald-croncli5-");
     writeConfig(home);
     const io = makeIO();
     expect(await runCli(["--home", home, "cron", "add", "--id", "nine", "--cron", "0 9 * * *", "--timezone", "Europe/Berlin", "--prompt", "morning"], io)).toBe(0);
@@ -160,7 +160,7 @@ describe("runCli cron add", () => {
   });
 
   test("a rejected add leaves config.json byte-identical, exits 1 and never calls the daemon", async () => {
-    const home = makeTempDir("agyhub-croncli6-");
+    const home = makeTempDir("herald-croncli6-");
     const configPath = writeConfig(home, { cronJobs: [{ id: "there", intervalSec: 60, prompt: "x" }] });
     writeToken(home);
     const before = readFileSync(configPath, "utf8");
@@ -190,11 +190,64 @@ describe("runCli cron add", () => {
       expect(readFileSync(configPath, "utf8")).toBe(before);
     }
   });
+
+  test("--project <slug>: a configured slug round-trips into config.json and `cron list`; an unknown slug is refused with the fix and nothing is written (memory-facts II spec §4.2)", async () => {
+    const home = makeTempDir("herald-croncli-proj-");
+    const configPath = writeConfig(home, { projects: [{ slug: "demo", paths: ["/tmp/demo"] }] });
+    const { fetch, calls } = mockFetch();
+    const io = makeIO({ fetch });
+    const code = await runCli(
+      ["--home", home, "cron", "add", "--id", "brief", "--interval", "10m", "--project", "demo", "--prompt", "Summarize the day"],
+      io,
+    );
+    expect(code).toBe(0);
+    expect(JSON.parse(io.out().trim())).toEqual({ id: "brief", intervalSec: 600, project: "demo", prompt: "Summarize the day" });
+    const { config } = loadConfig(home);
+    expect(config.cronJobs).toEqual([{ id: "brief", intervalSec: 600, project: "demo", prompt: "Summarize the day" }]);
+
+    // `cron list` prints the job as stored, so the project is part of every entry.
+    const listIO = makeIO();
+    expect(await runCli(["--home", home, "cron", "list"], listIO)).toBe(0);
+    expect(JSON.parse(listIO.out().trim())).toEqual([
+      {
+        job: { id: "brief", intervalSec: 600, project: "demo", prompt: "Summarize the day" },
+        state: null,
+        kind: "prompt",
+        paused: false,
+      },
+    ]);
+
+    // An unknown slug: refused with the fix, config byte-identical, the daemon never asked.
+    const before = readFileSync(configPath, "utf8");
+    const callsBefore = calls.length;
+    const badIO = makeIO({ fetch });
+    const bad = await runCli(
+      ["--home", home, "cron", "add", "--id", "ghost-job", "--interval", "10m", "--project", "nope", "--prompt", "x"],
+      badIO,
+    );
+    expect(bad).toBe(1);
+    expect(badIO.err()).toContain(
+      'job "ghost-job": project "nope" is not configured — herald project add it first, or drop --project',
+    );
+    expect(readFileSync(configPath, "utf8")).toBe(before);
+    expect(calls).toHaveLength(callsBefore);
+
+    // A blank --project is a shape error, never an empty slug on disk.
+    const blankIO = makeIO({ fetch });
+    const blank = await runCli(
+      ["--home", home, "cron", "add", "--id", "blank", "--interval", "10m", "--project", "  ", "--prompt", "x"],
+      blankIO,
+    );
+    expect(blank).toBe(1);
+    expect(blankIO.err()).toContain('job "blank": project must be non-empty when present');
+    expect(readFileSync(configPath, "utf8")).toBe(before);
+    expect(calls).toHaveLength(callsBefore);
+  });
 });
 
 describe("runCli cron remove|pause|resume|list", () => {
   function homeWithJobs(): string {
-    const home = makeTempDir("agyhub-croncli7-");
+    const home = makeTempDir("herald-croncli7-");
     writeConfig(home, {
       cronJobs: [
         { id: "a", intervalSec: 60, prompt: "x" },
@@ -261,7 +314,7 @@ describe("runCli cron remove|pause|resume|list", () => {
   });
 
   test("unknown keys of a hand-edited config survive a cron add", async () => {
-    const home = makeTempDir("agyhub-croncli8-");
+    const home = makeTempDir("herald-croncli8-");
     writeConfig(home, { customKey: { nested: true }, cronJobs: [{ id: "old", intervalSec: 60, prompt: "x", note: "keep me" }] });
     const io = makeIO();
     expect(await runCli(["--home", home, "cron", "add", "--id", "new", "--interval", "10m", "--prompt", "p"], io)).toBe(0);
@@ -274,7 +327,7 @@ describe("runCli cron remove|pause|resume|list", () => {
   });
 
   test("the unknown-subcommand error lists the whole family", async () => {
-    const home = makeTempDir("agyhub-croncli9-");
+    const home = makeTempDir("herald-croncli9-");
     writeConfig(home);
     const io = makeIO();
     expect(await runCli(["--home", home, "cron", "bogus"], io)).toBe(1);

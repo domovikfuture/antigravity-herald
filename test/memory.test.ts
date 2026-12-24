@@ -46,7 +46,7 @@ import {
 const tempDirs: string[] = [];
 
 function makeTempHome(): string {
-  const dir = mkdtempSync(join(tmpdir(), "agy-hub-memory-"));
+  const dir = mkdtempSync(join(tmpdir(), "herald-memory-"));
   tempDirs.push(dir);
   return dir;
 }
@@ -130,8 +130,8 @@ describe("memory file specs and templates", () => {
   });
 
   test("user.md and memory.md templates show the memory add command", () => {
-    expect(MEMORY_TEMPLATES.user).toContain('agy-hub memory add "');
-    expect(MEMORY_TEMPLATES.memory).toContain('agy-hub memory add "');
+    expect(MEMORY_TEMPLATES.user).toContain('herald memory add "');
+    expect(MEMORY_TEMPLATES.memory).toContain('herald memory add "');
   });
 });
 
@@ -246,7 +246,7 @@ describe("loadMemoryFiles", () => {
     expect(warning).toContain("10");
     expect(warning).toContain("5");
     expect(warning).toContain("memory.soulMaxChars");
-    expect(warning).toContain('agy-hub memory show');
+    expect(warning).toContain('herald memory show');
   });
 
   test("a file exactly at its limit is not truncated", () => {
@@ -840,7 +840,7 @@ describe("project facts (spec §3.2)", () => {
     expect(projectMemoryWarning(status)).toBe(
       "projects/web/memory.md is 22 chars after comments, over its limit of 10" +
         " (memory.projectMaxChars); the worker and judge prompts get only the first 10" +
-        ' — run "agy-hub memory show --project web" and shorten it',
+        ' — run "herald memory show --project web" and shorten it',
     );
   });
 

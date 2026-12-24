@@ -1,26 +1,26 @@
-# `agy-hub` Release Preparation — Clean-Snapshot Publication Design
+# `herald` Release Preparation — Clean-Snapshot Publication Design
 
 **Date:** 2026-12-17
-**Repository:** `/Users/Shared/agy-hub` (Bun + TypeScript, MIT)
+**Repository:** `antigravity-herald` (Bun + TypeScript, MIT)
 **Status:** approved direction (maintainer, 2026-12-17): publish as a **public GitHub repository built from a clean snapshot** of the private `main` — the detailed task history stays private.
 
 ---
 
 ## 1. Intent
 
-27 tasks of work live in the private repository with a full merge history. The maintainer wants agy-hub usable by strangers: a public repository, a README that works on a clean Mac, a reproducible release check, and a publication path that cannot leak anything from the private history or the private machine.
+27 tasks of work live in the private repository with a full merge history. The maintainer wants herald usable by strangers: a public repository, a README that works on a clean Mac, a reproducible release check, and a publication path that cannot leak anything from the private history or the private machine.
 
 Three pieces: a **release check** (`bun run release:check` — fresh export, install, gates, `init` + `doctor` in a throwaway home), a **publication script** (`scripts/publish-snapshot.sh` — the only code that ever pushes: a clean snapshot to the public remote, one commit per release, a tag per release), and the **docs that make them obvious** (README *Publishing*, `CHANGELOG.md`, `AGENTS.md` rule 4). Plus a CI workflow for the public repository that runs the gates on every push.
 
 ## 2. Verified facts (2026-12-17)
 
 - The repository has **no remote** (`git remote -v` empty); `AGENTS.md` rule 4 says "No remote push yet", rule 5 forbids `--no-verify` and `git push --force`.
-- `package.json`: `"name": "agy-hub"`, `"version": "0.1.0"`, `"bin"` wired, scripts `test` (`bun test`) and `typecheck` (`bun x tsc --noEmit`); `bun.lock` present; `.gitignore` covers `node_modules`, `.env*`, `*.db*`, `logs/`, `*.log`, `.worktrees/`, `.DS_Store`.
-- `agy-hub --version` prints `{"name":"agy-hub","version":"0.1.0"}` from `src/version.ts`; the help text pins it (`src/cli.ts:415`).
+- `package.json`: `"name": "antigravity-herald"`, `"version": "0.1.0"`, `"bin"` wired, scripts `test` (`bun test`) and `typecheck` (`bun x tsc --noEmit`); `bun.lock` present; `.gitignore` covers `node_modules`, `.env*`, `*.db*`, `logs/`, `*.log`, `.worktrees/`, `.DS_Store`.
+- `herald --version` prints `{"name":"antigravity-herald","version":"0.1.0"}` from `src/version.ts`; the help text pins it (`src/cli.ts:415`).
 - `README.md` (652 lines) already documents Prerequisites (Bun ≥ 1.4, Node ≥ 24 with the nvm lookup, `agy login`, optional Telegram, macOS/launchd), Install (`git clone <repository-url>`, `bun install`, `bun link`), the init wizard, launchd, the CLI reference, configuration reference, execution modes, skills, cron, hooks, memory, search, security notes.
 - The hygiene test lives in `test/examples.test.ts` (13 tests): it scans tracked files for secrets, real-looking tokens, private identifiers, employer names and personal machine paths — current tree only, not history.
 - `scripts/` holds `verify-live-acp.ts` only. `examples/` holds two config templates, two workflows, hooks and three generic skills; `test/examples.test.ts` runs every example config through `loadConfig`.
-- `doctor` on a fresh `init --home <tmp> --template personal-direct` reports `0 failed` and two warnings (template placeholder project path, launchd not installed) — the agy-hub-dev smoke recipe.
+- `doctor` on a fresh `init --home <tmp> --template personal-direct` reports `0 failed` and two warnings (template placeholder project path, launchd not installed) — the repository skill's smoke recipe.
 - The daemon and `init`/`doctor` run without network; the gates run offline with a mock ACP server. `agy` is needed only by `doctor`'s live ACP probe and by the daemon.
 
 ## 3. Design
@@ -46,11 +46,11 @@ The **only** code that pushes. Two modes, selected by the state of the public re
 
 Procedure:
 
-1. `--remote <url>` (or `AGY_HUB_PUBLIC_REMOTE`), `--ref <ref>` (default `main`), `--identity "<Name <email>>"` (or `AGY_HUB_PUBLIC_IDENTITY`; the flag wins), `--push` (absent → dry run). The remote and the identity are never stored in the repository; a malformed identity is a usage error before anything is built. With `--push` the public identity is **required**: a missing one is a usage error too (exit 2, before anything is built — a release is never pushed under a git-config identity); the malformed check runs first.
+1. `--remote <url>` (or `HERALD_PUBLIC_REMOTE`), `--ref <ref>` (default `main`), `--identity "<Name <email>>"` (or `HERALD_PUBLIC_IDENTITY`; the flag wins), `--push` (absent → dry run). The remote and the identity are never stored in the repository; a malformed identity is a usage error before anything is built. With `--push` the public identity is **required**: a missing one is a usage error too (exit 2, before anything is built — a release is never pushed under a git-config identity); the malformed check runs first.
 2. Version = `package.json` `version`; the `CHANGELOG.md` top entry must name the same version (refuse otherwise: "add a CHANGELOG entry for x.y.z first").
 3. Snapshot = `git archive --format=tar <ref>` into `$TMP/snap` → `bun install --frozen-lockfile` → `bun test ./test/examples.test.ts` inside the snapshot (the hygiene scan runs on the exact bytes that will be published; a red test stops the publication).
 4. Repository under `$TMP/repo`: `--init` → `git init` + `git remote add public <remote>`; else `git clone --quiet <remote> .`. The working tree is replaced by the snapshot (`git rm -r --cached` of everything tracked, then copy the snapshot, `git add -A`; the `.gitignore` comes with the snapshot).
-5. One commit `agy-hub <version> — <CHANGELOG headline>`; an annotated tag `v<version>`. The headline is the first non-blank line of that version's `CHANGELOG.md` section body (after its heading, before the next `## [` heading and before the first `###` subsection), with a leading `- ` stripped and trimmed — `agy-hub 0.1.0 — First public release.` — and falls back to the heading text after its dash when the section has no such line. The committer is exactly the public identity (`--identity "<Name <email>>"` / `AGY_HUB_PUBLIC_IDENTITY`; required for `--push`): it is the commit's author and committer and the tag's tagger, passed through the git environment (`GIT_AUTHOR_*`, `GIT_COMMITTER_*`) inside the temp repository only — never written to any git config. Only a dry run may fall back to the user's git identity (`user.name`/`user.email`; the script refuses when they are unset), and its summary then carries a note that a push needs the public identity; the summary names the identity either way.
+5. One commit `herald <version> — <CHANGELOG headline>`; an annotated tag `v<version>`. The headline is the first non-blank line of that version's `CHANGELOG.md` section body (after its heading, before the next `## [` heading and before the first `###` subsection), with a leading `- ` stripped and trimmed — `herald 0.1.0 — First public release.` — and falls back to the heading text after its dash when the section has no such line. The committer is exactly the public identity (`--identity "<Name <email>>"` / `HERALD_PUBLIC_IDENTITY`; required for `--push`): it is the commit's author and committer and the tag's tagger, passed through the git environment (`GIT_AUTHOR_*`, `GIT_COMMITTER_*`) inside the temp repository only — never written to any git config. Only a dry run may fall back to the user's git identity (`user.name`/`user.email`; the script refuses when they are unset), and its summary then carries a note that a push needs the public identity; the summary names the identity either way.
 6. Dry run prints the summary (files, bytes, commit and tag ids, the remote) and leaves `$TMP` for inspection; `--push` runs `git push public main` and `git push public v<version>` (never `--force`; a rejected non-fast-forward is reported, never overridden).
 7. Exit codes: `0` pushed (or dry run ok), `1` refused (hygiene, CHANGELOG, identity, remote problems), `2` usage.
 
@@ -73,7 +73,7 @@ On `push` and `pull_request`: `oven-sh/setup-bun` (Bun ≥ 1.4), `bun install --
 - `scripts/release-smoke.sh --help` and `scripts/publish-snapshot.sh --help` exit 0 and print usage; both files are executable (`0o755`).
 - `ci.yml` contains `bun install --frozen-lockfile`, `bun test`, both `tsc` lines, and no `secrets.` reference.
 - `publish-snapshot.sh` dry run against a **local bare repository** (`git init --bare` in a temp dir as `--remote`, `--init`): the temp repository gets exactly one commit, one annotated tag `v<version>`, and `git ls-tree -r HEAD` equals `git ls-tree -r <ref>` of the private repository; with a second run (no `--init`) against the same bare repository the public history has two commits and two tags; `--push` to the bare repository is exercised in the test (a local path, no network); a CHANGELOG/version mismatch refuses with exit 1 and pushes nothing.
-- The release headline comes from the CHANGELOG section body: the real `CHANGELOG.md` (a one-line lead), a fixture release with a lead line, a fixture section of `###` lists only (fallback to the heading text), a fixture bullet lead (the `- ` stripped) and a fixture CRLF changelog (the `\r` of a blank line is not the lead); the public identity (`--identity` and `AGY_HUB_PUBLIC_IDENTITY`) is the commit's author, committer and the tag's tagger, needs no git config identity, is written to no config file, and a malformed value is a usage error; `--push` without a public identity is a usage error too (exit 2, before anything is built, the remote untouched), while a dry run without one names the git identity and notes that a push needs the public one.
+- The release headline comes from the CHANGELOG section body: the real `CHANGELOG.md` (a one-line lead), a fixture release with a lead line, a fixture section of `###` lists only (fallback to the heading text), a fixture bullet lead (the `- ` stripped) and a fixture CRLF changelog (the `\r` of a blank line is not the lead); the public identity (`--identity` and `HERALD_PUBLIC_IDENTITY`) is the commit's author, committer and the tag's tagger, needs no git config identity, is written to no config file, and a malformed value is a usage error; `--push` without a public identity is a usage error too (exit 2, before anything is built, the remote untouched), while a dry run without one names the git identity and notes that a push needs the public one.
 
 ## 4. Failure modes
 

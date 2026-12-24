@@ -1,5 +1,7 @@
 # `agy-hub` Skills — Self-Learning Skills Design Spec
 
+*Renamed 2026-12-21: this project is now `herald` (npm package `antigravity-herald`); "agy-hub" below means herald.*
+
 **Date:** 2026-12-15
 **Status:** approved (product decisions by the maintainer, 2026-12-15)
 **Parent spec:** `docs/superpowers/specs/2026-12-14-agy-hub-design.md` (MVP, Tasks 1–12)
@@ -575,4 +577,3 @@ Offline only (`bun test`), no live `agy`, filesystem under temp dirs:
   backup/rollback, CLI, daemon scheduling).
 
 Future (as written 2026-12-15; status 2026-12-17): a memory store for facts — shipped in Tasks 20 and 28–30 (patch, consolidation, project facts; `2026-12-17-agy-hub-memory-facts-design.md`); a non-`agy` runner — rejected by the maintainer on 2026-12-17, `agy` is the only backend; `agy-hub skill import` from a Hermes skills directory — shipped in Task 25.
-survive a Gemini outage; `agy-hub skill import` from a Hermes skills directory.

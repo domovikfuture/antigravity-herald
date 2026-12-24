@@ -18,6 +18,10 @@
 //   environment and NO ACP session at all; the redacted, tail-bounded output
 //   is stored in `cron_state` and posted to chat per the job's `deliver` mode
 //   (never with the media option — script output must not push files).
+// - Project facts (memory-facts II spec §4.2): a prompt job that names a
+//   `project` gets that project's facts appendix after the effective system
+//   prompt append, read at every session start; script and monitor jobs
+//   never do, and a job without facts sends exactly what it sent before.
 // - Robustness: per-job in-flight guard, run/command timeouts, quota-aware
 //   error mapping (a failed run keeps the previous output so the next tick
 //   with the same stdout retries), and a validated constructor that reports
@@ -37,6 +41,7 @@ import {
   type AgentRunner,
 } from "../acp/runner";
 import { MEDIA_PROTOCOL_LINE } from "../hub/prompt";
+import { loadProjectMemory, renderProjectFactsAppendix } from "../memory";
 import { jobBodyProblems, type CronJobKind } from "./manager";
 import { redactSecrets } from "../redact";
 import { errorMessage } from "../util";
@@ -149,6 +154,15 @@ export interface CronSchedulerDeps {
   runTimeoutMs?: number;
   /** System prompt suffix for cron sessions; default: built-in unattended-cron note. A function is evaluated at every session start. */
   systemPromptAppend?: string | (() => string);
+  /**
+   * Hub home; with `config`, a prompt job that names a `project` gets that
+   * project's facts appendix after the effective `systemPromptAppend`
+   * (memory-facts II spec §4.2). The daemon passes both; script and monitor
+   * jobs never use them.
+   */
+  homeDir?: string;
+  /** The loaded config for the project facts appendix (`projects[].slug`, `memory.projectMaxChars`). */
+  config?: AppConfig;
   /** Chat summary cap in chars; default 4000. */
   summaryMaxChars?: number;
   /** Per-section cap in chars for diff context sent to the agent; default 20_000. */
@@ -219,7 +233,7 @@ const STOP_DRAIN_TIMEOUT_MS = 10_000;
 
 /** Default unattended-cron system prompt suffix (used verbatim when no `systemPromptAppend` dep is given). */
 export const DEFAULT_CRON_SYSTEM_PROMPT_APPEND =
-  "You are running as an unattended scheduled job inside agy-hub. Nobody is watching: " +
+  "You are running as an unattended scheduled job inside herald. Nobody is watching: " +
   "permission requests are denied automatically, so do not attempt actions that need approval. " +
   "Work read-only and finish with a concise plain-text summary for the user's chat.";
 
@@ -693,7 +707,7 @@ export class CronScheduler {
       const handle = new Cron(
         job.cron,
         {
-          name: `agy-hub:${job.id}`,
+          name: `herald:${job.id}`,
           timezone: job.timezone ?? this.deps.defaultTimezone,
           unref: true,
         },
@@ -964,7 +978,17 @@ export class CronScheduler {
     // protocol line (spec §3.7) is appended because this job's model-authored
     // output is posted with the media option (see runAgentOutcome).
     const prompt = redactSecrets(`${(job.prompt ?? "").trim()}\n\n${MEDIA_PROTOCOL_LINE}`, this.secrets);
-    return this.runAgentOutcome(jobId, prompt, nowSec, nextRunAt, { kind: "prompt" }, controller.signal);
+    // Project facts (memory-facts II spec §4.2): prompt jobs only — a script
+    // job never starts a session and a monitor job's turn is unchanged (§10).
+    return this.runAgentOutcome(
+      jobId,
+      prompt,
+      nowSec,
+      nextRunAt,
+      { kind: "prompt" },
+      controller.signal,
+      this.projectFactsAppendix(job),
+    );
   }
 
   /** Monitor job tick: command first, diff-gate second, agent last. */
@@ -1020,7 +1044,32 @@ export class CronScheduler {
       buildMonitorPrompt(job, previousOutput, stdout, this.diffContextMaxChars),
       this.secrets,
     );
-    return this.runAgentOutcome(jobId, prompt, nowSec, nextRunAt, { kind: "changed", output: stdout }, signal);
+    return this.runAgentOutcome(jobId, prompt, nowSec, nextRunAt, { kind: "changed", output: stdout }, signal, "");
+  }
+
+  /**
+   * The project facts appendix (memory-facts II spec §4.2) of a prompt job
+   * that names a `project`: the worker/judge appendix of
+   * `projects/<slug>/memory.md` in the hub home, read at session start so a
+   * fact saved before the run reaches it without a restart. "" without
+   * `project`, without the `homeDir`/`config` deps, for a project that is no
+   * longer configured (the job keeps running; `herald doctor` warns), and for
+   * a missing, unreadable or comment-only file — the session then gets exactly
+   * the append it got before. `config` is the daemon-start snapshot (only
+   * `cronJobs` hot-reload), so a project added while the daemon runs reaches
+   * its cron jobs after the next restart — the same rule the worker follows.
+   * Never throws.
+   */
+  private projectFactsAppendix(job: CronJobDefinition): string {
+    const { homeDir, config } = this.deps;
+    const slug = job.project;
+    if (slug === undefined || homeDir === undefined || config === undefined) return "";
+    if (!config.projects.some((project) => project.slug === slug)) return "";
+    try {
+      return renderProjectFactsAppendix(loadProjectMemory(homeDir, slug, config));
+    } catch {
+      return "";
+    }
   }
 
   /**
@@ -1112,7 +1161,11 @@ export class CronScheduler {
     };
   }
 
-  /** Runs one ephemeral ACP turn and persists/posts/returns per its outcome. */
+  /**
+   * Runs one ephemeral ACP turn and persists/posts/returns per its outcome.
+   * `projectFacts` is the job's project facts appendix (prompt jobs only, ""
+   * for monitor jobs and jobs without a project).
+   */
   private async runAgentOutcome(
     jobId: string,
     prompt: string,
@@ -1120,8 +1173,9 @@ export class CronScheduler {
     nextRunAt: number | null,
     success: { kind: "prompt" } | { kind: "changed"; output: string },
     signal: AbortSignal,
+    projectFacts: string,
   ): Promise<CronTickResult> {
-    const outcome = await this.runEphemeralTurn(prompt, signal);
+    const outcome = await this.runEphemeralTurn(prompt, signal, projectFacts);
     if (outcome.ok) {
       const output = success.kind === "changed" ? success.output : outcome.summary;
       const status = success.kind === "changed" ? "changed" : "ok";
@@ -1142,9 +1196,12 @@ export class CronScheduler {
   /**
    * One ephemeral ACP session: startSession (never loadSession), one prompt
    * with auto-denied permissions, always closeSession + close (best-effort).
-   * Enforces `runTimeoutMs` via a per-run abort controller.
+   * Enforces `runTimeoutMs` via a per-run abort controller. `projectFacts`
+   * (memory-facts II spec §4.2) follows the effective system prompt append,
+   * composed like the worker's (`composeWorkerSystemPromptAppend`): "" adds
+   * nothing, so a job without project facts sends exactly what it sent before.
    */
-  private async runEphemeralTurn(prompt: string, outerSignal: AbortSignal): Promise<TurnOutcome> {
+  private async runEphemeralTurn(prompt: string, outerSignal: AbortSignal, projectFacts: string): Promise<TurnOutcome> {
     const failure = (text: string): TurnOutcome => ({
       ok: false,
       error: tailWithMarker(redactSecrets(text, this.secrets), MAX_ERROR_CHARS),
@@ -1176,8 +1233,10 @@ export class CronScheduler {
     };
 
     try {
-      const systemPromptAppend =
+      const base =
         typeof this.systemPromptAppend === "function" ? this.systemPromptAppend() : this.systemPromptAppend;
+      const systemPromptAppend =
+        projectFacts === "" ? base : [base, projectFacts].filter((part) => part.trim().length > 0).join("\n\n");
       sessionId = (await runner.startSession({ cwd: this.cwd, systemPromptAppend })).sessionId;
       const turnPromise = runner.sendPrompt(sessionId, prompt, {
         signal: runController.signal,

@@ -17,7 +17,7 @@ import { collectJobProblems } from "../src/cron/scheduler";
 const tempDirs: string[] = [];
 
 function makeTempHome(): string {
-  const dir = mkdtempSync(join(tmpdir(), "agyhub-cfg-"));
+  const dir = mkdtempSync(join(tmpdir(), "herald-cfg-"));
   tempDirs.push(dir);
   return dir;
 }
@@ -188,7 +188,7 @@ describe("loadConfig", () => {
     } catch (err) {
       expect(err).toBeInstanceOf(ConfigError);
       expect((err as ConfigError).message).toContain("config.json");
-      expect((err as ConfigError).message).toContain("agy-hub init");
+      expect((err as ConfigError).message).toContain("herald init");
     }
 
     const missing = makeTempHome();
@@ -198,7 +198,7 @@ describe("loadConfig", () => {
     } catch (err) {
       expect(err).toBeInstanceOf(ConfigError);
       expect((err as ConfigError).message).toContain("config.json");
-      expect((err as ConfigError).message).toContain("agy-hub init");
+      expect((err as ConfigError).message).toContain("herald init");
     }
   });
 
@@ -234,18 +234,18 @@ describe("loadConfig", () => {
 });
 
 describe("defaultHomeDir", () => {
-  test("honors a trimmed, non-empty AGY_HUB_HOME and falls back to ~/.agy-hub", () => {
-    const previous = process.env.AGY_HUB_HOME;
+  test("honors a trimmed, non-empty HERALD_HOME and falls back to ~/.herald", () => {
+    const previous = process.env.HERALD_HOME;
     try {
-      process.env.AGY_HUB_HOME = "   /tmp/agy-custom-home   ";
+      process.env.HERALD_HOME = "   /tmp/agy-custom-home   ";
       expect(defaultHomeDir()).toBe("/tmp/agy-custom-home");
-      process.env.AGY_HUB_HOME = "   ";
-      expect(defaultHomeDir()).toBe(join(homedir(), ".agy-hub"));
+      process.env.HERALD_HOME = "   ";
+      expect(defaultHomeDir()).toBe(join(homedir(), ".herald"));
     } finally {
       if (previous === undefined) {
-        delete process.env.AGY_HUB_HOME;
+        delete process.env.HERALD_HOME;
       } else {
-        process.env.AGY_HUB_HOME = previous;
+        process.env.HERALD_HOME = previous;
       }
     }
   });
@@ -675,5 +675,35 @@ describe("cron script jobs and scriptTimeoutSec (chat-ops spec §10/§4.1)", () 
     ]);
     // A valid script job has no problems (deliver + paused are fine).
     expect(jobs([{ id: "ok", intervalSec: 60, scriptCommand: "echo hi", deliver: "failure", paused: true }])).toEqual([]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// cronJobs[].project — a job may name a project (memory-facts II spec §4.2,
+// §5): its prompt jobs then get that project's facts appendix. The scheduler
+// slice is tested in test/cron.test.ts; this is the schema side only.
+// ---------------------------------------------------------------------------
+
+describe("cronJobs[].project (memory-facts II spec §4.2)", () => {
+  test("a job may name a project; the value is kept verbatim and the key is absent otherwise", () => {
+    const parsed = appConfigSchema.parse({
+      cronJobs: [
+        { id: "brief", intervalSec: 60, project: "demo", prompt: "ping" },
+        { id: "plain", intervalSec: 60, prompt: "ping" },
+      ],
+    });
+    expect(parsed.cronJobs[0]).toEqual({ id: "brief", intervalSec: 60, project: "demo", prompt: "ping" });
+    expect(parsed.cronJobs[1]).toEqual({ id: "plain", intervalSec: 60, prompt: "ping" });
+    expect(parsed.cronJobs[1]).not.toHaveProperty("project");
+  });
+
+  test("a non-string project is rejected by the schema (loadConfig: ConfigError)", () => {
+    expect(() => appConfigSchema.parse({ cronJobs: [{ id: "bad", intervalSec: 60, project: 42, prompt: "ping" }] })).toThrow();
+    const dir = makeTempHome();
+    writeFileSync(
+      join(dir, "config.json"),
+      JSON.stringify({ cronJobs: [{ id: "bad", intervalSec: 60, project: ["demo"], prompt: "ping" }] }),
+    );
+    expect(() => loadConfig(dir)).toThrow(ConfigError);
   });
 });

@@ -9,9 +9,9 @@
 #   3. bun test
 #   4. bun x tsc --noEmit
 #   5. bun x tsc --noEmit --noUnusedLocals --noUnusedParameters
-#   6. agy-hub init --home <tmp>/hub-home --template personal-direct --non-interactive
-#   7. agy-hub doctor --home <tmp>/hub-home         (passes on "0 failed")
-#   8. agy-hub --version == package.json "version"
+#   6. herald init --home <tmp>/hub-home --template personal-direct --non-interactive
+#   7. herald doctor --home <tmp>/hub-home         (passes on "0 failed")
+#   8. herald --version == package.json "version"
 #
 # One `ok` / `FAIL` line per step; the first failure stops the run (exit 1).
 # Everything happens under one temp directory (mktemp -d), removed at exit
@@ -40,9 +40,9 @@ Steps:
   3. bun test
   4. bun x tsc --noEmit
   5. bun x tsc --noEmit --noUnusedLocals --noUnusedParameters
-  6. agy-hub init --home <tmp>/hub-home --template personal-direct --non-interactive
-  7. agy-hub doctor --home <tmp>/hub-home   passes on "0 failed" (needs agy installed and signed in)
-  8. agy-hub --version                      must equal the "version" of package.json
+  6. herald init --home <tmp>/hub-home --template personal-direct --non-interactive
+  7. herald doctor --home <tmp>/hub-home   passes on "0 failed" (needs agy installed and signed in)
+  8. herald --version                      must equal the "version" of package.json
 
 Options:
   --ref <ref>   commit, tag or branch to export (default: HEAD)
@@ -89,12 +89,12 @@ while [[ $# -gt 0 ]]; do
 done
 
 # --------------------------------------------------------------------------- #
-# Temp directories: the export (src/), the throwaway agy-hub home (hub-home/)
+# Temp directories: the export (src/), the throwaway herald home (hub-home/)
 # and one log per step (logs/) all live under one mktemp directory.
 # --------------------------------------------------------------------------- #
 
 ROOT="$(cd "$(dirname -- "$0")/.." && pwd -P)"
-WORK="$(mktemp -d "${TMPDIR:-/tmp}/agy-hub-release-check.XXXXXX")"
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/herald-release-check.XXXXXX")"
 SRC="$WORK/src"
 HUB_HOME="$WORK/hub-home"
 LOGS="$WORK/logs"

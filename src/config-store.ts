@@ -1,7 +1,7 @@
 // Atomic config.json rewrites (chat-ops spec §5.1).
 //
 // `mutateConfig` is the ONLY writer of `<homeDir>/config.json` shared by the
-// chat-ops cron commands (`agy-hub cron add|remove|pause|resume`, `/loop`): the mutation happens on the
+// chat-ops cron commands (`herald cron add|remove|pause|resume`, `/loop`): the mutation happens on the
 // RAW parsed object (unknown keys survive), the result is validated with the
 // SAME schema path `loadConfig` uses, and only then is the file replaced by
 // renaming a 0600 temp file over it (last writer wins). Any failure — a

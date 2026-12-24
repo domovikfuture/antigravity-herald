@@ -35,7 +35,7 @@ import { runTaskPipeline, type ApprovalResolvedEvent } from "./kanban/worker";
 import { redactSecrets, secretValuesOf } from "./redact";
 import { renderProfileSkillsIndex } from "./skills/render";
 import { loadMemoryFiles } from "./memory";
-import { searchHub } from "./search";
+import { loadFactDocuments, searchHub } from "./search";
 import { renderUserMemoryAppendix } from "./hub/prompt";
 import { withRoleMarkers, withoutRoleMarkers } from "./skills/roles";
 import { describeReflection, reflectOnTask, type ReflectionInput, type ReflectionOutcome } from "./skills/learn";
@@ -87,7 +87,7 @@ export interface DaemonHandle {
 }
 
 // ---------------------------------------------------------------------------
-// Cron helper (shared by the daemon and `agy-hub cron run`)
+// Cron helper (shared by the daemon and `herald cron run`)
 // ---------------------------------------------------------------------------
 
 /**
@@ -102,11 +102,11 @@ export function buildCronSystemPromptAppend(
   log?: (message: string) => void,
 ): string {
   const sections: string[] = [DEFAULT_CRON_SYSTEM_PROMPT_APPEND];
-  const index = renderProfileSkillsIndex({ homeDir, config, cliBinPath: "agy-hub" });
+  const index = renderProfileSkillsIndex({ homeDir, config, cliBinPath: "herald" });
   if (index.length > 0) sections.push(index);
   // Persona and memory (chat-ops spec §7): the persona stays out of cron;
   // user.md + memory.md shape the job. Read per session, so a fact saved with
-  // `agy-hub memory add` reaches the next prompt job without a restart.
+  // `herald memory add` reaches the next prompt job without a restart.
   const memory = loadMemoryFiles(homeDir, config);
   for (const warning of memory.warnings) log?.(`memory file truncated: ${warning}`);
   const appendix = renderUserMemoryAppendix(memory, config);
@@ -122,7 +122,12 @@ export function buildCronSchedulerDeps(args: {
   runnerFactory: () => AgentRunner;
   chat: CronChatSink;
   cwd: string;
-  /** Hub home; when given, cron sessions get the profile skills index and user.md + memory.md (re-rendered per session). */
+  /**
+   * Hub home; when given, cron sessions get the profile skills index and
+   * user.md + memory.md (re-rendered per session), and a prompt job that
+   * names a `project` gets that project's facts appendix (memory-facts II
+   * spec §4.2 — the scheduler needs the home and the config for it).
+   */
   homeDir?: string;
   /** Lifecycle hook for the `cron_fired` event (chat-ops spec §6); the daemon wires it, the CLI does not. */
   onJobFired?: CronSchedulerDeps["onJobFired"];
@@ -139,8 +144,10 @@ export function buildCronSchedulerDeps(args: {
     cwd: args.cwd,
     systemPromptAppend:
       homeDir === undefined ? undefined : () => buildCronSystemPromptAppend(args.config, homeDir, args.log),
+    config: args.config,
     // Script-only cron jobs (chat-ops spec §4.1); cwd (hub home) comes from args.cwd.
     scriptTimeoutMs: args.config.runtime.scriptTimeoutSec * 1000,
+    ...(homeDir === undefined ? {} : { homeDir }),
     ...(args.onJobFired === undefined ? {} : { onJobFired: args.onJobFired }),
   };
 }
@@ -295,7 +302,7 @@ export interface ReflectionHookArgs {
   homeDir: string;
   /** Secret values for the prompt inputs, the notice and the apply pipeline. */
   secrets: string[];
-  /** One fresh read-only reflector runner per reflection (AgyAcpRunner with AGY_HUB_ROLE=reflector). */
+  /** One fresh read-only reflector runner per reflection (AgyAcpRunner with HERALD_ROLE=reflector). */
   runnerFactory: () => AgentRunner;
   /** Telegram / broadcast hook for the per-task notice; exceptions are swallowed. */
   notify?: (text: string) => void;
@@ -471,7 +478,7 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
   const { config, secrets } = loadConfig(homeDir);
   if (config.projects.length === 0) {
     throw new ConfigError(
-      `at least one project is required — run "agy-hub project add <slug> --path <dir>" (or pass --project <slug>=<path> to "agy-hub init")`,
+      `at least one project is required — run "herald project add <slug> --path <dir>" (or pass --project <slug>=<path> to "herald init")`,
     );
   }
   const secretValues = secretValuesOf(secrets);
@@ -480,7 +487,7 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
   const daemonToken = secrets.DAEMON_TOKEN ?? "";
   if (daemonToken.length === 0) {
     throw new Error(
-      `daemon token not found at ${join(homeDir, "daemon.token")}; run "agy-hub init" first`,
+      `daemon token not found at ${join(homeDir, "daemon.token")}; run "herald init" first`,
     );
   }
 
@@ -505,7 +512,7 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
   // c. runner factory. The runner spawns `agy acp --stdio`; the hub model is
   // applied per session through `session/set_config_option` (the agent ignores
   // `_meta.antigravity.model`, verified live against agy 1.5.30). The hub chat
-  // runner carries NO role markers — an inherited AGY_HUB_ROLE is stripped so
+  // runner carries NO role markers — an inherited HERALD_ROLE is stripped so
   // skill writes stay reserved for the user's terminal (spec §8 "Roles").
   const runnerFactory = (): AgentRunner =>
     new deps.AgyAcpRunner({
@@ -576,7 +583,7 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
   // g2. reflector hook (spec §7.4, Task 16): every finished / failed /
   // blocked task (per skills.reflectOn) gets one fire-and-forget reflection
   // in its own read-only session — a dedicated runner with the reflector
-  // model, the hub home as cwd and AGY_HUB_ROLE=reflector (skill writes are
+  // model, the hub home as cwd and HERALD_ROLE=reflector (skill writes are
   // reserved for the hub session; the hook applies lessons itself through the
   // pipeline). Built here so the dispatcher listener below can stay sync.
   const reflectionHook = createReflectionHook({
@@ -684,18 +691,27 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
     secrets: secretValues,
     runnerFactory,
     cwd: homeDir,
-    cliBinPath: "agy-hub",
+    cliBinPath: "herald",
     dispatcher,
     workflowTexts,
-    skillsIndex: () => renderProfileSkillsIndex({ homeDir, config, cliBinPath: "agy-hub" }),
+    skillsIndex: () => renderProfileSkillsIndex({ homeDir, config, cliBinPath: "herald" }),
     // Persona / user / memory files (chat-ops spec §7), read on every session
     // start; truncation warnings go to the daemon log.
     loadMemoryFiles: () => loadMemoryFiles(homeDir, config),
     log,
     // `/loop` (chat-ops spec §5.3): mutateConfig + the live scheduler above.
     cron: createCronControl({ homeDir, db, reload: applyCronJobs }),
-    // `/search` (chat-ops spec §8): the FTS5 index over this daemon's database.
-    search: (query, options) => searchHub(db, { query, limit: options?.limit }),
+    // `/search` (chat-ops spec §8): the FTS5 index over this daemon's database;
+    // `/search facts <query>` (memory-facts II spec §4.3) scans the memory files
+    // instead. The facts documents are loaded per search from a FRESH config, so a
+    // project added while the daemon runs is searchable at once (the CLI reads
+    // the config the same way); a broken config surfaces as the search's error.
+    search: (query, options) =>
+      searchHub(
+        db,
+        { query, limit: options?.limit, kinds: options?.kinds },
+        { facts: options?.kinds?.includes("facts") ? loadFactDocuments(homeDir, loadConfig(homeDir).config) : undefined },
+      ),
   });
 
   // d2. approval lifecycle hooks (chat-ops spec §6). `approval_needed` comes
@@ -878,7 +894,7 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
     await teardown();
     if (ws === null) {
       throw new Error(
-        `cannot bind ws server on 127.0.0.1:${config.wsPort}: another agy-hub daemon is already running for this profile? (${errorMessage(err)})`,
+        `cannot bind ws server on 127.0.0.1:${config.wsPort}: another herald daemon is already running for this profile? (${errorMessage(err)})`,
       );
     }
     throw err;
@@ -887,7 +903,7 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
   // l. ready line.
   const wsPort = ws?.port ?? config.wsPort;
   log(
-    `agy-hub daemon ready: profile=${config.profile} ws=http://127.0.0.1:${wsPort} ` +
+    `herald daemon ready: profile=${config.profile} ws=http://127.0.0.1:${wsPort} ` +
       `telegram=${telegram !== null ? "on" : "off"} cron=${scheduler?.listJobs().length ?? config.cronJobs.length} jobs recovered=${recovered.length}`,
   );
 

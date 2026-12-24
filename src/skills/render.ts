@@ -18,7 +18,7 @@ export interface RenderSkillsIndexOptions {
 export const DEFAULT_MAX_INDEX_CHARS = 6000;
 
 export function renderSkillsIndex(catalog: SkillCatalog, options: RenderSkillsIndexOptions = {}): string {
-  const cliBinPath = options.cliBinPath ?? "agy-hub";
+  const cliBinPath = options.cliBinPath ?? "herald";
   const maxChars = options.maxChars ?? DEFAULT_MAX_INDEX_CHARS;
   const header = `Skills (procedures this hub has learned — load the full text on demand with \`${cliBinPath} skill show <name>\` when one matches):`;
 
@@ -77,7 +77,7 @@ export interface WorkerSkillsAppendixOptions {
  */
 export function renderWorkerSkillsAppendix(catalog: SkillCatalog, options: WorkerSkillsAppendixOptions = {}): string {
   if (activeSkills(catalog).length === 0) return "";
-  const cliBinPath = options.cliBinPath ?? "agy-hub";
+  const cliBinPath = options.cliBinPath ?? "herald";
   const index = renderSkillsIndex(catalog, { cliBinPath, maxChars: options.maxChars });
   // A cap too small for even the header yields "" — then there is nothing to
   // announce, so the whole appendix is omitted rather than emitting a bare
@@ -120,7 +120,7 @@ export function composeWorkerSystemPromptAppend(
  * No trailing newline.
  */
 export function renderChatSkillsProtocol(options: { cliBinPath?: string } = {}): string {
-  const cliBinPath = options.cliBinPath ?? "agy-hub";
+  const cliBinPath = options.cliBinPath ?? "herald";
   return [
     "Skills protocol:",
     `- The skills index lists the procedures this hub has learned so far (it is absent until the first skill exists). When one matches the request, load it first: ${cliBinPath} skill show <name>.`,

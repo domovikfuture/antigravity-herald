@@ -1,4 +1,4 @@
-// `agy-hub doctor` — every check is driven through injected effects so the
+// `herald doctor` — every check is driven through injected effects so the
 // whole report is reproducible offline; one test exercises the real ACP
 // handshake path against the mock ACP server.
 
@@ -9,6 +9,7 @@ import { join } from "node:path";
 import {
   defaultQuickCheck,
   describeLaunchdState,
+  describeSystemdState,
   formatDoctorReport,
   locateOnPath,
   runDoctor,
@@ -16,6 +17,7 @@ import {
   type DoctorOptions,
 } from "../src/doctor";
 import type { LaunchdServiceState } from "../src/service/launchd";
+import type { SystemdServiceState } from "../src/service/systemd";
 import { ensureUserDirs } from "../src/config";
 import { MEMORY_TEMPLATES, PROJECT_MEMORY_TEMPLATE } from "../src/memory";
 import { saveProposal } from "../src/skills/apply";
@@ -34,7 +36,7 @@ afterAll(() => {
 });
 
 function makeHome(config: Record<string, unknown> | null = {}, envFile: string | null = null): string {
-  const dir = mkdtempSync(join(tmpdir(), "agyhub-doctor-"));
+  const dir = mkdtempSync(join(tmpdir(), "herald-doctor-"));
   tempDirs.push(dir);
   ensureUserDirs(dir);
   if (config !== null) {
@@ -56,7 +58,7 @@ function launchdState(overrides: Partial<LaunchdServiceState> = {}): LaunchdServ
     running: true,
     pid: 4321,
     lastExitCode: 0,
-    plistPath: "/Users/someone/Library/LaunchAgents/com.agyhub.test.plist",
+    plistPath: "/Users/someone/Library/LaunchAgents/com.herald.test.plist",
     print: { code: 0, stdout: "\tstate = running\n\tpid = 4321\n", stderr: "" },
     ...overrides,
   };
@@ -95,7 +97,7 @@ describe("pure helpers", () => {
   });
 
   test("locateOnPath finds an executable file inside PATH entries only", () => {
-    const bin = mkdtempSync(join(tmpdir(), "agyhub-doctor-bin-"));
+    const bin = mkdtempSync(join(tmpdir(), "herald-doctor-bin-"));
     tempDirs.push(bin);
     writeFileSync(join(bin, "agy"), "#!/bin/sh\n");
     writeFileSync(join(bin, "not-agy"), "");
@@ -117,7 +119,7 @@ describe("pure helpers", () => {
 });
 
 describe("runDoctor", () => {
-  test("healthy install: thirteen checks in a fixed order, all ok, no secrets in the report", async () => {
+  test("healthy install: fifteen checks in a fixed order, all ok, no secrets in the report", async () => {
     const home = makeHome({}, `TELEGRAM_BOT_TOKEN=${TOKEN}\n`);
     writeFileSync(join(home, "daemon.token"), DAEMON_TOKEN, { mode: 0o600 });
     const db = openDatabase(join(home, "hub.db"));
@@ -139,6 +141,7 @@ describe("runDoctor", () => {
       "agy-acp",
       "config",
       "projects",
+      "cron",
       "env-perms",
       "hooks",
       "memory",
@@ -158,9 +161,9 @@ describe("runDoctor", () => {
     expect(byId(result, "launchd").summary).toContain("pid 4321");
     expect(byId(result, "sqlite").summary).toContain("integrity OK");
     const text = formatDoctorReport(result);
-    expect(text).toContain("agy-hub doctor — no blocking issues");
+    expect(text).toContain("herald doctor — no blocking issues");
     expect(text).toContain("[ok  ] Bun runtime: Bun 1.4.0");
-    expect(text).toContain("14 check(s): 14 ok, 0 warning(s), 0 failed, 0 skipped");
+    expect(text).toContain("15 check(s): 15 ok, 0 warning(s), 0 failed, 0 skipped");
     expect(text).not.toContain(TOKEN);
     expect(text).not.toContain(DAEMON_TOKEN);
   });
@@ -216,7 +219,7 @@ describe("runDoctor", () => {
         },
       }),
     );
-    expect(result.checks).toHaveLength(14);
+    expect(result.checks).toHaveLength(15);
     expect(byId(result, "agy-acp").status).toBe("fail");
     expect(byId(result, "agy-acp").detail).toContain("ECONNREFUSED");
   });
@@ -250,7 +253,7 @@ describe("runDoctor", () => {
   });
 
   test("invalid config.json -> config fail with the Zod message, projects skipped, daemon still assessed; .env secrets still redacted", async () => {
-    const home = mkdtempSync(join(tmpdir(), "agyhub-doctor-"));
+    const home = mkdtempSync(join(tmpdir(), "herald-doctor-"));
     tempDirs.push(home);
     ensureUserDirs(home);
     writeFileSync(join(home, "config.json"), "{ not json");
@@ -261,7 +264,7 @@ describe("runDoctor", () => {
       }),
     );
     expect(byId(result, "config").status).toBe("fail");
-    expect(byId(result, "config").fix).toContain("agy-hub init");
+    expect(byId(result, "config").fix).toContain("herald init");
     expect(byId(result, "projects").status).toBe("skip");
     expect(byId(result, "telegram").status).toBe("ok"); // token still read from .env despite broken config.json
     expect(byId(result, "telegram").summary).toContain("@hub_bot");
@@ -275,14 +278,71 @@ describe("runDoctor", () => {
     const empty = await runDoctor(baseOptions(makeHome({ projects: [] })));
     expect(byId(empty, "projects").status).toBe("fail");
     expect(byId(empty, "projects").summary).toContain("refuses to start");
-    expect(byId(empty, "projects").fix).toContain("agy-hub project add <slug> --path <repo-dir>");
+    expect(byId(empty, "projects").fix).toContain("herald project add <slug> --path <repo-dir>");
     expect(empty.ok).toBe(false);
 
-    const missingPath = join(tmpdir(), "agyhub-doctor-does-not-exist");
+    const missingPath = join(tmpdir(), "herald-doctor-does-not-exist");
     const missing = await runDoctor(baseOptions(makeHome({ projects: [{ slug: "ghost", paths: [missingPath] }] })));
     expect(byId(missing, "projects").status).toBe("warn");
     expect(byId(missing, "projects").detail).toContain(`ghost: ${missingPath}`);
     expect(missing.ok).toBe(true);
+  });
+
+  test("cron jobs: a job whose project is not configured warns with the drop --project / project add fix; configured or no project is ok; invalid config skips (memory-facts II spec §4.2)", async () => {
+    // No cron jobs at all: ok, no fix.
+    const none = await runDoctor(baseOptions(makeHome({})));
+    expect(byId(none, "cron")).toEqual({ id: "cron", label: "cron jobs", status: "ok", summary: "no cron jobs" });
+
+    // A job naming a configured project and one without a project: ok, both listed.
+    const healthy = await runDoctor(
+      baseOptions(
+        makeHome({
+          cronJobs: [
+            { id: "brief", intervalSec: 60, project: "demo", prompt: "ping" },
+            { id: "plain", intervalSec: 60, prompt: "ping" },
+          ],
+        }),
+      ),
+    );
+    expect(byId(healthy, "cron").status).toBe("ok");
+    expect(byId(healthy, "cron").summary).toBe("2 job(s), every project they name is configured");
+    expect(byId(healthy, "cron").detail).toBe('brief -> prompt, project "demo"\nplain -> prompt');
+    expect(byId(healthy, "cron").fix).toBeUndefined();
+
+    // A project removed after the job was created: warn, the job named, the fix says both ways out.
+    const stale = await runDoctor(
+      baseOptions(
+        makeHome({
+          cronJobs: [
+            { id: "brief", intervalSec: 60, project: "demo", prompt: "ping" },
+            { id: "old", cron: "0 9 * * *", project: "gone", prompt: "ping" },
+            { id: "legacy", intervalSec: 60, project: "removed-too", scriptCommand: "df -h /" },
+          ],
+        }),
+      ),
+    );
+    expect(byId(stale, "cron").status).toBe("warn");
+    expect(byId(stale, "cron").summary).toBe(
+      "3 job(s), 2 with a project that is not configured (they still run, without their facts)",
+    );
+    expect(byId(stale, "cron").detail).toBe('old -> prompt, project "gone"\nlegacy -> script, project "removed-too"');
+    expect(byId(stale, "cron").fix).toBe(
+      "Drop --project from a job (remove its \"project\" key in config.json, or `herald cron remove <id>` and add it again without --project) or add the project: `herald project add <slug> --path <repo-dir>`.",
+    );
+    expect(stale.ok).toBe(true);
+    const text = formatDoctorReport(stale);
+    expect(text).toContain("[WARN] cron jobs: 3 job(s), 2 with a project that is not configured");
+    expect(text).toContain("fix: Drop --project from a job");
+
+    // Invalid config.json: the check is skipped like `projects`.
+    const broken = makeHome();
+    writeFileSync(join(broken, "config.json"), "{ broken");
+    expect(byId(await runDoctor(baseOptions(broken)), "cron")).toEqual({
+      id: "cron",
+      label: "cron jobs",
+      status: "skip",
+      summary: "skipped: config.json invalid",
+    });
   });
 
   test("private files: group/other-readable .env fails with a chmod hint; missing daemon.token warns", async () => {
@@ -301,7 +361,7 @@ describe("runDoctor", () => {
     const warned = await runDoctor(baseOptions(tokenless));
     expect(byId(warned, "env-perms").status).toBe("warn");
     expect(byId(warned, "env-perms").detail).toContain("daemon.token: absent");
-    expect(byId(warned, "env-perms").fix).toContain("agy-hub init");
+    expect(byId(warned, "env-perms").fix).toContain("herald init");
 
     const good = await runDoctor(baseOptions(makeHome({}, "X=1\n")));
     expect(byId(good, "env-perms").status).toBe("ok");
@@ -328,7 +388,7 @@ describe("runDoctor", () => {
     expect(memory.detail).toContain("user.md: 23/2500 chars (memory.userMaxChars)");
     expect(memory.detail).toContain("memory.md is 2602 chars after comments, over its limit of 2500 (memory.memoryMaxChars)");
     expect(memory.detail).toContain("the prompts get only the first 2500");
-    expect(memory.fix).toContain('agy-hub memory show --file memory, then memory remove "<substring>"');
+    expect(memory.fix).toContain('herald memory show --file memory, then memory remove "<substring>"');
     expect(result.ok).toBe(true); // a warning, not a failure
   });
 
@@ -351,7 +411,7 @@ describe("runDoctor", () => {
     expect(bare.summary).toBe("0 of 3 memory file(s) present, all within their limits");
     expect(bare.detail).not.toContain("projects/");
 
-    const repo = mkdtempSync(join(tmpdir(), "agyhub-doctor-repo-"));
+    const repo = mkdtempSync(join(tmpdir(), "herald-doctor-repo-"));
     tempDirs.push(repo);
     const home = makeHome({ projects: [{ slug: "demo", paths: [repo] }, { slug: "web", paths: [repo] }] });
     for (const slug of ["demo", "web"]) mkdirSync(join(home, "projects", slug), { recursive: true });
@@ -373,9 +433,9 @@ describe("runDoctor", () => {
     expect(over.status).toBe("warn");
     expect(over.summary).toBe("1 memory file(s) need attention (unreadable or over their limit)");
     expect(over.detail).toContain(
-      'projects/demo/memory.md is 22 chars after comments, over its limit of 10 (memory.projectMaxChars); the worker and judge prompts get only the first 10 — run "agy-hub memory show --project demo" and shorten it',
+      'projects/demo/memory.md is 22 chars after comments, over its limit of 10 (memory.projectMaxChars); the worker and judge prompts get only the first 10 — run "herald memory show --project demo" and shorten it',
     );
-    expect(over.fix).toBe('shorten projects/demo/memory.md: agy-hub memory show --project demo, then memory remove "<substring>" --project demo');
+    expect(over.fix).toBe('shorten projects/demo/memory.md: herald memory show --project demo, then memory remove "<substring>" --project demo');
 
     // Unreadable (a directory with the file's name): nothing is injected, a chmod fix.
     const blind = makeHome({ projects: [{ slug: "demo", paths: [repo] }, { slug: "web", paths: [repo] }] });
@@ -404,10 +464,10 @@ describe("runDoctor", () => {
     expect(memory.status).toBe("warn");
     expect(memory.summary).toBe("3 of 3 memory file(s) present, all within their limits; 3 near their limit (at least 90 %)");
     expect(memory.detail).toContain(
-      'user.md is at 90/100 chars (90 % of memory.userMaxChars); run "agy-hub memory consolidate --to user" before it fills up',
+      'user.md is at 90/100 chars (90 % of memory.userMaxChars); run "herald memory consolidate --to user" before it fills up',
     );
     expect(memory.detail).toContain(
-      'memory.md is at 97/100 chars (97 % of memory.memoryMaxChars); run "agy-hub memory consolidate --to memory" before it fills up',
+      'memory.md is at 97/100 chars (97 % of memory.memoryMaxChars); run "herald memory consolidate --to memory" before it fills up',
     );
     expect(memory.detail).toContain(
       "soul.md is at 100/100 chars (100 % of memory.soulMaxChars); it is persona prose, not entries — shorten it by hand before it fills up",
@@ -415,7 +475,7 @@ describe("runDoctor", () => {
     expect(memory.detail).not.toContain("consolidate --to soul");
     expect(memory.detail).not.toContain("user.md: 90/100");
     // Files in soul → user → memory order; soul.md's fix is manual, the entry files name consolidate.
-    expect(memory.fix).toBe('shorten soul.md: agy-hub memory show --file soul; run "agy-hub memory consolidate --to user"; run "agy-hub memory consolidate --to memory"');
+    expect(memory.fix).toBe('shorten soul.md: herald memory show --file soul; run "herald memory consolidate --to user"; run "herald memory consolidate --to memory"');
   });
 
   test("persona and memory files: a near-limit file next to an over-limit one keeps both warnings and the need-attention summary", async () => {
@@ -426,13 +486,13 @@ describe("runDoctor", () => {
     expect(memory.status).toBe("warn");
     expect(memory.summary).toBe("1 memory file(s) need attention (unreadable or over their limit); 1 near its limit (at least 90 %)");
     expect(memory.detail).toContain("memory.md is 122 chars after comments, over its limit of 100");
-    expect(memory.detail).toContain('user.md is at 90/100 chars (90 % of memory.userMaxChars); run "agy-hub memory consolidate --to user"');
+    expect(memory.detail).toContain('user.md is at 90/100 chars (90 % of memory.userMaxChars); run "herald memory consolidate --to user"');
     // Files in soul → user → memory order, whatever their state.
-    expect(memory.fix).toBe('run "agy-hub memory consolidate --to user"; shorten memory.md: agy-hub memory show --file memory, then memory remove "<substring>"');
+    expect(memory.fix).toBe('run "herald memory consolidate --to user"; shorten memory.md: herald memory show --file memory, then memory remove "<substring>"');
   });
 
   test("project facts files: a project file at ≥ 90 % of its limit warns with a --project consolidate fix", async () => {
-    const repo = mkdtempSync(join(tmpdir(), "agyhub-doctor-repo-"));
+    const repo = mkdtempSync(join(tmpdir(), "herald-doctor-repo-"));
     tempDirs.push(repo);
     const home = makeHome({ projects: [{ slug: "demo", paths: [repo] }], memory: { projectMaxChars: 100 } });
     mkdirSync(join(home, "projects", "demo"), { recursive: true });
@@ -443,10 +503,10 @@ describe("runDoctor", () => {
       "0 of 3 memory file(s) present, all within their limits; 1 project fact file(s) within their limits; 1 near its limit (at least 90 %)",
     );
     expect(memory.detail).toContain(
-      'projects/demo/memory.md is at 92/100 chars (92 % of memory.projectMaxChars); run "agy-hub memory consolidate --project demo" before it fills up',
+      'projects/demo/memory.md is at 92/100 chars (92 % of memory.projectMaxChars); run "herald memory consolidate --project demo" before it fills up',
     );
     expect(memory.detail).not.toContain("projects/demo/memory.md: 92/100");
-    expect(memory.fix).toBe('run "agy-hub memory consolidate --project demo"');
+    expect(memory.fix).toBe('run "herald memory consolidate --project demo"');
   });
 
   test("event hooks: empty hooks/ is ok; non-executable, loose and mis-named files warn with fixes; a missing dir skips; disabled skips", async () => {
@@ -524,29 +584,30 @@ describe("runDoctor", () => {
     writeFileSync(join(corruptHome, "hub.db"), "this is not a sqlite file at all");
     const corrupt = await runDoctor(baseOptions(corruptHome, { quickCheck: undefined }));
     expect(byId(corrupt, "sqlite").status).toBe("fail");
-    expect(byId(corrupt, "sqlite").fix).toContain("agy-hub service stop");
+    expect(byId(corrupt, "sqlite").fix).toContain("herald service stop");
     expect(corrupt.ok).toBe(false);
   });
 
   test("launchd: skip off macOS; warn when not installed or stopped; fail when loaded but not running", async () => {
+    // Off macOS the launchd row is gone: Linux gets the systemd check instead (below).
     const linux = await runDoctor(baseOptions(makeHome(), { platform: "linux" }));
-    expect(byId(linux, "launchd").status).toBe("skip");
+    expect(linux.checks.some((check) => check.id === "launchd")).toBe(false);
 
     const notInstalled = await runDoctor(baseOptions(makeHome(), { readLaunchdState: async () => launchdState({ installed: false, loaded: false, running: false, pid: null }) }));
     expect(byId(notInstalled, "launchd").status).toBe("warn");
-    expect(byId(notInstalled, "launchd").fix).toContain("agy-hub service install");
+    expect(byId(notInstalled, "launchd").fix).toContain("herald service install");
     expect(notInstalled.ok).toBe(true);
 
     const stopped = await runDoctor(baseOptions(makeHome(), { readLaunchdState: async () => launchdState({ loaded: false, running: false, pid: null }) }));
     expect(byId(stopped, "launchd").status).toBe("warn");
     expect(byId(stopped, "launchd").summary).toContain("installed but stopped");
-    expect(byId(stopped, "launchd").fix).toContain("agy-hub service start");
+    expect(byId(stopped, "launchd").fix).toContain("herald service start");
 
     const crashed = await runDoctor(
       baseOptions(makeHome(), { readLaunchdState: async () => launchdState({ running: false, pid: null, lastExitCode: 1, print: { code: 0, stdout: "\tlast exit code = 1\n", stderr: "" } }) }),
     );
     expect(byId(crashed, "launchd").status).toBe("fail");
-    expect(byId(crashed, "launchd").fix).toContain("agy-hub logs");
+    expect(byId(crashed, "launchd").fix).toContain("herald logs");
     expect(crashed.ok).toBe(false);
 
     const broken = await runDoctor(baseOptions(makeHome(), { readLaunchdState: async () => { throw new Error("launchctl: Command failed"); } }));
@@ -590,13 +651,183 @@ describe("runDoctor", () => {
       }),
     );
     const text = formatDoctorReport(result);
-    expect(text).toContain("agy-hub doctor — problems found");
+    expect(text).toContain("herald doctor — problems found");
     expect(text).toMatch(/\[WARN\] launchd service: launchd agent not installed/);
     expect(text).toMatch(/\[FAIL\] agy CLI: /);
     expect(text).toMatch(/\[skip\] agy acp handshake: skipped/);
-    expect(text).toMatch(/14 check\(s\): 10 ok, 1 warning\(s\), 2 failed, 1 skipped/);
-    expect(text).toMatch(/fix: Run `agy-hub service install`/);
+    expect(text).toMatch(/15 check\(s\): 11 ok, 1 warning\(s\), 2 failed, 1 skipped/);
+    expect(text).toMatch(/fix: Run `herald service install`/);
   });
+
+  // ---- systemd check (Task 46): on Linux it replaces the launchd check ----
+
+  function systemdState(overrides: Partial<SystemdServiceState> = {}): SystemdServiceState {
+    return {
+      state: "running",
+      installed: true,
+      loaded: true,
+      running: true,
+      pid: 4321,
+      enabled: true,
+      activeState: "active",
+      unit: "herald.test.service",
+      unitPath: "/home/someone/.config/systemd/user/herald.test.service",
+      isEnabled: { code: 0, stdout: "enabled\n", stderr: "" },
+      isActive: { code: 0, stdout: "active\n", stderr: "" },
+      ...overrides,
+    };
+  }
+
+  test("describeSystemdState maps the four states with the launchd wording", () => {
+    expect(describeSystemdState(systemdState({ installed: false, loaded: false, running: false, pid: null, state: "not-installed", activeState: "inactive" }))).toMatchObject({
+      status: "warn",
+      state: "not-installed",
+    });
+    expect(describeSystemdState(systemdState({ loaded: false, running: false, pid: null, enabled: false, state: "stopped", activeState: "inactive" }))).toMatchObject({
+      status: "warn",
+      state: "stopped",
+    });
+    expect(describeSystemdState(systemdState())).toMatchObject({ status: "ok", state: "running" });
+    expect(describeSystemdState(systemdState({ running: false, pid: null, state: "loaded-not-running", activeState: "failed" }))).toMatchObject({
+      status: "fail",
+      state: "loaded-not-running",
+    });
+  });
+
+  test("on Linux the systemd check replaces the launchd check and reads the injected state", async () => {
+    const home = makeHome();
+    let seen: { profile: string; osHomeDir: string; env: Record<string, string | undefined> } | null = null;
+    const result = await runDoctor(
+      baseOptions(home, {
+        platform: "linux",
+        readSystemdState: async (opts) => {
+          seen = opts;
+          return systemdState();
+        },
+      }),
+    );
+    expect(result.checks.map((check) => check.id)).toEqual([
+      "bun",
+      "node24",
+      "agy-binary",
+      "agy-acp",
+      "config",
+      "projects",
+      "cron",
+      "env-perms",
+      "hooks",
+      "memory",
+      "skills",
+      "curator",
+      "telegram",
+      "sqlite",
+      "systemd",
+    ]);
+    const check = byId(result, "systemd");
+    expect(check.label).toBe("systemd service");
+    expect(check.status).toBe("ok");
+    expect(check.summary).toBe("running (pid 4321)");
+    expect(check.detail).toContain("profile test, unit /home/someone/.config/systemd/user/herald.test.service, enabled at login");
+    expect(check.fix).toBeUndefined();
+    expect(result.ok).toBe(true);
+    expect(seen).toMatchObject({ profile: "test", osHomeDir: home });
+    expect(seen!.env.HOME).toBe(home);
+    expect(JSON.stringify(result)).not.toContain(DAEMON_TOKEN);
+  });
+
+  test("systemd: warn when not installed or stopped; fail when loaded but not running; a systemctl error warns", async () => {
+    const notInstalled = await runDoctor(
+      baseOptions(makeHome(), {
+        platform: "linux",
+        readSystemdState: async () => systemdState({ installed: false, loaded: false, running: false, pid: null, state: "not-installed", activeState: "inactive" }),
+      }),
+    );
+    expect(byId(notInstalled, "systemd").status).toBe("warn");
+    expect(byId(notInstalled, "systemd").summary).toContain("systemd user unit not installed");
+    expect(byId(notInstalled, "systemd").fix).toContain("herald service install");
+    expect(notInstalled.ok).toBe(true);
+
+    const stopped = await runDoctor(
+      baseOptions(makeHome(), {
+        platform: "linux",
+        readSystemdState: async () => systemdState({ loaded: false, running: false, pid: null, enabled: false, state: "stopped", activeState: "inactive" }),
+      }),
+    );
+    expect(byId(stopped, "systemd").status).toBe("warn");
+    expect(byId(stopped, "systemd").summary).toContain("installed but stopped");
+    expect(byId(stopped, "systemd").fix).toContain("herald service start");
+    expect(byId(stopped, "systemd").detail).toContain("not enabled");
+    expect(stopped.ok).toBe(true);
+
+    const crashed = await runDoctor(
+      baseOptions(makeHome(), {
+        platform: "linux",
+        readSystemdState: async () => systemdState({ running: false, pid: null, state: "loaded-not-running", activeState: "failed" }),
+      }),
+    );
+    expect(byId(crashed, "systemd").status).toBe("fail");
+    expect(byId(crashed, "systemd").summary).toBe("loaded but not running (state failed)");
+    expect(byId(crashed, "systemd").fix).toContain("journalctl --user -u herald.test.service");
+    expect(byId(crashed, "systemd").fix).toContain("herald logs");
+    expect(crashed.ok).toBe(false);
+
+    const broken = await runDoctor(
+      baseOptions(makeHome(), { platform: "linux", readSystemdState: async () => { throw new Error("systemctl: Command failed"); } }),
+    );
+    expect(byId(broken, "systemd").status).toBe("warn");
+    expect(byId(broken, "systemd").summary).toContain("systemctl query failed");
+    expect(broken.ok).toBe(true);
+  });
+
+  test("systemd: without systemctl on PATH and no injected reader the check warns instead of running anything", async () => {
+    const result = await runDoctor(baseOptions(makeHome(), { platform: "linux", readSystemdState: undefined }));
+    expect(byId(result, "systemd").status).toBe("warn");
+    expect(byId(result, "systemd").summary).toContain("`systemctl` was not found on PATH");
+    expect(byId(result, "systemd").fix).toContain("herald daemon");
+    expect(result.ok).toBe(true);
+  });
+
+  test("systemd detail carries systemctl stderr but never a secret", async () => {
+    const home = makeHome();
+    writeFileSync(join(home, "daemon.token"), DAEMON_TOKEN, { mode: 0o600 });
+    const result = await runDoctor(
+      baseOptions(home, {
+        platform: "linux",
+        readSystemdState: async () => systemdState({ isActive: { code: 0, stdout: "active\n", stderr: `could not read ${DAEMON_TOKEN}` } }),
+      }),
+    );
+    expect(byId(result, "systemd").detail).toContain("systemctl: could not read [REDACTED]");
+    expect(JSON.stringify(result)).not.toContain(DAEMON_TOKEN);
+  });
+
+  test("formatDoctorReport shows the systemd row on Linux", async () => {
+    const result = await runDoctor(
+      baseOptions(makeHome(), {
+        platform: "linux",
+        readSystemdState: async () => systemdState({ installed: false, loaded: false, running: false, pid: null, state: "not-installed", activeState: "inactive" }),
+      }),
+    );
+    const text = formatDoctorReport(result);
+    expect(text).toMatch(/\[WARN\] systemd service: systemd user unit not installed/);
+    expect(text).toContain("15 check(s): 13 ok, 1 warning(s), 0 failed, 1 skipped");
+    expect(text).not.toContain("launchd service");
+  });
+
+  test("on macOS the systemd check never runs and the launchd check is unchanged", async () => {
+    let called = false;
+    const result = await runDoctor(
+      baseOptions(makeHome(), {
+        readSystemdState: async () => {
+          called = true;
+          return systemdState();
+        },
+      }),
+    );
+    expect(called).toBe(false);
+    expect(result.checks.some((check) => check.id === "systemd")).toBe(false);
+    expect(byId(result, "launchd").status).toBe("ok");
+  });
+
 });
 
 describe("curator check (Task 17)", () => {
@@ -629,7 +860,7 @@ describe("curator check (Task 17)", () => {
     expect(paused.status).toBe("warn");
     expect(paused.summary).toContain("paused, last sweep 1h ago, next sweep paused");
     expect(paused.detail).toContain("the curator is paused: no automatic sweep runs");
-    expect(paused.fix).toContain("agy-hub curator resume");
+    expect(paused.fix).toContain("herald curator resume");
   });
 
   test("a pending proposal older than 7 days -> warn; a fresh one only counted; inverted thresholds -> warn", async () => {
@@ -641,7 +872,7 @@ describe("curator check (Task 17)", () => {
     const stale = byId(await runDoctor(baseOptions(home, { now: () => NOW + 8 * DAY })), "curator");
     expect(stale.status).toBe("warn");
     expect(stale.detail).toContain("pending skill proposals older than 7 days: ");
-    expect(stale.fix).toContain("agy-hub skill proposals list");
+    expect(stale.fix).toContain("herald skill proposals list");
 
     const inverted = makeHome({ skills: { curator: { staleAfterDays: 90, archiveAfterDays: 90 } } });
     const check = byId(await runDoctor(baseOptions(inverted, { now: () => NOW })), "curator");
@@ -657,7 +888,7 @@ describe("curator check (Task 17)", () => {
     const curatorOff = byId(await runDoctor(baseOptions(makeHome({ skills: { curator: { enabled: false } } }))), "curator");
     expect(curatorOff.status).toBe("skip");
     expect(curatorOff.summary).toBe("skipped: curator disabled in config");
-    const broken = mkdtempSync(join(tmpdir(), "agyhub-doctor-curatorcfg-"));
+    const broken = mkdtempSync(join(tmpdir(), "herald-doctor-curatorcfg-"));
     tempDirs.push(broken);
     ensureUserDirs(broken);
     writeFileSync(join(broken, "config.json"), "{ not json");
@@ -681,7 +912,7 @@ describe("skills check", () => {
   });
 
   test("config.json invalid -> skip", async () => {
-    const home = mkdtempSync(join(tmpdir(), "agyhub-doctor-skillscfg-"));
+    const home = mkdtempSync(join(tmpdir(), "herald-doctor-skillscfg-"));
     tempDirs.push(home);
     ensureUserDirs(home);
     writeFileSync(join(home, "config.json"), "{ not json");
@@ -803,7 +1034,7 @@ describe("skills check", () => {
     expect(check.summary).toContain("2 pending proposal(s)");
     expect(check.detail).toContain("pending skill proposals: p_1_aaaaaa, p_2_bbbbbb");
     expect(check.detail).not.toContain("p_3_cccccc");
-    expect(check.fix).toContain("agy-hub skill proposals list");
+    expect(check.fix).toContain("herald skill proposals list");
     expect(result.ok).toBe(true); // warnings exit 0
   });
 
@@ -853,7 +1084,7 @@ describe("skills check", () => {
 
 describe("defaultQuickCheck", () => {
   test("reports a non-ok verdict for garbage and never creates a missing database", () => {
-    const dir = mkdtempSync(join(tmpdir(), "agyhub-doctor-qc-"));
+    const dir = mkdtempSync(join(tmpdir(), "herald-doctor-qc-"));
     tempDirs.push(dir);
     writeFileSync(join(dir, "garbage.db"), "\0\0\0not sqlite");
     const verdict = defaultQuickCheck(join(dir, "garbage.db"));

@@ -1,7 +1,7 @@
-# `agy-hub` Memory Facts: Patch, Consolidation at the Limit, Project Facts — Design
+# `herald` Memory Facts: Patch, Consolidation at the Limit, Project Facts — Design
 
 **Date:** 2026-12-17
-**Repository:** `/Users/Shared/agy-hub` (Bun + TypeScript, MIT)
+**Repository:** `antigravity-herald` (Bun + TypeScript, MIT)
 **Parent specs:** `2026-12-14-agy-hub-design.md` (MVP), `2026-12-15-agy-hub-chat-ops-design.md` §7 (memory and persona), `2026-12-15-agy-hub-skills-design.md` (ledger, backups, reflector pattern)
 **Status:** approved scope (maintainer, 2026-12-17): a + b + c — consolidation when a fact file is at its limit, a `patch` operation, project-scoped facts for task workers.
 
@@ -15,26 +15,26 @@ The three fact files (`soul.md`, `user.md`, `memory.md`) shipped with chat-ops (
 2. **Corrections are remove + add.** A fact that is still true but wrong in a detail (a port, a name) has to be removed and re-added; the chat protocol only knows `add` and `remove`.
 3. **Facts are global only.** Workers and judges get the workflow text and the skills appendix, never the facts that hold for one repository (`release is `bun release`, never `npm``), because `user.md` / `memory.md` are the hub assistant's and cron's, not a project's.
 
-This design adds: `agy-hub memory patch`, `agy-hub memory consolidate` (an ephemeral read-only `agy` session rewrites the file inside the limit; the CLI validates, backs up and writes atomically), and project facts (`~/.agy-hub/projects/<slug>/memory.md`) that reach every task worker and judge of that project.
+This design adds: `herald memory patch`, `herald memory consolidate` (an ephemeral read-only `agy` session rewrites the file inside the limit; the CLI validates, backs up and writes atomically), and project facts (`~/.herald/projects/<slug>/memory.md`) that reach every task worker and judge of that project.
 
 ## 2. Verified facts (code, 2026-12-17)
 
 - `src/memory.ts`: `MEMORY_FILE_SPECS` (soul/user/memory, limit keys `soulMaxChars` 1500, `userMaxChars` 2500, `memoryMaxChars` 2500 — `src/config.ts` `memorySchema`); `appendMemoryFact(raw, fact, kind, limit)` refuses a duplicate and an over-limit result (`memory.ts:231-253`); `removeMemoryLines(raw, substring, kind)` removes every visible entry line containing the substring (`memory.ts:271-291`); `memoryEntryLines`, `lineScan` (per-line visibility under HTML comments); `writeMemoryFileAtomic` (tmp + rename, keeps mode); `loadMemoryFiles` clamps each text to its limit and emits `memoryFileWarning` per truncated file.
 - `src/hub/prompt.ts:19-24` `renderMemoryProtocolLine` — the chat protocol: save with `memory add`, replace or remove with `memory remove`, keep within limits (`memory show`). Injected always (`prompt.ts:157-159`).
-- `src/cli.ts:2294-2380` — `memory show|add|remove|path`; writes refuse under `AGY_HUB_ROLE` ∈ {worker, judge, reflector, curator} (`cli.ts:2358`).
+- `src/cli.ts:2294-2380` — `memory show|add|remove|path`; writes refuse under `HERALD_ROLE` ∈ {worker, judge, reflector, curator} (`cli.ts:2358`).
 - `src/doctor.ts:484-514` — the `memory` check: unreadable / truncated files with the fix line.
 - Workers: `src/kanban/worker.ts:703-720` `renderTaskSkillsAppendix` → `composeWorkerSystemPromptAppend(workflowText, skillsAppendix)` (`src/skills/render.ts:103-105`) → `runner.startSession({ cwd, systemPromptAppend })` / `loadSession(…, { systemPromptAppend })` (`worker.ts:816-820`). No facts reach the worker.
 - Judge: a separate `judgeRunner` (`src/daemon.ts:548`) with its own `systemPromptAppend` over the diff — no facts either.
-- Reflector: one ephemeral read-only `AgyAcpRunner` per reflection, `models.reflector`, cwd = hub home, `AGY_HUB_ROLE=reflector` (`src/daemon.ts:588-600`), fire-and-forget, bounded by `skills.reflectorTimeoutSec`. The pattern to reuse for consolidation.
-- Ledger and backups: `src/skills/ledger.ts` — `appendLedger(homeDir, entry)`, `createBackup`, `restoreBackup`, `listBackups`, `newLedgerId`; `agy-hub skill log` and `skill rollback <name> --entry <id>` read them.
-- Project home layout: project skills live in `~/.agy-hub/projects/<slug>/skills/` (`src/skills/store.ts:90-92`); `findProjectByPath(config, cwd)` resolves the project of a path (`store.ts:512`).
+- Reflector: one ephemeral read-only `AgyAcpRunner` per reflection, `models.reflector`, cwd = hub home, `HERALD_ROLE=reflector` (`src/daemon.ts:588-600`), fire-and-forget, bounded by `skills.reflectorTimeoutSec`. The pattern to reuse for consolidation.
+- Ledger and backups: `src/skills/ledger.ts` — `appendLedger(homeDir, entry)`, `createBackup`, `restoreBackup`, `listBackups`, `newLedgerId`; `herald skill log` and `skill rollback <name> --entry <id>` read them.
+- Project home layout: project skills live in `~/.herald/projects/<slug>/skills/` (`src/skills/store.ts:90-92`); `findProjectByPath(config, cwd)` resolves the project of a path (`store.ts:512`).
 - Pinning tests: `test/cli.test.ts` asserts the README documents every help-text command and flag; `test/examples.test.ts` runs every example config through `loadConfig`.
 
 ## 3. Design
 
 ### 3.1 `memory patch` (gap 2)
 
-CLI: `agy-hub memory patch "<old>" --with "<new>" [--to user|memory] [--project <slug>]`.
+CLI: `herald memory patch "<old>" --with "<new>" [--to user|memory] [--project <slug>]`.
 
 Core (`src/memory.ts`): `patchMemoryLine(raw, oldText, newText, fileLabel, limit): MemoryPatchResult` (`{ raw, patched: 1 } | { error }`; `fileLabel` is the display name used in errors — `user.md`, `memory.md` or `projects/<slug>/memory.md`):
 
@@ -52,7 +52,7 @@ Chat protocol (`renderMemoryProtocolLine`): `Correct an entry with <cli> memory 
 
 ### 3.2 Project facts (gap 3)
 
-**File:** `~/.agy-hub/projects/<slug>/memory.md` — `projectMemoryPath(homeDir, slug)`. Created lazily by the first `memory add … --project <slug>` from a comment-only template (`PROJECT_MEMORY_TEMPLATE`: `<!-- projects/<slug>/memory.md: what is true about this repository in every task … -->`), mode 0600, parent directories created. `init` does not create it (a project without facts has no file, and nothing is appended to any prompt).
+**File:** `~/.herald/projects/<slug>/memory.md` — `projectMemoryPath(homeDir, slug)`. Created lazily by the first `memory add … --project <slug>` from a comment-only template (`PROJECT_MEMORY_TEMPLATE`: `<!-- projects/<slug>/memory.md: what is true about this repository in every task … -->`), mode 0600, parent directories created. `init` does not create it (a project without facts has no file, and nothing is appended to any prompt).
 
 **Loader:** `loadProjectMemory(homeDir, slug, config): ProjectMemoryStatus` — `{ slug, path, exists, unreadable, text, chars, limit, truncated }` with `limit = config.memory.projectMaxChars` (new key, default 1500). Never throws, same semantics as `loadMemoryFiles` for one file (missing → `exists false`, unreadable → `exists true, unreadable true`, text `""`; comment-stripped and clamped).
 
@@ -65,18 +65,18 @@ Chat protocol (`renderMemoryProtocolLine`): `Correct an entry with <cli> memory 
 
 **CLI:** `memory show | add | remove | patch | path | consolidate` all take `[--project <slug>]`. `--project` must be a configured project slug (`config.projects[].slug`); otherwise `error: unknown project "<slug>" (configured: a, b)` exit 1. `memory show` without `--project` prints the three global files and then one line per project file that exists: `projects/<slug>/memory.md  <chars>/<limit> chars (memory.projectMaxChars)`. `memory path --project <slug>` prints the project file path.
 
-**Doctor:** the `memory` check also walks `config.projects`, reporting unreadable and truncated project files with the same fix lines (`run "agy-hub memory show --project <slug>" and shorten it`), and — new, for every file including the global ones — a warning at ≥ 90 % of the limit: `<file> is at <chars>/<limit> chars; run "agy-hub memory consolidate --to <kind> [--project <slug>]" before it fills up`.
+**Doctor:** the `memory` check also walks `config.projects`, reporting unreadable and truncated project files with the same fix lines (`run "herald memory show --project <slug>" and shorten it`), and — new, for every file including the global ones — a warning at ≥ 90 % of the limit: `<file> is at <chars>/<limit> chars; run "herald memory consolidate --to <kind> [--project <slug>]" before it fills up`.
 
 ### 3.3 `memory consolidate` (gap 1)
 
-CLI: `agy-hub memory consolidate [--to user|memory] [--project <slug>] [--dry-run]`. Neither flag → the global `memory.md`; `--project <slug>` → that project's file (then `--to` is a usage error). (`soul.md` is persona prose, not entries — `--to soul` is refused: `error: consolidate works on entry files (user, memory, project facts)`.)
+CLI: `herald memory consolidate [--to user|memory] [--project <slug>] [--dry-run]`. Neither flag → the global `memory.md`; `--project <slug>` → that project's file (then `--to` is a usage error). (`soul.md` is persona prose, not entries — `--to soul` is refused: `error: consolidate works on entry files (user, memory, project facts)`.)
 
 Procedure (CLI, deterministic parts in `src/memory.ts` / a new `src/memory/consolidate.ts`):
 
 1. **Inputs.** Read the file; entries = `memoryEntryLines(raw)`; comments = the raw text's comment blocks (kept verbatim). Empty entry list → exit 1 `nothing to consolidate`.
-2. **Session.** One ephemeral read-only `AgyAcpRunner`, the reflector's setup (`src/daemon.ts:588-600`) with `AGY_HUB_ROLE=curator`, `models.curator`, cwd = hub home, no tools, timeout `memory.consolidateTimeoutSec` (new, default 120). The prompt carries: the file's purpose line (from the spec label), the entries numbered, the limit, and the rule — *merge what overlaps, reword what is verbose, drop nothing that is still true; short declarative entries, one fact per line, same language as the entries; output the new file between `<<<MEMORY` and `MEMORY>>>`, nothing else*. The assistant's own instruction is to run it when `add` refuses because of the limit, then retry the add.
+2. **Session.** One ephemeral read-only `AgyAcpRunner`, the reflector's setup (`src/daemon.ts:588-600`) with `HERALD_ROLE=curator`, `models.curator`, cwd = hub home, no tools, timeout `memory.consolidateTimeoutSec` (new, default 120). The prompt carries: the file's purpose line (from the spec label), the entries numbered, the limit, and the rule — *merge what overlaps, reword what is verbose, drop nothing that is still true; short declarative entries, one fact per line, same language as the entries; output the new file between `<<<MEMORY` and `MEMORY>>>`, nothing else*. The assistant's own instruction is to run it when `add` refuses because of the limit, then retry the add.
 3. **Validation** (any failure → exit 1, file untouched, the model output is not written): the output has both markers; the body, after `stripHtmlComments`, has at least one entry line and every non-blank line starts with `- `; `memoryContributionChars(result) ≤ limit`; the result differs from the current visible text; no redacted secret in the result (`src/redact.ts` — the same check every skill write passes); the number of entries did not grow (a consolidation makes room, it does not add facts). *As built (Task 30):* a repeated entry is refused too (`memory add` refuses an exact duplicate), and a proposal that only reorders the entries or changes blank lines is refused as "the same as the current one".
-4. **Backup + ledger + write.** `appendLedger(homeDir, { op: "memory_consolidate", skillId: "memory/<kind>" | "memory/project/<slug>", … })` after `createBackup` of the current file (`~/.agy-hub/backups/<ledgerId>-memory-<kind>.md`, through the existing helpers with `skillId = memory/<kind>` so `skill rollback memory/<kind> --entry <ledgerId>` restores it); then `writeMemoryFileAtomic(path, result)`. *As built (Task 30):* a memory file is ONE file, so the backup is a single-file record (JSON, mode 0600) under `<home>/skills/.backups/` written through the ledger's file-backup helpers with `skillId = memory/<kind>`; the rollback command is exactly as specified.
+4. **Backup + ledger + write.** `appendLedger(homeDir, { op: "memory_consolidate", skillId: "memory/<kind>" | "memory/project/<slug>", … })` after `createBackup` of the current file (`~/.herald/backups/<ledgerId>-memory-<kind>.md`, through the existing helpers with `skillId = memory/<kind>` so `skill rollback memory/<kind> --entry <ledgerId>` restores it); then `writeMemoryFileAtomic(path, result)`. *As built (Task 30):* a memory file is ONE file, so the backup is a single-file record (JSON, mode 0600) under `<home>/skills/.backups/` written through the ledger's file-backup helpers with `skillId = memory/<kind>`; the rollback command is exactly as specified.
 5. **Output.** `consolidated <file>: <before> → <after> chars (<limit>), entries <n1> → <n2>, backup <ledgerId>`; `--dry-run` prints the same line prefixed `would ` and writes nothing (no ledger, no backup).
 
 Failure isolation: a model that cannot be reached (geo-block, quota, auth), a timeout, a daemon-less machine, invalid output — the file is never touched; the error names the step. The hub chat sees the exit code and can tell the user; the next `add` retry is the assistant's job (protocol line).
@@ -90,7 +90,7 @@ Chat protocol (`renderMemoryProtocolLine`) gains: `When memory add refuses becau
 | `memory.projectMaxChars` | `1500` | Limit of one project facts file, chars after comments. |
 | `memory.consolidateTimeoutSec` | `120` | Bound of the consolidation session. |
 
-No new model key: consolidation uses `models.curator` (`gemini-4-hydrogen-low` by default) under `AGY_HUB_ROLE=curator`.
+No new model key: consolidation uses `models.curator` (`gemini-4-hydrogen-low` by default) under `HERALD_ROLE=curator`.
 
 ## 5. CLI surface (help text, README table and `test/cli.test.ts` change together)
 
@@ -136,5 +136,5 @@ memory path [--file soul|user|memory] [--project <slug>]
 ## 9. Out of scope
 
 - A reflector that learns project facts automatically (the reflector writes skills only).
-- Facts for cron jobs per project; facts search (`agy-hub search` stays over tasks and chat).
+- Facts for cron jobs per project; facts search (`herald search` stays over tasks and chat).
 - Import/export of facts from Hermes memory files.

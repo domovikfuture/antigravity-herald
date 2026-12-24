@@ -382,7 +382,7 @@ export interface AgyAcpRunnerOptions {
   model?: string;
   /** Secret values redacted from previews, error messages, and stderr tails. */
   secretValues?: string[];
-  /** clientInfo sent during initialize; default { name: "agy-hub", version: "0.1.0" }. */
+  /** clientInfo sent during initialize; default { name: "herald", version: "0.1.0" }. */
   clientInfo?: { name: string; version: string };
   /** Default 30000 ms for the initialize handshake. */
   initializeTimeoutMs?: number;
@@ -929,7 +929,7 @@ export class AgyAcpRunner implements AgentRunner {
       );
 
       const initializeTimeoutMs = this.options.initializeTimeoutMs ?? DEFAULT_INITIALIZE_TIMEOUT_MS;
-      const clientInfo = this.options.clientInfo ?? { name: "agy-hub", version: "0.1.0" };
+      const clientInfo = this.options.clientInfo ?? { name: "herald", version: "0.1.0" };
       const request = this.agentlessInitialize(conn.agent, clientInfo);
       const response = await withTimeout(
         request,

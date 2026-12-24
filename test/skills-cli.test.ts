@@ -1,4 +1,4 @@
-// Task 14 step 5: the read-only `agy-hub skill` CLI (list / show / validate / log).
+// Task 14 step 5: the read-only `herald skill` CLI (list / show / validate / log).
 // Same style as test/cli.test.ts: runCli with a capturing fake io, temp hub
 // homes via mkdtempSync, a minimal valid config.json per home.
 
@@ -53,12 +53,12 @@ function makeIO(overrides: Partial<CliIO> = {}): FakeIO {
     stdin: process.stdin,
     stdout: stream(outChunks),
     stderr: stream(errChunks),
-    env: { HOME: makeTempDir("agyhub-skill-oshome-") },
+    env: { HOME: makeTempDir("herald-skill-oshome-") },
     isTTY: false,
     uid: typeof process.getuid === "function" ? process.getuid() : 501,
     bunPath: "/fake/bun",
-    cliScriptPath: "/fake/agy-hub/src/cli.ts",
-    cwd: makeTempDir("agyhub-skill-cwd-"), // plain dir: no repo tier up the tree
+    cliScriptPath: "/fake/herald/src/cli.ts",
+    cwd: makeTempDir("herald-skill-cwd-"), // plain dir: no repo tier up the tree
     out: () => outChunks.join(""),
     err: () => errChunks.join(""),
   };
@@ -89,7 +89,7 @@ function writeSkill(parent: string, name: string, description = `Use when the ${
 
 describe("skill list", () => {
   test("human output: every skill with scope, name, description, shadowed/disabled suffixes, then problems", async () => {
-    const home = makeTempDir("agyhub-skill-list-");
+    const home = makeTempDir("herald-skill-list-");
     writeConfig(home, {
       skills: { disabled: ["alpha"] },
       projects: [{ slug: "web", paths: [join(home, "web")] }],
@@ -114,7 +114,7 @@ describe("skill list", () => {
   });
 
   test("--json returns { skills, problems } records with the pinned shape", async () => {
-    const home = makeTempDir("agyhub-skill-list-json-");
+    const home = makeTempDir("herald-skill-list-json-");
     writeConfig(home);
     writeSkill(join(home, "skills"), "solo", "Use when the solo skill applies.");
     const io = makeIO();
@@ -139,7 +139,7 @@ describe("skill list", () => {
   });
 
   test("--scope filters skills and problems", async () => {
-    const home = makeTempDir("agyhub-skill-list-scope-");
+    const home = makeTempDir("herald-skill-list-scope-");
     writeConfig(home, { projects: [{ slug: "web", paths: [join(home, "web")] }] });
     writeSkill(join(home, "skills"), "pro", "Use when the profile skill applies.");
     writeSkill(join(home, "projects", "web", "skills"), "proj", "Use when the project skill applies.");
@@ -154,9 +154,9 @@ describe("skill list", () => {
   });
 
   test("repo tier is discovered from io.cwd and hidden when skillsRepo is off", async () => {
-    const home = makeTempDir("agyhub-skill-list-repo-");
+    const home = makeTempDir("herald-skill-list-repo-");
     writeConfig(home);
-    const repo = makeTempDir("agyhub-skill-repo-");
+    const repo = makeTempDir("herald-skill-repo-");
     mkdirSync(join(repo, ".agents", "skills"), { recursive: true });
     writeSkill(join(repo, ".agents", "skills"), "repo-only", "Use when the repo skill applies.");
 
@@ -165,17 +165,17 @@ describe("skill list", () => {
     expect(io.out()).toContain(`repo\trepo-only\tUse when the repo skill applies.\n`);
 
     writeConfig(home, { projects: [{ slug: "web", paths: [repo], skillsRepo: "off" }] });
-    const gated = makeIO({ cwd: repo, env: { HOME: makeTempDir("agyhub-skill-oshome-"), AGY_HUB_PROJECT: "web" } });
+    const gated = makeIO({ cwd: repo, env: { HOME: makeTempDir("herald-skill-oshome-"), HERALD_PROJECT: "web" } });
     expect(await runCli(["--home", home, "skill", "list"], gated)).toBe(0);
     expect(gated.out()).toBe("No skills found.\n");
   });
 
   test("--project <slug> loads the cwd's repo tier only when cwd is inside that project (mirrors skill show)", async () => {
-    const home = makeTempDir("agyhub-skill-list-explicit-");
-    const projectPath = makeTempDir("agyhub-skill-project-");
+    const home = makeTempDir("herald-skill-list-explicit-");
+    const projectPath = makeTempDir("herald-skill-project-");
     writeConfig(home, { projects: [{ slug: "web", paths: [projectPath] }, { slug: "other", paths: [join(home, "other")] }] });
     // A repo unrelated to the `web` project's configured paths.
-    const strayRepo = makeTempDir("agyhub-skill-repo-");
+    const strayRepo = makeTempDir("herald-skill-repo-");
     writeSkill(join(strayRepo, ".agents", "skills"), "stray", "Use when the stray repo skill applies.");
     // A repo inside the `web` project's paths.
     const webRepo = join(projectPath, "site");
@@ -206,24 +206,24 @@ describe("skill list", () => {
     expect(await runCli(["--home", home, "skill", "list"], plain)).toBe(0);
     expect(plain.out()).toContain("repo\tstray\tUse when the stray repo skill applies.\n");
 
-    // An env-selected project ($AGY_HUB_PROJECT) does not gate the repo tier
+    // An env-selected project ($HERALD_PROJECT) does not gate the repo tier
     // by cwd — the same rule resolveSkill applies.
-    const envIo = makeIO({ cwd: strayRepo, env: { HOME: makeTempDir("agyhub-skill-oshome-"), AGY_HUB_PROJECT: "web" } });
+    const envIo = makeIO({ cwd: strayRepo, env: { HOME: makeTempDir("herald-skill-oshome-"), HERALD_PROJECT: "web" } });
     expect(await runCli(["--home", home, "skill", "list"], envIo)).toBe(0);
     expect(envIo.out()).toContain("repo\tstray\tUse when the stray repo skill applies.\n");
   });
 
-  test("AGY_HUB_PROJECT selects the project tier without --project", async () => {
-    const home = makeTempDir("agyhub-skill-list-env-");
+  test("HERALD_PROJECT selects the project tier without --project", async () => {
+    const home = makeTempDir("herald-skill-list-env-");
     writeConfig(home, { projects: [{ slug: "web", paths: [join(home, "web")] }] });
     writeSkill(join(home, "projects", "web", "skills"), "env-skill", "Use when the env-selected skill applies.");
-    const io = makeIO({ env: { HOME: makeTempDir("agyhub-skill-oshome-"), AGY_HUB_PROJECT: "web" } });
+    const io = makeIO({ env: { HOME: makeTempDir("herald-skill-oshome-"), HERALD_PROJECT: "web" } });
     expect(await runCli(["--home", home, "skill", "list"], io)).toBe(0);
     expect(io.out()).toContain(`project\tenv-skill\tUse when the env-selected skill applies.\n`);
   });
 
   test("unknown project exits 1", async () => {
-    const home = makeTempDir("agyhub-skill-list-ghost-");
+    const home = makeTempDir("herald-skill-list-ghost-");
     writeConfig(home, { projects: [{ slug: "web", paths: [join(home, "web")] }] });
     const io = makeIO();
     expect(await runCli(["--home", home, "skill", "list", "--project", "ghost"], io)).toBe(1);
@@ -231,7 +231,7 @@ describe("skill list", () => {
   });
 
   test("empty catalog prints No skills found. and exits 0", async () => {
-    const home = makeTempDir("agyhub-skill-list-empty-");
+    const home = makeTempDir("herald-skill-list-empty-");
     writeConfig(home);
     const io = makeIO();
     expect(await runCli(["--home", home, "skill", "list"], io)).toBe(0);
@@ -245,7 +245,7 @@ describe("skill list", () => {
 
 describe("skill show", () => {
   function setup(): { home: string; dir: string } {
-    const home = makeTempDir("agyhub-skill-show-");
+    const home = makeTempDir("herald-skill-show-");
     writeConfig(home);
     const dir = writeSkill(join(home, "skills"), "deploy-checklist", "Use when finishing a task in gated mode.");
     writeFileSync(join(dir, "notes.md"), "notes\n", { mode: 0o600 });
@@ -273,9 +273,9 @@ describe("skill show", () => {
     expect(events[0]!.id).toBe("profile/deploy-checklist");
   });
 
-  test("AGY_HUB_ROLE=worker records the view event as agent", async () => {
+  test("HERALD_ROLE=worker records the view event as agent", async () => {
     const { home } = setup();
-    const io = makeIO({ env: { HOME: makeTempDir("agyhub-skill-oshome-"), AGY_HUB_ROLE: "worker" } });
+    const io = makeIO({ env: { HOME: makeTempDir("herald-skill-oshome-"), HERALD_ROLE: "worker" } });
     expect(await runCli(["--home", home, "skill", "show", "deploy-checklist"], io)).toBe(0);
     const { events } = readUsageEvents(home);
     expect(events[0]!.by).toBe("agent");
@@ -302,7 +302,7 @@ describe("skill show", () => {
 
 describe("skill validate", () => {
   test("valid skills -> OK line, exit 0", async () => {
-    const home = makeTempDir("agyhub-skill-validate-ok-");
+    const home = makeTempDir("herald-skill-validate-ok-");
     writeConfig(home);
     writeSkill(join(home, "skills"), "one", "Use when the one skill applies.");
     writeSkill(join(home, "skills"), "two", "Use when the two skill applies.");
@@ -312,7 +312,7 @@ describe("skill validate", () => {
   });
 
   test("a broken skill -> problem lines on stdout, error on stderr, exit 1", async () => {
-    const home = makeTempDir("agyhub-skill-validate-bad-");
+    const home = makeTempDir("herald-skill-validate-bad-");
     writeConfig(home);
     writeSkill(join(home, "skills"), "good", "Use when the good skill applies.");
     const badDir = join(home, "skills", "bad");
@@ -325,7 +325,7 @@ describe("skill validate", () => {
   });
 
   test("--json carries ok, skill ids and problems", async () => {
-    const home = makeTempDir("agyhub-skill-validate-json-");
+    const home = makeTempDir("herald-skill-validate-json-");
     writeConfig(home);
     writeSkill(join(home, "skills"), "fine", "Use when the fine skill applies.");
     const okIo = makeIO();
@@ -344,7 +344,7 @@ describe("skill validate", () => {
   });
 
   test("corrupt usage telemetry lines become a synthetic problem", async () => {
-    const home = makeTempDir("agyhub-skill-validate-corrupt-");
+    const home = makeTempDir("herald-skill-validate-corrupt-");
     writeConfig(home);
     writeSkill(join(home, "skills"), "fine", "Use when the fine skill applies.");
     mkdirSync(join(home, "skills"), { recursive: true, mode: 0o700 });
@@ -362,7 +362,7 @@ describe("skill validate", () => {
 
 describe("skill log", () => {
   test("empty ledger -> No skill ledger entries yet., exit 0", async () => {
-    const home = makeTempDir("agyhub-skill-log-empty-");
+    const home = makeTempDir("herald-skill-log-empty-");
     writeConfig(home);
     const io = makeIO();
     expect(await runCli(["--home", home, "skill", "log"], io)).toBe(0);
@@ -370,7 +370,7 @@ describe("skill log", () => {
   });
 
   test("entries print oldest first with ISO ts and [task]/[backup] suffixes; --lines windows from the end", async () => {
-    const home = makeTempDir("agyhub-skill-log-");
+    const home = makeTempDir("herald-skill-log-");
     writeConfig(home);
     appendLedger(home, { actor: "user", action: "create", skillId: "profile/alpha", summary: "created alpha", ts: 1_700_000_000 });
     appendLedger(home, {
@@ -403,7 +403,7 @@ describe("skill log", () => {
   });
 
   test("corrupt ledger lines are counted in a final note", async () => {
-    const home = makeTempDir("agyhub-skill-log-corrupt-");
+    const home = makeTempDir("herald-skill-log-corrupt-");
     writeConfig(home);
     mkdirSync(join(home, "skills"), { recursive: true, mode: 0o700 });
     appendFileSync(join(home, "skills", ".ledger.jsonl"), "garbage\n", { mode: 0o600 });
@@ -415,7 +415,7 @@ describe("skill log", () => {
   });
 
   test("invalid --lines exits 1 with the shared error text", async () => {
-    const home = makeTempDir("agyhub-skill-log-badlines-");
+    const home = makeTempDir("herald-skill-log-badlines-");
     writeConfig(home);
     const io = makeIO();
     expect(await runCli(["--home", home, "skill", "log", "--lines", "0"], io)).toBe(1);
@@ -429,7 +429,7 @@ describe("skill log", () => {
 
 describe("skill dispatch", () => {
   test("unknown subcommand exits 1 with the known list", async () => {
-    const home = makeTempDir("agyhub-skill-dispatch-");
+    const home = makeTempDir("herald-skill-dispatch-");
     writeConfig(home);
     const io = makeIO();
     expect(await runCli(["--home", home, "skill", "bogus"], io)).toBe(1);
@@ -445,7 +445,7 @@ describe("skill dispatch", () => {
   });
 
   test("invalid --scope exits 1", async () => {
-    const home = makeTempDir("agyhub-skill-scope-bad-");
+    const home = makeTempDir("herald-skill-scope-bad-");
     writeConfig(home);
     const io = makeIO();
     expect(await runCli(["--home", home, "skill", "list", "--scope", "everything"], io)).toBe(1);
@@ -470,7 +470,7 @@ describe("skill dispatch", () => {
   });
 
   test("a broken config.json surfaces as error: ... exit 1", async () => {
-    const home = makeTempDir("agyhub-skill-badconfig-");
+    const home = makeTempDir("herald-skill-badconfig-");
     mkdirSync(home, { recursive: true });
     writeFileSync(join(home, "config.json"), "{ not json");
     const io = makeIO();
@@ -480,7 +480,7 @@ describe("skill dispatch", () => {
   });
 
   test("unknown proposals subcommand exits 1", async () => {
-    const home = makeTempDir("agyhub-skill-proposals-dispatch-");
+    const home = makeTempDir("herald-skill-proposals-dispatch-");
     writeConfig(home);
     const io = makeIO();
     expect(await runCli(["--home", home, "skill", "proposals", "bogus"], io)).toBe(1);
@@ -498,7 +498,7 @@ describe("skill dispatch", () => {
 
 describe("skill create", () => {
   test("--file happy path: writes SKILL.md, ledger create entry, exact stdout line", async () => {
-    const home = makeTempDir("agyhub-skill-create-");
+    const home = makeTempDir("herald-skill-create-");
     writeConfig(home);
     const bodyFile = join(home, "body.md");
     writeFileSync(bodyFile, "Say hello warmly.\n", { mode: 0o600 });
@@ -522,7 +522,7 @@ describe("skill create", () => {
   });
 
   test("--stdin reads the body from io.stdin", async () => {
-    const home = makeTempDir("agyhub-skill-create-stdin-");
+    const home = makeTempDir("herald-skill-create-stdin-");
     writeConfig(home);
     const io = makeIO({ stdin: Readable.from(["Step A.\nStep B.\n"]) });
     expect(
@@ -533,7 +533,7 @@ describe("skill create", () => {
   });
 
   test("create on an existing skill falls back to patch append", async () => {
-    const home = makeTempDir("agyhub-skill-create-fallback-");
+    const home = makeTempDir("herald-skill-create-fallback-");
     writeConfig(home);
     writeSkill(join(home, "skills"), "greet");
     const io = makeIO({ stdin: Readable.from(["A late insight.\n"]) });
@@ -550,7 +550,7 @@ describe("skill create", () => {
   });
 
   test("a rejected lesson prints error: <reason> and exits 1 (reject ledger entry was written)", async () => {
-    const home = makeTempDir("agyhub-skill-create-reject-");
+    const home = makeTempDir("herald-skill-create-reject-");
     writeConfig(home);
     const io = makeIO({ stdin: Readable.from(["body\n"]) });
     expect(
@@ -563,7 +563,7 @@ describe("skill create", () => {
   });
 
   test("--scope project --project <slug> writes into the project tier", async () => {
-    const home = makeTempDir("agyhub-skill-create-project-");
+    const home = makeTempDir("herald-skill-create-project-");
     writeConfig(home, { projects: [{ slug: "web", paths: [join(home, "web")] }] });
     const io = makeIO({ stdin: Readable.from(["Do the web thing.\n"]) });
     expect(
@@ -577,7 +577,7 @@ describe("skill create", () => {
   });
 
   test("unknown project slug is rejected by the pipeline", async () => {
-    const home = makeTempDir("agyhub-skill-create-ghost-");
+    const home = makeTempDir("herald-skill-create-ghost-");
     writeConfig(home);
     const io = makeIO({ stdin: Readable.from(["body\n"]) });
     expect(
@@ -590,7 +590,7 @@ describe("skill create", () => {
   });
 
   test("usage errors", async () => {
-    const home = makeTempDir("agyhub-skill-create-usage-");
+    const home = makeTempDir("herald-skill-create-usage-");
     writeConfig(home);
 
     const noName = makeIO();
@@ -643,7 +643,7 @@ describe("skill create", () => {
 
 describe("skill patch", () => {
   test("append via --stdin: patched line, backup, patch ledger entry, usage event", async () => {
-    const home = makeTempDir("agyhub-skill-patch-");
+    const home = makeTempDir("herald-skill-patch-");
     writeConfig(home);
     writeSkill(join(home, "skills"), "notes", "Use when notes are needed.", "Base line.\n");
 
@@ -664,7 +664,7 @@ describe("skill patch", () => {
   });
 
   test("--mode replace-section --heading replaces the section", async () => {
-    const home = makeTempDir("agyhub-skill-patch-replace-");
+    const home = makeTempDir("herald-skill-patch-replace-");
     writeConfig(home);
     writeSkill(join(home, "skills"), "guide", "Use when guiding.", "## Setup\nDo setup.\n\n## Run\nRun it.\n");
 
@@ -680,7 +680,7 @@ describe("skill patch", () => {
   });
 
   test("patch on a missing skill rejects without creating it", async () => {
-    const home = makeTempDir("agyhub-skill-patch-missing-");
+    const home = makeTempDir("herald-skill-patch-missing-");
     writeConfig(home);
     const io = makeIO({ stdin: Readable.from(["text\n"]) });
     expect(await runCli(["--home", home, "skill", "patch", "ghost", "--stdin"], io)).toBe(1);
@@ -689,7 +689,7 @@ describe("skill patch", () => {
   });
 
   test("replace-section without --heading surfaces the pipeline reason", async () => {
-    const home = makeTempDir("agyhub-skill-patch-noheading-");
+    const home = makeTempDir("herald-skill-patch-noheading-");
     writeConfig(home);
     writeSkill(join(home, "skills"), "notes");
     const io = makeIO({ stdin: Readable.from(["text\n"]) });
@@ -698,7 +698,7 @@ describe("skill patch", () => {
   });
 
   test("usage errors: missing name, invalid --mode", async () => {
-    const home = makeTempDir("agyhub-skill-patch-usage-");
+    const home = makeTempDir("herald-skill-patch-usage-");
     writeConfig(home);
 
     const noName = makeIO({ stdin: Readable.from(["text\n"]) });
@@ -717,7 +717,7 @@ describe("skill patch", () => {
 
 describe("skill enable|disable", () => {
   test("disable writes skills.disabled and records the usage event; enable clears it", async () => {
-    const home = makeTempDir("agyhub-skill-disable-");
+    const home = makeTempDir("herald-skill-disable-");
     writeConfig(home);
     writeSkill(join(home, "skills"), "guard");
 
@@ -738,7 +738,7 @@ describe("skill enable|disable", () => {
   });
 
   test("--project <slug> resolves the project tier", async () => {
-    const home = makeTempDir("agyhub-skill-disable-project-");
+    const home = makeTempDir("herald-skill-disable-project-");
     writeConfig(home, { projects: [{ slug: "web", paths: [join(home, "web")] }] });
     writeSkill(join(home, "projects", "web", "skills"), "proj");
     const io = makeIO();
@@ -749,7 +749,7 @@ describe("skill enable|disable", () => {
   });
 
   test("unknown skill exits 1", async () => {
-    const home = makeTempDir("agyhub-skill-disable-ghost-");
+    const home = makeTempDir("herald-skill-disable-ghost-");
     writeConfig(home);
     const io = makeIO();
     expect(await runCli(["--home", home, "skill", "disable", "ghost"], io)).toBe(1);
@@ -757,9 +757,9 @@ describe("skill enable|disable", () => {
   });
 
   test("repo skills cannot be disabled", async () => {
-    const home = makeTempDir("agyhub-skill-disable-repo-");
+    const home = makeTempDir("herald-skill-disable-repo-");
     writeConfig(home);
-    const repo = makeTempDir("agyhub-skill-repo-disable-");
+    const repo = makeTempDir("herald-skill-repo-disable-");
     writeSkill(join(repo, ".agents", "skills"), "repo-only");
     const io = makeIO({ cwd: repo });
     expect(await runCli(["--home", home, "skill", "disable", "repo-only"], io)).toBe(1);
@@ -767,7 +767,7 @@ describe("skill enable|disable", () => {
   });
 
   test("missing name is a usage error", async () => {
-    const home = makeTempDir("agyhub-skill-disable-noname-");
+    const home = makeTempDir("herald-skill-disable-noname-");
     writeConfig(home);
     const io = makeIO();
     expect(await runCli(["--home", home, "skill", "disable"], io)).toBe(1);
@@ -781,7 +781,7 @@ describe("skill enable|disable", () => {
 
 describe("skill move", () => {
   function setup(): string {
-    const home = makeTempDir("agyhub-skill-move-");
+    const home = makeTempDir("herald-skill-move-");
     writeConfig(home, { projects: [{ slug: "web", paths: [join(home, "web")] }] });
     writeSkill(join(home, "skills"), "mover", "Use when moving things around.");
     return home;
@@ -842,7 +842,7 @@ describe("skill move", () => {
 
 describe("skill export", () => {
   test("copies the skill into <paths[0]>/.agents/skills/<name> and never overwrites", async () => {
-    const home = makeTempDir("agyhub-skill-export-");
+    const home = makeTempDir("herald-skill-export-");
     const projPath = join(home, "web");
     mkdirSync(projPath, { recursive: true });
     writeConfig(home, { projects: [{ slug: "web", paths: [projPath] }] });
@@ -858,7 +858,7 @@ describe("skill export", () => {
   });
 
   test("--to-repo or --to-dir is required (exactly one)", async () => {
-    const home = makeTempDir("agyhub-skill-export-usage-");
+    const home = makeTempDir("herald-skill-export-usage-");
     writeConfig(home);
     writeSkill(join(home, "skills"), "shared");
     const io = makeIO();
@@ -871,12 +871,12 @@ describe("skill export", () => {
   });
 
   test("--to-dir copies into <dir>/<name>/, a dir already named <name> is used as is, never overwrites", async () => {
-    const home = makeTempDir("agyhub-skill-export-dir-");
+    const home = makeTempDir("herald-skill-export-dir-");
     writeConfig(home);
     const dir = writeSkill(join(home, "skills"), "shared", "Use when sharing is caring.", "Step one.\n");
     mkdirSync(join(dir, "references"));
     writeFileSync(join(dir, "references", "notes.md"), "Notes.\n");
-    const target = makeTempDir("agyhub-skill-export-target-");
+    const target = makeTempDir("herald-skill-export-target-");
 
     const io = makeIO();
     expect(await runCli(["--home", home, "skill", "export", "shared", "--to-dir", join(target, "productivity")], io)).toBe(0);
@@ -898,10 +898,10 @@ describe("skill export", () => {
   });
 
   test("--force snapshots the previous copy into .backups/ before replacing it", async () => {
-    const home = makeTempDir("agyhub-skill-export-force-");
+    const home = makeTempDir("herald-skill-export-force-");
     writeConfig(home);
     writeSkill(join(home, "skills"), "shared", "Use when sharing is caring.", "New body.\n");
-    const target = makeTempDir("agyhub-skill-export-force-target-");
+    const target = makeTempDir("herald-skill-export-force-target-");
     const dest = join(target, "shared");
     mkdirSync(dest);
     writeFileSync(join(dest, "SKILL.md"), "---\nname: shared\ndescription: Use when the old copy is around.\n---\n\nOld body.\n");
@@ -940,7 +940,7 @@ describe("skill export", () => {
     expect(forced.out()).toContain("; backup .backups/");
 
     // A same-named folder that is not a skill copy is never replaced, even with --force.
-    const lookalike = makeTempDir("agyhub-skill-export-lookalike-");
+    const lookalike = makeTempDir("herald-skill-export-lookalike-");
     const folder = join(lookalike, "shared");
     mkdirSync(folder);
     writeFileSync(join(folder, "keep.txt"), "keep\n");
@@ -957,7 +957,7 @@ describe("skill export", () => {
 
 /** A Hermes-style skills tree: `skills/<category>/<name>/` plus flat dirs, one broken and one empty. */
 function makeHermesRoot(): string {
-  const root = makeTempDir("agyhub-hermes-skills-");
+  const root = makeTempDir("herald-hermes-skills-");
   const skill = (rel: string, lines: string[]): string => {
     const dir = join(root, ...rel.split("/"));
     mkdirSync(dir, { recursive: true });
@@ -986,7 +986,7 @@ function makeHermesRoot(): string {
 
 describe("skill import", () => {
   test("--dry-run lists every skill with the skip reasons and writes nothing", async () => {
-    const home = makeTempDir("agyhub-skill-import-dry-");
+    const home = makeTempDir("herald-skill-import-dry-");
     writeConfig(home);
     const root = makeHermesRoot();
     const io = makeIO();
@@ -1006,12 +1006,12 @@ describe("skill import", () => {
 
   // Task 27: --shorten-description — an over-long Hermes description is cut to its leading sentences.
   test("--shorten-description cuts an over-long description before validation; without the flag the skill is skipped as before", async () => {
-    const home = makeTempDir("agyhub-skill-import-shorten-");
+    const home = makeTempDir("herald-skill-import-shorten-");
     writeConfig(home);
     const FIRST = "Use when a release has to be rolled back to the previous tag.";
     const SECOND = `Triggers: ${'"rollback", '.repeat(14)}"revert".`;
     expect(FIRST.length + 1 + SECOND.length).toBeGreaterThan(200);
-    const root = makeTempDir("agyhub-hermes-long-");
+    const root = makeTempDir("herald-hermes-long-");
     const dir = join(root, "devops", "long-one");
     mkdirSync(dir, { recursive: true });
     writeFileSync(join(dir, "SKILL.md"), ["---", "name: long-one", `description: ${FIRST} ${SECOND}`, "version: 3", "---", "", "Body.", ""].join("\n"));
@@ -1049,7 +1049,7 @@ describe("skill import", () => {
   });
 
   test("the real import copies through the pipeline, ledgers each copy and lists the skills", async () => {
-    const home = makeTempDir("agyhub-skill-import-real-");
+    const home = makeTempDir("herald-skill-import-real-");
     writeConfig(home);
     const root = makeHermesRoot();
     const io = makeIO();
@@ -1079,7 +1079,7 @@ describe("skill import", () => {
   });
 
   test("an existing name is skipped; --force backs the old copy up first and rollback restores it", async () => {
-    const home = makeTempDir("agyhub-skill-import-force-");
+    const home = makeTempDir("herald-skill-import-force-");
     writeConfig(home);
     writeSkill(join(home, "skills"), "flat-skill", "Use when the hub already knew this skill.");
     const root = makeHermesRoot();
@@ -1106,7 +1106,7 @@ describe("skill import", () => {
   });
 
   test("exit 1 when nothing was imported; a dry run never exits 1", async () => {
-    const home = makeTempDir("agyhub-skill-import-none-");
+    const home = makeTempDir("herald-skill-import-none-");
     writeConfig(home);
     const root = makeHermesRoot();
     writeSkill(join(home, "skills"), "flat-skill");
@@ -1137,9 +1137,9 @@ describe("skill import", () => {
   });
 
   test("the default --from (~/.hermes/skills) needs --all; --scope project selects the project tier; a single skill dir needs no --all", async () => {
-    const home = makeTempDir("agyhub-skill-import-default-");
+    const home = makeTempDir("herald-skill-import-default-");
     writeConfig(home, { projects: [{ slug: "web", paths: [join(home, "web")] }] });
-    const osHome = makeTempDir("agyhub-skill-import-oshome-");
+    const osHome = makeTempDir("herald-skill-import-oshome-");
     const guard = makeIO({ env: { HOME: osHome } });
     expect(await runCli(["--home", home, "skill", "import", "--dry-run"], guard)).toBe(1);
     expect(guard.err()).toBe(`error: --from defaults to ${join(osHome, ".hermes", "skills")}; pass --all to import every skill found there\n`);
@@ -1181,7 +1181,7 @@ describe("skill import", () => {
 
 describe("skill rollback", () => {
   test("restores the previous bytes after two patches, newest backup by default", async () => {
-    const home = makeTempDir("agyhub-skill-rollback-");
+    const home = makeTempDir("herald-skill-rollback-");
     writeConfig(home);
     writeSkill(join(home, "skills"), "rb", "Use when rolling back.", "Original body.\n");
 
@@ -1204,7 +1204,7 @@ describe("skill rollback", () => {
   });
 
   test("--entry <ledger-id> restores exactly that snapshot", async () => {
-    const home = makeTempDir("agyhub-skill-rollback-entry-");
+    const home = makeTempDir("herald-skill-rollback-entry-");
     writeConfig(home);
     writeSkill(join(home, "skills"), "rb", "Use when rolling back.", "Original body.\n");
     const original = readFileSync(join(home, "skills", "rb", "SKILL.md"), "utf8");
@@ -1223,14 +1223,14 @@ describe("skill rollback", () => {
   });
 
   test("no backup and unknown --entry surface the pipeline errors", async () => {
-    const home = makeTempDir("agyhub-skill-rollback-none-");
+    const home = makeTempDir("herald-skill-rollback-none-");
     writeConfig(home);
     writeSkill(join(home, "skills"), "fresh");
     const none = makeIO();
     expect(await runCli(["--home", home, "skill", "rollback", "fresh"], none)).toBe(1);
     expect(none.err()).toBe('error: no backup to roll back to for "profile/fresh"\n');
 
-    const seeded = makeTempDir("agyhub-skill-rollback-unknown-entry-");
+    const seeded = makeTempDir("herald-skill-rollback-unknown-entry-");
     writeConfig(seeded);
     writeSkill(join(seeded, "skills"), "rb");
     const patchIo = makeIO({ stdin: Readable.from(["change\n"]) });
@@ -1247,19 +1247,19 @@ describe("skill rollback", () => {
 
 describe("skill proposals", () => {
   test("list is empty without proposals and works under any role", async () => {
-    const home = makeTempDir("agyhub-skill-proposals-empty-");
+    const home = makeTempDir("herald-skill-proposals-empty-");
     writeConfig(home);
     const io = makeIO();
     expect(await runCli(["--home", home, "skill", "proposals", "list"], io)).toBe(0);
     expect(io.out()).toBe("No skill proposals.\n");
 
-    const roleIo = makeIO({ env: { HOME: makeTempDir("agyhub-skill-oshome-"), AGY_HUB_ROLE: "curator" } });
+    const roleIo = makeIO({ env: { HOME: makeTempDir("herald-skill-oshome-"), HERALD_ROLE: "curator" } });
     expect(await runCli(["--home", home, "skill", "proposals", "list"], roleIo)).toBe(0);
     expect(roleIo.out()).toBe("No skill proposals.\n");
   });
 
   test("list prints one tab-separated line per proposal plus a skipped-file note", async () => {
-    const home = makeTempDir("agyhub-skill-proposals-list-");
+    const home = makeTempDir("herald-skill-proposals-list-");
     writeConfig(home);
     const first = saveProposal(home, {
       lessons: [{ op: "create", name: "greet", description: "Use when greeting someone.", body: "Say hi." }],
@@ -1285,7 +1285,7 @@ describe("skill proposals", () => {
   });
 
   test("list --json prints { proposals, corruptFiles }", async () => {
-    const home = makeTempDir("agyhub-skill-proposals-json-");
+    const home = makeTempDir("herald-skill-proposals-json-");
     writeConfig(home);
     const saved = saveProposal(home, {
       lessons: [{ op: "create", name: "greet", description: "Use when greeting someone.", body: "Say hi." }],
@@ -1301,7 +1301,7 @@ describe("skill proposals", () => {
   });
 
   test("apply runs the lessons and marks the proposal applied; second apply refuses", async () => {
-    const home = makeTempDir("agyhub-skill-proposals-apply-");
+    const home = makeTempDir("herald-skill-proposals-apply-");
     writeConfig(home);
     const saved = saveProposal(home, {
       lessons: [{ op: "create", name: "greet", description: "Use when greeting someone.", body: "Say hi." }],
@@ -1322,7 +1322,7 @@ describe("skill proposals", () => {
   });
 
   test("apply with mixed lessons: applied line on stdout, rejected line on stderr, exit 0", async () => {
-    const home = makeTempDir("agyhub-skill-proposals-mixed-");
+    const home = makeTempDir("herald-skill-proposals-mixed-");
     writeConfig(home);
     const saved = saveProposal(home, {
       lessons: [
@@ -1338,7 +1338,7 @@ describe("skill proposals", () => {
   });
 
   test("apply exits 1 only when every lesson was rejected", async () => {
-    const home = makeTempDir("agyhub-skill-proposals-all-rejected-");
+    const home = makeTempDir("herald-skill-proposals-all-rejected-");
     writeConfig(home);
     const saved = saveProposal(home, {
       lessons: [{ op: "create", name: "bad-one", description: "short", body: "x" }],
@@ -1351,7 +1351,7 @@ describe("skill proposals", () => {
   });
 
   test("apply with an unknown id exits 1", async () => {
-    const home = makeTempDir("agyhub-skill-proposals-apply-missing-");
+    const home = makeTempDir("herald-skill-proposals-apply-missing-");
     writeConfig(home);
     const io = makeIO();
     expect(await runCli(["--home", home, "skill", "proposals", "apply", "p_missing"], io)).toBe(1);
@@ -1359,7 +1359,7 @@ describe("skill proposals", () => {
   });
 
   test("drop marks the proposal dropped; second drop refuses", async () => {
-    const home = makeTempDir("agyhub-skill-proposals-drop-");
+    const home = makeTempDir("herald-skill-proposals-drop-");
     writeConfig(home);
     const saved = saveProposal(home, {
       lessons: [{ op: "create", name: "greet", description: "Use when greeting someone.", body: "Say hi." }],
@@ -1398,24 +1398,24 @@ describe("skill writes refuse hub roles", () => {
   ];
 
   for (const role of HUB_ROLES) {
-    test(`every mutating subcommand refuses under AGY_HUB_ROLE=${role} before touching anything`, async () => {
-      const home = makeTempDir(`agyhub-skill-refusal-${role}-`);
+    test(`every mutating subcommand refuses under HERALD_ROLE=${role} before touching anything`, async () => {
+      const home = makeTempDir(`herald-skill-refusal-${role}-`);
       writeConfig(home, { projects: [{ slug: "web", paths: [join(home, "web")] }] });
       writeSkill(join(home, "skills"), "guard", "Use when guarding runs.");
 
       for (const args of MUTATING_ARGS) {
         const io = makeIO({
           stdin: Readable.from(["body\n"]),
-          env: { HOME: makeTempDir("agyhub-skill-oshome-"), AGY_HUB_ROLE: role },
+          env: { HOME: makeTempDir("herald-skill-oshome-"), HERALD_ROLE: role },
         });
         expect(await runCli(["--home", home, ...args], io)).toBe(1);
-        expect(io.err()).toBe(`error: skill writes are reserved for the hub session (AGY_HUB_ROLE=${role})\n`);
+        expect(io.err()).toBe(`error: skill writes are reserved for the hub session (HERALD_ROLE=${role})\n`);
         expect(io.out()).toBe("");
         expect(readLedger(home).entries).toHaveLength(0);
       }
 
       // Read commands keep working under the role.
-      const roleEnv = (): Record<string, string> => ({ HOME: makeTempDir("agyhub-skill-oshome-"), AGY_HUB_ROLE: role });
+      const roleEnv = (): Record<string, string> => ({ HOME: makeTempDir("herald-skill-oshome-"), HERALD_ROLE: role });
       const list = makeIO({ env: roleEnv() });
       expect(await runCli(["--home", home, "skill", "list"], list)).toBe(0);
       expect(list.out()).toContain("profile\tguard\tUse when guarding runs.");
@@ -1439,7 +1439,7 @@ describe("skill writes refuse hub roles", () => {
 // ---------------------------------------------------------------------------
 
 describe("skill write commands", () => {
-  const refusal = (role: string): string => `error: skill writes are reserved for the hub session (AGY_HUB_ROLE=${role})\n`;
+  const refusal = (role: string): string => `error: skill writes are reserved for the hub session (HERALD_ROLE=${role})\n`;
   const MUTATING: string[][] = [
     ["create", "--name", "alpha", "--description", "Use when the rule applies.", "--stdin"],
     ["patch", "alpha", "--stdin"],
@@ -1455,13 +1455,13 @@ describe("skill write commands", () => {
   ];
 
   function homeWithProject(extra: Record<string, unknown> = {}): string {
-    const home = makeTempDir("agyhub-skill-write-");
+    const home = makeTempDir("herald-skill-write-");
     writeConfig(home, { projects: [{ slug: "web", paths: [join(home, "web")] }], ...extra });
     return home;
   }
 
   function roleIO(role: string, overrides: Partial<CliIO> = {}): FakeIO {
-    return makeIO({ env: { AGY_HUB_ROLE: role }, ...overrides });
+    return makeIO({ env: { HERALD_ROLE: role }, ...overrides });
   }
 
   function stdinIO(text: string): FakeIO {
@@ -1482,7 +1482,7 @@ describe("skill write commands", () => {
     // No role marker: the same argv is a normal (hub / terminal) session.
     const home = homeWithProject();
     writeSkill(join(home, "skills"), "alpha");
-    const io = makeIO({ env: { AGY_HUB_ROLE: "something-else" } });
+    const io = makeIO({ env: { HERALD_ROLE: "something-else" } });
     expect(await runCli(["--home", home, "skill", "disable", "alpha"], io)).toBe(0);
   });
 
@@ -1733,7 +1733,7 @@ describe("curator commands", () => {
   }
 
   test("unknown subcommand -> exit 1 with the known list", async () => {
-    const home = makeTempDir("agyhub-curator-unknown-");
+    const home = makeTempDir("herald-curator-unknown-");
     writeConfig(home);
     const io = makeIO();
     expect(await runCli(["--home", home, "curator", "tidy"], io)).toBe(1);
@@ -1742,11 +1742,11 @@ describe("curator commands", () => {
   });
 
   for (const role of HUB_ROLES) {
-    test(`every curator subcommand refuses under AGY_HUB_ROLE=${role} before touching anything`, async () => {
-      const home = makeTempDir(`agyhub-curator-refusal-${role}-`);
+    test(`every curator subcommand refuses under HERALD_ROLE=${role} before touching anything`, async () => {
+      const home = makeTempDir(`herald-curator-refusal-${role}-`);
       writeConfig(home);
       seedSkill(home, "guard", 100);
-      const env = { HOME: makeTempDir("agyhub-skill-oshome-"), AGY_HUB_ROLE: role };
+      const env = { HOME: makeTempDir("herald-skill-oshome-"), HERALD_ROLE: role };
       for (const args of [
         ["status"],
         ["usage"],
@@ -1762,7 +1762,7 @@ describe("curator commands", () => {
       ]) {
         const io = makeIO({ env });
         expect(await runCli(["--home", home, "curator", ...args], io)).toBe(1);
-        expect(io.err()).toBe(`error: curator commands are reserved for the hub session (AGY_HUB_ROLE=${role})\n`);
+        expect(io.err()).toBe(`error: curator commands are reserved for the hub session (HERALD_ROLE=${role})\n`);
         expect(io.out()).toBe("");
       }
       expect(existsSync(join(home, "skills", ".curator.json"))).toBe(false);
@@ -1772,7 +1772,7 @@ describe("curator commands", () => {
   }
 
   test("status: mode, last / next sweep, stale skills (to archive / pinned / user-created) and the archived list", async () => {
-    const home = makeTempDir("agyhub-curator-status-");
+    const home = makeTempDir("herald-curator-status-");
     writeConfig(home);
     seedSkill(home, "old", 100);
     seedSkill(home, "mid", 40);
@@ -1804,7 +1804,7 @@ describe("curator commands", () => {
     // pause -> the mode and the next sweep change; resume -> back.
     const paused = makeIO();
     expect(await runCli(["--home", home, "curator", "pause"], paused)).toBe(0);
-    expect(paused.out()).toBe("curator paused: no automatic sweep runs until `agy-hub curator resume`\n");
+    expect(paused.out()).toBe("curator paused: no automatic sweep runs until `herald curator resume`\n");
     expect(readCuratorState(home).paused).toBe(true);
     const status2 = makeIO();
     expect(await runCli(["--home", home, "curator", "status"], status2)).toBe(0);
@@ -1817,7 +1817,7 @@ describe("curator commands", () => {
   });
 
   test("usage: one row per skill with views, patches, state, last activity and flags", async () => {
-    const home = makeTempDir("agyhub-curator-usage-");
+    const home = makeTempDir("herald-curator-usage-");
     writeConfig(home);
     seedSkill(home, "mid", 40);
     recordUsage(home, { id: "profile/mid", type: "view", by: "agent", ts: Math.floor(Date.now() / 1000) - 2 * DAY });
@@ -1836,7 +1836,7 @@ describe("curator commands", () => {
   });
 
   test("pin / unpin print the ledger id; the archive of a pinned skill is refused; archive + restore move the folder", async () => {
-    const home = makeTempDir("agyhub-curator-pin-");
+    const home = makeTempDir("herald-curator-pin-");
     writeConfig(home);
     const dir = seedSkill(home, "mid", 5);
 
@@ -1884,7 +1884,7 @@ describe("curator commands", () => {
   });
 
   test("run --no-consolidate: archives an old agent skill, reports the stale ones, records the sweep", async () => {
-    const home = makeTempDir("agyhub-curator-run-");
+    const home = makeTempDir("herald-curator-run-");
     writeConfig(home, { skills: { curator: { consolidate: true } } });
     seedSkill(home, "old", 200);
     seedSkill(home, "mid", 40);
@@ -1912,7 +1912,7 @@ describe("curator commands", () => {
   });
 
   test("run: consolidation off in config -> skipped without a runner; a lock held by another run refuses with its pid", async () => {
-    const home = makeTempDir("agyhub-curator-lock-");
+    const home = makeTempDir("herald-curator-lock-");
     writeConfig(home, { skills: { curator: { consolidate: false } } });
     seedSkill(home, "old", 200);
 
@@ -1931,7 +1931,7 @@ describe("curator commands", () => {
   });
 
   test("prune: deletes only backups older than 30 days and lists them", async () => {
-    const home = makeTempDir("agyhub-curator-prune-");
+    const home = makeTempDir("herald-curator-prune-");
     writeConfig(home);
     const backups = join(home, "skills", ".backups");
     mkdirSync(backups, { recursive: true });

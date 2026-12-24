@@ -6,6 +6,7 @@ import { appConfigSchema } from "../src/config";
 import { ensureUserDirs } from "../src/config";
 import { CHAT_SLASH_COMMANDS } from "../src/channels/cli-chat";
 import { HubOrchestrator } from "../src/hub/orchestrator";
+import { examplesDir } from "../src/paths";
 import {
   ArgError,
   helpText,
@@ -21,6 +22,7 @@ import {
   type CliIO,
 } from "../src/cli";
 import type { LaunchctlRunner } from "../src/service/launchd";
+import { createRedactingSystemctlRunner, type SystemctlRunner } from "../src/service/systemd";
 import { openDatabase } from "../src/db";
 import { appendMessage, createTask, failTask, startTask } from "../src/kanban/state";
 import { appendMemoryFact, MEMORY_TEMPLATES, memoryContributionChars, memoryEntryLines, PROJECT_MEMORY_TEMPLATE, removeMemoryLines, type MemoryFileKind } from "../src/memory";
@@ -67,11 +69,11 @@ function makeIO(overrides: Partial<CliIO> = {}): FakeIO {
     stdin: process.stdin,
     stdout: stream(outChunks),
     stderr: stream(errChunks),
-    env: { HOME: makeTempDir("agyhub-oshome-") },
+    env: { HOME: makeTempDir("herald-oshome-") },
     isTTY: false,
     uid: typeof process.getuid === "function" ? process.getuid() : 501,
     bunPath: "/fake/bun",
-    cliScriptPath: "/fake/agy-hub/src/cli.ts",
+    cliScriptPath: "/fake/herald/src/cli.ts",
     out: () => outChunks.join(""),
     err: () => errChunks.join(""),
   };
@@ -178,7 +180,7 @@ describe("runCli help & dispatch", () => {
 
 describe("runCli init", () => {
   test("--non-interactive creates config.json, dirs, 0600 .env + daemon.token and a JSON summary", async () => {
-    const home = makeTempDir("agyhub-init-");
+    const home = makeTempDir("herald-init-");
     const io = makeIO();
     const code = await runCli(
       ["--home", home, "init", "--non-interactive", "--profile", "work", "--mode", "single-pass", "--ws-port", "47311"],
@@ -217,12 +219,12 @@ describe("runCli init", () => {
     const steps = summary.nextSteps.join(" ");
     expect(steps).toContain("TELEGRAM_BOT_TOKEN");
     expect(steps).toContain(".env");
-    expect(steps).toContain("agy-hub service install");
-    expect(steps).toContain("agy-hub chat");
+    expect(steps).toContain("herald service install");
+    expect(steps).toContain("herald chat");
   });
 
   test("init writes soul.md, user.md and memory.md as commented templates and never touches existing ones (spec §7)", async () => {
-    const home = makeTempDir("agyhub-init-memory-");
+    const home = makeTempDir("herald-init-memory-");
     const io = makeIO();
     const code = await runCli(["--home", home, "init", "--non-interactive"], io);
     expect(code).toBe(0);
@@ -248,8 +250,8 @@ describe("runCli init", () => {
   });
 
   test("init with --telegram-user/--project flags materialises defaults", async () => {
-    const home = makeTempDir("agyhub-init2-");
-    const osHome = makeTempDir("agyhub-oshome2-");
+    const home = makeTempDir("herald-init2-");
+    const osHome = makeTempDir("herald-oshome2-");
     const io = makeIO({ env: { HOME: osHome } });
     const code = await runCli(
       [
@@ -275,7 +277,7 @@ describe("runCli init", () => {
   });
 
   test("init seeds the three example skills into a fresh home (0700 dirs, 0600 files)", async () => {
-    const home = makeTempDir("agyhub-init-seed-");
+    const home = makeTempDir("herald-init-seed-");
     const io = makeIO({ exampleSkillsDir: join(import.meta.dir, "..", "examples", "skills") });
     expect(await runCli(["--home", home, "init", "--non-interactive"], io)).toBe(0);
     const summary = lastJsonLine(io.out()) as { seededSkills: string[] };
@@ -288,7 +290,7 @@ describe("runCli init", () => {
   });
 
   test("init --force over a home that already has a skill copies nothing", async () => {
-    const home = makeTempDir("agyhub-init-seed2-");
+    const home = makeTempDir("herald-init-seed2-");
     mkdirSync(join(home, "skills", "mine"), { recursive: true, mode: 0o700 });
     writeFileSync(join(home, "skills", "mine", "SKILL.md"), "---\nname: mine\ndescription: Use when the mine skill applies.\n---\n\nDo it.\n", { mode: 0o600 });
     const io = makeIO({ exampleSkillsDir: join(import.meta.dir, "..", "examples", "skills") });
@@ -299,7 +301,7 @@ describe("runCli init", () => {
   });
 
   test("a skills/ dir with only dot-entries still gets seeded", async () => {
-    const home = makeTempDir("agyhub-init-seed3-");
+    const home = makeTempDir("herald-init-seed3-");
     mkdirSync(join(home, "skills"), { recursive: true, mode: 0o700 });
     writeFileSync(join(home, "skills", ".usage.jsonl"), "", { mode: 0o600 });
     const io = makeIO({ exampleSkillsDir: join(import.meta.dir, "..", "examples", "skills") });
@@ -312,8 +314,8 @@ describe("runCli init", () => {
   });
 
   test("expands ~ in --project paths using the given HOME", async () => {
-    const home = makeTempDir("agyhub-init3-");
-    const osHome = makeTempDir("agyhub-oshome3-");
+    const home = makeTempDir("herald-init3-");
+    const osHome = makeTempDir("herald-oshome3-");
     const io = makeIO({ env: { HOME: osHome } });
     const code = await runCli(
       ["--home", home, "init", "--project", "side=~/src/side"],
@@ -325,7 +327,7 @@ describe("runCli init", () => {
   });
 
   test("refuses to clobber an existing config without --force and leaves the file untouched", async () => {
-    const home = makeTempDir("agyhub-init4-");
+    const home = makeTempDir("herald-init4-");
     const io = makeIO();
     expect(await runCli(["--home", home, "init", "--non-interactive"], io)).toBe(0);
     const before = readFileSync(join(home, "config.json"), "utf8");
@@ -338,7 +340,7 @@ describe("runCli init", () => {
   });
 
   test("--force overwrites the existing config", async () => {
-    const home = makeTempDir("agyhub-init5-");
+    const home = makeTempDir("herald-init5-");
     expect(await runCli(["--home", home, "init", "--non-interactive"], makeIO())).toBe(0);
     const io = makeIO();
     const code = await runCli(["--home", home, "init", "--non-interactive", "--force", "--profile", "other"], io);
@@ -348,7 +350,7 @@ describe("runCli init", () => {
   });
 
   test("rejects an invalid --mode", async () => {
-    const home = makeTempDir("agyhub-init6-");
+    const home = makeTempDir("herald-init6-");
     const io = makeIO();
     const code = await runCli(["--home", home, "init", "--mode", "yolo"], io);
     expect(code).toBe(1);
@@ -363,7 +365,7 @@ describe("runCli init", () => {
 
 describe("runCli task", () => {
   function taskHome(): { home: string; io: FakeIO } {
-    const home = makeTempDir("agyhub-task-");
+    const home = makeTempDir("herald-task-");
     writeConfig(home, { projects: [{ slug: "web", paths: [home] }] });
     const io = makeIO();
     return { home, io };
@@ -385,7 +387,7 @@ describe("runCli task", () => {
   });
 
   test("task create without --workflow inherits execution.mode from the profile", async () => {
-    const home = makeTempDir("agyhub-task-mode-");
+    const home = makeTempDir("herald-task-mode-");
     writeConfig(home, { execution: { mode: "single-pass" }, projects: [{ slug: "web", paths: [home] }] });
     const io = makeIO();
     const code = await runCli(["--home", home, "task", "create", "--project", "web", "--title", "t"], io);
@@ -566,7 +568,7 @@ describe("runCli task", () => {
 
 describe("runCli task approve/deny", () => {
   function approvalHome(): string {
-    const home = makeTempDir("agyhub-approval-");
+    const home = makeTempDir("herald-approval-");
     writeConfig(home);
     writeToken(home, "test_daemon_token_abc");
     return home;
@@ -631,11 +633,11 @@ describe("runCli task approve/deny", () => {
     const code = await runCli(["--home", home, "task", "approve", "a_1"], io);
     expect(code).toBe(1);
     expect(io.err()).toContain("daemon unreachable at 127.0.0.1:47310");
-    expect(io.err()).toContain('"agy-hub daemon"');
+    expect(io.err()).toContain('"herald daemon"');
   });
 
   test("a missing daemon token exits 1 before any fetch", async () => {
-    const home = makeTempDir("agyhub-approval-notoken-");
+    const home = makeTempDir("herald-approval-notoken-");
     writeConfig(home);
     let fetchCalled = false;
     const io = makeIO({
@@ -657,7 +659,7 @@ describe("runCli task approve/deny", () => {
 
 describe("runCli send", () => {
   function sendHome(): string {
-    const home = makeTempDir("agyhub-send-");
+    const home = makeTempDir("herald-send-");
     writeConfig(home, { wsPort: 47311 });
     writeToken(home, "test_daemon_token_send");
     return home;
@@ -721,7 +723,7 @@ describe("runCli send", () => {
     });
     const code = await runCli(["--home", home, "send", "deploy done"], io);
     expect(code).toBe(1);
-    expect(io.err()).toBe("error: daemon is not running (try: agy-hub service start)\n");
+    expect(io.err()).toBe("error: daemon is not running (try: herald service start)\n");
     expect(io.out()).toBe("");
 
     // Same in --json mode.
@@ -732,7 +734,7 @@ describe("runCli send", () => {
     });
     const jsonCode = await runCli(["--home", home, "send", "deploy done", "--json"], jsonIo);
     expect(jsonCode).toBe(1);
-    expect(jsonIo.err()).toBe("error: daemon is not running (try: agy-hub service start)\n");
+    expect(jsonIo.err()).toBe("error: daemon is not running (try: herald service start)\n");
     expect(jsonIo.out()).toBe("");
   });
 
@@ -740,7 +742,7 @@ describe("runCli send", () => {
     const home = sendHome();
     const empty = makeIO();
     expect(await runCli(["--home", home, "send", "   "], empty)).toBe(1);
-    expect(empty.err()).toContain('error: missing text (usage: agy-hub send "<text>" [--ask] [--json])');
+    expect(empty.err()).toContain('error: missing text (usage: herald send "<text>" [--ask] [--json])');
 
     const io = makeIO({
       fetch: fakeFetch(async () => new Response(JSON.stringify({ error: "unauthorized" }), { status: 401 })),
@@ -767,8 +769,8 @@ describe("runCli send", () => {
 
 describe("runCli project", () => {
   test("project add appends a project, keeps unknown keys, and stays schema-valid", async () => {
-    const home = makeTempDir("agyhub-proj-");
-    const repo = makeTempDir("agyhub-repo-");
+    const home = makeTempDir("herald-proj-");
+    const repo = makeTempDir("herald-repo-");
     writeConfig(home, { unknownTopLevelKey: { keep: true } });
     // Pre-seed one project + an unknown per-project key.
     const raw = JSON.parse(readFileSync(join(home, "config.json"), "utf8")) as Record<string, unknown>;
@@ -794,8 +796,8 @@ describe("runCli project", () => {
   });
 
   test("project add validates slug, path existence and duplicates", async () => {
-    const home = makeTempDir("agyhub-proj2-");
-    const repo = makeTempDir("agyhub-repo2-");
+    const home = makeTempDir("herald-proj2-");
+    const repo = makeTempDir("herald-repo2-");
     writeConfig(home, { projects: [{ slug: "web", paths: [repo] }] });
 
     const badSlug = makeIO();
@@ -816,8 +818,8 @@ describe("runCli project", () => {
   });
 
   test("project list prints config.projects", async () => {
-    const home = makeTempDir("agyhub-proj3-");
-    const repo = makeTempDir("agyhub-repo3-");
+    const home = makeTempDir("herald-proj3-");
+    const repo = makeTempDir("herald-repo3-");
     writeConfig(home, { projects: [{ slug: "web", paths: [repo] }] });
     const io = makeIO();
     expect(await runCli(["--home", home, "project", "list"], io)).toBe(0);
@@ -832,7 +834,7 @@ describe("runCli project", () => {
 
 describe("runCli cron", () => {
   test("cron list returns { job, state } pairs ([] when there are no jobs)", async () => {
-    const home = makeTempDir("agyhub-cron1-");
+    const home = makeTempDir("herald-cron1-");
     writeConfig(home);
     const emptyIo = makeIO();
     expect(await runCli(["--home", home, "cron", "list"], emptyIo)).toBe(0);
@@ -850,7 +852,7 @@ describe("runCli cron", () => {
   });
 
   test("cron run with an unknown id exits 1", async () => {
-    const home = makeTempDir("agyhub-cron2-");
+    const home = makeTempDir("herald-cron2-");
     writeConfig(home, { cronJobs: [{ id: "real", intervalSec: 60 }] });
     const io = makeIO();
     const code = await runCli(["--home", home, "cron", "run", "ghost"], io);
@@ -860,7 +862,7 @@ describe("runCli cron", () => {
   });
 
   test("cron with an unknown subcommand exits 1", async () => {
-    const home = makeTempDir("agyhub-cron3-");
+    const home = makeTempDir("herald-cron3-");
     writeConfig(home);
     const io = makeIO();
     expect(await runCli(["--home", home, "cron", "bogus"], io)).toBe(1);
@@ -876,7 +878,7 @@ const USAGE_SECRET = "usage_secret_for_tests_7731";
 
 describe("runCli memory", () => {
   function memoryHome(extra: Record<string, unknown> = {}): string {
-    const home = makeTempDir("agyhub-memory-");
+    const home = makeTempDir("herald-memory-");
     writeConfig(home, extra);
     return home;
   }
@@ -911,7 +913,7 @@ describe("runCli memory", () => {
   test("memory with an unknown subcommand exits 1 and lists the known ones", async () => {
     const io = makeIO();
     expect(await runCli(["--home", memoryHome(), "memory", "forget", "x"], io)).toBe(1);
-    expect(io.err()).toBe('error: unknown memory subcommand "forget". Known: show, add, patch, remove, consolidate, path\n');
+    expect(io.err()).toBe('error: unknown memory subcommand "forget". Known: show, add, patch, remove, consolidate, import, export, path\n');
   });
 
   test("memory add appends `- <fact>` to memory.md by default (created from the template, 0600) and to user.md with --to", async () => {
@@ -1141,9 +1143,9 @@ describe("runCli memory", () => {
     expect(unreadable.err()).toBe(`error: --file cannot be combined with add (usage: ${usage.add})\n`);
     // The role refusal still comes first.
     for (const role of ["worker", "judge", "reflector", "curator"]) {
-      const io = makeIO({ env: { HOME: home, AGY_HUB_ROLE: role } });
+      const io = makeIO({ env: { HOME: home, HERALD_ROLE: role } });
       expect(await runCli(["--home", home, "memory", "add", "fact", "--file", "user"], io)).toBe(1);
-      expect(io.err()).toBe(`error: memory writes are reserved for the hub session (AGY_HUB_ROLE=${role})\n`);
+      expect(io.err()).toBe(`error: memory writes are reserved for the hub session (HERALD_ROLE=${role})\n`);
     }
     // show and path keep --file: it picks the file to print.
     const one = makeIO();
@@ -1177,9 +1179,9 @@ describe("runCli memory", () => {
     expect(await runCli(["--home", bare, "memory", "show"], io3)).toBe(0);
     expect(io3.out()).toBe(
       [
-        "soul.md  absent (agy-hub init writes a commented template)",
-        "user.md  absent (agy-hub init writes a commented template)",
-        "memory.md  absent (agy-hub init writes a commented template)",
+        "soul.md  absent (herald init writes a commented template)",
+        "user.md  absent (herald init writes a commented template)",
+        "memory.md  absent (herald init writes a commented template)",
       ].join("\n\n") + "\n",
     );
   });
@@ -1205,18 +1207,18 @@ describe("runCli memory", () => {
   test("memory add/remove/patch refuse a hub role before touching anything; show and path still work", async () => {
     const home = memoryHome();
     for (const role of ["worker", "judge", "reflector", "curator"]) {
-      const io = makeIO({ env: { HOME: home, AGY_HUB_ROLE: role } });
+      const io = makeIO({ env: { HOME: home, HERALD_ROLE: role } });
       expect(await runCli(["--home", home, "memory", "add", "fact"], io)).toBe(1);
-      expect(io.err()).toBe(`error: memory writes are reserved for the hub session (AGY_HUB_ROLE=${role})\n`);
-      const io2 = makeIO({ env: { HOME: home, AGY_HUB_ROLE: role } });
+      expect(io.err()).toBe(`error: memory writes are reserved for the hub session (HERALD_ROLE=${role})\n`);
+      const io2 = makeIO({ env: { HOME: home, HERALD_ROLE: role } });
       expect(await runCli(["--home", home, "memory", "remove", "fact"], io2)).toBe(1);
-      expect(io2.err()).toBe(`error: memory writes are reserved for the hub session (AGY_HUB_ROLE=${role})\n`);
-      const io3 = makeIO({ env: { HOME: home, AGY_HUB_ROLE: role } });
+      expect(io2.err()).toBe(`error: memory writes are reserved for the hub session (HERALD_ROLE=${role})\n`);
+      const io3 = makeIO({ env: { HOME: home, HERALD_ROLE: role } });
       expect(await runCli(["--home", home, "memory", "patch", "fact", "--with", "other"], io3)).toBe(1);
-      expect(io3.err()).toBe(`error: memory writes are reserved for the hub session (AGY_HUB_ROLE=${role})\n`);
+      expect(io3.err()).toBe(`error: memory writes are reserved for the hub session (HERALD_ROLE=${role})\n`);
     }
     expect(existsSync(join(home, "memory.md"))).toBe(false);
-    const reader = makeIO({ env: { HOME: home, AGY_HUB_ROLE: "worker" } });
+    const reader = makeIO({ env: { HOME: home, HERALD_ROLE: "worker" } });
     expect(await runCli(["--home", home, "memory", "show"], reader)).toBe(0);
     expect(await runCli(["--home", home, "memory", "path"], reader)).toBe(0);
     expect(reader.err()).toBe("");
@@ -1226,7 +1228,7 @@ describe("runCli memory", () => {
 
   /** A hub home with the projects `web` and `api` configured and a temp repo path for them. */
   function projectHome(extra: Record<string, unknown> = {}): string {
-    const repo = makeTempDir("agyhub-memory-repo-");
+    const repo = makeTempDir("herald-memory-repo-");
     return memoryHome({ projects: [{ slug: "web", paths: [repo] }, { slug: "api", paths: [repo] }], ...extra });
   }
 
@@ -1373,7 +1375,7 @@ describe("runCli memory", () => {
   });
 
   test("memory show lists every existing project facts file, one line each, after the three global files; --project prints one", async () => {
-    const home = projectHome({ projects: [{ slug: "web", paths: ["/tmp/agyhub-web"] }, { slug: "api", paths: ["/tmp/agyhub-api"] }, { slug: "ghost", paths: ["/tmp/agyhub-ghost"] }] });
+    const home = projectHome({ projects: [{ slug: "web", paths: ["/tmp/herald-web"] }, { slug: "api", paths: ["/tmp/herald-api"] }, { slug: "ghost", paths: ["/tmp/herald-ghost"] }] });
     writeFileSync(join(home, "soul.md"), MEMORY_TEMPLATES.soul);
     expect(await runCli(["--home", home, "memory", "add", "Release is bun release", "--project", "web"], makeIO())).toBe(0);
     mkdirSync(join(home, "projects", "api"), { recursive: true });
@@ -1385,8 +1387,8 @@ describe("runCli memory", () => {
     expect(io.out()).toBe(
       [
         `soul.md  0/1500 chars (memory.soulMaxChars) — comments only, nothing is injected\n${MEMORY_TEMPLATES.soul.trimEnd()}`,
-        "user.md  absent (agy-hub init writes a commented template)",
-        "memory.md  absent (agy-hub init writes a commented template)",
+        "user.md  absent (herald init writes a commented template)",
+        "memory.md  absent (herald init writes a commented template)",
         [
           "projects/web/memory.md  24/1500 chars (memory.projectMaxChars)",
           "projects/api/memory.md  0/1500 chars (memory.projectMaxChars) — comments only, nothing is injected",
@@ -1400,7 +1402,7 @@ describe("runCli memory", () => {
     expect(one.out()).toBe(`projects/web/memory.md  24/1500 chars (memory.projectMaxChars)\n${readFileSync(join(home, WEB_FILE), "utf8").trimEnd()}\n`);
     const absent = makeIO();
     expect(await runCli(["--home", home, "memory", "show", "--project", "ghost"], absent)).toBe(0);
-    expect(absent.out()).toBe('projects/ghost/memory.md  absent (agy-hub memory add "<fact>" --project ghost creates it)\n');
+    expect(absent.out()).toBe('projects/ghost/memory.md  absent (herald memory add "<fact>" --project ghost creates it)\n');
 
     // A file over its limit and an unreadable one get the same states as the global files.
     const tight = projectHome({ memory: { projectMaxChars: 10 } });
@@ -1428,13 +1430,13 @@ describe("runCli memory", () => {
         ["memory", "patch", "fact", "--with", "other", "--project", "web"],
         ["memory", "consolidate", "--project", "web"],
       ]) {
-        const io = makeIO({ env: { HOME: home, AGY_HUB_ROLE: role } });
+        const io = makeIO({ env: { HOME: home, HERALD_ROLE: role } });
         expect(await runCli(["--home", home, ...argv], io)).toBe(1);
-        expect(io.err()).toBe(`error: memory writes are reserved for the hub session (AGY_HUB_ROLE=${role})\n`);
+        expect(io.err()).toBe(`error: memory writes are reserved for the hub session (HERALD_ROLE=${role})\n`);
       }
     }
     expect(existsSync(join(home, "projects"))).toBe(false);
-    const reader = makeIO({ env: { HOME: home, AGY_HUB_ROLE: "worker" } });
+    const reader = makeIO({ env: { HOME: home, HERALD_ROLE: "worker" } });
     expect(await runCli(["--home", home, "memory", "show", "--project", "web"], reader)).toBe(0);
     expect(await runCli(["--home", home, "memory", "path", "--project", "web"], reader)).toBe(0);
     expect(reader.err()).toBe("");
@@ -1610,9 +1612,9 @@ describe("runCli memory", () => {
       expect(io.out()).toBe("");
     }
     for (const role of ["worker", "judge", "reflector", "curator"]) {
-      const io = makeIO({ env: { HOME: home, AGY_HUB_ROLE: role }, memoryRunnerFactory: neverSession });
+      const io = makeIO({ env: { HOME: home, HERALD_ROLE: role }, memoryRunnerFactory: neverSession });
       expect(await runCli(["--home", home, "memory", "consolidate"], io)).toBe(1);
-      expect(io.err()).toBe(`error: memory writes are reserved for the hub session (AGY_HUB_ROLE=${role})\n`);
+      expect(io.err()).toBe(`error: memory writes are reserved for the hub session (HERALD_ROLE=${role})\n`);
     }
     expect(readFileSync(join(home, "memory.md"), "utf8")).toBe(CONSOLIDATE_ORIGINAL);
   });
@@ -1724,18 +1726,388 @@ describe("runCli memory", () => {
     const otherFile = makeIO();
     expect(await runCli(["--home", home, "skill", "rollback", "memory/user", "--entry", readLedger(home).entries[0]!.id], otherFile)).toBe(1);
     expect(otherFile.err()).toBe(`error: ledger entry ${readLedger(home).entries[0]!.id} has no backup for memory/user\n`);
-    const worker = makeIO({ env: { HOME: home, AGY_HUB_ROLE: "worker" } });
+    const worker = makeIO({ env: { HOME: home, HERALD_ROLE: "worker" } });
     expect(await runCli(["--home", home, "skill", "rollback", "memory/memory"], worker)).toBe(1);
-    expect(worker.err()).toBe("error: skill writes are reserved for the hub session (AGY_HUB_ROLE=worker)\n");
+    expect(worker.err()).toBe("error: skill writes are reserved for the hub session (HERALD_ROLE=worker)\n");
     expect(readFileSync(join(home, "memory.md"), "utf8")).toBe(CONSOLIDATED);
   });
 
   test("a broken config.json is reported as an error line, not a stack trace", async () => {
-    const home = makeTempDir("agyhub-memory-bad-");
+    const home = makeTempDir("herald-memory-bad-");
     writeFileSync(join(home, "config.json"), "{ not json");
     const io = makeIO();
     expect(await runCli(["--home", home, "memory", "show"], io)).toBe(1);
     expect(io.err()).toMatch(/^error: /);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// memory import / export (Task 42, memory-facts II spec §4.4)
+// ---------------------------------------------------------------------------
+
+describe("runCli memory import/export", () => {
+  const IMPORT_USAGE = "memory import --from-hermes [--hermes-profile <name>] [--to project:<slug>] [--dry-run]";
+  const EXPORT_USAGE = "memory export --to-dir <dir> [--project <slug>] [--force]";
+
+  function importHome(extra: Record<string, unknown> = {}): string {
+    const repo = makeTempDir("herald-hermes-repo-");
+    const home = makeTempDir("herald-hermes-home-");
+    writeConfig(home, { projects: [{ slug: "web", paths: [repo] }], ...extra });
+    return home;
+  }
+
+  /** A Hermes memory store under a fake OS home: `<HOME>/.hermes/memories` (default profile) or `<HOME>/.hermes/profiles/<name>/memories`. */
+  function hermesStore(osHome: string, files: Record<string, string>, profile?: string): string {
+    const dir = profile === undefined ? join(osHome, ".hermes", "memories") : join(osHome, ".hermes", "profiles", profile, "memories");
+    mkdirSync(dir, { recursive: true });
+    for (const [name, text] of Object.entries(files)) writeFileSync(join(dir, name), text);
+    return dir;
+  }
+
+  /** Every file under `home` as `relative path + content` (the find-diff of a dry run). */
+  function homeSnapshot(home: string): string[] {
+    const out: string[] = [];
+    const walk = (dir: string, prefix: string): void => {
+      for (const entry of readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+        const relative = prefix === "" ? entry.name : `${prefix}/${entry.name}`;
+        if (entry.isDirectory()) walk(join(dir, entry.name), relative);
+        else out.push(`${relative}\n${readFileSync(join(dir, entry.name), "utf8")}`);
+      }
+    };
+    walk(home, "");
+    return out;
+  }
+
+  test("both verbs refuse under every hub role before touching anything", async () => {
+    const home = importHome();
+    const osHome = makeTempDir("hermes-oshome-");
+    hermesStore(osHome, { "USER.md": "u1", "MEMORY.md": "m1" });
+    const before = homeSnapshot(home);
+    for (const role of ["worker", "judge", "reflector", "curator"]) {
+      const refused = 'error: memory writes are reserved for the hub session (HERALD_ROLE=' + role + ")\n";
+      const importIO = makeIO({ env: { HOME: osHome, HERALD_ROLE: role } });
+      expect(await runCli(["--home", home, "memory", "import", "--from-hermes"], importIO)).toBe(1);
+      expect(importIO.err()).toBe(refused);
+      const exportIO = makeIO({ env: { HOME: osHome, HERALD_ROLE: role } });
+      expect(await runCli(["--home", home, "memory", "export", "--to-dir", join(osHome, "out")], exportIO)).toBe(1);
+      expect(exportIO.err()).toBe(refused);
+    }
+    expect(homeSnapshot(home)).toEqual(before);
+    expect(existsSync(join(osHome, "out"))).toBe(false);
+  });
+
+  test("usage errors: a missing source flag, a stray argument, a wrong --to, an unknown project, a flag of the other verb, an unsafe profile", async () => {
+    const home = importHome();
+    const osHome = makeTempDir("hermes-oshome-");
+    hermesStore(osHome, { "USER.md": "u1", "MEMORY.md": "m1" });
+    const out = join(osHome, "out");
+    for (const [argv, error] of [
+      [["memory", "import"], `error: memory import needs --from-hermes (usage: ${IMPORT_USAGE})\n`],
+      [["memory", "import", "--from-hermes", "extra"], `error: --from-hermes takes no value (usage: ${IMPORT_USAGE})\n`],
+      [["memory", "import", "--from-hermes", "--to", "memory"], `error: --to takes project:<slug> (usage: ${IMPORT_USAGE})\n`],
+      [["memory", "import", "--from-hermes", "--to", "project:"], `error: --to takes project:<slug> (usage: ${IMPORT_USAGE})\n`],
+      [["memory", "import", "--from-hermes", "--to", "project:nope"], 'error: unknown project "nope" (configured: web)\n'],
+      [["memory", "import", "--from-hermes", "--project", "web"], `error: unexpected --project (usage: ${IMPORT_USAGE})\n`],
+      [["memory", "import", "--from-hermes", "--file", "user"], `error: unexpected --file (usage: ${IMPORT_USAGE})\n`],
+      [["memory", "import", "--from-hermes", "--force"], `error: unexpected --force (usage: ${IMPORT_USAGE})\n`],
+      [["memory", "import", "--from-hermes", "--hermes-profile", "../x"], 'error: invalid --hermes-profile "../x" (lowercase letters, numbers, - or _, starting with a letter or number)\n'],
+      [["memory", "export"], `error: memory export needs --to-dir <dir> (usage: ${EXPORT_USAGE})\n`],
+      [["memory", "export", "--to-dir", out, "--to", "user"], `error: unexpected --to (usage: ${EXPORT_USAGE})\n`],
+      [["memory", "export", "--to-dir", out, "--dry-run"], `error: unexpected --dry-run (usage: ${EXPORT_USAGE})\n`],
+      [["memory", "export", "--to-dir", out, "--project", "nope"], 'error: unknown project "nope" (configured: web)\n'],
+      [["memory", "export", "extra", "--to-dir", out], `error: unexpected argument "extra" (usage: ${EXPORT_USAGE})\n`],
+      [["memory", "export", "--to-dir", "   "], `error: memory export needs --to-dir <dir> (usage: ${EXPORT_USAGE})\n`],
+    ] as Array<[string[], string]>) {
+      const io = makeIO({ env: { HOME: osHome } });
+      expect(await runCli(["--home", home, ...argv], io)).toBe(1);
+      expect(io.err()).toBe(error);
+    }
+    expect(homeSnapshot(home)).toEqual(["config.json\n" + readFileSync(join(home, "config.json"), "utf8")]);
+    expect(existsSync(out)).toBe(false);
+  });
+
+  test("import lands every entry of a Hermes store in source order; a multi-line entry is one fact; the ledger and rollback restore the previous text", async () => {
+    const home = importHome();
+    const existing = `${MEMORY_TEMPLATES.user}<!-- my notes -->\n- Already here\n`;
+    writeFileSync(join(home, "user.md"), existing);
+    const osHome = makeTempDir("hermes-oshome-");
+    const store = hermesStore(osHome, { "USER.md": "u1\n§\nline one\nline two\n§\nu3", "MEMORY.md": "- m1" });
+    const io = makeIO({ env: { HOME: osHome } });
+    expect(await runCli(["--home", home, "memory", "import", "--from-hermes"], io)).toBe(0);
+    const userAfter = readFileSync(join(home, "user.md"), "utf8");
+    const userChars = memoryContributionChars(userAfter);
+    const memoryAfter = readFileSync(join(home, "memory.md"), "utf8");
+    const userLine = /imported into user\.md: 3 added \(\d+ → \d+ chars of 2500\), duplicates 0, not added 0 — from \S+, ledger (l_\d+_[0-9a-f]{6})\n/.exec(io.out())!;
+    const memoryLine = /imported into memory\.md: 1 added \(0 → \d+ chars of 2500\), duplicates 0, not added 0 — from \S+, ledger (l_\d+_[0-9a-f]{6})\n/.exec(io.out())!;
+    expect(io.out()).toBe(
+      `imported into user.md: 3 added (${memoryContributionChars(existing)} → ${userChars} chars of 2500), duplicates 0, not added 0 — from ${join(store, "USER.md")}, ledger ${userLine[1]}\n` +
+        "  + u1\n  + line one line two\n  + u3\n" +
+        `imported into memory.md: 1 added (0 → ${memoryContributionChars(memoryAfter)} chars of 2500), duplicates 0, not added 0 — from ${join(store, "MEMORY.md")}, ledger ${memoryLine[1]}\n` +
+        "  + m1\n",
+    );
+    expect(io.err()).toBe("");
+    // Comments stay, entries follow in source order.
+    expect(userAfter.startsWith(`${MEMORY_TEMPLATES.user}<!-- my notes -->\n`)).toBe(true);
+    expect(memoryEntryLines(userAfter)).toEqual(["- Already here", "- u1", "- line one line two", "- u3"]);
+    expect(memoryEntryLines(memoryAfter)).toEqual(["- m1"]);
+    expect(fileMode(join(home, "memory.md"))).toBe(0o600);
+    // One ledger entry per changed target, each with its single-file backup.
+    const { entries } = readLedger(home);
+    expect(entries.map((entry) => [entry.action, entry.skillId])).toEqual([
+      ["import", "memory/user"],
+      ["import", "memory/memory"],
+    ]);
+    expect(entries[0]!.id).toBe(userLine[1]);
+    expect(entries[0]!.summary).toBe(`imported into user.md from ${join(store, "USER.md")}: added 3, skippedDuplicates 0, notAdded 0`);
+    expect(readFileBackup(home, entries[0]!.backup!).content).toBe(existing);
+    expect(readFileBackup(home, entries[0]!.backup!)).toMatchObject({ version: 1, kind: "import", skillId: "memory/user", target: join(home, "user.md"), label: "user.md" });
+    // Undo: the pre-import text comes back byte-for-byte.
+    const back = makeIO();
+    expect(await runCli(["--home", home, "skill", "rollback", "memory/user", "--entry", entries[0]!.id], back)).toBe(0);
+    expect(readFileSync(join(home, "user.md"), "utf8")).toBe(existing);
+    expect(memoryEntryLines(readFileSync(join(home, "memory.md"), "utf8"))).toEqual(["- m1"]);
+  });
+
+  test("--hermes-profile reads the profile's store and --to project:<slug> routes MEMORY.md into the project facts file (created when absent); USER.md still goes to user.md", async () => {
+    const home = importHome();
+    const osHome = makeTempDir("hermes-oshome-");
+    // The fixture sits under the lower-cased name, as Hermes stores it; the flag may be mixed-case.
+    const store = hermesStore(osHome, { "USER.md": "u1", "MEMORY.md": "p1\n§\np2" }, "backup");
+    const io = makeIO({ env: { HOME: osHome } });
+    expect(await runCli(["--home", home, "memory", "import", "--from-hermes", "--hermes-profile", "Backup", "--to", "project:web"], io)).toBe(0);
+    expect(io.err()).toBe("");
+    expect(memoryEntryLines(readFileSync(join(home, "user.md"), "utf8"))).toEqual(["- u1"]);
+    const facts = readFileSync(join(home, "projects/web/memory.md"), "utf8");
+    expect(facts.startsWith(PROJECT_MEMORY_TEMPLATE.trimEnd())).toBe(true);
+    expect(memoryEntryLines(facts)).toEqual(["- p1", "- p2"]);
+    expect(fileMode(join(home, "projects/web/memory.md"))).toBe(0o600);
+    expect(existsSync(join(home, "memory.md"))).toBe(false);
+    expect(io.out()).toContain(`imported into projects/web/memory.md: 2 added (0 → ${memoryContributionChars(facts)} chars of 1500), duplicates 0, not added 0 — from ${join(store, "MEMORY.md")}, ledger `);
+    expect(readLedger(home).entries.map((entry) => [entry.action, entry.skillId])).toEqual([
+      ["import", "memory/user"],
+      ["import", "memory/project/web"],
+    ]);
+  });
+
+  test("duplicates are skipped (case, bullet, trailing dot, containment), counted per file, and leave no ledger entry for a file with nothing to add", async () => {
+    const home = importHome();
+    const userBefore = `${MEMORY_TEMPLATES.user}- U1.\n- Prefers short answers and code as-is\n`;
+    writeFileSync(join(home, "user.md"), userBefore);
+    writeFileSync(join(home, "memory.md"), `${MEMORY_TEMPLATES.memory}- m1\n`);
+    const osHome = makeTempDir("hermes-oshome-");
+    const store = hermesStore(osHome, { "USER.md": "u1\n§\nprefers short answers\n§\n- u2", "MEMORY.md": "m1\n§\nM1" });
+    const io = makeIO({ env: { HOME: osHome } });
+    expect(await runCli(["--home", home, "memory", "import", "--from-hermes"], io)).toBe(0);
+    const userAfter = readFileSync(join(home, "user.md"), "utf8");
+    const ledgerId = /, ledger (l_\d+_[0-9a-f]{6})\n/.exec(io.out())![1];
+    expect(io.out()).toBe(
+      `imported into user.md: 1 added (${memoryContributionChars(userBefore)} → ${memoryContributionChars(userAfter)} chars of 2500), duplicates 2, not added 0 — from ${join(store, "USER.md")}, ledger ${ledgerId}\n` +
+        "  + u2\n" +
+        `memory.md: nothing to add (duplicates 2) — from ${join(store, "MEMORY.md")}\n`,
+    );
+    expect(io.err()).toBe("");
+    expect(memoryEntryLines(userAfter)).toEqual(["- U1.", "- Prefers short answers and code as-is", "- u2"]);
+    expect(readFileSync(join(home, "memory.md"), "utf8")).toBe(`${MEMORY_TEMPLATES.memory}- m1\n`);
+    expect(readLedger(home).entries.map((entry) => entry.skillId)).toEqual(["memory/user"]);
+  });
+
+  test("the first over-limit entry stops that file's import: the rest is reported, exit 1, the earlier entries are ledger-backed", async () => {
+    const limit = memoryContributionChars(MEMORY_TEMPLATES.memory) + 10; // room for `- m1` only
+    const home = importHome({ memory: { memoryMaxChars: limit } });
+    const osHome = makeTempDir("hermes-oshome-");
+    const store = hermesStore(osHome, { "USER.md": "u1", "MEMORY.md": "m1\n§\nsecond entry\n§\nthird" });
+    const io = makeIO({ env: { HOME: osHome } });
+    expect(await runCli(["--home", home, "memory", "import", "--from-hermes"], io)).toBe(1);
+    const memoryAfter = readFileSync(join(home, "memory.md"), "utf8");
+    expect(memoryEntryLines(memoryAfter)).toEqual(["- m1"]);
+    expect(memoryEntryLines(readFileSync(join(home, "user.md"), "utf8"))).toEqual(["- u1"]);
+    expect(io.out()).toMatch(/^imported into user\.md: 1 added \(0 → \d+ chars of 2500\), duplicates 0, not added 0 — from \S+, ledger l_\d+_[0-9a-f]{6}\n  \+ u1\n/);
+    expect(io.out()).toMatch(
+      new RegExp(
+        `^imported into memory\\.md: 1 added \\(0 → ${memoryContributionChars(memoryAfter)} chars of ${limit}\\), duplicates 0, not added 2 — from \\S+, ledger (l_\\d+_[0-9a-f]{6})\\n  \\+ m1\\n  not added: second entry\\n  not added: third\\n$`,
+        "m",
+      ),
+    );
+    expect(io.err()).toBe(`error: memory.md is at its limit: 2 entries not imported — run "herald memory consolidate --to memory" and import again\n`);
+    const { entries } = readLedger(home);
+    expect(entries.map((entry) => entry.action)).toEqual(["import", "import"]);
+    expect(entries[1]!.summary).toBe(`imported into memory.md from ${join(store, "MEMORY.md")}: added 1, skippedDuplicates 0, notAdded 2`);
+  });
+
+  test("a limit on a project facts file names the project's consolidate command", async () => {
+    const limit = memoryContributionChars(PROJECT_MEMORY_TEMPLATE) + 10;
+    const home = importHome({ memory: { projectMaxChars: limit } });
+    const osHome = makeTempDir("hermes-oshome-");
+    hermesStore(osHome, { "USER.md": "u1", "MEMORY.md": "p1\n§\nsecond entry" });
+    const io = makeIO({ env: { HOME: osHome } });
+    expect(await runCli(["--home", home, "memory", "import", "--from-hermes", "--to", "project:web"], io)).toBe(1);
+    expect(io.err()).toBe('error: projects/web/memory.md is at its limit: 1 entry not imported — run "herald memory consolidate --project web" and import again\n');
+  });
+
+  test("when the very first entry does not fit, a real run lands nothing and says so (no file, no ledger, no `would` line)", async () => {
+    const limit = memoryContributionChars(MEMORY_TEMPLATES.memory) + 2; // `- m1` alone needs 4
+    const home = importHome({ memory: { memoryMaxChars: limit } });
+    const osHome = makeTempDir("hermes-oshome-");
+    const store = hermesStore(osHome, { "USER.md": "u1", "MEMORY.md": "m1\n§\nm2" });
+    const io = makeIO({ env: { HOME: osHome } });
+    expect(await runCli(["--home", home, "memory", "import", "--from-hermes"], io)).toBe(1);
+    expect(io.out()).toMatch(new RegExp(`^imported into user\\.md: 1 added \\(0 → 4 chars of 2500\\), duplicates 0, not added 0 — from \\S+, ledger l_\\d+_[0-9a-f]{6}\\n  \\+ u1\\nmemory\\.md: nothing imported \\(0 added \\(0 → 0 chars of ${limit}\\), duplicates 0, not added 2\\) — from ${join(store, "MEMORY.md")}\\n  not added: m1\\n  not added: m2\\n$`));
+    expect(io.err()).toBe('error: memory.md is at its limit: 2 entries not imported — run "herald memory consolidate --to memory" and import again\n');
+    expect(existsSync(join(home, "memory.md"))).toBe(false);
+    expect(readLedger(home).entries.map((entry) => entry.skillId)).toEqual(["memory/user"]);
+  });
+
+  test("a missing source exits 1 naming the path per file and writes nothing; the other file still imports", async () => {
+    const home = importHome();
+    const osHome = makeTempDir("hermes-oshome-");
+    const store = hermesStore(osHome, { "MEMORY.md": "m1" });
+    const io = makeIO({ env: { HOME: osHome } });
+    expect(await runCli(["--home", home, "memory", "import", "--from-hermes"], io)).toBe(1);
+    expect(io.out()).toBe(
+      `user.md: source not found — ${join(store, "USER.md")}\n` +
+        `imported into memory.md: 1 added (0 → ${memoryContributionChars(readFileSync(join(home, "memory.md"), "utf8"))} chars of 2500), duplicates 0, not added 0 — from ${join(store, "MEMORY.md")}, ledger ${/ledger (\S+)/.exec(io.out())![1]}\n  + m1\n`,
+    );
+    expect(io.err()).toBe(`error: Hermes memory file not found: ${join(store, "USER.md")}\n`);
+    expect(existsSync(join(home, "user.md"))).toBe(false);
+
+    // No Hermes store at all: both files are reported, the home stays as it was.
+    const bare = importHome();
+    const emptyOs = makeTempDir("hermes-oshome-");
+    const none = makeIO({ env: { HOME: emptyOs } });
+    expect(await runCli(["--home", bare, "memory", "import", "--from-hermes"], none)).toBe(1);
+    expect(none.out()).toBe(`user.md: source not found — ${join(emptyOs, ".hermes", "memories", "USER.md")}\nmemory.md: source not found — ${join(emptyOs, ".hermes", "memories", "MEMORY.md")}\n`);
+    expect(none.err()).toBe(
+      `error: Hermes memory file not found: ${join(emptyOs, ".hermes", "memories", "USER.md")}\nerror: Hermes memory file not found: ${join(emptyOs, ".hermes", "memories", "MEMORY.md")}\n`,
+    );
+    expect(readdirSync(bare)).toEqual(["config.json"]);
+  });
+
+  test("--dry-run prints the plan per target and writes nothing (find-diff of the home)", async () => {
+    const home = importHome();
+    const osHome = makeTempDir("hermes-oshome-");
+    const store = hermesStore(osHome, { "USER.md": "u1\n§\nu2", "MEMORY.md": "m1" });
+    const before = homeSnapshot(home);
+    const io = makeIO({ env: { HOME: osHome } });
+    expect(await runCli(["--home", home, "memory", "import", "--from-hermes", "--dry-run"], io)).toBe(0);
+    expect(io.err()).toBe("");
+    expect(io.out()).toMatch(
+      new RegExp(
+        `^would import into user\\.md: 2 added \\(0 → (\\d+) chars of 2500\\), duplicates 0, not added 0 — from ${join(store, "USER.md")}\\n  \\+ u1\\n  \\+ u2\\n` +
+          `would import into memory\\.md: 1 added \\(0 → (\\d+) chars of 2500\\), duplicates 0, not added 0 — from ${join(store, "MEMORY.md")}\\n  \\+ m1\\n$`,
+      ),
+    );
+    // The planned sizes are what the real run produces.
+    const real = importHome();
+    expect(await runCli(["--home", real, "memory", "import", "--from-hermes"], makeIO({ env: { HOME: osHome } }))).toBe(0);
+    const sizes = /\(0 → (\d+) chars of 2500\), duplicates 0, not added 0 — from \S+USER\.md/.exec(io.out())!;
+    expect(sizes[1]).toBe(String(memoryContributionChars(readFileSync(join(real, "user.md"), "utf8"))));
+    expect(homeSnapshot(home)).toEqual(before);
+    // A dry run predicts the exit code of a partial import too.
+    const limit = memoryContributionChars(MEMORY_TEMPLATES.memory) + 10;
+    const tight = importHome({ memory: { memoryMaxChars: limit } });
+    hermesStore(osHome, { "MEMORY.md": "m1\n§\nsecond entry" });
+    const dryTight = makeIO({ env: { HOME: osHome } });
+    expect(await runCli(["--home", tight, "memory", "import", "--from-hermes", "--dry-run"], dryTight)).toBe(1);
+    expect(dryTight.out()).toMatch(/would import into memory\.md: 1 added .*not added 1 — from \S+\n  \+ m1\n  not added: second entry\n$/);
+    expect(readdirSync(tight)).toEqual(["config.json"]);
+  });
+
+  test("export writes Hermes-format USER.md / MEMORY.md (comments stripped, §-joined) and <slug>/MEMORY.md for a project; a second run refuses to overwrite without --force", async () => {
+    const home = importHome();
+    writeFileSync(join(home, "user.md"), `${MEMORY_TEMPLATES.user}<!-- a note -->\n- Prefers short answers\n- Works in Russian\n`);
+    writeFileSync(join(home, "memory.md"), `${MEMORY_TEMPLATES.memory}- Prod runs on port 47310\n`);
+    mkdirSync(join(home, "projects", "web"), { recursive: true });
+    writeFileSync(join(home, "projects/web/memory.md"), `${PROJECT_MEMORY_TEMPLATE}- Release is bun release, never npm\n`);
+    const out = join(makeTempDir("hermes-export-"), "memories");
+    const io = makeIO();
+    expect(await runCli(["--home", home, "memory", "export", "--to-dir", out, "--project", "web"], io)).toBe(0);
+    expect(io.err()).toBe("");
+    expect(readFileSync(join(out, "USER.md"), "utf8")).toBe("- Prefers short answers\n§\n- Works in Russian\n");
+    expect(readFileSync(join(out, "MEMORY.md"), "utf8")).toBe("- Prod runs on port 47310\n");
+    expect(readFileSync(join(out, "web", "MEMORY.md"), "utf8")).toBe("- Release is bun release, never npm\n");
+    expect(fileMode(join(out, "USER.md"))).toBe(0o600);
+    expect(io.out()).toBe(
+      `exported user.md → ${join(out, "USER.md")} (2 entries, ${"- Prefers short answers\n§\n- Works in Russian".length} chars)\n` +
+        `exported memory.md → ${join(out, "MEMORY.md")} (1 entry, ${"- Prod runs on port 47310".length} chars)\n` +
+        `exported projects/web/memory.md → ${join(out, "web", "MEMORY.md")} (1 entry, ${"- Release is bun release, never npm".length} chars)\n`,
+    );
+    // Refuses to overwrite: nothing is written, the files stay byte-identical. A target that does not
+    // exist yet is only blocked by the ones that do.
+    writeFileSync(join(home, "memory.md"), `${MEMORY_TEMPLATES.memory}- Staging runs on port 47311\n`);
+    rmSync(join(out, "MEMORY.md"));
+    rmSync(join(out, "web", "MEMORY.md"));
+    const partial = makeIO();
+    expect(await runCli(["--home", home, "memory", "export", "--to-dir", out, "--project", "web"], partial)).toBe(1);
+    expect(partial.err()).toBe(`error: ${join(out, "USER.md")} exists — pass --force to overwrite\n`);
+    expect(partial.out()).toBe(
+      `memory.md → ${join(out, "MEMORY.md")} not written: the export was refused (pass --force to overwrite)\n` +
+        `projects/web/memory.md → ${join(out, "web", "MEMORY.md")} not written: the export was refused (pass --force to overwrite)\n`,
+    );
+    expect(existsSync(join(out, "MEMORY.md"))).toBe(false);
+    expect(readdirSync(join(out, "web"))).toEqual([]); // the earlier export left the directory, the refusal writes no file into it
+    const again = makeIO();
+    writeFileSync(join(out, "MEMORY.md"), "- Prod runs on port 47310\n");
+    writeFileSync(join(out, "web", "MEMORY.md"), "- Release is bun release, never npm\n");
+    expect(await runCli(["--home", home, "memory", "export", "--to-dir", out, "--project", "web"], again)).toBe(1);
+    expect(again.err()).toBe(
+      `error: ${join(out, "USER.md")} exists — pass --force to overwrite\n` +
+        `error: ${join(out, "MEMORY.md")} exists — pass --force to overwrite\n` +
+        `error: ${join(out, "web", "MEMORY.md")} exists — pass --force to overwrite\n`,
+    );
+    expect(again.out()).toBe("");
+    writeFileSync(join(home, "memory.md"), `${MEMORY_TEMPLATES.memory}- Staging runs on port 47311\n`);
+    const forced = makeIO();
+    expect(await runCli(["--home", home, "memory", "export", "--to-dir", out, "--force"], forced)).toBe(0);
+    expect(readFileSync(join(out, "MEMORY.md"), "utf8")).toBe("- Staging runs on port 47311\n");
+    expect(readFileSync(join(out, "USER.md"), "utf8")).toBe("- Prefers short answers\n§\n- Works in Russian\n");
+    expect(existsSync(join(out, "web", "MEMORY.md"))).toBe(true);
+  });
+
+  test("export skips files with nothing to export and warns over Hermes' budgets with the char count", async () => {
+    const home = importHome({ memory: { userMaxChars: 5000, memoryMaxChars: 5000 } });
+    const long = Array.from({ length: 20 }, (_, index) => `- fact number ${index} ${"x".repeat(50)}`);
+    writeFileSync(join(home, "user.md"), `${MEMORY_TEMPLATES.user}${long.join("\n")}\n`);
+    const out = join(makeTempDir("hermes-export-"), "memories");
+    const io = makeIO();
+    expect(await runCli(["--home", home, "memory", "export", "--to-dir", out, "--project", "web"], io)).toBe(0);
+    const body = long.join("\n§\n");
+    expect(io.out()).toBe(
+      `exported user.md → ${join(out, "USER.md")} (20 entries, ${body.length} chars)\n` +
+        `nothing to export from memory.md (no file) — ${join(out, "MEMORY.md")} not written\n` +
+        `nothing to export from projects/web/memory.md (no file) — ${join(out, "web", "MEMORY.md")} not written\n`,
+    );
+    expect(io.err()).toBe(
+      `warning: ${join(out, "USER.md")} is ${body.length} chars, over Hermes' budget of 1375 — shorten user.md (herald memory consolidate --to user) before copying the file into ~/.hermes/memories/\n`,
+    );
+    expect(readFileSync(join(out, "USER.md"), "utf8")).toBe(`${body}\n`);
+    expect(existsSync(join(out, "MEMORY.md"))).toBe(false);
+    expect(existsSync(join(out, "web"))).toBe(false);
+  });
+
+  test("round trip: an export imported into a fresh home reproduces the entries", async () => {
+    const source = importHome();
+    writeFileSync(join(source, "user.md"), `${MEMORY_TEMPLATES.user}- Prefers short answers\n- Works in Russian\n`);
+    writeFileSync(join(source, "memory.md"), `${MEMORY_TEMPLATES.memory}- Prod runs on port 47310\n`);
+    const out = join(makeTempDir("hermes-export-"), "memories");
+    expect(await runCli(["--home", source, "memory", "export", "--to-dir", out], makeIO())).toBe(0);
+    // Hermes reads the exported files; a new herald home imports them from the default profile store.
+    const target = importHome();
+    const osHome = makeTempDir("hermes-oshome-");
+    hermesStore(osHome, { "USER.md": readFileSync(join(out, "USER.md"), "utf8"), "MEMORY.md": readFileSync(join(out, "MEMORY.md"), "utf8") });
+    const io = makeIO({ env: { HOME: osHome } });
+    expect(await runCli(["--home", target, "memory", "import", "--from-hermes"], io)).toBe(0);
+    expect(memoryEntryLines(readFileSync(join(target, "user.md"), "utf8"))).toEqual(["- Prefers short answers", "- Works in Russian"]);
+    expect(memoryEntryLines(readFileSync(join(target, "memory.md"), "utf8"))).toEqual(["- Prod runs on port 47310"]);
+    // Re-exporting from the new home gives the same Hermes files.
+    const again = join(makeTempDir("hermes-export-"), "memories");
+    expect(await runCli(["--home", target, "memory", "export", "--to-dir", again], makeIO())).toBe(0);
+    expect(readFileSync(join(again, "USER.md"), "utf8")).toBe(readFileSync(join(out, "USER.md"), "utf8"));
+    expect(readFileSync(join(again, "MEMORY.md"), "utf8")).toBe(readFileSync(join(out, "MEMORY.md"), "utf8"));
+  });
+
+  test("the help text documents both verbs", () => {
+    expect(helpText()).toContain(IMPORT_USAGE);
+    expect(helpText()).toContain(EXPORT_USAGE);
   });
 });
 
@@ -1744,7 +2116,7 @@ describe("runCli search", () => {
 
   /** A hub home whose hub.db has two tasks and two messages, dated 10–15 December 2026. */
   function searchHome(): { home: string; geoTask: string } {
-    const home = makeTempDir("agyhub-search-");
+    const home = makeTempDir("herald-search-");
     writeConfig(home);
     const db = openDatabase(join(home, "hub.db"));
     try {
@@ -1851,7 +2223,7 @@ describe("runCli search", () => {
     const { home } = searchHome();
     const missing = makeIO();
     expect(await runCli(["--home", home, "search"], missing)).toBe(1);
-    expect(missing.err()).toContain('error: missing query (usage: agy-hub search "<query>"');
+    expect(missing.err()).toContain('error: missing query (usage: herald search "<query>"');
     const punct = makeIO();
     expect(await runCli(["--home", home, "search", "...", '""'], punct)).toBe(1);
     expect(punct.err()).toBe("error: search: empty query\n");
@@ -1861,21 +2233,116 @@ describe("runCli search", () => {
   });
 
   test("a hub home without hub.db is refused instead of creating an empty database", async () => {
-    const home = makeTempDir("agyhub-search-empty-");
+    const home = makeTempDir("herald-search-empty-");
     const io = makeIO();
     expect(await runCli(["--home", home, "search", "geo"], io)).toBe(1);
     expect(io.err()).toBe(`error: no hub database at ${join(home, "hub.db")} — nothing to search yet\n`);
     expect(existsSync(join(home, "hub.db"))).toBe(false);
   });
 
+  /** Memory files with facts: user.md, memory.md and the facts file of the configured project `herald` (one entry each after the comments). */
+  function writeFacts(home: string): void {
+    writeConfig(home, { projects: [{ slug: "herald", paths: [home] }] });
+    writeFileSync(join(home, "user.md"), "<!-- profile -->\nПользователь: отвечает на русском\n\nPrefers concise answers\n");
+    writeFileSync(join(home, "memory.md"), "Work projects live in ~/Desktop/Работа/\nТесты: bun test && bun x tsc --noEmit\n");
+    mkdirSync(join(home, "projects", "herald"), { recursive: true });
+    writeFileSync(join(home, "projects", "herald", "memory.md"), "<!-- facts -->\nRun gates: bun test before every merge\n");
+  }
+
+  test("--facts scans user.md, memory.md and every project's facts file instead of the database (memory-facts II spec §4.3)", async () => {
+    const { home } = searchHome(); // the database has a geo-block task and messages: none of them is a facts hit
+    writeFacts(home);
+    const io = makeIO();
+    expect(await runCli(["--home", home, "search", "bun", "--facts"], io)).toBe(0);
+    expect(io.err()).toBe("");
+    expect(io.out()).toBe(
+      [
+        "facts  memory#2  memory.md  ·  Тесты: «bun» test && «bun» x tsc --noEmit",
+        "facts  project/herald#1  project herald facts  ·  Run gates: «bun» test before every merge",
+      ].join("\n") + "\n",
+    );
+    const none = makeIO();
+    expect(await runCli(["--home", home, "search", "bun nothing", "--facts"], none)).toBe(0); // every word must appear
+    expect(none.out()).toBe('No hits for "bun nothing".\n');
+    const cyrillic = makeIO();
+    expect(await runCli(["--home", home, "search", "РУССКОМ", "--facts", "--limit", "1"], cyrillic)).toBe(0);
+    expect(cyrillic.out()).toBe("facts  user#1  user.md  ·  Пользователь: отвечает на «русском»\n");
+  });
+
+  test("--facts --json prints { query, hits } with facts rows of exactly kind, id, title, excerpt", async () => {
+    const { home } = searchHome();
+    writeFacts(home);
+    const io = makeIO();
+    expect(await runCli(["--home", home, "search", "gates", "--facts", "--json"], io)).toBe(0);
+    const parsed = JSON.parse(io.out()) as { query: string; hits: Array<Record<string, unknown>> };
+    expect(parsed.query).toBe("gates");
+    expect(parsed.hits).toHaveLength(1);
+    expect(Object.keys(parsed.hits[0]!)).toEqual(["kind", "id", "title", "excerpt"]);
+    expect(parsed.hits[0]).toEqual({ kind: "facts", id: "project/herald#1", title: "project herald facts", excerpt: "Run «gates»: bun test before every merge" });
+  });
+
+  test("--facts is exclusive with --tasks and --chat (the --tasks/--chat message is unchanged)", async () => {
+    const { home } = searchHome();
+    const cases: Array<[string[], string]> = [
+      [["--facts", "--tasks"], "--tasks and --facts"],
+      [["--chat", "--facts"], "--chat and --facts"],
+      [["--tasks", "--chat", "--facts"], "--tasks, --chat and --facts"],
+    ];
+    for (const [flags, names] of cases) {
+      const io = makeIO();
+      expect(await runCli(["--home", home, "search", "geo", ...flags], io)).toBe(1);
+      expect(io.err()).toBe(`error: ${names} are exclusive\n`);
+      expect(io.out()).toBe("");
+    }
+  });
+
+  test("--facts needs no hub database: a home whose daemon never started is searchable and nothing is created", async () => {
+    const home = makeTempDir("herald-search-facts-");
+    writeFacts(home);
+    const io = makeIO();
+    expect(await runCli(["--home", home, "search", "gates", "--facts"], io)).toBe(0);
+    expect(io.err()).toBe("");
+    expect(io.out()).toBe("facts  project/herald#1  project herald facts  ·  Run «gates»: bun test before every merge\n");
+    expect(existsSync(join(home, "hub.db"))).toBe(false);
+    // Without --facts the same home is still refused.
+    const plain = makeIO();
+    expect(await runCli(["--home", home, "search", "gates"], plain)).toBe(1);
+    expect(plain.err()).toBe(`error: no hub database at ${join(home, "hub.db")} — nothing to search yet\n`);
+  });
+
+  test("--since does not filter facts (entries carry no timestamp); an empty facts query is still an error", async () => {
+    const { home } = searchHome();
+    writeFacts(home);
+    const io = makeIO();
+    expect(await runCli(["--home", home, "search", "gates", "--facts", "--since", "2999-01-01"], io)).toBe(0);
+    expect(io.out()).toContain("facts  project/herald#1  ");
+    const empty = makeIO();
+    expect(await runCli(["--home", home, "search", "...", "--facts"], empty)).toBe(1);
+    expect(empty.err()).toBe("error: search: empty query\n");
+  });
+
+  test("without --facts the memory files are not searched: the default search is unchanged", async () => {
+    const { home, geoTask } = searchHome();
+    writeFacts(home);
+    writeFileSync(join(home, "memory.md"), "the judge is geo-blocked in memory.md too\n");
+    const io = makeIO();
+    expect(await runCli(["--home", home, "search", "geo-block", "--tasks"], io)).toBe(0);
+    expect(io.out().trimEnd().split("\n")).toHaveLength(1);
+    expect(io.out()).toContain(`task  ${geoTask}`);
+    expect(io.out()).not.toContain("facts  ");
+    const all = makeIO();
+    expect(await runCli(["--home", home, "search", "Работа"], all)).toBe(0); // a word only the memory files carry
+    expect(all.out()).toBe('No hits for "Работа".\n');
+  });
+
   test("the help text documents the command", () => {
-    expect(helpText()).toContain('search "<query>" [--limit 20] [--tasks|--chat] [--since <YYYY-MM-DD>] [--json]');
+    expect(helpText()).toContain('search "<query>" [--limit 20] [--tasks|--chat|--facts] [--since <YYYY-MM-DD>] [--json]');
   });
 });
 
 describe("runCli usage", () => {
   test("prints redacted output through the injected runUsage", async () => {
-    const home = makeTempDir("agyhub-usage-");
+    const home = makeTempDir("herald-usage-");
     writeConfig(home);
     writeFileSync(join(home, ".env"), "TELEGRAM_BOT_TOKEN=supersecrettoken123\n");
     const io = makeIO({
@@ -1889,7 +2356,7 @@ describe("runCli usage", () => {
   });
 
   test("propagates a non-zero exit code and stderr", async () => {
-    const home = makeTempDir("agyhub-usage2-");
+    const home = makeTempDir("herald-usage2-");
     writeConfig(home);
     const io = makeIO({
       runUsage: async () => ({ code: 3, stdout: "", stderr: "agy exploded" }),
@@ -1900,7 +2367,7 @@ describe("runCli usage", () => {
   });
 
   test("a spawn failure reports the agy CLI as missing", async () => {
-    const home = makeTempDir("agyhub-usage3-");
+    const home = makeTempDir("herald-usage3-");
     writeConfig(home);
     const io = makeIO({
       runUsage: async () => {
@@ -1914,7 +2381,7 @@ describe("runCli usage", () => {
   });
 
   test("redacts .env secrets even without a config.json (usage needs no config)", async () => {
-    const home = makeTempDir("agyhub-usage4-");
+    const home = makeTempDir("herald-usage4-");
     mkdirSync(home, { recursive: true });
     writeFileSync(join(home, ".env"), `TELEGRAM_BOT_TOKEN=${USAGE_SECRET}\n`, { mode: 0o600 });
     const io = makeIO({
@@ -1928,7 +2395,7 @@ describe("runCli usage", () => {
 
 describe("loadRedactionSecrets", () => {
   test("reads .env + daemon.token without touching config.json; malformed .env still yields daemon.token; nothing at all yields []", () => {
-    const home = makeTempDir("agyhub-reduction-");
+    const home = makeTempDir("herald-reduction-");
     mkdirSync(home, { recursive: true });
     writeFileSync(join(home, ".env"), `TELEGRAM_BOT_TOKEN=${USAGE_SECRET}\nCUSTOM=other-value\n`, { mode: 0o600 });
     writeToken(home, "daemon_tok_for_reduction");
@@ -1954,7 +2421,7 @@ describe("loadRedactionSecrets", () => {
 
 describe("runCli chat", () => {
   test("exits 1 (not 0) when the daemon is unreachable; the token is required first", async () => {
-    const home = makeTempDir("agyhub-chat-");
+    const home = makeTempDir("herald-chat-");
     writeConfig(home, { wsPort: 47401 });
     const noToken = makeIO();
     expect(await runCli(["--home", home, "chat"], noToken)).toBe(1);
@@ -1964,11 +2431,11 @@ describe("runCli chat", () => {
     const io = makeIO();
     expect(await runCli(["--home", home, "chat"], io)).toBe(1);
     expect(io.out()).toContain("Cannot connect to ws://127.0.0.1:47401");
-    expect(io.out()).toContain("is `agy-hub daemon` running?");
+    expect(io.out()).toContain("is `herald daemon` running?");
   }, 20_000);
 
   test("a broken config.json is reported as an error line, not a stack trace", async () => {
-    const home = makeTempDir("agyhub-chat2-");
+    const home = makeTempDir("herald-chat2-");
     writeConfig(home);
     writeToken(home);
     writeFileSync(join(home, "config.json"), "{ broken config", "utf8");
@@ -1992,7 +2459,7 @@ describe("README CLI reference", () => {
     for (const command of commands) {
       // Each command starts its own line in the help text (with or without flags).
       expect(help).toMatch(new RegExp(`\\n  ${command}(?: |\\n)`));
-      expect(readme).toContain(`\`agy-hub ${command}`);
+      expect(readme).toContain(`\`herald ${command}`);
     }
     for (const needle of [
       // Markdown tables escape `|` inside inline code as `\|`.
@@ -2046,10 +2513,19 @@ describe("README CLI reference", () => {
       "POST /api/cron/reload",
       "/loop stop <id>",
       "/loop list",
+      // Task 40: cron jobs carry project facts — the flag, the paragraph, the doctor warning.
+      "[--paused] [--project <slug>]",
+      "`--project <slug>` names a configured project",
+      "`project` (when set), last run, status and next run",
+      "warns on a cron job whose `project` is no longer configured",
+      "Never in the hub chat prompt or in cron jobs without `--project`",
+      "--project herald --prompt",
       // Task 24: search over tasks and chat history — the section, the CLI row, /search.
+      // Task 41: `--facts` scans the memory files; `/search facts <query>` from chat.
       "## Search",
-      'search "<query>" [--limit 20] [--tasks\\|--chat] [--since <YYYY-MM-DD>] [--json]',
+      'search "<query>" [--limit 20] [--tasks\\|--chat\\|--facts] [--since <YYYY-MM-DD>] [--json]',
       "/search <query>",
+      "/search facts <query>",
       "search: empty query",
       // Task 22: event hooks — the section, every event name and the contract facts.
       "## Event hooks",
@@ -2062,9 +2538,9 @@ describe("README CLI reference", () => {
       "`cron_fired`",
       "`skill_proposed`",
       "`skill_learned`",
-      "AGY_HUB_EVENT",
-      "AGY_HUB_HOME",
-      "AGY_HUB_HOOK",
+      "HERALD_EVENT",
+      "HERALD_HOME",
+      "HERALD_HOOK",
       "hooks.enabled",
       "hooks.timeoutSec",
       "examples/hooks/task_finished.sh",
@@ -2072,43 +2548,52 @@ describe("README CLI reference", () => {
       // Task 23: memory and persona — the section, the files, the limits and the CLI rows.
       "## Memory and persona",
       // Task 29: every row gained [--project <slug>].
-      "`agy-hub memory show [--file soul\\|user\\|memory] [--project <slug>]`",
-      "`agy-hub memory add \"<fact>\" [--to user\\|memory] [--project <slug>]`",
+      "`herald memory show [--file soul\\|user\\|memory] [--project <slug>]`",
+      "`herald memory add \"<fact>\" [--to user\\|memory] [--project <slug>]`",
       // Task 28: memory patch — the CLI row, its output line and the section sentence.
-      "`agy-hub memory patch \"<old>\" --with \"<new>\" [--to user\\|memory] [--project <slug>]`",
+      "`herald memory patch \"<old>\" --with \"<new>\" [--to user\\|memory] [--project <slug>]`",
       "`patched <file>: \"<old>\" → \"<new>\" (<chars>/<limit> chars)`",
-      "`agy-hub memory patch \"<old words>\" --with \"<new text>\"`",
-      "`agy-hub memory remove \"<substring>\" [--to user\\|memory] [--project <slug>]`",
+      "`herald memory patch \"<old words>\" --with \"<new text>\"`",
+      "`herald memory remove \"<substring>\" [--to user\\|memory] [--project <slug>]`",
       // Task 30: memory consolidate — the CLI row, its output line, the config key, the undo path and the "full file" paragraph.
-      "`agy-hub memory consolidate [--to user\\|memory] [--project <slug>] [--dry-run]`",
+      "`herald memory consolidate [--to user\\|memory] [--project <slug>] [--dry-run]`",
       "`consolidated <file>: <before> → <after> chars (<limit>), entries <n1> → <n2>, backup <ledger-id>`",
       "`would consolidate <file>: …`",
       "`memory.consolidateTimeoutSec`",
       "**When the file is full.**",
-      "`agy-hub skill rollback memory/<kind> --entry <ledger-id>`",
+      "`herald skill rollback memory/<kind> --entry <ledger-id>`",
       "When memory add refuses because the file is at its limit",
-      "`run \"agy-hub memory consolidate --to <kind> [--project <slug>]\"`",
-      "`agy-hub memory path [--file soul\\|user\\|memory] [--project <slug>]`",
+      "`run \"herald memory consolidate --to <kind> [--project <slug>]\"`",
+      "`herald memory path [--file soul\\|user\\|memory] [--project <slug>]`",
+      // Task 42: Hermes memory import/export — the two rows, the report lines, the paragraph and the copy sentence.
+      "`herald memory import --from-hermes [--hermes-profile <name>] [--to project:<slug>] [--dry-run]`",
+      "`herald memory export --to-dir <dir> [--project <slug>] [--force]`",
+      "`imported into <file>: <n> added (<before> → <after> chars of <limit>), duplicates <n>, not added <n> — from <source>, ledger <id>`",
+      "`would import into <file>: …`",
+      "`exported <file> → <path> (<n> entries, <chars> chars)`",
+      "**Hermes memory in and out.**",
+      "Hermes has no import command",
+      "`~/.hermes/memories/`",
       // Task 29: project facts — the config key, the file, the appendix header and the error text.
       "`memory.projectMaxChars`",
-      "`~/.agy-hub/projects/<slug>/memory.md`",
+      "`~/.herald/projects/<slug>/memory.md`",
       "`Project facts (<slug>) — what is true about this repository in every task:`",
       "`error: unknown project \"<slug>\" (configured: a, b)`",
       "`--project <slug>`",
       "`memory.soulMaxChars`",
       "`memory.userMaxChars`",
       "`memory.memoryMaxChars`",
-      "`~/.agy-hub/soul.md`",
-      "`~/.agy-hub/user.md`",
-      "`~/.agy-hub/memory.md`",
-      "`~/.agy-hub/workflows/*.md`",
+      "`~/.herald/soul.md`",
+      "`~/.herald/user.md`",
+      "`~/.herald/memory.md`",
+      "`~/.herald/workflows/*.md`",
       "`soul.md`, `user.md` and `memory.md` as commented templates",
       // Task 25: the Hermes skill bridge — import, export --to-dir and the README section.
       "skill import --from <path> [--all] [--force] [--dry-run] [--scope profile\\|project --project <slug>] [--shorten-description]",
       "**Long descriptions.**",
       "description shortened to <n> chars",
       "skill export <name> --to-repo <slug> \\| --to-dir <path> [--force]",
-      "### Using Hermes skills in agy-hub",
+      "### Using Hermes skills in herald",
       "**What transfers unchanged.**",
       "**What needs adaptation.**",
       "`skill_manage`",
@@ -2181,21 +2666,21 @@ describe("runCli service", () => {
   }
 
   test("install writes the plist under the temp OS home and bootstraps gui/<uid>", async () => {
-    const osHome = makeTempDir("agyhub-svc-os-");
-    const hubHome = makeTempDir("agyhub-svc-hub-");
+    const osHome = makeTempDir("herald-svc-os-");
+    const hubHome = makeTempDir("herald-svc-hub-");
     writeConfig(hubHome, { profile: "work" });
     const { calls, runner } = fakeLaunchctl();
     const io = makeIO({
       env: { HOME: osHome },
       runLaunchctl: runner,
       bunPath: "/fake/bun",
-      cliScriptPath: "/fake/agy-hub/src/cli.ts",
+      cliScriptPath: "/fake/herald/src/cli.ts",
     });
 
     const code = await runCli(["--home", hubHome, "service", "install"], io);
     expect(code).toBe(0);
 
-    const plistPath = join(osHome, "Library", "LaunchAgents", "com.agyhub.work.plist");
+    const plistPath = join(osHome, "Library", "LaunchAgents", "com.herald.work.plist");
     expect(existsSync(plistPath)).toBe(true);
     expect(fileMode(plistPath)).toBe(0o600);
     const uid = typeof process.getuid === "function" ? process.getuid() : 501;
@@ -2205,18 +2690,18 @@ describe("runCli service", () => {
     expect(plist).toContain("<string>daemon</string>");
     expect(plist).toContain(`<string>--home</string>`);
     expect(plist).toContain(`<string>${hubHome}</string>`);
-    expect(plist).toContain("AGY_HUB_HOME");
+    expect(plist).toContain("HERALD_HOME");
     expect(plist).not.toContain("test_daemon_token");
 
     const summary = lastJsonLine(io.out()) as { installed: boolean; label: string; plistPath: string };
     expect(summary.installed).toBe(true);
-    expect(summary.label).toBe("com.agyhub.work");
+    expect(summary.label).toBe("com.herald.work");
     expect(summary.plistPath).toBe(plistPath);
   });
 
   test("status reports loaded via launchctl print and never touches the real home", async () => {
-    const osHome = makeTempDir("agyhub-svc-os2-");
-    const hubHome = makeTempDir("agyhub-svc-hub2-");
+    const osHome = makeTempDir("herald-svc-os2-");
+    const hubHome = makeTempDir("herald-svc-hub2-");
     writeConfig(hubHome, { profile: "my profile" });
     const { calls, runner } = fakeLaunchctl([{ code: 0, stdout: "state = running", stderr: "" }]);
     const io = makeIO({ env: { HOME: osHome }, runLaunchctl: runner });
@@ -2224,15 +2709,15 @@ describe("runCli service", () => {
     const code = await runCli(["--home", hubHome, "service", "status"], io);
     expect(code).toBe(0);
     const uid = typeof process.getuid === "function" ? process.getuid() : 501;
-    expect(calls).toEqual([["print", `gui/${uid}/com.agyhub.my-profile`]]);
+    expect(calls).toEqual([["print", `gui/${uid}/com.herald.my-profile`]]);
     const summary = JSON.parse(io.out().trim()) as { loaded: boolean };
     expect(summary.loaded).toBe(true);
     expect(existsSync(join(osHome, "Library", "LaunchAgents"))).toBe(false);
   });
 
   test("status with a non-zero launchctl exit reports loaded=false and state=not-installed", async () => {
-    const osHome = makeTempDir("agyhub-svc-os3-");
-    const hubHome = makeTempDir("agyhub-svc-hub3-");
+    const osHome = makeTempDir("herald-svc-os3-");
+    const hubHome = makeTempDir("herald-svc-hub3-");
     writeConfig(hubHome);
     const { runner } = fakeLaunchctl([{ code: 3, stdout: "", stderr: "Could not find service" }]);
     const io = makeIO({ env: { HOME: osHome }, runLaunchctl: runner });
@@ -2245,8 +2730,8 @@ describe("runCli service", () => {
   });
 
   test("status distinguishes installed-but-stopped (booted out) from running", async () => {
-    const osHome = makeTempDir("agyhub-svc-os7-");
-    const hubHome = makeTempDir("agyhub-svc-hub7-");
+    const osHome = makeTempDir("herald-svc-os7-");
+    const hubHome = makeTempDir("herald-svc-hub7-");
     writeConfig(hubHome, { profile: "work" });
     await runCli(
       ["--home", hubHome, "service", "install"],
@@ -2263,7 +2748,7 @@ describe("runCli service", () => {
     expect(stopped.pid).toBeNull();
 
     const running = fakeLaunchctl([
-      { code: 0, stdout: "com.agyhub.work = {\n\tstate = running\n\tpid = 4321\n\tlast exit code = 0\n}\n", stderr: "" },
+      { code: 0, stdout: "com.herald.work = {\n\tstate = running\n\tpid = 4321\n\tlast exit code = 0\n}\n", stderr: "" },
     ]);
     const runningIo = makeIO({ env: { HOME: osHome }, runLaunchctl: running.runner });
     expect(await runCli(["--home", hubHome, "service", "status"], runningIo)).toBe(0);
@@ -2275,8 +2760,8 @@ describe("runCli service", () => {
   });
 
   test("uninstall bootouts and removes the plist", async () => {
-    const osHome = makeTempDir("agyhub-svc-os4-");
-    const hubHome = makeTempDir("agyhub-svc-hub4-");
+    const osHome = makeTempDir("herald-svc-os4-");
+    const hubHome = makeTempDir("herald-svc-hub4-");
     writeConfig(hubHome, { profile: "work" });
     // Install first (fake launchctl), then uninstall.
     const install = fakeLaunchctl();
@@ -2284,7 +2769,7 @@ describe("runCli service", () => {
       ["--home", hubHome, "service", "install"],
       makeIO({ env: { HOME: osHome }, runLaunchctl: install.runner }),
     );
-    const plistPath = join(osHome, "Library", "LaunchAgents", "com.agyhub.work.plist");
+    const plistPath = join(osHome, "Library", "LaunchAgents", "com.herald.work.plist");
     expect(existsSync(plistPath)).toBe(true);
 
     const { calls, runner } = fakeLaunchctl();
@@ -2292,16 +2777,16 @@ describe("runCli service", () => {
     const code = await runCli(["--home", hubHome, "service", "uninstall"], io);
     expect(code).toBe(0);
     const uid = typeof process.getuid === "function" ? process.getuid() : 501;
-    expect(calls).toEqual([["bootout", `gui/${uid}/com.agyhub.work`]]);
+    expect(calls).toEqual([["bootout", `gui/${uid}/com.herald.work`]]);
     expect(existsSync(plistPath)).toBe(false);
   });
 
   test("start/stop/restart detect the loaded state first (print) and use kickstart/bootout; failures exit 1", async () => {
-    const osHome = makeTempDir("agyhub-svc-os5-");
-    const hubHome = makeTempDir("agyhub-svc-hub5-");
+    const osHome = makeTempDir("herald-svc-os5-");
+    const hubHome = makeTempDir("herald-svc-hub5-");
     writeConfig(hubHome, { profile: "work" });
     const uid = typeof process.getuid === "function" ? process.getuid() : 501;
-    const target = `gui/${uid}/com.agyhub.work`;
+    const target = `gui/${uid}/com.herald.work`;
 
     // Default fake: every launchctl call succeeds, so `print` reports loaded.
     const start = fakeLaunchctl();
@@ -2322,7 +2807,7 @@ describe("runCli service", () => {
     expect(restart.calls).toEqual([["print", target], ["kickstart", "-k", target]]);
 
     // Booted out (print fails): start bootstraps the plist again; a failing bootstrap exits 1.
-    const plistPath = join(osHome, "Library", "LaunchAgents", "com.agyhub.work.plist");
+    const plistPath = join(osHome, "Library", "LaunchAgents", "com.herald.work.plist");
     const failing = fakeLaunchctl([
       { code: 113, stdout: "", stderr: "Could not find service" },
       { code: 5, stdout: "", stderr: "boom" },
@@ -2334,30 +2819,474 @@ describe("runCli service", () => {
   });
 
   test("stop on an already-booted-out service succeeds without touching launchctl again", async () => {
-    const osHome = makeTempDir("agyhub-svc-os8-");
-    const hubHome = makeTempDir("agyhub-svc-hub8-");
+    const osHome = makeTempDir("herald-svc-os8-");
+    const hubHome = makeTempDir("herald-svc-hub8-");
     writeConfig(hubHome, { profile: "work" });
     const uid = typeof process.getuid === "function" ? process.getuid() : 501;
     const { calls, runner } = fakeLaunchctl([{ code: 113, stdout: "", stderr: "Could not find service" }]);
     const io = makeIO({ env: { HOME: osHome }, runLaunchctl: runner });
     expect(await runCli(["--home", hubHome, "service", "stop"], io)).toBe(0);
-    expect(calls).toEqual([["print", `gui/${uid}/com.agyhub.work`]]);
+    expect(calls).toEqual([["print", `gui/${uid}/com.herald.work`]]);
     expect(JSON.parse(io.out().trim()) as { ok: boolean; loaded: boolean }).toMatchObject({ ok: true, loaded: false });
   });
 
   test("--profile skips config loading; unknown actions exit 1", async () => {
-    const osHome = makeTempDir("agyhub-svc-os6-");
-    const emptyHome = makeTempDir("agyhub-svc-empty-");
+    const osHome = makeTempDir("herald-svc-os6-");
+    const emptyHome = makeTempDir("herald-svc-empty-");
     const { calls, runner } = fakeLaunchctl();
     const io = makeIO({ env: { HOME: osHome }, runLaunchctl: runner });
     const code = await runCli(["--home", emptyHome, "service", "status", "--profile", "solo"], io);
     expect(code).toBe(0);
     const uid = typeof process.getuid === "function" ? process.getuid() : 501;
-    expect(calls).toEqual([["print", `gui/${uid}/com.agyhub.solo`]]);
+    expect(calls).toEqual([["print", `gui/${uid}/com.herald.solo`]]);
 
     const badIo = makeIO({ env: { HOME: osHome }, runLaunchctl: runner });
     expect(await runCli(["--home", emptyHome, "service", "explode"], badIo)).toBe(1);
     expect(badIo.err()).toContain("unknown service action");
+  });
+
+  // ---- systemd (Task 46): `--init systemd` everywhere, the default on Linux ----
+
+  /** Like fakeLaunchctl, with realistic systemctl defaults (enabled + active + pid 4321). */
+  function fakeSystemctl(results?: Array<{ code: number; stdout: string; stderr: string }>): {
+    calls: string[][];
+    runner: SystemctlRunner;
+  } {
+    const calls: string[][] = [];
+    let index = 0;
+    const runner: SystemctlRunner = async (args) => {
+      calls.push(args);
+      const next = results?.[index];
+      index += 1;
+      if (next !== undefined) return next;
+      if (args[0] === "is-enabled") return { code: 0, stdout: "enabled\n", stderr: "" };
+      if (args[0] === "is-active") return { code: 0, stdout: "active\n", stderr: "" };
+      if (args[0] === "show") return { code: 0, stdout: "4321\n", stderr: "" };
+      return { code: 0, stdout: "", stderr: "" };
+    };
+    return { calls, runner };
+  }
+
+  const UNIT = "herald-work.service";
+
+  test("the default init follows the platform: Linux manages the systemd unit, macOS the launchd agent", async () => {
+    const osHome = makeTempDir("herald-svc-os-linux-");
+    const hubHome = makeTempDir("herald-svc-hub-linux-");
+    writeConfig(hubHome, { profile: "work" });
+    const systemd = fakeSystemctl();
+    // The unit file exists (install wrote it), so the state is read from systemctl.
+    mkdirSync(join(osHome, ".config", "systemd", "user"), { recursive: true });
+    writeFileSync(join(osHome, ".config", "systemd", "user", "herald-work.service"), "[Unit]\n", { mode: 0o600 });
+    const linuxIo = makeIO({ env: { HOME: osHome }, platform: "linux", runSystemctl: systemd.runner });
+    expect(await runCli(["--home", hubHome, "service", "status"], linuxIo)).toBe(0);
+    expect(systemd.calls).toEqual([["is-enabled", UNIT], ["is-active", UNIT], ["show", "-p", "MainPID", "--value", UNIT]]);
+    expect(JSON.parse(linuxIo.out().trim())).toMatchObject({
+      state: "running",
+      installed: true,
+      loaded: true,
+      running: true,
+      pid: 4321,
+      enabled: true,
+      activeState: "active",
+      unitPath: join(osHome, ".config", "systemd", "user", UNIT),
+    });
+
+    // macOS keeps the launchd path: the systemd runner is never touched.
+    const uid = typeof process.getuid === "function" ? process.getuid() : 501;
+    const macSystemd = fakeSystemctl();
+    const macLaunchctl = fakeLaunchctl([{ code: 0, stdout: "state = running", stderr: "" }]);
+    const macIo = makeIO({
+      env: { HOME: osHome },
+      platform: "darwin",
+      runSystemctl: macSystemd.runner,
+      runLaunchctl: macLaunchctl.runner,
+    });
+    expect(await runCli(["--home", hubHome, "service", "status"], macIo)).toBe(0);
+    expect(macSystemd.calls).toEqual([]);
+    expect(macLaunchctl.calls).toEqual([["print", `gui/${uid}/com.herald.work`]]);
+    expect(JSON.parse(macIo.out().trim())).toMatchObject({ state: "not-installed", loaded: true, running: true });
+  });
+
+  test("--init is validated on every action before anything runs", async () => {
+    const osHome = makeTempDir("herald-svc-os-init-");
+    const hubHome = makeTempDir("herald-svc-hub-init-");
+    writeConfig(hubHome, { profile: "work" });
+    const { calls, runner } = fakeSystemctl();
+    for (const action of ["status", "install", "start", "print"]) {
+      const io = makeIO({ env: { HOME: osHome }, platform: "linux", runSystemctl: runner });
+      expect(await runCli(["--home", hubHome, "service", action, "--init", "openrc"], io)).toBe(1);
+      expect(io.err()).toBe("error: --init must be launchd or systemd\n");
+      expect(io.out()).toBe("");
+    }
+    expect(calls).toEqual([]);
+    expect(existsSync(join(osHome, ".config"))).toBe(false);
+  });
+
+  test("print --init systemd renders the unit to stdout on macOS too, calls no tool and writes nothing", async () => {
+    const osHome = makeTempDir("herald-svc-os-print-sd-");
+    const hubHome = makeTempDir("herald-svc-hub-print-sd-");
+    writeConfig(hubHome, { profile: "work" });
+    const before = [...treeSnapshot(osHome), ...treeSnapshot(hubHome)];
+    const systemd = fakeSystemctl();
+    const launchctl = fakeLaunchctl();
+    const io = makeIO({
+      env: { HOME: osHome },
+      platform: "darwin",
+      runSystemctl: systemd.runner,
+      runLaunchctl: launchctl.runner,
+      bunPath: "/fake/bun",
+      cliScriptPath: "/fake/herald/src/cli.ts",
+    });
+    expect(await runCli(["--home", hubHome, "service", "print", "--init", "systemd"], io)).toBe(0);
+    const out = io.out();
+    expect(out.startsWith("[Unit]\nDescription=herald daemon (profile: work)\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\n")).toBe(true);
+    expect(out).toContain(`ExecStart=/fake/bun run /fake/herald/src/cli.ts daemon --home ${hubHome}\n`);
+    expect(out).toContain("\nRestart=on-failure\nRestartSec=5\n\n[Install]\nWantedBy=default.target\n");
+    // The PATH line starts with bun's dir; the Node-24 dir depends on the machine running the test.
+    expect(out).toMatch(/\nEnvironment=PATH=\/fake:([^:]*:)?\/usr\/local\/bin:\/usr\/bin:\/bin\n/);
+    expect(io.err()).toBe("");
+    expect(systemd.calls).toEqual([]);
+    expect(launchctl.calls).toEqual([]);
+    expect([...treeSnapshot(osHome), ...treeSnapshot(hubHome)]).toEqual(before);
+  });
+
+  test("print --path <dir> appends the dir to the unit PATH like install", async () => {
+    const osHome = makeTempDir("herald-svc-os-print-path-");
+    const hubHome = makeTempDir("herald-svc-hub-print-path-");
+    const io = makeIO({ env: { HOME: osHome }, platform: "linux", bunPath: "/fake/bun", cliScriptPath: "/fake/herald/src/cli.ts" });
+    expect(await runCli(["--home", hubHome, "service", "print", "--profile", "work", "--path", "/usr/local/opt/foo/bin"], io)).toBe(0);
+    expect(io.out()).toContain(":/usr/local/opt/foo/bin\n");
+  });
+
+  test("a standalone executable prints and installs itself as ExecStart (no bun run cli.ts)", async () => {
+    const osHome = makeTempDir("herald-svc-os-bin-sd-");
+    const hubHome = makeTempDir("herald-svc-hub-bin-sd-");
+    writeConfig(hubHome, { profile: "work" });
+    // The unit is not running yet (first is-active probe), so no restart follows.
+    const { calls, runner } = fakeSystemctl([{ code: 3, stdout: "inactive\n", stderr: "" }]);
+    const io = makeIO({
+      env: { HOME: osHome },
+      platform: "linux",
+      runSystemctl: runner,
+      bunPath: "/usr/local/bin/herald",
+      cliScriptPath: undefined,
+    });
+    expect(await runCli(["--home", hubHome, "service", "print"], io)).toBe(0);
+    expect(io.out()).toContain(`ExecStart=/usr/local/bin/herald daemon --home ${hubHome}\n`);
+    expect(io.out()).not.toContain(" run ");
+    expect(await runCli(["--home", hubHome, "service", "install"], io)).toBe(0);
+    const unit = readFileSync(join(osHome, ".config", "systemd", "user", UNIT), "utf8");
+    expect(unit).toContain(`ExecStart=/usr/local/bin/herald daemon --home ${hubHome}\n`);
+    expect(calls).toEqual([["is-active", UNIT], ["daemon-reload"], ["enable", "--now", UNIT]]);
+  });
+
+  test("install --init systemd writes the unit 0600, reloads the manager and enables --now; XDG_CONFIG_HOME moves it", async () => {
+    const osHome = makeTempDir("herald-svc-os-inst-sd-");
+    const xdg = makeTempDir("herald-svc-xdg-");
+    const hubHome = makeTempDir("herald-svc-hub-inst-sd-");
+    writeConfig(hubHome, { profile: "work" });
+    writeToken(hubHome);
+    const { calls, runner } = fakeSystemctl([{ code: 3, stdout: "inactive\n", stderr: "" }]);
+    const io = makeIO({
+      env: { HOME: osHome, XDG_CONFIG_HOME: xdg },
+      platform: "linux",
+      runSystemctl: runner,
+      bunPath: "/fake/bun",
+      cliScriptPath: "/fake/herald/src/cli.ts",
+    });
+    expect(await runCli(["--home", hubHome, "service", "install"], io)).toBe(0);
+    const unitPath = join(xdg, "systemd", "user", UNIT);
+    expect(existsSync(unitPath)).toBe(true);
+    expect(fileMode(unitPath)).toBe(0o600);
+    expect(existsSync(join(osHome, ".config"))).toBe(false);
+    expect(calls).toEqual([["is-active", UNIT], ["daemon-reload"], ["enable", "--now", UNIT]]);
+    const summary = lastJsonLine(io.out()) as { installed: boolean; unit: string; unitPath: string; restart: unknown };
+    expect(summary.installed).toBe(true);
+    expect(summary.unit).toBe(UNIT);
+    expect(summary.unitPath).toBe(unitPath);
+    expect(summary.restart).toBeNull();
+    const unit = readFileSync(unitPath, "utf8");
+    expect(unit).toContain(`--home ${hubHome}\n`);
+    expect(unit).not.toContain("test_daemon_token");
+  });
+
+  test("install --init systemd restarts a running daemon onto the new unit", async () => {
+    const osHome = makeTempDir("herald-svc-os-rest-sd-");
+    const hubHome = makeTempDir("herald-svc-hub-rest-sd-");
+    writeConfig(hubHome, { profile: "work" });
+    const { calls, runner } = fakeSystemctl();
+    const io = makeIO({ env: { HOME: osHome }, platform: "linux", runSystemctl: runner, bunPath: "/fake/bun", cliScriptPath: "/fake/herald/src/cli.ts" });
+    expect(await runCli(["--home", hubHome, "service", "install"], io)).toBe(0);
+    expect(calls).toEqual([["is-active", UNIT], ["daemon-reload"], ["enable", "--now", UNIT], ["restart", UNIT]]);
+    expect((lastJsonLine(io.out()) as { restart: { code: number } }).restart.code).toBe(0);
+
+    // The unit is written and enabled, but the old daemon could not be restarted onto it: exit 1.
+    const failing = fakeSystemctl([{ code: 0, stdout: "active\n", stderr: "" }, { code: 0, stdout: "", stderr: "" }, { code: 0, stdout: "", stderr: "" }, { code: 5, stdout: "", stderr: "restart failed" }]);
+    const failingIo = makeIO({ env: { HOME: osHome }, platform: "linux", runSystemctl: failing.runner, bunPath: "/fake/bun", cliScriptPath: "/fake/herald/src/cli.ts" });
+    expect(await runCli(["--home", hubHome, "service", "install"], failingIo)).toBe(1);
+    expect(JSON.parse(failingIo.out().trim())).toMatchObject({ installed: true, restart: { code: 5, stderr: "restart failed" } });
+    expect(failingIo.err()).toBe("");
+  });
+
+  test("a machine without systemctl: install writes the unit file and every action refuses with the fix", async () => {
+    const osHome = makeTempDir("herald-svc-os-nosys-");
+    const hubHome = makeTempDir("herald-svc-hub-nosys-");
+    writeConfig(hubHome, { profile: "work" });
+    // The env names no systemctl (PATH holds only the fake dir).
+    const io = makeIO({ env: { HOME: osHome, PATH: "/fake/bin" }, platform: "darwin", bunPath: "/fake/bun", cliScriptPath: "/fake/herald/src/cli.ts" });
+    expect(await runCli(["--home", hubHome, "service", "install", "--init", "systemd"], io)).toBe(1);
+    const unitPath = join(osHome, ".config", "systemd", "user", UNIT);
+    expect(existsSync(unitPath)).toBe(true);
+    expect(io.out()).toBe("");
+    expect(io.err()).toBe(
+      `error: systemctl --user is not available on this machine — the unit file is at ${unitPath}; run: systemctl --user daemon-reload && systemctl --user enable --now ${UNIT}\n`,
+    );
+
+    const fixes: Array<[string, string]> = [
+      ["status", `systemctl --user status ${UNIT}`],
+      ["start", `systemctl --user start ${UNIT}`],
+      ["stop", `systemctl --user stop ${UNIT}`],
+      ["restart", `systemctl --user restart ${UNIT}`],
+      ["uninstall", `systemctl --user disable --now ${UNIT}`],
+    ];
+    for (const [action, fix] of fixes) {
+      const actionIo = makeIO({ env: { HOME: osHome, PATH: "/fake/bin" }, platform: "linux" });
+      expect(await runCli(["--home", hubHome, "service", action, "--profile", "work"], actionIo)).toBe(1);
+      expect(actionIo.err()).toBe(`error: systemctl --user is not available on this machine — the unit file is at ${unitPath}; run: ${fix}\n`);
+      expect(actionIo.out()).toBe("");
+    }
+    // Nothing was removed behind the refusal.
+    expect(existsSync(unitPath)).toBe(true);
+  });
+
+  test("status --init systemd: stopped (installed, inactive), loaded-not-running (failed), not-installed", async () => {
+    const osHome = makeTempDir("herald-svc-os-status-sd-");
+    const hubHome = makeTempDir("herald-svc-hub-status-sd-");
+    writeConfig(hubHome, { profile: "work" });
+    const unitDir = join(osHome, ".config", "systemd", "user");
+    mkdirSync(unitDir, { recursive: true });
+    writeFileSync(join(unitDir, UNIT), "[Unit]\n", { mode: 0o600 });
+
+    const stopped = fakeSystemctl([
+      { code: 1, stdout: "disabled\n", stderr: "" },
+      { code: 3, stdout: "inactive\n", stderr: "" },
+    ]);
+    const stoppedIo = makeIO({ env: { HOME: osHome }, platform: "linux", runSystemctl: stopped.runner });
+    expect(await runCli(["--home", hubHome, "service", "status"], stoppedIo)).toBe(0);
+    expect(stopped.calls).toEqual([["is-enabled", UNIT], ["is-active", UNIT]]);
+    expect(JSON.parse(stoppedIo.out().trim())).toMatchObject({
+      state: "stopped",
+      installed: true,
+      loaded: false,
+      running: false,
+      pid: null,
+      enabled: false,
+      activeState: "inactive",
+      unitPath: join(unitDir, UNIT),
+    });
+
+    const failed = fakeSystemctl([
+      { code: 0, stdout: "enabled\n", stderr: "" },
+      { code: 3, stdout: "failed\n", stderr: "Unit failed" },
+    ]);
+    const failedIo = makeIO({ env: { HOME: osHome }, platform: "linux", runSystemctl: failed.runner });
+    expect(await runCli(["--home", hubHome, "service", "status"], failedIo)).toBe(0);
+    expect(JSON.parse(failedIo.out().trim())).toMatchObject({
+      state: "loaded-not-running",
+      installed: true,
+      loaded: true,
+      running: false,
+      pid: null,
+      activeState: "failed",
+      isActive: { code: 3, stdout: "failed\n", stderr: "Unit failed" },
+    });
+
+    rmSync(join(unitDir, UNIT));
+    const gone = fakeSystemctl([
+      { code: 1, stdout: "not-found\n", stderr: "" },
+      { code: 3, stdout: "inactive\n", stderr: "" },
+    ]);
+    const goneIo = makeIO({ env: { HOME: osHome }, platform: "linux", runSystemctl: gone.runner });
+    expect(await runCli(["--home", hubHome, "service", "status"], goneIo)).toBe(0);
+    expect(JSON.parse(goneIo.out().trim())).toMatchObject({ state: "not-installed", installed: false, loaded: false, running: false });
+  });
+
+  test("start/stop/restart/uninstall --init systemd run the systemctl verbs; a failure exits 1", async () => {
+    const osHome = makeTempDir("herald-svc-os-act-sd-");
+    const hubHome = makeTempDir("herald-svc-hub-act-sd-");
+    writeConfig(hubHome, { profile: "work" });
+    for (const action of ["start", "stop", "restart"] as const) {
+      const fake = fakeSystemctl();
+      const io = makeIO({ env: { HOME: osHome }, platform: "linux", runSystemctl: fake.runner });
+      expect(await runCli(["--home", hubHome, "service", action], io)).toBe(0);
+      expect(fake.calls).toEqual([[action, UNIT]]);
+      expect(JSON.parse(io.out().trim())).toMatchObject({ ok: true, action, method: action, loaded: action !== "stop" });
+    }
+    const failing = fakeSystemctl([{ code: 5, stdout: "", stderr: "boom" }]);
+    const failingIo = makeIO({ env: { HOME: osHome }, platform: "linux", runSystemctl: failing.runner });
+    expect(await runCli(["--home", hubHome, "service", "start", "--profile", "work"], failingIo)).toBe(1);
+    expect(JSON.parse(failingIo.out().trim())).toMatchObject({ ok: false, loaded: false, stderr: "boom" });
+
+    const unitDir = join(osHome, ".config", "systemd", "user");
+    mkdirSync(unitDir, { recursive: true });
+    writeFileSync(join(unitDir, UNIT), "[Unit]\n", { mode: 0o600 });
+    const uninstall = fakeSystemctl([{ code: 5, stdout: "", stderr: "Unit not loaded" }]);
+    const uninstallIo = makeIO({ env: { HOME: osHome }, platform: "linux", runSystemctl: uninstall.runner });
+    expect(await runCli(["--home", hubHome, "service", "uninstall"], uninstallIo)).toBe(0);
+    expect(uninstall.calls).toEqual([["disable", "--now", UNIT], ["daemon-reload"]]);
+    expect(existsSync(join(unitDir, UNIT))).toBe(false);
+    expect(JSON.parse(uninstallIo.out().trim())).toMatchObject({ uninstalled: true, unit: UNIT, removed: true });
+  });
+
+  test("status prints what the redacting runner returns: a token leaked by systemctl never reaches stdout", async () => {
+    const osHome = makeTempDir("herald-svc-os-redact-sd-");
+    const hubHome = makeTempDir("herald-svc-hub-redact-sd-");
+    writeConfig(hubHome, { profile: "work" });
+    writeToken(hubHome);
+    const TOKEN = "test_daemon_token_123";
+    // The CLI's default runner is this decorator around the real systemctl; here it wraps a fake that leaks the token.
+    const io = makeIO({
+      env: { HOME: osHome },
+      platform: "linux",
+      runSystemctl: createRedactingSystemctlRunner([TOKEN], async () => ({ code: 3, stdout: "", stderr: `failed for ${TOKEN}` })),
+    });
+    expect(await runCli(["--home", hubHome, "service", "status"], io)).toBe(0);
+    expect(io.out()).not.toContain(TOKEN);
+    expect(io.out()).toContain("failed for [REDACTED]");
+  });
+
+  test("init's next steps name the platform's login service", async () => {
+    for (const [platform, service, hint] of [
+      ["linux", "systemd", "register the systemd user unit"],
+      ["darwin", "launchd", "register the macOS launchd user agent"],
+    ] as const) {
+      const home = makeTempDir(`herald-init-${platform}-`);
+      const io = makeIO({ platform });
+      expect(await runCli(["--home", home, "init", "--non-interactive"], io)).toBe(0);
+      const steps = (lastJsonLine(io.out()) as { nextSteps: string[] }).nextSteps.join(" ");
+      expect(steps).toContain(`hub.db, ${service})`);
+      expect(steps).toContain(`herald service install   (${hint})`);
+    }
+  });
+
+  /** Every entry under `root`: type, relative path, size and mode — a `find` listing for write-nothing proofs. */
+  function treeSnapshot(root: string): string[] {
+    const rows: string[] = [];
+    const walk = (dir: string, rel: string): void => {
+      const entries = readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+      for (const entry of entries) {
+        const relPath = rel === "" ? entry.name : `${rel}/${entry.name}`;
+        if (entry.isDirectory()) {
+          rows.push(`d ${relPath}`);
+          walk(join(dir, entry.name), relPath);
+        } else {
+          const st = statSync(join(dir, entry.name));
+          rows.push(`f ${relPath} ${st.size} ${fileMode(join(dir, entry.name)).toString(8)}`);
+        }
+      }
+    };
+    walk(root, "");
+    return rows;
+  }
+
+  const sourceProgramArguments = (bunPath: string, cliScriptPath: string, hubHome: string): string =>
+    [
+      "  <array>",
+      `    <string>${bunPath}</string>`,
+      `    <string>run</string>`,
+      `    <string>${cliScriptPath}</string>`,
+      `    <string>daemon</string>`,
+      `    <string>--home</string>`,
+      `    <string>${hubHome}</string>`,
+      "  </array>",
+    ].join("\n");
+
+  const standaloneProgramArguments = (binary: string, hubHome: string): string =>
+    ["  <array>", `    <string>${binary}</string>`, `    <string>daemon</string>`, `    <string>--home</string>`, `    <string>${hubHome}</string>`, "  </array>"].join(
+      "\n",
+    );
+
+  test("print renders the launchd plist to stdout, calls no launchctl and writes nothing (find-diff of both homes)", async () => {
+    const osHome = makeTempDir("herald-svc-os-print-");
+    const hubHome = makeTempDir("herald-svc-hub-print-");
+    writeConfig(hubHome, { profile: "work" });
+    const before = [...treeSnapshot(osHome), ...treeSnapshot(hubHome)];
+    const { calls, runner } = fakeLaunchctl();
+    const io = makeIO({ env: { HOME: osHome }, runLaunchctl: runner, bunPath: "/fake/bun", cliScriptPath: "/fake/herald/src/cli.ts" });
+
+    expect(await runCli(["--home", hubHome, "service", "print"], io)).toBe(0);
+
+    const out = io.out();
+    expect(out.startsWith("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")).toBe(true);
+    expect(out.endsWith("</plist>\n")).toBe(true);
+    expect(out).toContain("  <string>com.herald.work</string>");
+    expect(out).toContain(sourceProgramArguments("/fake/bun", "/fake/herald/src/cli.ts", hubHome));
+    expect(out).toContain("  <string>/fake/bun</string>\n    <string>run</string>");
+    expect(io.err()).toBe("");
+    expect(calls).toEqual([]);
+    expect(existsSync(join(osHome, "Library", "LaunchAgents"))).toBe(false);
+    expect([...treeSnapshot(osHome), ...treeSnapshot(hubHome)]).toEqual(before);
+  });
+
+  test("print --init launchd is the same text; --profile works before init wrote a config.json", async () => {
+    const osHome = makeTempDir("herald-svc-os-print2-");
+    const hubHome = makeTempDir("herald-svc-hub-print2-");
+    const before = treeSnapshot(hubHome);
+    const io = makeIO({ env: { HOME: osHome }, bunPath: "/fake/bun", cliScriptPath: "/fake/herald/src/cli.ts" });
+    expect(await runCli(["--home", hubHome, "service", "print", "--profile", "solo", "--init", "launchd"], io)).toBe(0);
+    expect(io.out()).toContain("  <string>com.herald.solo</string>");
+    expect(io.out()).toContain(sourceProgramArguments("/fake/bun", "/fake/herald/src/cli.ts", hubHome));
+    expect(treeSnapshot(hubHome)).toEqual(before);
+  });
+
+  test("print refuses an unknown --init value and still writes nothing", async () => {
+    const osHome = makeTempDir("herald-svc-os-print3-");
+    const hubHome = makeTempDir("herald-svc-hub-print3-");
+    writeConfig(hubHome);
+    const before = treeSnapshot(hubHome);
+    const io = makeIO({ env: { HOME: osHome }, bunPath: "/fake/bun", cliScriptPath: "/fake/herald/src/cli.ts" });
+    expect(await runCli(["--home", hubHome, "service", "print", "--init", "openrc"], io)).toBe(1);
+    expect(io.err()).toBe("error: --init must be launchd or systemd\n");
+    expect(io.out()).toBe("");
+    expect(treeSnapshot(hubHome)).toEqual(before);
+  });
+
+  test("print --path <dir> appends the dir to the plist PATH like install", async () => {
+    const osHome = makeTempDir("herald-svc-os-print4-");
+    const hubHome = makeTempDir("herald-svc-hub-print4-");
+    const io = makeIO({ env: { HOME: osHome }, bunPath: "/fake/bun", cliScriptPath: "/fake/herald/src/cli.ts" });
+    expect(await runCli(["--home", hubHome, "service", "print", "--profile", "work", "--path", "/usr/local/opt/foo/bin"], io)).toBe(0);
+    expect(io.out()).toContain(":/usr/local/opt/foo/bin</string>");
+  });
+
+  test("a standalone executable prints and installs itself as ProgramArguments (no bun run cli.ts)", async () => {
+    const osHome = makeTempDir("herald-svc-os-bin-");
+    const hubHome = makeTempDir("herald-svc-hub-bin-");
+    writeConfig(hubHome, { profile: "work" });
+    const printIo = makeIO({ env: { HOME: osHome }, bunPath: "/usr/local/bin/herald", cliScriptPath: undefined });
+    expect(await runCli(["--home", hubHome, "service", "print"], printIo)).toBe(0);
+    expect(printIo.out()).toContain(standaloneProgramArguments("/usr/local/bin/herald", hubHome));
+    expect(printIo.out()).not.toContain("<string>run</string>");
+
+    // Install needs neither bun nor the CLI script path: --bun/--cli stay source-install flags.
+    const { calls, runner } = fakeLaunchctl();
+    const io = makeIO({ env: { HOME: osHome }, runLaunchctl: runner, bunPath: "/usr/local/bin/herald", cliScriptPath: undefined });
+    expect(await runCli(["--home", hubHome, "service", "install"], io)).toBe(0);
+    const plist = readFileSync(join(osHome, "Library", "LaunchAgents", "com.herald.work.plist"), "utf8");
+    expect(plist).toContain(standaloneProgramArguments("/usr/local/bin/herald", hubHome));
+    expect(plist).not.toContain("<string>run</string>");
+    const uid = typeof process.getuid === "function" ? process.getuid() : 501;
+    expect(calls.some((args) => args[0] === "bootstrap" && args[1] === `gui/${uid}`)).toBe(true);
+  });
+
+  test("a source install without bun/cli paths still fails with the --bun hint (standalone does not)", async () => {
+    const osHome = makeTempDir("herald-svc-os-nobun-");
+    const hubHome = makeTempDir("herald-svc-hub-nobun-");
+    writeConfig(hubHome);
+    const io = makeIO({ env: { HOME: osHome }, bunPath: undefined, cliScriptPath: "/fake/herald/src/cli.ts" });
+    // process.execPath under the test runner is bun, so this is a source install without --bun.
+    expect(await runCli(["--home", hubHome, "service", "install"], io)).toBe(1);
+    expect(io.err()).toContain("cannot determine the bun executable (pass --bun <path>)");
   });
 });
 
@@ -2366,17 +3295,17 @@ describe("runCli service", () => {
 // ---------------------------------------------------------------------------
 
 describe("examples configs", () => {
-  const examplesDir = join(import.meta.dir, "..", "examples");
+  const repoExamplesDir = join(import.meta.dir, "..", "examples");
 
   test("personal-direct.config.json parses and is single-pass", () => {
-    const raw = JSON.parse(readFileSync(join(examplesDir, "personal-direct.config.json"), "utf8")) as unknown;
+    const raw = JSON.parse(readFileSync(join(repoExamplesDir, "personal-direct.config.json"), "utf8")) as unknown;
     const parsed = appConfigSchema.parse(raw);
     expect(parsed.execution.mode).toBe("single-pass");
     expect(parsed.profile).toBe("personal");
   });
 
   test("work-pr-gated.config.json parses and is gated", () => {
-    const raw = JSON.parse(readFileSync(join(examplesDir, "work-pr-gated.config.json"), "utf8")) as unknown;
+    const raw = JSON.parse(readFileSync(join(repoExamplesDir, "work-pr-gated.config.json"), "utf8")) as unknown;
     const parsed = appConfigSchema.parse(raw);
     expect(parsed.execution.mode).toBe("gated");
     expect(parsed.profile).toBe("work");
@@ -2390,7 +3319,7 @@ describe("examples configs", () => {
 
 describe("init home layout", () => {
   test("ensureUserDirs creates exactly the dirs init relies on", () => {
-    const home = makeTempDir("agyhub-layout-");
+    const home = makeTempDir("herald-layout-");
     ensureUserDirs(home);
     for (const entry of ["workflows", "scripts", "logs", ".env", "daemon.token"]) {
       expect(existsSync(join(home, entry))).toBe(true);
@@ -2430,7 +3359,7 @@ describe("parseArgs value flags", () => {
   });
 
   test("runCli exits 1 with `error: --title requires a value` instead of creating a task titled \"true\"", async () => {
-    const home = makeTempDir("agyhub-args-");
+    const home = makeTempDir("herald-args-");
     writeConfig(home, { projects: [{ slug: "demo", paths: [home] }] });
     const io = makeIO();
     expect(await runCli(["--home", home, "task", "create", "--project", "demo", "--title", "--priority", "5"], io)).toBe(1);
@@ -2460,25 +3389,25 @@ describe("doctor command", () => {
       running: true,
       pid: 1,
       lastExitCode: 0,
-      plistPath: "/tmp/com.agyhub.plist",
+      plistPath: "/tmp/com.herald.plist",
       print: { code: 0, stdout: "", stderr: "" },
     }),
     quickCheck: () => ({ ok: true, detail: "quick_check: ok" }),
   };
 
   test("prints the text report and exits 0 when nothing fails", async () => {
-    const home = makeTempDir("agyhub-doctor-cli-");
+    const home = makeTempDir("herald-doctor-cli-");
     writeConfig(home, { projects: [{ slug: "demo", paths: [home] }] });
     writeToken(home);
     const io = makeIO({ doctorDeps: healthyDeps });
     expect(await runCli(["--home", home, "doctor"], io)).toBe(0);
     expect(io.out()).toContain("[ok  ] Bun runtime: Bun 1.4.0");
     expect(io.out()).toContain("launchd service: running (pid 1)");
-    expect(io.out()).toContain("14 check(s):");
+    expect(io.out()).toContain("15 check(s):");
   });
 
   test("--json prints the structured report; a failing check exits 1", async () => {
-    const home = makeTempDir("agyhub-doctor-cli2-");
+    const home = makeTempDir("herald-doctor-cli2-");
     writeConfig(home, { projects: [{ slug: "demo", paths: [home] }] });
     writeToken(home);
     const io = makeIO({ doctorDeps: { ...healthyDeps, node24BinDir: null } });
@@ -2505,7 +3434,7 @@ describe("logs command", () => {
   }
 
   test("tails daemon.log + daemon.err.log with headers and redacted secrets", async () => {
-    const home = makeTempDir("agyhub-logs-");
+    const home = makeTempDir("herald-logs-");
     writeConfig(home);
     writeFileSync(join(home, ".env"), `TELEGRAM_BOT_TOKEN=${TOKEN}\n`, { mode: 0o600 });
     writeLogs(home);
@@ -2520,7 +3449,7 @@ describe("logs command", () => {
   });
 
   test("--lines N keeps the last N lines and marks truncation; --json returns files", async () => {
-    const home = makeTempDir("agyhub-logs2-");
+    const home = makeTempDir("herald-logs2-");
     writeConfig(home);
     writeLogs(home);
     const io = makeIO();
@@ -2538,7 +3467,7 @@ describe("logs command", () => {
   });
 
   test("tailLogFile drops the trailing newline, windows from the end and redacts each line", () => {
-    const dir = makeTempDir("agyhub-tail-");
+    const dir = makeTempDir("herald-tail-");
     const file = join(dir, "x.log");
     writeFileSync(file, "a\nb\nc\n");
     expect(tailLogFile(file, 2, ["b"])).toEqual({ path: file, lines: ["[REDACTED]", "c"], truncated: true });
@@ -2546,7 +3475,7 @@ describe("logs command", () => {
   });
 
   test("invalid --lines, missing logs and unknown tasks exit 1 with an error", async () => {
-    const home = makeTempDir("agyhub-logs3-");
+    const home = makeTempDir("herald-logs3-");
     writeConfig(home);
     const badIo = makeIO();
     expect(await runCli(["--home", home, "logs", "--lines", "0"], badIo)).toBe(1);
@@ -2559,7 +3488,7 @@ describe("logs command", () => {
   });
 
   test("redaction still works when config.json is broken (secrets come from .env/daemon.token alone)", async () => {
-    const home = makeTempDir("agyhub-logs5-");
+    const home = makeTempDir("herald-logs5-");
     writeConfig(home);
     writeFileSync(join(home, "config.json"), "{ broken config", "utf8");
     writeFileSync(join(home, ".env"), `TELEGRAM_BOT_TOKEN=${TOKEN}\n`, { mode: 0o600 });
@@ -2572,7 +3501,7 @@ describe("logs command", () => {
   });
 
   test("--task <id> prints the task's event/message timeline, redacted, oldest first", async () => {
-    const home = makeTempDir("agyhub-logs4-");
+    const home = makeTempDir("herald-logs4-");
     writeConfig(home, { projects: [{ slug: "demo", paths: [home] }] });
     writeFileSync(join(home, ".env"), "DAEMON_TOKEN=sekret_daemon_token\n", { mode: 0o600 });
     const db = openDatabase(join(home, "hub.db"));
@@ -2606,7 +3535,7 @@ describe("logs command", () => {
 
 describe("task retry / task cancel", () => {
   function homeWithTask(failed: boolean): { home: string; id: string } {
-    const home = makeTempDir("agyhub-taskctl-");
+    const home = makeTempDir("herald-taskctl-");
     writeConfig(home, { projects: [{ slug: "demo", paths: [home] }] });
     const db = openDatabase(join(home, "hub.db"));
     const task = createTask(db, { title: "t", projectSlug: "demo", workflow: "single-pass" });
@@ -2664,7 +3593,7 @@ describe("task retry / task cancel", () => {
 
 describe("init --template", () => {
   test("work-pr-gated: user flags win, template projects/cron kept with rewritten paths", async () => {
-    const home = makeTempDir("agyhub-tpl-");
+    const home = makeTempDir("herald-tpl-");
     const io = makeIO();
     expect(await runCli(["--home", home, "init", "--non-interactive", "--template", "work-pr-gated", "--profile", "mine"], io)).toBe(0);
     const result = lastJsonLine(io.out()) as {
@@ -2679,7 +3608,7 @@ describe("init --template", () => {
     expect(result.mode).toBe("gated");
     expect(result.projects.map((project) => project.slug)).toEqual(["backend", "web"]);
     expect(result.projects[0]!.workflowFile).toBe(join(home, "workflows", "pr-gated.md"));
-    expect(result.nextSteps[0]).toContain("agy-hub doctor");
+    expect(result.nextSteps[0]).toContain("herald doctor");
 
     const written = JSON.parse(readFileSync(join(home, "config.json"), "utf8")) as {
       cronJobs: Array<{ id: string; monitorCommand?: string }>;
@@ -2693,7 +3622,7 @@ describe("init --template", () => {
   });
 
   test("--project replaces the template projects; --template none keeps the plain output", async () => {
-    const home = makeTempDir("agyhub-tpl2-");
+    const home = makeTempDir("herald-tpl2-");
     const io = makeIO();
     expect(await runCli(["--home", home, "init", "--non-interactive", "--template", "personal-direct", "--project", `demo=${home}`], io)).toBe(0);
     const result = lastJsonLine(io.out()) as { projects: Array<{ slug: string }>; mode: string };
@@ -2701,14 +3630,14 @@ describe("init --template", () => {
     // The template's execution mode wins when the user did not pass --mode.
     expect(result.mode).toBe("single-pass");
 
-    const plainHome = makeTempDir("agyhub-tpl3-");
+    const plainHome = makeTempDir("herald-tpl3-");
     const plainIo = makeIO();
     expect(await runCli(["--home", plainHome, "init", "--non-interactive", "--template", "none"], plainIo)).toBe(0);
     expect((lastJsonLine(plainIo.out()) as { projects: unknown[] }).projects).toEqual([]);
   });
 
   test("unknown templates and broken loaders exit 1 before writing config.json", async () => {
-    const home = makeTempDir("agyhub-tpl4-");
+    const home = makeTempDir("herald-tpl4-");
     const io = makeIO();
     expect(await runCli(["--home", home, "init", "--non-interactive", "--template", "enterprise"], io)).toBe(1);
     expect(io.err()).toContain(`invalid --template "enterprise" (expected ${INIT_TEMPLATES.join("|")})`);
@@ -2724,9 +3653,57 @@ describe("init --template", () => {
     expect(existsSync(join(home, "config.json"))).toBe(false);
   });
 
+  test("--template resolves examples/ through HERALD_EXAMPLES_DIR (one fixture template replaces the repo's)", async () => {
+    // One template with values the repo's templates do not have, plus one workflow and one skill.
+    const fixture = makeTempDir("herald-examples-env-");
+    writeFileSync(
+      join(fixture, "personal-direct.config.json"),
+      JSON.stringify({ profile: "from-env", wsPort: 47901, execution: { mode: "gated" }, projects: [] }),
+    );
+    mkdirSync(join(fixture, "workflows"));
+    writeFileSync(join(fixture, "workflows", "env-only.md"), "# env\n");
+    mkdirSync(join(fixture, "skills", "env-only-skill"), { recursive: true });
+    writeFileSync(join(fixture, "skills", "env-only-skill", "SKILL.md"), "---\nname: env-only-skill\ndescription: fixture\n---\n# fixture\n");
+    const home = makeTempDir("herald-tpl-env-");
+    // The template loader falls back to the resolved examples dir (io.env); the two dir thunks
+    // are what defaultCliIO builds from it.
+    const env = { HOME: home, HERALD_EXAMPLES_DIR: fixture };
+    const io = makeIO({
+      env,
+      exampleWorkflowsDir: () => join(examplesDir(env), "workflows"),
+      exampleSkillsDir: () => join(examplesDir(env), "skills"),
+    });
+    expect(await runCli(["--home", home, "init", "--non-interactive", "--template", "personal-direct"], io)).toBe(0);
+
+    const result = lastJsonLine(io.out()) as { template: string; mode: string; seededSkills: string[]; copiedWorkflows: string[] };
+    // The fixture's execution mode reaches config.json (the repo's template is single-pass).
+    expect(result.template).toBe("personal-direct");
+    expect(result.mode).toBe("gated");
+    expect(result.seededSkills).toEqual(["env-only-skill"]);
+    expect(result.copiedWorkflows).toEqual([join(home, "workflows", "env-only.md")]);
+    expect(existsSync(join(home, "skills", "env-only-skill", "SKILL.md"))).toBe(true);
+    expect(readdirSync(join(home, "workflows"))).toEqual(["env-only.md"]);
+  });
+
+  test("init fails before writing anything when the examples directory cannot be resolved (standalone without examples/)", async () => {
+    const home = makeTempDir("herald-tpl-noexamples-");
+    const missing = (): string => {
+      throw new Error(
+        "examples directory not found for /usr/local/bin/herald: expected /usr/local/bin/examples or /usr/local/share/herald/examples (set HERALD_EXAMPLES_DIR to point at one)",
+      );
+    };
+    const io = makeIO({ exampleSkillsDir: missing, exampleWorkflowsDir: missing });
+    expect(await runCli(["--home", home, "init", "--non-interactive", "--template", "personal-direct"], io)).toBe(1);
+    expect(io.err()).toContain("error: cannot resolve the examples directory: ");
+    expect(io.err()).toContain("/usr/local/bin/examples or /usr/local/share/herald/examples");
+    expect(io.err()).toContain("HERALD_EXAMPLES_DIR");
+    expect(io.out()).toBe("");
+    expect(readdirSync(home)).toEqual([]);
+  });
+
   test("example workflows are copied into workflows/ without overwriting existing files", async () => {
-    const home = makeTempDir("agyhub-tpl5-");
-    const source = makeTempDir("agyhub-tpl-src-");
+    const home = makeTempDir("herald-tpl5-");
+    const source = makeTempDir("herald-tpl-src-");
     writeFileSync(join(source, "a.md"), "# a\n");
     writeFileSync(join(source, "b.txt"), "ignored");
     const io = makeIO({ exampleWorkflowsDir: source });
@@ -2788,6 +3765,10 @@ describe("help text", () => {
       "memory consolidate [--to user|memory] [--project <slug>] [--dry-run]",
       "skill rollback memory/<kind> --entry <ledger-id>",
       "memory path [--file soul|user|memory] [--project <slug>]",
+      // Task 43: service print + --init, the standalone executable build.
+      "service install|uninstall|start|stop|restart|status|print [--profile <p>]",
+      "[--init launchd|systemd]",
+      "      the Linux systemd user unit (default on Linux; --init overrides). stop = bootout",
     ]) {
       expect(text).toContain(needle);
     }

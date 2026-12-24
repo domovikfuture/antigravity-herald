@@ -1,5 +1,5 @@
 // Task 13 step 5: append-only ledger + tar.gz backups.
-// All interaction happens under mkdtemp homes; nothing touches ~/.agy-hub.
+// All interaction happens under mkdtemp homes; nothing touches ~/.herald.
 
 import { afterAll, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
@@ -26,7 +26,7 @@ import {
 const tempDirs: string[] = [];
 
 function makeTempHome(): string {
-  const dir = mkdtempSync(join(tmpdir(), "agyhub-ledger-"));
+  const dir = mkdtempSync(join(tmpdir(), "herald-ledger-"));
   tempDirs.push(dir);
   return dir;
 }
@@ -246,6 +246,34 @@ describe("single-file backups (memory consolidate)", () => {
       skillId: "memory/project/web",
       backup: ".backups/l_9_abcdef-memory--project--web.json",
       summary: "consolidated projects/web/memory.md: 20 → 10 chars (1500), entries 2 → 1",
+    });
+    expect(readLedger(home)).toEqual({ entries: [entry], corruptLines: 0 });
+  });
+
+  test("appendLedger + readLedger round trip the learn action (a reflector fact: skillId memory/project/<slug>, the fact as summary)", () => {
+    const home = makeTempHome();
+    const entry = appendLedger(home, {
+      id: "l_10_abcdef",
+      actor: "agent",
+      action: "learn",
+      skillId: "memory/project/web",
+      taskId: "t_1",
+      backup: ".backups/l_10_abcdef-memory--project--web.json",
+      beforeHash: hashSkillMd("<!-- note -->\n"),
+      afterHash: hashSkillMd("<!-- note -->\n\n- Run bun test before every commit.\n"),
+      summary: "Run bun test before  every commit.",
+    });
+    expect(entry).toEqual({
+      id: "l_10_abcdef",
+      ts: entry.ts,
+      actor: "agent",
+      action: "learn",
+      skillId: "memory/project/web",
+      taskId: "t_1",
+      backup: ".backups/l_10_abcdef-memory--project--web.json",
+      beforeHash: hashSkillMd("<!-- note -->\n"),
+      afterHash: hashSkillMd("<!-- note -->\n\n- Run bun test before every commit.\n"),
+      summary: "Run bun test before every commit.",
     });
     expect(readLedger(home)).toEqual({ entries: [entry], corruptLines: 0 });
   });

@@ -6,6 +6,8 @@
 // - parseInterval / formatInterval grammar tables
 // - jobKind classification
 // - buildCronJob happy paths and every failure message
+// - the project rule (memory-facts II spec §4.2): the shape check is shared
+//   with the daemon's config validation, the configured-slug check only on add
 // - createCronControl: add/remove rewrite config.json via mutateConfig and
 //   trigger exactly one reload; list() re-reads the config and joins cron_state
 
@@ -22,6 +24,7 @@ import {
   createCronControl,
   CRON_JOB_ID_PATTERN,
   formatInterval,
+  jobBodyProblems,
   jobKind,
   parseInterval,
   type CronControl,
@@ -31,7 +34,7 @@ const tempDirs: string[] = [];
 const activeDbs: Database[] = [];
 
 function makeTempHome(): string {
-  const dir = mkdtempSync(join(tmpdir(), "agyhub-cron-mgr-"));
+  const dir = mkdtempSync(join(tmpdir(), "herald-cron-mgr-"));
   tempDirs.push(dir);
   return dir;
 }
@@ -261,6 +264,13 @@ describe("buildCronJob", () => {
     }
   });
 
+  test("the project rule is one shared function: the shape check runs on both sides, the configured-slug check only on cron add", () => {
+    expect(collectJobProblems([{ id: "shared", intervalSec: 60, project: "  ", prompt: "hi" }]))
+      .toEqual(['job "shared": project must be non-empty when present']);
+    expect(collectJobProblems([{ id: "shared", intervalSec: 60, project: "ghost", prompt: "hi" }])).toEqual([]);
+    expect(collectJobProblems([{ id: "shared", intervalSec: 60, project: "demo", prompt: "hi" }])).toEqual([]);
+  });
+
   test("rejects timezone without cron (i.e. with interval)", () => {
     const result = buildCronJob({ id: "tzless", interval: "1m", prompt: "x", timezone: "Europe/Minsk" }, []);
     expect(result.ok).toBe(false);
@@ -404,6 +414,105 @@ describe("createCronControl", () => {
     expect(result.ok).toBe(false);
     if (result.ok) return;
     expect(result.problems.some((p) => p.includes("id must match"))).toBe(true);
+    expect(readFileSync(join(dir, "config.json"), "utf8")).toBe(before);
+    expect(reloadCalls).toHaveLength(0);
+  });
+});
+
+describe("jobBodyProblems: project (memory-facts II spec §4.2)", () => {
+  test("an unknown slug is refused when the configured slugs are given", () => {
+    expect(jobBodyProblems({ prompt: "hi", project: "nope" }, 'job "x": ', ["demo"]))
+      .toEqual(['job "x": project "nope" is not configured — herald project add it first, or drop --project']);
+  });
+
+  test("a configured slug passes", () => {
+    expect(jobBodyProblems({ prompt: "hi", project: "demo" }, 'job "x": ', ["demo", "other"])).toEqual([]);
+  });
+
+  test("without the slugs argument an unknown slug passes (the daemon's validation)", () => {
+    expect(jobBodyProblems({ prompt: "hi", project: "ghost" }, 'job "x": ')).toEqual([]);
+  });
+
+  test("an empty or whitespace-only project is exactly one shape line, with and without slugs", () => {
+    expect(jobBodyProblems({ prompt: "hi", project: "  " }, 'job "x": ', ["demo"]))
+      .toEqual(['job "x": project must be non-empty when present']);
+    expect(jobBodyProblems({ prompt: "hi", project: "" }, 'job "x": ', ["demo"]))
+      .toEqual(['job "x": project must be non-empty when present']);
+    expect(jobBodyProblems({ prompt: "hi", project: "  " }, 'job "x": '))
+      .toEqual(['job "x": project must be non-empty when present']);
+  });
+
+  test("a job without project is unchanged", () => {
+    expect(jobBodyProblems({ prompt: "hi" }, 'job "x": ', ["demo"])).toEqual([]);
+  });
+});
+
+describe("buildCronJob: project", () => {
+  test("an unknown slug with projectSlugs is refused", () => {
+    const result = buildCronJob({ id: "brief", interval: "10m", project: "nope", prompt: "hi" }, [], undefined, ["demo"]);
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.problems)
+      .toEqual(['job "brief": project "nope" is not configured — herald project add it first, or drop --project']);
+  });
+
+  test("a configured slug is kept, keyed between intervalSec and prompt", () => {
+    const result = buildCronJob({ id: "brief", interval: "10m", project: "demo", prompt: "hi" }, [], undefined, ["demo"]);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.job.project).toBe("demo");
+    expect(Object.keys(result.job)).toEqual(["id", "intervalSec", "project", "prompt"]);
+  });
+
+  test("without the 4th argument an unknown slug passes (shape only)", () => {
+    const result = buildCronJob({ id: "g", interval: "10m", project: "ghost", prompt: "hi" }, []);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.job.project).toBe("ghost");
+  });
+
+  test("an empty project is refused with the shape line", () => {
+    const result = buildCronJob({ id: "e", interval: "10m", project: "  ", prompt: "hi" }, [], undefined, ["demo"]);
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.problems).toEqual(['job "e": project must be non-empty when present']);
+  });
+
+  test("a job without project keeps the documented key order", () => {
+    const result = buildCronJob({ id: "job-a", interval: "10m", prompt: "hi" }, [], undefined, ["demo"]);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(Object.keys(result.job)).toEqual(["id", "intervalSec", "prompt"]);
+  });
+});
+
+describe("createCronControl: project", () => {
+  test("add persists a configured project, reloads once with the new list, and list() shows it", () => {
+    const dir = makeTempHome();
+    writeMinimalConfig(dir);
+    const { control, reloadCalls } = makeControl(dir);
+
+    const result = control.add({ id: "brief", interval: "10m", project: "demo", prompt: "hi" });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(JSON.parse(readFileSync(join(dir, "config.json"), "utf8")).cronJobs)
+      .toEqual([{ id: "brief", intervalSec: 600, project: "demo", prompt: "hi" }]);
+    expect(reloadCalls).toHaveLength(1);
+    expect(reloadCalls[0]).toEqual([{ id: "brief", intervalSec: 600, project: "demo", prompt: "hi" }]);
+    expect(control.list()[0]?.job.project).toBe("demo");
+  });
+
+  test("add refuses a project that is not configured, without writing or reloading", () => {
+    const dir = makeTempHome();
+    writeMinimalConfig(dir);
+    const { control, reloadCalls } = makeControl(dir);
+    const before = readFileSync(join(dir, "config.json"), "utf8");
+
+    const result = control.add({ id: "brief", interval: "10m", project: "ghost", prompt: "hi" });
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.problems)
+      .toEqual(['job "brief": project "ghost" is not configured — herald project add it first, or drop --project']);
     expect(readFileSync(join(dir, "config.json"), "utf8")).toBe(before);
     expect(reloadCalls).toHaveLength(0);
   });

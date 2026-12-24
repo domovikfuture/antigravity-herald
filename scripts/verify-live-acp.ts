@@ -121,7 +121,7 @@ async function main(): Promise<number> {
   const options = parseArgs(process.argv.slice(2));
   const env = buildSafeAcpEnv();
 
-  console.log(`agy-hub live ACP verification`);
+  console.log(`herald live ACP verification`);
   console.log(`command: ${options.command.join(" ")}`);
   console.log(`model:   ${options.model}`);
   console.log(`env:     PATH starts with Node ${env.PATH?.split(":")[0] ?? "?"}`);
@@ -142,7 +142,7 @@ async function main(): Promise<number> {
   }
   console.log(`agy:     ${agyVersion}\n`);
 
-  const workDir = mkdtempSync(join(tmpdir(), "agyhub-live-"));
+  const workDir = mkdtempSync(join(tmpdir(), "herald-live-"));
   writeFileSync(join(workDir, "README.md"), "# live probe\n\nTemp workspace for scripts/verify-live-acp.ts\n");
   const runner = new AgyAcpRunner({
     command: options.command,

@@ -15,7 +15,7 @@ clean, committed, verified branch.
    and ask instead of guessing:
 
    ```bash
-   agy-hub task block <task-id> --question "Should the export be CSV only, or also XLSX?"
+   herald task block <task-id> --question "Should the export be CSV only, or also XLSX?"
    ```
 
 4. Follow the repository's own rules (`AGENTS.md`, `CONTRIBUTING.md`,

@@ -6,11 +6,11 @@
 // backup -> move to `.archive/<id>/` -> ledger `archive` -> usage `archive`
 // through src/skills/apply.ts). User-created skills, repo-tier skills and
 // pinned skills never transition by themselves. When enough agent skills are
-// active, one ephemeral read-only session (`models.curator`, AGY_HUB_ROLE=
+// active, one ephemeral read-only session (`models.curator`, HERALD_ROLE=
 // curator) may merge overlapping skills into an umbrella; every merge goes
 // through the same write path and every absorbed skill is archived with
 // `absorbedInto` set. The daemon runs a sweep through `CuratorScheduler`
-// under a `mkdir` lock; `agy-hub curator …` drives the same operations.
+// under a `mkdir` lock; `herald curator …` drives the same operations.
 
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import type { Dirent } from "node:fs";
@@ -444,7 +444,7 @@ export class ConsolidationParseError extends Error {
 
 /** System-prompt appendix of the curator session: read-only, JSON-only answer. */
 export const CURATOR_SYSTEM_PROMPT_APPEND = [
-  "You are acting as the curator of the agy-hub skills library.",
+  "You are acting as the curator of the herald skills library.",
   "This session is read-only: do not run commands, do not read or write files; everything you need is in the user message.",
   "Answer with exactly ONE JSON object and nothing else — no prose before or after, no Markdown fences.",
   'Shape: {"merges":[{"name":"<kebab-case-umbrella-name>","description":"Use when <trigger>. <what it gives>.","body":"<markdown body>","absorbs":["profile/<name>","project/<slug>/<name>"]}]}',

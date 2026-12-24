@@ -1,7 +1,7 @@
 // Task 13 step 3 + Task 14 part A: deterministic index rendering, the worker
 // appendix (index + protocol), the compose rule and the profile-tier index.
 // Pure unit tests over handcrafted catalogs; filesystem interaction only via
-// mkdtemp homes — nothing touches the real ~/.agy-hub.
+// mkdtemp homes — nothing touches the real ~/.herald.
 
 import { afterAll, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -21,7 +21,7 @@ import type { SkillCatalog, SkillRecord, SkillScope } from "../src/skills/store"
 const tempDirs: string[] = [];
 
 function makeTempHome(): string {
-  const dir = mkdtempSync(join(tmpdir(), "agyhub-skills-render-"));
+  const dir = mkdtempSync(join(tmpdir(), "herald-skills-render-"));
   tempDirs.push(dir);
   return dir;
 }
@@ -64,7 +64,7 @@ function catalogOf(skills: SkillRecord[]): SkillCatalog {
   return { skills, problems: [], roots: [] };
 }
 
-const HEADER = "Skills (procedures this hub has learned — load the full text on demand with `agy-hub skill show <name>` when one matches):";
+const HEADER = "Skills (procedures this hub has learned — load the full text on demand with `herald skill show <name>` when one matches):";
 
 describe("renderSkillsIndex", () => {
   test("an empty or fully shadowed/disabled catalog renders an empty string", () => {
@@ -109,9 +109,9 @@ describe("renderSkillsIndex", () => {
     );
   });
 
-  test("the default header names agy-hub and a custom cliBinPath appears in header and trailer", () => {
+  test("the default header names herald and a custom cliBinPath appears in header and trailer", () => {
     const rendered = renderSkillsIndex(catalogOf([rec("profile/hello", "profile", "hello", "Use when saying hello politely.")]));
-    expect(rendered).toContain("`agy-hub skill show <name>`");
+    expect(rendered).toContain("`herald skill show <name>`");
 
     const custom = renderSkillsIndex(
       catalogOf([
@@ -138,7 +138,7 @@ describe("renderSkillsIndex", () => {
       rec("profile/three", "profile", "three", "Third skill with a reasonably long description."),
     ];
     const first = "- one — First skill with a reasonably long description.";
-    const trailer = "… and 2 more (agy-hub skill list)";
+    const trailer = "… and 2 more (herald skill list)";
     const maxChars = HEADER.length + 1 + first.length + 1 + trailer.length;
     const rendered = renderSkillsIndex(catalogOf(skills), { maxChars });
     expect(rendered).toBe(`${HEADER}\n${first}\n${trailer}`);
@@ -164,7 +164,7 @@ describe("renderSkillsIndex", () => {
       { maxChars: 300 },
     );
     expect(rendered).toContain("- tiny — Use when the tiny skill fits.");
-    expect(rendered.endsWith("… and 1 more (agy-hub skill list)")).toBe(true);
+    expect(rendered.endsWith("… and 1 more (herald skill list)")).toBe(true);
     expect(rendered.length).toBeLessThanOrEqual(300);
     expect(rendered).not.toContain("huge");
   });
@@ -178,7 +178,7 @@ const ONE_SKILL_CATALOG = catalogOf([
   rec("profile/hello", "profile", "hello", "Use when saying hello politely."),
 ]);
 
-const LOAD_LINE = "Before starting, load every skill whose description matches the task: agy-hub skill show <name>.";
+const LOAD_LINE = "Before starting, load every skill whose description matches the task: herald skill show <name>.";
 
 const WRITE_LINE = 'If the task teaches a procedure or pitfall specific to this repository, add or update `.agents/skills/<name>/SKILL.md` in this worktree (frontmatter: name, description starting with "Use when"; at most 60 lines; lessons, not logs; no secrets or personal paths) and commit it with the task.';
 
@@ -277,9 +277,9 @@ describe("renderChatSkillsProtocol", () => {
   test("names the loading line, skill create --name and skill patch <name> --mode append with the writing rules", () => {
     const text = renderChatSkillsProtocol();
     expect(text.startsWith("Skills protocol:")).toBe(true);
-    expect(text).toContain("agy-hub skill show <name>");
-    expect(text).toContain('agy-hub skill create --name <kebab-name> --description "Use when <trigger>. <what it does>." --file <path');
-    expect(text).toContain("agy-hub skill patch <name> --mode append --file <path>");
+    expect(text).toContain("herald skill show <name>");
+    expect(text).toContain('herald skill create --name <kebab-name> --description "Use when <trigger>. <what it does>." --file <path');
+    expect(text).toContain("herald skill patch <name> --mode append --file <path>");
     expect(text).toContain("--scope project --project <slug>");
     expect(text).toContain("Lessons, not logs");
     expect(text).toContain("no dates, task ids or incident narration");
@@ -291,10 +291,10 @@ describe("renderChatSkillsProtocol", () => {
     expect(text).not.toContain("autoLearn");
   });
 
-  test("a custom cliBinPath replaces every agy-hub mention", () => {
-    const text = renderChatSkillsProtocol({ cliBinPath: "/usr/local/bin/agy-hub" });
-    expect(text).not.toContain(" agy-hub ");
-    expect(text).toContain("/usr/local/bin/agy-hub skill create --name <kebab-name>");
-    expect(text).toContain("/usr/local/bin/agy-hub skill patch <name> --mode append");
+  test("a custom cliBinPath replaces every herald mention", () => {
+    const text = renderChatSkillsProtocol({ cliBinPath: "/usr/local/bin/herald" });
+    expect(text).not.toContain(" herald ");
+    expect(text).toContain("/usr/local/bin/herald skill create --name <kebab-name>");
+    expect(text).toContain("/usr/local/bin/herald skill patch <name> --mode append");
   });
 });

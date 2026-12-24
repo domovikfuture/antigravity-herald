@@ -20,7 +20,7 @@ import {
 const tempDirs: string[] = [];
 
 function makeTempHome(): string {
-  const dir = mkdtempSync(join(tmpdir(), "agyhub-hooks-"));
+  const dir = mkdtempSync(join(tmpdir(), "herald-hooks-"));
   tempDirs.push(dir);
   return dir;
 }
@@ -43,11 +43,62 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-async function waitFor(predicate: () => boolean, timeoutMs = 5000): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (!predicate()) {
-    if (Date.now() > deadline) throw new Error("waitFor: condition not met in time");
-    await sleep(25);
+// ---------------------------------------------------------------------------
+// Load-proof timing. Under a parallel test suite (load average ~5) a spawned
+// shell needs a few hundred ms before its first command runs and a killed one
+// a while longer to be reaped, so no assertion below depends on anything
+// happening that fast: every observable condition (pid file present, process
+// gone, group gone) is polled with this deadline, and a hook that must time
+// out gets the same budget to start (the runner arms its timeout at spawn).
+// ---------------------------------------------------------------------------
+
+/** Generous deadline for one polled condition; a real bug still fails within it. */
+const LOAD_BUDGET_MS = 5000;
+const LOAD_BUDGET_SEC = LOAD_BUDGET_MS / 1000;
+const POLL_INTERVAL_MS = 25;
+/** Per-test timeout for the runs that must time out: budget + the 2 s SIGTERM->SIGKILL grace + slack. */
+const HANGING_HOOK_TEST_TIMEOUT_MS = 20_000;
+
+/**
+ * Polls `condition` every 25 ms until it holds or `deadlineMs` has passed.
+ * Bounded: always resolves (true = condition met, false = deadline passed).
+ */
+async function pollUntil(condition: () => boolean, deadlineMs = LOAD_BUDGET_MS): Promise<boolean> {
+  const deadline = Date.now() + deadlineMs;
+  while (!condition()) {
+    if (Date.now() >= deadline) return false;
+    await sleep(POLL_INTERVAL_MS);
+  }
+  return true;
+}
+
+/** The pid a hook wrote (`echo $$ > pid.txt`), or null while the file is missing or still empty. */
+function readPidFile(path: string): number | null {
+  try {
+    const pid = Number.parseInt(readFileSync(path, "utf8").trim(), 10);
+    return Number.isInteger(pid) && pid > 0 ? pid : null;
+  } catch {
+    return null;
+  }
+}
+
+/** `kill(pid, 0)` throws ESRCH once the process is gone (any other error means alive but not ours). */
+function alive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code !== "ESRCH";
+  }
+}
+
+/** Same for the whole process group: a hook is spawned detached, so its pgid is its pid. */
+function groupAlive(pgid: number): boolean {
+  try {
+    process.kill(-pgid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code !== "ESRCH";
   }
 }
 
@@ -221,7 +272,7 @@ describe("selectHookFiles", () => {
 });
 
 describe("buildHookEnv", () => {
-  test("adds the three AGY_HUB vars, strips hub secrets, overrides AGY_HUB_HOME, keeps the rest", () => {
+  test("adds the three HERALD vars, strips hub secrets, overrides HERALD_HOME, keeps the rest", () => {
     const env = buildHookEnv({
       baseEnv: {
         PATH: "/usr/bin:/bin",
@@ -229,15 +280,15 @@ describe("buildHookEnv", () => {
         EXTRA: "keep",
         DAEMON_TOKEN: "tok",
         TELEGRAM_BOT_TOKEN: "bot",
-        AGY_HUB_HOME: "/elsewhere",
+        HERALD_HOME: "/elsewhere",
       },
       event: "task_finished",
       homeDir: "/tmp/hub",
       hookPath: "/tmp/hub/hooks/task_finished",
     });
-    expect(env.AGY_HUB_EVENT).toBe("task_finished");
-    expect(env.AGY_HUB_HOME).toBe("/tmp/hub");
-    expect(env.AGY_HUB_HOOK).toBe("/tmp/hub/hooks/task_finished");
+    expect(env.HERALD_EVENT).toBe("task_finished");
+    expect(env.HERALD_HOME).toBe("/tmp/hub");
+    expect(env.HERALD_HOOK).toBe("/tmp/hub/hooks/task_finished");
     expect(env.DAEMON_TOKEN).toBeUndefined();
     expect(env.TELEGRAM_BOT_TOKEN).toBeUndefined();
     expect(env.PATH).toBe("/usr/bin:/bin");
@@ -259,7 +310,7 @@ describe("serializeHookPayload", () => {
 });
 
 describe("runHooks end-to-end", () => {
-  test("runs a hook with payload on stdin, AGY_HUB_* vars, cwd=home, and a clean summary", async () => {
+  test("runs a hook with payload on stdin, HERALD_* vars, cwd=home, and a clean summary", async () => {
     const home = makeTempHome();
     const hooksDir = makeHooksDir(home);
     writeHook(
@@ -267,10 +318,10 @@ describe("runHooks end-to-end", () => {
       "task_finished",
       [
         SHEBANG,
-        'cat > "$AGY_HUB_HOME/captured.json"',
-        'pwd > "$AGY_HUB_HOME/cwd.txt"',
-        'printf \'%s\\n\' "$AGY_HUB_EVENT" "$AGY_HUB_HOOK" "$AGY_HUB_HOME" > "$AGY_HUB_HOME/vars.txt"',
-        'env > "$AGY_HUB_HOME/env.txt"',
+        'cat > "$HERALD_HOME/captured.json"',
+        'pwd > "$HERALD_HOME/cwd.txt"',
+        'printf \'%s\\n\' "$HERALD_EVENT" "$HERALD_HOOK" "$HERALD_HOME" > "$HERALD_HOME/vars.txt"',
+        'env > "$HERALD_HOME/env.txt"',
       ].join("\n"),
       0o755,
     );
@@ -303,7 +354,7 @@ describe("runHooks end-to-end", () => {
   test("runs every file named for the event, ran sorted", async () => {
     const home = makeTempHome();
     const hooksDir = makeHooksDir(home);
-    const body = `printf '%s\\n' "$AGY_HUB_HOOK" >> "$AGY_HUB_HOME/order.txt"`;
+    const body = `printf '%s\\n' "$HERALD_HOOK" >> "$HERALD_HOME/order.txt"`;
     writeHook(hooksDir, "task_finished.sh", `${SHEBANG}${body}\n`, 0o755);
     writeHook(hooksDir, "task_finished", `${SHEBANG}${body}\n`, 0o755);
 
@@ -321,7 +372,7 @@ describe("runHooks end-to-end", () => {
   test("skipped files never run and are logged with their problem", async () => {
     const home = makeTempHome();
     const hooksDir = makeHooksDir(home);
-    writeHook(hooksDir, "task_finished.py", 'echo ran > "$AGY_HUB_HOME/side-effect.txt"', 0o644);
+    writeHook(hooksDir, "task_finished.py", 'echo ran > "$HERALD_HOME/side-effect.txt"', 0o644);
     const { lines, log } = collector();
 
     const summary = await runHooks("task_finished", {}, { homeDir: home, log });
@@ -337,35 +388,34 @@ describe("runHooks end-to-end", () => {
   test("times out a hanging hook, kills the process group and logs it", async () => {
     const home = makeTempHome();
     const hooksDir = makeHooksDir(home);
-    writeHook(hooksDir, "task_finished", `${SHEBANG}echo $$ > "$AGY_HUB_HOME/pid.txt"\nsleep 30\n`, 0o755);
+    writeHook(hooksDir, "task_finished", `${SHEBANG}echo $$ > "$HERALD_HOME/pid.txt"\nsleep 30\n`, 0o755);
     const { lines, log } = collector();
+    const pidPath = join(home, "pid.txt");
 
-    const summary = await runHooks("task_finished", {}, { homeDir: home, timeoutSec: 0.5, log });
+    const run = runHooks("task_finished", {}, { homeDir: home, timeoutSec: LOAD_BUDGET_SEC, log });
+    // The hook has to be up before the timeout fires: poll for its pid file
+    // while it runs instead of trusting the budget.
+    const started = await pollUntil(() => readPidFile(pidPath) !== null);
+    const summary = await run;
+    expect(started).toBe(true);
+
     expect(summary.ran).toEqual(["task_finished"]);
     expect(summary.failed).toEqual(["task_finished"]);
-    expect(lines.some((line) => line.includes("timed out after 0.5s (killed)"))).toBe(true);
+    expect(lines.some((line) => line.includes(`timed out after ${LOAD_BUDGET_SEC}s (killed)`))).toBe(true);
 
-    const pid = Number.parseInt(readFileSync(join(home, "pid.txt"), "utf8").trim(), 10);
-    expect(Number.isFinite(pid)).toBe(true);
-    const deadline = Date.now() + 5000;
-    let gone = false;
-    while (Date.now() < deadline) {
-      try {
-        process.kill(pid, 0);
-        await sleep(50);
-      } catch {
-        gone = true;
-        break;
-      }
-    }
-    expect(gone).toBe(true);
-  });
+    const pid = readPidFile(pidPath);
+    expect(pid).not.toBeNull();
+    expect(await pollUntil(() => !alive(pid as number))).toBe(true);
+    // Group kill: the hook was spawned detached (its own process group), so
+    // its `sleep` child is gone too once the group is empty.
+    expect(await pollUntil(() => !groupAlive(pid as number))).toBe(true);
+  }, HANGING_HOOK_TEST_TIMEOUT_MS);
 
   test("a failing hook is reported failed but does not stop the other hooks", async () => {
     const home = makeTempHome();
     const hooksDir = makeHooksDir(home);
     writeHook(hooksDir, "task_finished", `${SHEBANG}echo boom >&2\nexit 3\n`, 0o755);
-    writeHook(hooksDir, "task_finished.sh", `${SHEBANG}printf 'done\\n' >> "$AGY_HUB_HOME/marker.txt"\n`, 0o755);
+    writeHook(hooksDir, "task_finished.sh", `${SHEBANG}printf 'done\\n' >> "$HERALD_HOME/marker.txt"\n`, 0o755);
     const { lines, log } = collector();
 
     const summary = await runHooks("task_finished", {}, { homeDir: home, log });
@@ -387,7 +437,7 @@ describe("runHooks end-to-end", () => {
   test("enabled: false is a no-op; the hook does not run", async () => {
     const home = makeTempHome();
     const hooksDir = makeHooksDir(home);
-    writeHook(hooksDir, "task_started", `${SHEBANG}echo ran > "$AGY_HUB_HOME/captured.txt"\n`, 0o755);
+    writeHook(hooksDir, "task_started", `${SHEBANG}echo ran > "$HERALD_HOME/captured.txt"\n`, 0o755);
     const { lines, log } = collector();
     const summary = await runHooks("task_started", {}, { homeDir: home, enabled: false, log });
     expect(summary).toEqual({ event: "task_started", ran: [], failed: [], skipped: [] });
@@ -452,7 +502,7 @@ describe("runHooks end-to-end", () => {
     writeHook(
       hooksDir,
       "task_finished",
-      `${SHEBANG}cat > "$AGY_HUB_HOME/captured.json"\necho "token=s3cr3t-value" >&2\nexit 1\n`,
+      `${SHEBANG}cat > "$HERALD_HOME/captured.json"\necho "token=s3cr3t-value" >&2\nexit 1\n`,
       0o755,
     );
     const { lines, log } = collector();
@@ -489,7 +539,7 @@ describe("createHookDispatcher", () => {
   test("fire is synchronous, tracks inFlight, abort kills the hook, idle resolves", async () => {
     const home = makeTempHome();
     const hooksDir = makeHooksDir(home);
-    writeHook(hooksDir, "task_finished", `${SHEBANG}echo $$ > "$AGY_HUB_HOME/pid.txt"\nsleep 30\n`, 0o755);
+    writeHook(hooksDir, "task_finished", `${SHEBANG}echo $$ > "$HERALD_HOME/pid.txt"\nsleep 30\n`, 0o755);
     const { lines, log } = collector();
 
     const dispatcher = createHookDispatcher({ homeDir: home, timeoutSec: 10, log });
@@ -497,25 +547,19 @@ describe("createHookDispatcher", () => {
     expect(dispatcher.inFlight).toBe(1);
 
     const pidPath = join(home, "pid.txt");
-    await waitFor(() => existsSync(pidPath));
+    // Wait for a complete pid file (not a merely created, still empty one) so
+    // the kill below hits a hook that is really up.
+    expect(await pollUntil(() => readPidFile(pidPath) !== null)).toBe(true);
     dispatcher.abort();
-    await dispatcher.idle();
+    // The drain is polled with the load budget; the production default (2 s)
+    // is only a wall-clock artefact under a parallel test suite.
+    await dispatcher.idle(LOAD_BUDGET_MS);
     expect(dispatcher.inFlight).toBe(0);
     expect(lines.some((line) => line.includes("aborted (daemon shutdown)"))).toBe(true);
 
-    const pid = Number.parseInt(readFileSync(pidPath, "utf8").trim(), 10);
-    const deadline = Date.now() + 5000;
-    let gone = false;
-    while (Date.now() < deadline) {
-      try {
-        process.kill(pid, 0);
-        await sleep(50);
-      } catch {
-        gone = true;
-        break;
-      }
-    }
-    expect(gone).toBe(true);
+    const pid = readPidFile(pidPath);
+    expect(pid).not.toBeNull();
+    expect(await pollUntil(() => !alive(pid as number))).toBe(true);
   });
 
   test("an unknown event name is a logged no-op that does not throw", async () => {
@@ -547,19 +591,6 @@ describe("createHookDispatcher", () => {
 // run level, redaction across the tail boundary, drained dispatcher.
 // ---------------------------------------------------------------------------
 
-async function pidGone(pid: number, timeoutMs = 5000): Promise<boolean> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    try {
-      process.kill(pid, 0);
-      await sleep(50);
-    } catch {
-      return true;
-    }
-  }
-  return false;
-}
-
 describe("hook kill hardening", () => {
   test("a hook that ignores SIGTERM is SIGKILLed after the grace period; the whole group goes", async () => {
     const home = makeTempHome();
@@ -572,40 +603,42 @@ describe("hook kill hardening", () => {
       [
         SHEBANG,
         "trap '' TERM",
-        'echo $$ > "$AGY_HUB_HOME/pid.txt"',
+        'echo $$ > "$HERALD_HOME/pid.txt"',
         "while :; do sleep 1; done",
         "",
       ].join("\n"),
       0o755,
     );
     const { lines, log } = collector();
+    const pidPath = join(home, "pid.txt");
 
-    const started = Date.now();
-    const summary = await runHooks("task_finished", {}, { homeDir: home, timeoutSec: 0.3, log });
-    const elapsed = Date.now() - started;
+    const run = runHooks("task_finished", {}, { homeDir: home, timeoutSec: LOAD_BUDGET_SEC, log });
+    // The hook has to be up before the timeout fires: poll for its pid file
+    // while it runs instead of trusting the budget.
+    const started = await pollUntil(() => readPidFile(pidPath) !== null);
+    const summary = await run;
+    expect(started).toBe(true);
 
     expect(summary.failed).toEqual(["task_finished"]);
-    expect(lines.some((line) => line.includes("timed out after 0.3s (killed)"))).toBe(true);
-    // 0.3 s budget + 2 s SIGTERM grace + slack; without the escalation this would hang.
-    expect(elapsed).toBeLessThan(6000);
-    const pid = Number.parseInt(readFileSync(join(home, "pid.txt"), "utf8").trim(), 10);
-    expect(await pidGone(pid)).toBe(true);
+    expect(lines.some((line) => line.includes(`timed out after ${LOAD_BUDGET_SEC}s (killed)`))).toBe(true);
+
+    // The shell ignores SIGTERM and loops forever, so a run that resolved with
+    // the shell gone proves the SIGKILL escalation; the grace period itself is
+    // production configuration (HOOK_KILL_GRACE_MS, 2 s), not a duration this
+    // test measures against the clock. Without the escalation the run never
+    // resolves and the test timeout above fails it.
+    const pid = readPidFile(pidPath);
+    expect(pid).not.toBeNull();
+    expect(await pollUntil(() => !alive(pid as number))).toBe(true);
     // Group kill: the shell was the leader of its own process group (detached
     // spawn), so once it and its `sleep` children are gone the group is empty.
-    await waitFor(() => {
-      try {
-        process.kill(-pid, 0);
-        return false;
-      } catch {
-        return true;
-      }
-    });
-  });
+    expect(await pollUntil(() => !groupAlive(pid as number))).toBe(true);
+  }, HANGING_HOOK_TEST_TIMEOUT_MS);
 
   test("runHooks skips a foreign-owned hook via the uid override and logs it", async () => {
     const home = makeTempHome();
     const hooksDir = makeHooksDir(home);
-    writeHook(hooksDir, "task_finished", `${SHEBANG}touch "$AGY_HUB_HOME/ran.txt"\n`, 0o755);
+    writeHook(hooksDir, "task_finished", `${SHEBANG}touch "$HERALD_HOME/ran.txt"\n`, 0o755);
     const { lines, log } = collector();
 
     const summary = await runHooks("task_finished", {}, { homeDir: home, uid: CURRENT_UID + 1, log });
@@ -644,7 +677,7 @@ describe("hook kill hardening", () => {
   test("abort() drains the dispatcher: a later fire is a no-op and abort stays idempotent", async () => {
     const home = makeTempHome();
     const hooksDir = makeHooksDir(home);
-    writeHook(hooksDir, "task_finished", `${SHEBANG}touch "$AGY_HUB_HOME/ran.txt"\n`, 0o755);
+    writeHook(hooksDir, "task_finished", `${SHEBANG}touch "$HERALD_HOME/ran.txt"\n`, 0o755);
     const dispatcher = createHookDispatcher({ homeDir: home });
 
     dispatcher.abort();

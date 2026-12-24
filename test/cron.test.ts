@@ -44,7 +44,7 @@ import {
   type CronSchedulerDeps,
 } from "../src/cron/scheduler";
 import { join } from "node:path";
-import { mkdtempSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 
 // ---------------------------------------------------------------------------
 // Offline fixtures
@@ -246,6 +246,9 @@ function makeScheduler(opts: {
   db?: Database;
   /** Lifecycle hook for the `cron_fired` event (chat-ops spec §6). */
   onJobFired?: CronSchedulerDeps["onJobFired"];
+  /** Hub home + config for the project facts appendix of prompt jobs (memory-facts II spec §4.2). */
+  homeDir?: string;
+  config?: AppConfig;
 }): SchedulerHarness {
   const db = opts.db ?? openDatabase(":memory:");
   if (opts.db === undefined) activeDbs.push(db);
@@ -261,11 +264,13 @@ function makeScheduler(opts: {
     },
     chat: opts.chat ?? { postSystemMessage: (text) => void chatLog.push(text) },
     secrets: opts.secrets,
-    cwd: opts.cwd ?? "/tmp/agyhub-cron-tests",
+    cwd: opts.cwd ?? "/tmp/herald-cron-tests",
     now: opts.now,
     runCommand: opts.runCommand,
     systemPromptAppend: opts.systemPromptAppend,
     ...(opts.onJobFired === undefined ? {} : { onJobFired: opts.onJobFired }),
+    ...(opts.homeDir === undefined ? {} : { homeDir: opts.homeDir }),
+    ...(opts.config === undefined ? {} : { config: opts.config }),
   });
   activeStops.push(() => scheduler.stop());
   return {
@@ -286,7 +291,7 @@ afterEach(async () => {
   }
 });
 
-const CRON_CWD = "/tmp/agyhub-cron-tests";
+const CRON_CWD = "/tmp/herald-cron-tests";
 
 // ---------------------------------------------------------------------------
 // Pure helpers
@@ -942,7 +947,7 @@ describe("cron scheduler", () => {
     scheduler.start();
     expect(scheduler.running).toBe(true);
     const names = scheduledJobs.map((j) => j.name);
-    expect(names).toContain("agy-hub:cronjob");
+    expect(names).toContain("herald:cronjob");
 
     const expectedCronNext = Math.floor(
       (new Cron("0 9 * * *").nextRun(new Date(1000 * 1000))?.getTime() ?? 0) / 1000,
@@ -952,7 +957,7 @@ describe("cron scheduler", () => {
 
     await scheduler.stop();
     expect(scheduler.running).toBe(false);
-    expect(scheduledJobs.map((j) => j.name)).not.toContain("agy-hub:cronjob");
+    expect(scheduledJobs.map((j) => j.name)).not.toContain("herald:cronjob");
     expect(readCronState(db, "cronjob")?.nextRunAt).toBe(expectedCronNext); // kept as-is on stop
     expect(readCronState(db, "ivjob")?.nextRunAt).toBe(1050);
 
@@ -1187,7 +1192,7 @@ describe("scheduler.updateJobs", () => {
     await pollUntil(() => h.runner.prompts.length >= 1, 5000);
 
     h.scheduler.updateJobs([]);
-    expect(scheduledJobs.map((j) => j.name)).not.toContain("agy-hub:everysec");
+    expect(scheduledJobs.map((j) => j.name)).not.toContain("herald:everysec");
 
     await sleep(2200);
     expect(h.runner.prompts.length).toBe(1); // schedule passed, no run happened
@@ -1379,7 +1384,7 @@ describe("onJobFired (cron_fired lifecycle hook)", () => {
     const db = openDatabase(":memory:");
     activeDbs.push(db);
     const fired: Fired[] = [];
-    const cwd = mkdtempSync(join(os.tmpdir(), "agyhub-cron-fired-"));
+    const cwd = mkdtempSync(join(os.tmpdir(), "herald-cron-fired-"));
     const scheduler = new CronScheduler({
       db,
       jobs: [
@@ -1406,5 +1411,277 @@ describe("onJobFired (cron_fired lifecycle hook)", () => {
       { jobId: "ok-script", kind: "script", status: "ok", exitCode: 0 },
       { jobId: "bad-script", kind: "script", status: "error", exitCode: 4 },
     ]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Project facts (memory-facts II spec §4.2)
+// ---------------------------------------------------------------------------
+
+describe("cron project facts (memory-facts II spec §4.2)", () => {
+  const FACTS_TEXT = "- Tests run offline.\n- Never push main.";
+  /** What `renderProjectFactsAppendix` renders for the `demo` project with FACTS_TEXT on disk. */
+  const FACTS_APPENDIX = `Project facts (demo) — what is true about this repository in every task:\n${FACTS_TEXT}`;
+  const tempHomes: string[] = [];
+
+  /** A hub home; with `facts`, `projects/demo/memory.md` holds that text behind a comment. */
+  function makeHome(facts?: string): string {
+    const home = mkdtempSync(join(os.tmpdir(), "herald-cron-facts-"));
+    tempHomes.push(home);
+    if (facts !== undefined) {
+      mkdirSync(join(home, "projects", "demo"), { recursive: true });
+      writeFileSync(join(home, "projects", "demo", "memory.md"), `<!-- demo facts -->\n${facts}\n`);
+    }
+    return home;
+  }
+
+  afterEach(() => {
+    for (const dir of tempHomes.splice(0)) {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("a prompt job with `project` gets the facts appendix AFTER the effective systemPromptAppend (default, plain string, per-session provider)", async () => {
+    const home = makeHome(FACTS_TEXT);
+    const config = makeConfig();
+    const clock = makeClock(100);
+
+    const defaulted = makeScheduler({
+      jobs: [{ id: "brief", intervalSec: 60, project: "demo", prompt: "ping" }],
+      scripts: [{ text: "ok" }],
+      now: clock.now,
+      homeDir: home,
+      config,
+    });
+    await defaulted.scheduler.tickJob("brief");
+    expect(defaulted.runner.startCalls[0]?.systemPromptAppend).toBe(`${DEFAULT_CRON_SYSTEM_PROMPT_APPEND}\n\n${FACTS_APPENDIX}`);
+
+    const plain = makeScheduler({
+      jobs: [{ id: "brief", intervalSec: 60, project: "demo", prompt: "ping" }],
+      scripts: [{ text: "ok" }],
+      now: clock.now,
+      systemPromptAppend: "Custom cron note.",
+      homeDir: home,
+      config,
+    });
+    await plain.scheduler.tickJob("brief");
+    expect(plain.runner.startCalls[0]?.systemPromptAppend).toBe(`Custom cron note.\n\n${FACTS_APPENDIX}`);
+
+    let calls = 0;
+    const provider = makeScheduler({
+      jobs: [{ id: "brief", intervalSec: 60, project: "demo", prompt: "ping" }],
+      scripts: [{ text: "ok" }, { text: "ok" }],
+      now: clock.now,
+      systemPromptAppend: () => `Skills index render #${++calls}`,
+      homeDir: home,
+      config,
+    });
+    await provider.scheduler.tickJob("brief");
+    await provider.scheduler.tickJob("brief");
+    // The provider is still evaluated exactly once per session; the facts follow its text.
+    expect(calls).toBe(2);
+    expect(provider.runner.startCalls.map((call) => call.systemPromptAppend)).toEqual([
+      `Skills index render #1\n\n${FACTS_APPENDIX}`,
+      `Skills index render #2\n\n${FACTS_APPENDIX}`,
+    ]);
+  });
+
+  test("the prompt sent to the model is untouched by `project` (only the system prompt append changes)", async () => {
+    const home = makeHome(FACTS_TEXT);
+    const clock = makeClock(100);
+    const withProject = makeScheduler({
+      jobs: [{ id: "brief", intervalSec: 60, project: "demo", prompt: "ping" }],
+      scripts: [{ text: "ok" }],
+      now: clock.now,
+      homeDir: home,
+      config: makeConfig(),
+    });
+    const withoutProject = makeScheduler({
+      jobs: [{ id: "brief", intervalSec: 60, prompt: "ping" }],
+      scripts: [{ text: "ok" }],
+      now: clock.now,
+      homeDir: home,
+      config: makeConfig(),
+    });
+    await withProject.scheduler.tickJob("brief");
+    await withoutProject.scheduler.tickJob("brief");
+    expect(withProject.runner.prompts[0]?.prompt).toBe(withoutProject.runner.prompts[0]?.prompt);
+    expect(withProject.runner.startCalls[0]?.systemPromptAppend).toContain(FACTS_APPENDIX);
+    expect(withoutProject.runner.startCalls[0]?.systemPromptAppend).not.toContain("Project facts");
+  });
+
+  test("PIN: without `project` the append is byte-identical to today, even with a facts file, homeDir and config present", async () => {
+    const home = makeHome(FACTS_TEXT);
+    const config = makeConfig();
+    const clock = makeClock(100);
+
+    const defaulted = makeScheduler({
+      jobs: [{ id: "brief", intervalSec: 60, prompt: "ping" }],
+      scripts: [{ text: "ok" }],
+      now: clock.now,
+      homeDir: home,
+      config,
+    });
+    await defaulted.scheduler.tickJob("brief");
+    expect(defaulted.runner.startCalls[0]?.systemPromptAppend).toBe(DEFAULT_CRON_SYSTEM_PROMPT_APPEND);
+
+    const plain = makeScheduler({
+      jobs: [{ id: "brief", intervalSec: 60, prompt: "ping" }],
+      scripts: [{ text: "ok" }],
+      now: clock.now,
+      systemPromptAppend: "Custom cron note.",
+      homeDir: home,
+      config,
+    });
+    await plain.scheduler.tickJob("brief");
+    expect(plain.runner.startCalls[0]?.systemPromptAppend).toBe("Custom cron note.");
+  });
+
+  test("the appendix is \"\" — the session gets exactly the base — when the facts file is absent, comment-only or unreadable", async () => {
+    const config = makeConfig();
+    const base = "Custom cron note.";
+    const cases: Array<[string, string]> = [
+      ["absent", makeHome()],
+      ["comment-only", makeHome("<!-- nothing yet -->\n")],
+    ];
+    // Unreadable: a directory with the file's name.
+    const unreadable = makeHome();
+    mkdirSync(join(unreadable, "projects", "demo", "memory.md"), { recursive: true });
+    cases.push(["unreadable", unreadable]);
+
+    for (const [label, home] of cases) {
+      const clock = makeClock(100);
+      const h = makeScheduler({
+        jobs: [{ id: "brief", intervalSec: 60, project: "demo", prompt: "ping" }],
+        scripts: [{ text: "ok" }],
+        now: clock.now,
+        systemPromptAppend: base,
+        homeDir: home,
+        config,
+      });
+      const result = await h.scheduler.tickJob("brief");
+      expect(result.status).toBe("ok");
+      expect(h.runner.startCalls[0]?.systemPromptAppend).toBe(base);
+      expect(label.length).toBeGreaterThan(0);
+    }
+  });
+
+  test("the facts are read at every session start: a fact saved between two runs reaches the next run", async () => {
+    const home = makeHome(FACTS_TEXT);
+    const config = makeConfig();
+    const clock = makeClock(100);
+    const h = makeScheduler({
+      jobs: [{ id: "brief", intervalSec: 60, project: "demo", prompt: "ping" }],
+      scripts: [{ text: "ok" }, { text: "ok" }],
+      now: clock.now,
+      systemPromptAppend: "Custom cron note.",
+      homeDir: home,
+      config,
+    });
+    await h.scheduler.tickJob("brief");
+    expect(h.runner.startCalls[0]?.systemPromptAppend).toBe(`Custom cron note.\n\n${FACTS_APPENDIX}`);
+
+    writeFileSync(join(home, "projects", "demo", "memory.md"), `${FACTS_TEXT}\n- New fact saved later.`);
+    await h.scheduler.tickJob("brief");
+    expect(h.runner.startCalls[1]?.systemPromptAppend).toBe(
+      `Custom cron note.\n\n${FACTS_APPENDIX}\n- New fact saved later.`,
+    );
+  });
+
+  test("a script job with `project` never starts a session: no runner, no appendix, output as before", async () => {
+    const home = makeHome(FACTS_TEXT);
+    const clock = makeClock(100);
+    const h = makeScheduler({
+      jobs: [{ id: "backup", intervalSec: 60, project: "demo", scriptCommand: "printf hello" }],
+      scripts: [{ text: "ok" }],
+      now: clock.now,
+      systemPromptAppend: "Custom cron note.",
+      cwd: home,
+      homeDir: home,
+      config: makeConfig(),
+    });
+    const result = await h.scheduler.tickJob("backup");
+    expect(result.status).toBe("ok");
+    expect(result.output).toBe("hello");
+    expect(result.ranAcp).toBe(false);
+    expect(h.factoryCalls()).toBe(0);
+    expect(h.runner.startCalls).toHaveLength(0);
+  });
+
+  test("a monitor job with `project` is unchanged: its changed-output turn gets exactly the base append", async () => {
+    const home = makeHome(FACTS_TEXT);
+    const clock = makeClock(100);
+    const command = scriptedCommand([commandResult("first"), commandResult("second")]);
+    const h = makeScheduler({
+      jobs: [{ id: "watch", intervalSec: 60, project: "demo", monitorCommand: "echo x", prompt: "Summarize." }],
+      scripts: [{ text: "summary 1" }, { text: "summary 2" }],
+      now: clock.now,
+      runCommand: command.run,
+      homeDir: home,
+      config: makeConfig(),
+    });
+    await h.scheduler.tickJob("watch");
+    await h.scheduler.tickJob("watch");
+    expect(h.runner.startCalls).toHaveLength(2);
+    expect(h.runner.startCalls.map((call) => call.systemPromptAppend)).toEqual([
+      DEFAULT_CRON_SYSTEM_PROMPT_APPEND,
+      DEFAULT_CRON_SYSTEM_PROMPT_APPEND,
+    ]);
+    expect(h.runner.startCalls[0]?.systemPromptAppend).not.toContain("Project facts");
+  });
+
+  test("without the homeDir or the config dep a job with `project` runs as before (exactly the base)", async () => {
+    const home = makeHome(FACTS_TEXT);
+    const config = makeConfig();
+    const base = "Custom cron note.";
+    for (const deps of [{ homeDir: home }, { config }]) {
+      const clock = makeClock(100);
+      const h = makeScheduler({
+        jobs: [{ id: "brief", intervalSec: 60, project: "demo", prompt: "ping" }],
+        scripts: [{ text: "ok" }],
+        now: clock.now,
+        systemPromptAppend: base,
+        ...deps,
+      });
+      const result = await h.scheduler.tickJob("brief");
+      expect(result.status).toBe("ok");
+      expect(h.runner.startCalls[0]?.systemPromptAppend).toBe(base);
+    }
+  });
+
+  test("a project removed from the config after the job was created: the job still runs, without the appendix (spec §7)", async () => {
+    const home = makeHome(FACTS_TEXT);
+    const clock = makeClock(100);
+    const config = appConfigSchema.parse({
+      profile: "tests",
+      projects: [{ slug: "other", paths: ["/tmp/other"] }],
+    });
+    const h = makeScheduler({
+      jobs: [{ id: "brief", intervalSec: 60, project: "demo", prompt: "ping" }],
+      scripts: [{ text: "ok" }],
+      now: clock.now,
+      systemPromptAppend: "Custom cron note.",
+      homeDir: home,
+      config,
+    });
+    const result = await h.scheduler.tickJob("brief");
+    expect(result.status).toBe("ok");
+    expect(result.ranAcp).toBe(true);
+    expect(h.runner.startCalls[0]?.systemPromptAppend).toBe("Custom cron note.");
+  });
+
+  test("an empty-string append stays empty and the facts alone are sent when the base is empty", async () => {
+    const home = makeHome(FACTS_TEXT);
+    const clock = makeClock(100);
+    const h = makeScheduler({
+      jobs: [{ id: "brief", intervalSec: 60, project: "demo", prompt: "ping" }],
+      scripts: [{ text: "ok" }],
+      now: clock.now,
+      systemPromptAppend: "",
+      homeDir: home,
+      config: makeConfig(),
+    });
+    await h.scheduler.tickJob("brief");
+    expect(h.runner.startCalls[0]?.systemPromptAppend).toBe(FACTS_APPENDIX);
   });
 });

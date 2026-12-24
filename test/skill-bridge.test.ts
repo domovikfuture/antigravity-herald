@@ -26,7 +26,7 @@ afterAll(() => {
 
 /** A hub home with a minimal valid config.json. */
 function makeHome(extra: Record<string, unknown> = {}): { home: string; config: AppConfig } {
-  const home = makeTempDir("agyhub-bridge-home-");
+  const home = makeTempDir("herald-bridge-home-");
   writeFileSync(join(home, "config.json"), JSON.stringify({ profile: "default", wsPort: 47310, projects: [], ...extra }));
   return { home, config: loadConfig(home).config };
 }
@@ -36,7 +36,7 @@ const SKILL_MD = (name: string, description = `Use when the ${name} skill applie
 
 /** Writes `files` (relative path -> content) under a Hermes-style root; returns the root. */
 function makeRoot(files: Record<string, string>): string {
-  const root = makeTempDir("agyhub-bridge-root-");
+  const root = makeTempDir("herald-bridge-root-");
   for (const [rel, content] of Object.entries(files)) {
     const target = join(root, ...rel.split("/"));
     mkdirSync(join(target, ".."), { recursive: true });
@@ -87,7 +87,7 @@ describe("scanHermesSkills", () => {
   });
 
   test("a symlinked skill directory is a candidate read through its target", () => {
-    const root = makeTempDir("agyhub-bridge-link-root-");
+    const root = makeTempDir("herald-bridge-link-root-");
     const target = makeRoot({ "SKILL.md": SKILL_MD("linked") });
     symlinkSync(target, join(root, "linked"));
     const scan = scanHermesSkills(root);
@@ -172,7 +172,7 @@ describe("importSkills — validation", () => {
 
   test("a symlinked SKILL.md is materialised as a regular file; a symlinked supporting file is copied, a symlinked supporting directory is skipped and counted", () => {
     const { home, config } = makeHome();
-    const outside = makeTempDir("agyhub-bridge-outside-");
+    const outside = makeTempDir("herald-bridge-outside-");
     writeFileSync(join(outside, "real.md"), SKILL_MD("linkedmd"));
     const root = makeRoot({
       "withlink/SKILL.md": SKILL_MD("withlink"),
@@ -396,7 +396,7 @@ describe("importSkills — the copy", () => {
   });
 
   test("project scope writes into projects/<slug>/skills; an unknown slug or a bad --from throws before writing", () => {
-    const { home, config } = makeHome({ projects: [{ slug: "web", paths: ["/tmp/agyhub-bridge-web"] }] });
+    const { home, config } = makeHome({ projects: [{ slug: "web", paths: ["/tmp/herald-bridge-web"] }] });
     const root = makeRoot({ "cat/webby/SKILL.md": SKILL_MD("webby") });
     const result = importSkills(home, config, { from: root, scope: "project", projectSlug: "web", secrets: [] });
     expect(result.lines[0]).toMatchObject({ name: "webby", status: "imported", skillId: "project/web/webby" });
@@ -410,7 +410,7 @@ describe("importSkills — the copy", () => {
 
   test("a symlinked skill directory is imported through its target", () => {
     const { home, config } = makeHome();
-    const root = makeTempDir("agyhub-bridge-link-");
+    const root = makeTempDir("herald-bridge-link-");
     const target = makeRoot({ "SKILL.md": SKILL_MD("linked"), "references/notes.md": "Notes.\n" });
     symlinkSync(target, join(root, "linked"));
     const result = importSkills(home, config, { from: root, secrets: [] });

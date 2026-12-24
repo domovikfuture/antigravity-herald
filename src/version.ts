@@ -1,18 +1,14 @@
 // Single source of truth for the hub's version string: printed by
-// `agy-hub --version`, carried on the `daemon_started` event hook payload and
+// `herald --version`, carried on the `daemon_started` event hook payload and
 // shared by the CLI and the daemon without an import cycle (cli imports daemon).
 // The version is package.json's, read at load time, so a release bump never
 // leaves a second copy to forget (the release check compares both).
 
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
+// A JSON module import, not a runtime `readFileSync`: the bundler inlines it
+// into a standalone executable (`bun build --compile`), where `import.meta.dir`
+// is a virtual path and package.json does not exist on disk.
 
-interface PackageJson {
-  name?: string;
-  version?: string;
-}
+import packageJson from "../package.json" with { type: "json" };
 
-const packageJson = JSON.parse(readFileSync(join(import.meta.dir, "..", "package.json"), "utf8")) as PackageJson;
-
-export const CLI_NAME: string = packageJson.name ?? "agy-hub";
+export const CLI_NAME: string = packageJson.name ?? "antigravity-herald";
 export const CLI_VERSION: string = packageJson.version ?? "0.0.0";

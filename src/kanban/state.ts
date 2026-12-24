@@ -371,7 +371,7 @@ function cancelPendingApprovals(db: Database, taskId: string, source: string, no
 }
 
 /**
- * `agy-hub task retry <id>`: moves a task out of a terminal outcome (failed,
+ * `herald task retry <id>`: moves a task out of a terminal outcome (failed,
  * cancelled, done) or an open question (blocked) back to `ready`, clearing the
  * previous run's session, error, result and timestamps. Logs a `retried`
  * event carrying the previous status.
@@ -394,7 +394,7 @@ export function retryTask(db: Database, id: string, source: MessageSource = "cli
 }
 
 /**
- * `agy-hub task cancel <id>`: moves a non-terminal task to `cancelled` and
+ * `herald task cancel <id>`: moves a non-terminal task to `cancelled` and
  * cancels its pending approvals. A worker that is already running the task
  * notices at the end of its current turn (its completion is rejected because
  * the task is no longer active). Logs a `cancelled` event.

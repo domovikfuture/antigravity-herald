@@ -55,7 +55,7 @@ function tempDir(prefix: string): string {
 
 describe("isPathInsideWorkspace — symlinks and canonical paths", () => {
   test("a symlink inside the worktree that points outside it is reported as outside", () => {
-    const base = tempDir("agyhub-perm-");
+    const base = tempDir("herald-perm-");
     const worktree = join(base, "wt");
     const outside = join(base, "outside");
     mkdirSync(worktree);
@@ -68,7 +68,7 @@ describe("isPathInsideWorkspace — symlinks and canonical paths", () => {
   });
 
   test("a worktree reached through a symlinked directory does not produce spurious 'outside'", () => {
-    const base = tempDir("agyhub-perm-");
+    const base = tempDir("herald-perm-");
     const real = join(base, "real-wt");
     mkdirSync(real);
     const link = join(base, "linked-wt");
@@ -80,7 +80,7 @@ describe("isPathInsideWorkspace — symlinks and canonical paths", () => {
   });
 
   test("a to-be-created file under an existing symlinked worktree dir stays inside", () => {
-    const base = tempDir("agyhub-perm-");
+    const base = tempDir("herald-perm-");
     const real = join(base, "real-wt");
     mkdirSync(join(real, "src"), { recursive: true });
     const link = join(base, "linked-wt");
@@ -89,7 +89,7 @@ describe("isPathInsideWorkspace — symlinks and canonical paths", () => {
   });
 
   test("edit through an escaping symlink asks, even when the link target does not exist yet", () => {
-    const base = tempDir("agyhub-perm-");
+    const base = tempDir("herald-perm-");
     const worktree = join(base, "wt");
     const outside = join(base, "outside");
     mkdirSync(worktree);
@@ -111,7 +111,7 @@ describe("isPathInsideWorkspace — symlinks and canonical paths", () => {
   });
 
   test("a DANGLING symlink inside the worktree (missing outside target) is still outside", () => {
-    const base = tempDir("agyhub-perm-");
+    const base = tempDir("herald-perm-");
     const worktree = join(base, "wt");
     mkdirSync(worktree);
     const missingOutside = join(base, "not-created-yet");
@@ -134,7 +134,7 @@ describe("isPathInsideWorkspace — symlinks and canonical paths", () => {
   });
 
   test("a `..` PREFIX alone is not an escape: a sibling named `..notes` inside the worktree stays inside", () => {
-    const worktree = tempDir("agyhub-perm-dotdot-");
+    const worktree = tempDir("herald-perm-dotdot-");
     // Non-existent paths canonicalise through the deepest existing ancestor.
     expect(isPathInsideWorkspace(join(worktree, "..notes"), worktree)).toBe(true);
     expect(isPathInsideWorkspace(join(worktree, "..notes", "x.txt"), worktree)).toBe(true);

@@ -22,8 +22,10 @@ export type LedgerAction =
   | "rollback"
   | "pin"
   | "unpin"
-  /** A memory fact file rewritten by `agy-hub memory consolidate` (skillId `memory/<kind>`, a single-file backup). */
-  | "memory_consolidate";
+  /** A memory fact file rewritten by `herald memory consolidate` (skillId `memory/<kind>`, a single-file backup). */
+  | "memory_consolidate"
+  /** A project fact the reflector appended to a project facts file (skillId `memory/project/<slug>`, a single-file backup; the summary is the fact). */
+  | "learn";
 
 export interface LedgerEntry {
   id: string;
@@ -56,6 +58,7 @@ const LEDGER_ACTIONS: ReadonlySet<string> = new Set<LedgerAction>([
   "pin",
   "unpin",
   "memory_consolidate",
+  "learn",
 ]);
 const OPTIONAL_STRING_FIELDS = ["taskId", "proposalId", "backup", "beforeHash", "afterHash"] as const;
 
@@ -258,7 +261,7 @@ export function restoreBackup(homeDir: string, backup: string, targetDir: string
  */
 export interface FileBackupRecord {
   version: 1;
-  /** `memory_consolidate` for the snapshot taken before a consolidation, `rollback` for the one taken before a rollback. */
+  /** `memory_consolidate` for the snapshot taken before a consolidation, `learn` for the one taken before the reflector appends a project fact, `import` for the one taken before `memory import --from-hermes` appends entries, `rollback` for the one taken before a rollback. */
   kind: string;
   skillId: string;
   /** Absolute path `content` restores to. */

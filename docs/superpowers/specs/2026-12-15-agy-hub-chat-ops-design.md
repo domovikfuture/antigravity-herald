@@ -1,5 +1,7 @@
 # `agy-hub` Chat & Ops — Design Spec (Tasks 19–26)
 
+*Renamed 2026-12-21: this project is now `herald` (npm package `antigravity-herald`); "agy-hub" below means herald.*
+
 **Date:** 2026-12-15
 **Status:** approved (the maintainer picked these seven features, 2026-12-15)
 **Parent specs:** `2026-12-14-agy-hub-design.md` (MVP), `2026-12-15-agy-hub-skills-design.md` (skills)

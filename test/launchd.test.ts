@@ -37,10 +37,10 @@ afterAll(() => {
 function plistOptions(overrides: Partial<Parameters<typeof renderLaunchdPlist>[0]> = {}) {
   return {
     osHomeDir: "/Users/someone",
-    hubHomeDir: "/Users/someone/.agy-hub",
+    hubHomeDir: "/Users/someone/.herald",
     profile: "work",
     bunPath: "/opt/homebrew/bin/bun",
-    cliScriptPath: "/opt/homebrew/lib/agy-hub/src/cli.ts",
+    cliScriptPath: "/opt/homebrew/lib/herald/src/cli.ts",
     nodeBinDir: "/Users/someone/.nvm/versions/node/v24.22.2/bin",
     ...overrides,
   };
@@ -69,7 +69,7 @@ describe("renderLaunchdPlist", () => {
   test("contains Label, KeepAlive, RunAtLoad, ProcessType, ThrottleInterval", () => {
     const plist = renderLaunchdPlist(plistOptions());
     expect(plist).toContain("<key>Label</key>");
-    expect(plist).toContain("<string>com.agyhub.work</string>");
+    expect(plist).toContain("<string>com.herald.work</string>");
     expect(plist).toContain("<key>KeepAlive</key>");
     expect(plist).toContain("<true/>");
     expect(plist).toContain("<key>RunAtLoad</key>");
@@ -83,14 +83,14 @@ describe("renderLaunchdPlist", () => {
     const plist = renderLaunchdPlist(plistOptions());
     expect(plist).toContain("<string>/opt/homebrew/bin/bun</string>");
     expect(plist).toContain("<string>run</string>");
-    expect(plist).toContain("<string>/opt/homebrew/lib/agy-hub/src/cli.ts</string>");
+    expect(plist).toContain("<string>/opt/homebrew/lib/herald/src/cli.ts</string>");
     expect(plist).toContain("<string>daemon</string>");
     expect(plist).toContain("<string>--home</string>");
-    expect(plist).toContain("<string>/Users/someone/.agy-hub</string>");
+    expect(plist).toContain("<string>/Users/someone/.herald</string>");
     expect(plist).toContain("<key>WorkingDirectory</key>");
   });
 
-  test("PATH starts with the given nodeBinDir then sane defaults, AGY_HUB_HOME is set", () => {
+  test("PATH starts with the given nodeBinDir then sane defaults, HERALD_HOME is set", () => {
     const plist = renderLaunchdPlist(plistOptions({ extraEnvPaths: ["/usr/local/opt/foo/bin"] }));
     const pathLine = plist
       .split("\n")
@@ -100,7 +100,7 @@ describe("renderLaunchdPlist", () => {
     expect(value.startsWith("/Users/someone/.nvm/versions/node/v24.22.2/bin:")).toBe(true);
     expect(value).toContain("/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin");
     expect(value.endsWith(":/usr/local/opt/foo/bin")).toBe(true);
-    expect(plist).toContain("<key>AGY_HUB_HOME</key>");
+    expect(plist).toContain("<key>HERALD_HOME</key>");
   });
 
   test("omits the node bin dir when null", () => {
@@ -111,8 +111,8 @@ describe("renderLaunchdPlist", () => {
 
   test("stdout/stderr logs live under the hub home logs dir", () => {
     const plist = renderLaunchdPlist(plistOptions());
-    expect(plist).toContain("<string>/Users/someone/.agy-hub/logs/daemon.log</string>");
-    expect(plist).toContain("<string>/Users/someone/.agy-hub/logs/daemon.err.log</string>");
+    expect(plist).toContain("<string>/Users/someone/.herald/logs/daemon.log</string>");
+    expect(plist).toContain("<string>/Users/someone/.herald/logs/daemon.err.log</string>");
   });
 
   test("XML-escapes every interpolated value", () => {
@@ -120,7 +120,7 @@ describe("renderLaunchdPlist", () => {
     const plist = renderLaunchdPlist(
       plistOptions({ hubHomeDir: `/tmp/${tricky}`, profile: "w&e<r>" }),
     );
-    expect(plist).toContain("com.agyhub.w-e-r-");
+    expect(plist).toContain("com.herald.w-e-r-");
     expect(plist).toContain(`&quot;d&apos;`);
     expect(plist).not.toContain(`<string>/tmp/a&b<c>`);
     expect(plist).toContain("<string>/tmp/a&amp;b&lt;c&gt;&quot;d&apos;&amp;</string>");
@@ -138,13 +138,13 @@ describe("renderLaunchdPlist", () => {
 // ---------------------------------------------------------------------------
 
 describe("launchdLabel", () => {
-  test("sanitizes the profile into com.agyhub.<sanitized>", () => {
-    expect(launchdLabel("work")).toBe("com.agyhub.work");
-    expect(launchdLabel("My Profile!")).toBe("com.agyhub.My-Profile-");
+  test("sanitizes the profile into com.herald.<sanitized>", () => {
+    expect(launchdLabel("work")).toBe("com.herald.work");
+    expect(launchdLabel("My Profile!")).toBe("com.herald.My-Profile-");
     // Only [A-Za-z0-9.-] is kept; everything else (incl. _) becomes "-".
-    expect(launchdLabel("a_b/c.d")).toBe("com.agyhub.a-b-c.d");
-    expect(launchdLabel("w&e<r>")).toBe("com.agyhub.w-e-r-");
-    expect(launchdLabel("ünïcode")).toBe("com.agyhub.-n-code");
+    expect(launchdLabel("a_b/c.d")).toBe("com.herald.a-b-c.d");
+    expect(launchdLabel("w&e<r>")).toBe("com.herald.w-e-r-");
+    expect(launchdLabel("ünïcode")).toBe("com.herald.-n-code");
   });
 
   test("throws on an empty sanitized result", () => {
@@ -155,7 +155,7 @@ describe("launchdLabel", () => {
 describe("launchAgentPath", () => {
   test("places the plist under <osHome>/Library/LaunchAgents", () => {
     expect(launchAgentPath("/Users/someone", "work")).toBe(
-      "/Users/someone/Library/LaunchAgents/com.agyhub.work.plist",
+      "/Users/someone/Library/LaunchAgents/com.herald.work.plist",
     );
   });
 });
@@ -166,14 +166,14 @@ describe("launchAgentPath", () => {
 
 describe("installLaunchdService", () => {
   test("writes the plist with 0600 into a temp LaunchAgents dir and bootstraps gui/<uid>/<label>", async () => {
-    const osHome = makeTempDir("agyhub-launchd-install-");
+    const osHome = makeTempDir("herald-launchd-install-");
     const { calls, runner } = recordingRunner();
     const result = await installLaunchdService({
-      ...plistOptions({ osHomeDir: osHome, hubHomeDir: join(osHome, ".agy-hub") }),
+      ...plistOptions({ osHomeDir: osHome, hubHomeDir: join(osHome, ".herald") }),
       runLaunchctl: runner,
     });
 
-    const plistPath = join(osHome, "Library", "LaunchAgents", "com.agyhub.work.plist");
+    const plistPath = join(osHome, "Library", "LaunchAgents", "com.herald.work.plist");
     expect(result.plistPath).toBe(plistPath);
     expect(existsSync(plistPath)).toBe(true);
     expect(statSync(plistPath).mode & 0o777).toBe(0o600);
@@ -185,10 +185,10 @@ describe("installLaunchdService", () => {
   });
 
   test("bootouts the old service first when a plist already exists", async () => {
-    const osHome = makeTempDir("agyhub-launchd-reinstall-");
+    const osHome = makeTempDir("herald-launchd-reinstall-");
     const agentsDir = join(osHome, "Library", "LaunchAgents");
     mkdirSync(agentsDir, { recursive: true });
-    const plistPath = join(agentsDir, "com.agyhub.work.plist");
+    const plistPath = join(agentsDir, "com.herald.work.plist");
     writeFileSync(plistPath, "<plist><old/></plist>", { mode: 0o600 });
 
     const { calls, runner } = recordingRunner();
@@ -198,12 +198,12 @@ describe("installLaunchdService", () => {
     });
 
     const uid = process.getuid?.() ?? -1;
-    expect(calls[0]).toEqual(["bootout", `gui/${uid}/com.agyhub.work`]);
+    expect(calls[0]).toEqual(["bootout", `gui/${uid}/com.herald.work`]);
     expect(calls[calls.length - 1]).toEqual(["bootstrap", `gui/${uid}`, plistPath]);
   });
 
   test("throws with stderr when bootstrap fails", async () => {
-    const osHome = makeTempDir("agyhub-launchd-fail-");
+    const osHome = makeTempDir("herald-launchd-fail-");
     const { runner } = recordingRunner([
       { code: 9, stdout: "", stderr: "Bootstrap failed: 9" },
     ]);
@@ -223,23 +223,23 @@ describe("installLaunchdService", () => {
 
 describe("uninstallLaunchdService", () => {
   test("bootouts and unlinks the plist", async () => {
-    const osHome = makeTempDir("agyhub-launchd-uninstall-");
+    const osHome = makeTempDir("herald-launchd-uninstall-");
     const agentsDir = join(osHome, "Library", "LaunchAgents");
     mkdirSync(agentsDir, { recursive: true });
-    const plistPath = join(agentsDir, "com.agyhub.work.plist");
+    const plistPath = join(agentsDir, "com.herald.work.plist");
     writeFileSync(plistPath, "<plist/>", { mode: 0o600 });
 
     const { calls, runner } = recordingRunner();
     const result = await uninstallLaunchdService({ osHomeDir: osHome, profile: "work", runLaunchctl: runner });
 
     const uid = process.getuid?.() ?? -1;
-    expect(calls).toEqual([["bootout", `gui/${uid}/com.agyhub.work`]]);
+    expect(calls).toEqual([["bootout", `gui/${uid}/com.herald.work`]]);
     expect(result.removed).toBe(true);
     expect(existsSync(plistPath)).toBe(false);
   });
 
   test("tolerates a missing plist and bootout failures", async () => {
-    const osHome = makeTempDir("agyhub-launchd-missing-");
+    const osHome = makeTempDir("herald-launchd-missing-");
     const { calls, runner } = recordingRunner([
       { code: 3, stdout: "", stderr: "Could not find service" },
     ]);
@@ -255,10 +255,10 @@ describe("uninstallLaunchdService", () => {
 
 describe("launchctlServiceAction", () => {
   const uid = process.getuid?.() ?? -1;
-  const target = `gui/${uid}/com.agyhub.work`;
+  const target = `gui/${uid}/com.herald.work`;
   const LOADED_PRINT = {
     code: 0,
-    stdout: `com.agyhub.work @ ${target} => file://~/Library/LaunchAgents/com.agyhub.work.plist\n\tstate = running\n\tpid = 4321\n`,
+    stdout: `com.herald.work @ ${target} => file://~/Library/LaunchAgents/com.herald.work.plist\n\tstate = running\n\tpid = 4321\n`,
     stderr: "",
   };
   const NOT_LOADED_PRINT = {
@@ -285,7 +285,7 @@ describe("launchctlServiceAction", () => {
   });
 
   test("status with osHomeDir: installed mirrors plist existence", async () => {
-    const osHome = makeTempDir("agyhub-launchd-status-");
+    const osHome = makeTempDir("herald-launchd-status-");
     const agentsDir = join(osHome, "Library", "LaunchAgents");
 
     const missing = recordingRunner([NOT_LOADED_PRINT]);
@@ -299,7 +299,7 @@ describe("launchctlServiceAction", () => {
     expect(missingResult.method).toBe("print");
 
     mkdirSync(agentsDir, { recursive: true });
-    writeFileSync(join(agentsDir, "com.agyhub.work.plist"), "<plist/>", { mode: 0o600 });
+    writeFileSync(join(agentsDir, "com.herald.work.plist"), "<plist/>", { mode: 0o600 });
     const present = recordingRunner([LOADED_PRINT]);
     const presentResult = await launchctlServiceAction("status", {
       profile: "work",
@@ -355,8 +355,8 @@ describe("launchctlServiceAction", () => {
   });
 
   test("start when booted out bootstraps the plist path under osHomeDir", async () => {
-    const osHome = makeTempDir("agyhub-launchd-start-");
-    const plistPath = join(osHome, "Library", "LaunchAgents", "com.agyhub.work.plist");
+    const osHome = makeTempDir("herald-launchd-start-");
+    const plistPath = join(osHome, "Library", "LaunchAgents", "com.herald.work.plist");
     const { calls, runner } = recordingRunner([NOT_LOADED_PRINT, { code: 0, stdout: "", stderr: "" }]);
     const result = await launchctlServiceAction("start", {
       profile: "work",
@@ -390,8 +390,8 @@ describe("launchctlServiceAction", () => {
   });
 
   test("restart when booted out bootstraps like start", async () => {
-    const osHome = makeTempDir("agyhub-launchd-restart-");
-    const plistPath = join(osHome, "Library", "LaunchAgents", "com.agyhub.work.plist");
+    const osHome = makeTempDir("herald-launchd-restart-");
+    const plistPath = join(osHome, "Library", "LaunchAgents", "com.herald.work.plist");
     const { calls, runner } = recordingRunner([NOT_LOADED_PRINT, { code: 0, stdout: "", stderr: "" }]);
     const result = await launchctlServiceAction("restart", {
       profile: "work",
@@ -423,17 +423,17 @@ describe("launchctlServiceAction", () => {
 
 describe("readLaunchdServiceState", () => {
   const uid = process.getuid?.() ?? -1;
-  const target = `gui/${uid}/com.agyhub.work`;
+  const target = `gui/${uid}/com.herald.work`;
   // A realistic (trimmed) `launchctl print gui/<uid>/<label>` body: tab-indented
   // key = value lines.
   const RUNNING_PRINT_BODY = [
-    `com.agyhub.work @ ${target} => file:///Users/someone/Library/LaunchAgents/com.agyhub.work.plist`,
+    `com.herald.work @ ${target} => file:///Users/someone/Library/LaunchAgents/com.herald.work.plist`,
     "",
-    "\tprogram = /opt/homebrew/bin/bun run /opt/homebrew/lib/agy-hub/src/cli.ts daemon",
+    "\tprogram = /opt/homebrew/bin/bun run /opt/homebrew/lib/herald/src/cli.ts daemon",
     "\tstate = running",
     "\tpid = 4321",
     "",
-    "\tentity = com.agyhub.work",
+    "\tentity = com.herald.work",
     "\trestarts = 0",
     "\tlast exit code = 0",
     "",
@@ -475,8 +475,8 @@ describe("readLaunchdServiceState", () => {
   });
 
   test("with osHomeDir: installed follows plist existence and plistPath is set", async () => {
-    const osHome = makeTempDir("agyhub-launchd-state-");
-    const plistPath = join(osHome, "Library", "LaunchAgents", "com.agyhub.work.plist");
+    const osHome = makeTempDir("herald-launchd-state-");
+    const plistPath = join(osHome, "Library", "LaunchAgents", "com.herald.work.plist");
 
     const before = await readLaunchdServiceState({
       profile: "work",
@@ -513,10 +513,10 @@ describe("defaultLaunchctlRunner", () => {
   test("chmod-tightening helper: plist stays 0600 even if pre-created loose", async () => {
     // installLaunchdService overwrites the file with mode 0600; verify a
     // loose pre-created plist is replaced (not left writable by group/other).
-    const osHome = makeTempDir("agyhub-launchd-loose-");
+    const osHome = makeTempDir("herald-launchd-loose-");
     const agentsDir = join(osHome, "Library", "LaunchAgents");
     mkdirSync(agentsDir, { recursive: true });
-    const plistPath = join(agentsDir, "com.agyhub.work.plist");
+    const plistPath = join(agentsDir, "com.herald.work.plist");
     writeFileSync(plistPath, "<plist/>", { mode: 0o666 });
     chmodSync(plistPath, 0o666);
     const { runner } = recordingRunner();
@@ -549,7 +549,7 @@ describe("createRedactingLaunchctlRunner", () => {
   });
 
   test("install failure text is built from redacted stderr", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "agyhub-launchd-redact-"));
+    const dir = mkdtempSync(join(tmpdir(), "herald-launchd-redact-"));
     tempDirs.push(dir);
     const runner = createRedactingLaunchctlRunner([SECRET], async () => ({
       code: 113,
@@ -563,7 +563,7 @@ describe("createRedactingLaunchctlRunner", () => {
         hubHomeDir: join(dir, "hub"),
         profile: "redact",
         bunPath: "/bin/bun",
-        cliScriptPath: "/bin/agy-hub",
+        cliScriptPath: "/bin/herald",
         nodeBinDir: "/bin",
         extraEnvPaths: [],
         runLaunchctl: runner,

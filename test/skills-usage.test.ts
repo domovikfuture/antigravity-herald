@@ -1,5 +1,5 @@
 // Task 13 step 4: telemetry events, pure fold and the derived snapshot.
-// All interaction happens under mkdtemp homes; nothing touches ~/.agy-hub.
+// All interaction happens under mkdtemp homes; nothing touches ~/.herald.
 
 import { afterAll, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -21,7 +21,7 @@ import {
 const tempDirs: string[] = [];
 
 function makeTempHome(): string {
-  const dir = mkdtempSync(join(tmpdir(), "agyhub-usage-"));
+  const dir = mkdtempSync(join(tmpdir(), "herald-usage-"));
   tempDirs.push(dir);
   return dir;
 }

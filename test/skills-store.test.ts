@@ -1,6 +1,6 @@
 // Task 13 step 2: frontmatter parsing + the skill catalog store.
 // All filesystem interaction happens under mkdtemp homes; nothing touches the
-// real ~/.agy-hub and no personal paths appear in this file.
+// real ~/.herald and no personal paths appear in this file.
 
 import { afterAll, describe, expect, test } from "bun:test";
 import {
@@ -35,7 +35,7 @@ import {
 const tempDirs: string[] = [];
 
 function makeTempHome(): string {
-  const dir = mkdtempSync(join(tmpdir(), "agyhub-skills-"));
+  const dir = mkdtempSync(join(tmpdir(), "herald-skills-"));
   tempDirs.push(dir);
   return dir;
 }
@@ -563,7 +563,7 @@ describe("findProjectByPath / findRepoRoot", () => {
     expect(findProjectByPath(config, repo)?.slug).toBe("alpha");
     expect(findProjectByPath(config, join(repo, "sub", "deep"))?.slug).toBe("alpha");
     expect(findProjectByPath(config, `${repo}-sibling`)).toBeUndefined();
-    expect(findProjectByPath(config, join(tmpdir(), "agyhub-skills-nowhere"))).toBeUndefined();
+    expect(findProjectByPath(config, join(tmpdir(), "herald-skills-nowhere"))).toBeUndefined();
   });
 
   test("findRepoRoot walks up to .agents/skills, stops at .git, gives up at the root", () => {
@@ -598,14 +598,14 @@ describe("resolveSkill", () => {
     expect(skill?.id).toBe("profile/target");
   });
 
-  test("env.AGY_HUB_PROJECT selects the project tier; unset falls back to profile", () => {
+  test("env.HERALD_PROJECT selects the project tier; unset falls back to profile", () => {
     const home = makeTempHome();
     writeSkill(join(home, "skills"), "target");
     const repo = makeTempHome();
     writeSkill(projectSkillsDir(home, "alpha"), "target");
     const config = configFor({}, [{ slug: "alpha", paths: [repo] }]);
 
-    const viaEnv = resolveSkill({ homeDir: home, config, name: "target", env: { AGY_HUB_PROJECT: " alpha " } });
+    const viaEnv = resolveSkill({ homeDir: home, config, name: "target", env: { HERALD_PROJECT: " alpha " } });
     expect(viaEnv?.scope).toBe("project");
     expect(viaEnv?.projectSlug).toBe("alpha");
     expect(viaEnv?.id).toBe("project/alpha/target");
@@ -640,7 +640,7 @@ describe("resolveSkill", () => {
     expect(hidden?.scope).toBe("profile");
   });
 
-  test("an explicit project beats AGY_HUB_PROJECT", () => {
+  test("an explicit project beats HERALD_PROJECT", () => {
     const home = makeTempHome();
     writeSkill(projectSkillsDir(home, "alpha"), "target");
     writeSkill(projectSkillsDir(home, "beta"), "target");
@@ -655,7 +655,7 @@ describe("resolveSkill", () => {
       config,
       name: "target",
       project: "beta",
-      env: { AGY_HUB_PROJECT: "alpha" },
+      env: { HERALD_PROJECT: "alpha" },
     });
     expect(skill?.projectSlug).toBe("beta");
     expect(skill?.id).toBe("project/beta/target");

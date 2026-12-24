@@ -93,7 +93,7 @@ describe("schema", () => {
   });
 
   test("file database uses WAL, reopens with idempotent migrations, and recovers tasks after restart", () => {
-    const dir = mkdtempSync(join(tmpdir(), "agy-hub-kanban-test-"));
+    const dir = mkdtempSync(join(tmpdir(), "herald-kanban-test-"));
     const dbPath = join(dir, "hub.sqlite");
     let db = openDatabase(dbPath);
     expect(pragmaValue(db, "journal_mode")).toBe("wal");

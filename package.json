@@ -1,18 +1,42 @@
 {
-  "name": "agy-hub",
-  "version": "0.1.2",
+  "name": "antigravity-herald",
+  "version": "0.2.0",
   "description": "Public MIT TypeScript + Bun orchestrator daemon and CLI backed by agy acp --stdio",
+  "keywords": [
+    "antigravity",
+    "antigravity-cli",
+    "agy",
+    "hermes",
+    "agent orchestrator",
+    "kanban",
+    "telegram",
+    "cron",
+    "acp",
+    "coding agents"
+  ],
   "type": "module",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/domovikfuture/antigravity-herald.git"
+  },
   "bin": {
-    "agy-hub": "src/cli.ts"
+    "herald": "src/cli.ts"
   },
   "engines": {
     "bun": ">=1.4"
   },
+  "files": [
+    "src",
+    "examples",
+    "README.md",
+    "LICENSE",
+    "CHANGELOG.md"
+  ],
   "scripts": {
     "test": "bun test",
     "typecheck": "bun x tsc --noEmit",
+    "build:binary": "scripts/build-binary.sh",
     "release:check": "scripts/release-smoke.sh"
   },
   "dependencies": {

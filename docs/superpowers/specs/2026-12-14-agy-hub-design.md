@@ -1,5 +1,7 @@
 # `agy-hub` — Open-Source Antigravity (`agy`) Hub & Task Orchestrator Design
 
+*Renamed 2026-12-21: this project is now `herald` (npm package `antigravity-herald`); "agy-hub" below means herald.*
+
 **Date:** 2026-12-14  
 **Repository:** `/Users/Shared/agy-hub` (public open-source TypeScript + Bun project, MIT license)  
 **User Runtime Dir:** `~/.agy-hub/` (per OS user / per profile, never committed to git)  

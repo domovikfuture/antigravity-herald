@@ -22,14 +22,14 @@ export type CronReloadResult = CronReloadOutcome;
 export interface WsServerOptions {
   /** 0 picks an ephemeral port. */
   port: number;
-  /** The daemon token from `~/.agy-hub/daemon.token`. */
+  /** The daemon token from `~/.herald/daemon.token`. */
   token: string;
   orchestrator: HubOrchestrator;
   db: Database;
   /**
    * Hot reload of cron jobs (chat-ops spec §5.2): re-reads `config.json` and
    * applies `cronJobs` to the live scheduler. Called by `POST /api/cron/reload`
-   * after `agy-hub cron add|remove|pause|resume`. Absent → that route answers 501.
+   * after `herald cron add|remove|pause|resume`. Absent → that route answers 501.
    */
   reloadCron?: () => CronReloadResult;
   /** Loopback address only; default "127.0.0.1". */

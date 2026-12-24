@@ -33,12 +33,12 @@ import {
   runConsolidateSession,
   validateConsolidatedMemory,
 } from "../src/memory/consolidate";
-import { appendLedger, hashSkillMd, readFileBackup, readLedger } from "../src/skills/ledger";
+import { appendLedger, hashSkillMd, readFileBackup, readLedger, writeFileBackup } from "../src/skills/ledger";
 
 const tempDirs: string[] = [];
 
 function makeTempHome(): string {
-  const dir = mkdtempSync(join(tmpdir(), "agyhub-consolidate-"));
+  const dir = mkdtempSync(join(tmpdir(), "herald-consolidate-"));
   tempDirs.push(dir);
   return dir;
 }
@@ -487,7 +487,7 @@ describe("consolidateMemory", () => {
     expect(readFileSync(path, "utf8")).toBe(ORIGINAL); // the failed write left the file byte-identical
     expect(outcome.ledgerId).toMatch(/^l_1700000000000_[0-9a-f]{6}$/);
     expect(outcome.error).toContain("consolidate: write failed:");
-    expect(outcome.error).toContain(`agy-hub skill rollback memory/user --entry ${outcome.ledgerId}`);
+    expect(outcome.error).toContain(`herald skill rollback memory/user --entry ${outcome.ledgerId}`);
     const { entries } = readLedger(home);
     expect(entries).toHaveLength(1);
     expect(entries[0]!.action).toBe("memory_consolidate");
@@ -682,6 +682,43 @@ describe("rollbackMemoryFile", () => {
     expect(() => rollbackMemoryFile(other, "memory/project/web", entry.id)).toThrow(
       `ledger entry ${entry.id} has no backup for memory/project/web`,
     );
+  });
+
+  test("a learn entry (a fact the reflector appended) is restorable: the rollback brings the previous facts file back", () => {
+    const home = makeTempHome();
+    const path = join(home, "projects", "web", "memory.md");
+    mkdirSync(join(home, "projects", "web"), { recursive: true });
+    const previous = "<!-- note -->\n";
+    writeFileSync(path, `${previous}\n- Run bun test before every commit.\n`, { encoding: "utf8", mode: 0o600 });
+    const skillId = "memory/project/web";
+    const backup = writeFileBackup(home, skillId, "l_1700000050_abcdef", {
+      version: 1,
+      kind: "learn",
+      skillId,
+      target: path,
+      label: "projects/web/memory.md",
+      content: previous,
+    });
+    appendLedger(home, {
+      id: "l_1700000050_abcdef",
+      ts: 1_700_000_050,
+      actor: "agent",
+      action: "learn",
+      skillId,
+      taskId: "t_1",
+      backup,
+      beforeHash: hashSkillMd(previous),
+      afterHash: hashSkillMd(readFileSync(path, "utf8")),
+      summary: "Run bun test before every commit.",
+    });
+
+    const rolled = rollbackMemoryFile(home, skillId, "l_1700000050_abcdef", 1_700_000_060_000);
+    expect(rolled.backup).toBe(backup);
+    expect(readFileSync(path, "utf8")).toBe(previous);
+    expect(readLedger(home).entries.map((entry) => entry.action)).toEqual(["learn", "rollback"]);
+    // Without --entry the newest restorable entry is the rollback's own snapshot: this redoes the learn.
+    rollbackMemoryFile(home, skillId, undefined, 1_700_000_070_000);
+    expect(readFileSync(path, "utf8")).toBe(`${previous}\n- Run bun test before every commit.\n`);
   });
 
   test("recreates a deleted fact file and records the rollback without a current snapshot", async () => {

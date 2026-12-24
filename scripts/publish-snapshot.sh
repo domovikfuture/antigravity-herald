@@ -2,7 +2,7 @@
 # Publish a clean snapshot (release spec §3.2) — the only code that pushes.
 #
 # The public repository is a list of release snapshots: every run adds one
-# commit `agy-hub <version> — <CHANGELOG headline>` and one annotated tag
+# commit `herald <version> — <CHANGELOG headline>` and one annotated tag
 # `v<version>` on top of its main. The headline is the first line of the
 # version's CHANGELOG section body (`First public release.` for 0.1.0). The
 # private history is never pushed, the public history is never rewritten (no
@@ -17,7 +17,7 @@
 #      publication); else git clone <remote> (it must already have main) and
 #      its tree is replaced by the snapshot
 #   4. one commit + one annotated tag, made with the public identity
-#      (--identity / AGY_HUB_PUBLIC_IDENTITY) — required for --push: without
+#      (--identity / HERALD_PUBLIC_IDENTITY) — required for --push: without
 #      one a push is a usage error before anything is built, so no release is
 #      ever published under a git-config identity. Only a dry run may fall
 #      back to the user's git identity, and its summary says so. The identity
@@ -40,7 +40,7 @@ usage: scripts/publish-snapshot.sh --remote <url> [--ref <ref>] [--identity "<Na
 
 Publish a clean snapshot of <ref> to the public repository — the only code
 that pushes (release spec §3.2). The public history is a list of release
-snapshots: one commit `agy-hub <version> — <CHANGELOG headline>` and one
+snapshots: one commit `herald <version> — <CHANGELOG headline>` and one
 annotated tag `v<version>` per release, append-only, never force-pushed.
 
 Procedure:
@@ -53,7 +53,7 @@ Procedure:
      publication); otherwise git clone <remote> — the remote must already
      have main — and its tree is replaced by the snapshot
   4. one commit + one annotated tag v<version>, made with the public identity
-     (--identity / AGY_HUB_PUBLIC_IDENTITY) — required for --push: without
+     (--identity / HERALD_PUBLIC_IDENTITY) — required for --push: without
      one a push is a usage error before anything is built. A dry run falls
      back to your git identity (user.name / user.email; refused when they are
      unset) and its summary notes that a push needs the public identity
@@ -68,7 +68,7 @@ for 0.1.0); when the section has no such line, it is the heading text after
 the dash (`## [0.1.0] — 2026-12-17` -> `2026-12-17`).
 
 Options:
-  --remote <url>   the public repository; or the AGY_HUB_PUBLIC_REMOTE variable.
+  --remote <url>   the public repository; or the HERALD_PUBLIC_REMOTE variable.
                    It is never stored in the repository.
   --ref <ref>      commit, tag or branch to publish (default: main)
   --identity "<Name <email>>"
@@ -77,7 +77,7 @@ Options:
                    a git-config identity (a GitHub noreply address,
                    <ID>+<login>@users.noreply.github.com, keeps any real email
                    out of the public metadata); or the
-                   AGY_HUB_PUBLIC_IDENTITY variable (the flag wins). A dry run
+                   HERALD_PUBLIC_IDENTITY variable (the flag wins). A dry run
                    may use your git identity instead — its summary says so.
                    Used inside the temp repository only: never written to a
                    git config, never stored in the repository. Anything but
@@ -107,11 +107,11 @@ usage_error() {
 # Arguments
 # --------------------------------------------------------------------------- #
 
-REMOTE="${AGY_HUB_PUBLIC_REMOTE:-}"
+REMOTE="${HERALD_PUBLIC_REMOTE:-}"
 REF="main"
 # The public identity of the release commit and tag: --identity wins over the
-# AGY_HUB_PUBLIC_IDENTITY variable; empty means "the user's git identity".
-IDENTITY="${AGY_HUB_PUBLIC_IDENTITY:-}"
+# HERALD_PUBLIC_IDENTITY variable; empty means "the user's git identity".
+IDENTITY="${HERALD_PUBLIC_IDENTITY:-}"
 INIT=0
 PUSH=0
 
@@ -159,7 +159,7 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-[[ -n "$REMOTE" ]] || usage_error "--remote <url> is required (or set AGY_HUB_PUBLIC_REMOTE)"
+[[ -n "$REMOTE" ]] || usage_error "--remote <url> is required (or set HERALD_PUBLIC_REMOTE)"
 
 # The public identity, when one is given, is validated here — before anything
 # is built. `Name <email>`: a non-empty name without angle brackets, an email
@@ -186,80 +186,27 @@ fi
 # check sits with the argument checks, before anything is built: a dry run may
 # still preview the release under the git identity (its summary says so below).
 if [[ "$PUSH" == "1" && -z "$PUBLIC_NAME" ]]; then
-  usage_error "--push needs a public identity — give --identity \"<Name <email>>\" (or set AGY_HUB_PUBLIC_IDENTITY); the release commit and tag are published under it"
+  usage_error "--push needs a public identity — give --identity \"<Name <email>>\" (or set HERALD_PUBLIC_IDENTITY); the release commit and tag are published under it"
 fi
 
 ROOT="$(cd "$(dirname -- "$0")/.." && pwd -P)"
 
 # --------------------------------------------------------------------------- #
-# 1. The commit, its version and its CHANGELOG entry. This is all that is read
-#    from the private checkout; nothing below writes there.
-# --------------------------------------------------------------------------- #
-
-if ! COMMIT="$(git -C "$ROOT" rev-parse --verify --quiet "$REF^{commit}" 2>/dev/null)"; then
-  refuse "unknown ref: $REF"
-fi
-SHORT="$(git -C "$ROOT" rev-parse --short "$COMMIT")"
-
-if ! PACKAGE="$(git -C "$ROOT" show "$COMMIT:package.json" 2>/dev/null)"; then
-  refuse "package.json is missing at $REF"
-fi
-if ! CHANGELOG="$(git -C "$ROOT" show "$COMMIT:CHANGELOG.md" 2>/dev/null)"; then
-  refuse "CHANGELOG.md is missing at $REF"
-fi
-
-VERSION="$(printf '%s\n' "$PACKAGE" | sed -nE 's/^ *"version": *"([^"]+)".*$/\1/p' | sed -n '1p')"
-[[ -n "$VERSION" ]] || refuse "package.json at $REF names no version"
-
-# The top released entry: the first `## [...]` heading that is not Unreleased.
-HEADING="$(printf '%s\n' "$CHANGELOG" | awk '/^## \[Unreleased\]/ {next} /^## \[/ {print; exit}')"
-HEADING_RE='^## \[([^]]+)\](.*)$'
-if [[ ! "$HEADING" =~ $HEADING_RE ]]; then
-  refuse "CHANGELOG.md at $REF has no released \`## [x.y.z]\` entry — add one for $VERSION first"
-fi
-TOP_VERSION="${BASH_REMATCH[1]}"
-if [[ "$TOP_VERSION" != "$VERSION" ]]; then
-  refuse "CHANGELOG.md names $TOP_VERSION but package.json is $VERSION — add a CHANGELOG entry for $VERSION first"
-fi
-
-# The headline is the first line of the version's CHANGELOG section body —
-# after its heading, before the next `## [` heading — that comes before the
-# first `###` subsection (a list under a `### Added` is not a headline), with a
-# leading `- ` stripped and trimmed (`First public release.` for 0.1.0). A
-# section with no such line keeps the heading text after its dash
-# (`## [0.1.0] — 2026-12-17` -> `2026-12-17`). A CRLF changelog (an editor
-# that keeps Windows line ends) loses its `\r` first — otherwise a "blank"
-# `\r` line reads as the section's lead. Plain `[ \t]` classes and
-# `index()`: the awk must run on macOS's awk and on mawk alike.
-HEADLINE="$(printf '%s\n' "$CHANGELOG" | awk -v version="$VERSION" '
-  { sub(/\r$/, "") }
-  index($0, "## [" version "]") == 1 { in_section = 1; next }
-  in_section && /^## \[/ { exit }
-  in_section && /^###/ { exit }
-  in_section && /[^ \t]/ { print; exit }
-')"
-HEADLINE="$(printf '%s\n' "$HEADLINE" | sed -E 's/^[[:space:]]*-[[:space:]]+//; s/^[[:space:]]+//; s/[[:space:]]+$//')"
-if [[ -z "$HEADLINE" ]]; then
-  HEADLINE="$(printf '%s' "${BASH_REMATCH[2]}" | sed -E 's/^[[:space:]]*(-|—|–)[[:space:]]*//; s/[[:space:]]+$//')"
-fi
-SUBJECT="agy-hub $VERSION"
-if [[ -n "$HEADLINE" ]]; then
-  SUBJECT="$SUBJECT — $HEADLINE"
-fi
-TAG="v$VERSION"
-
-# --------------------------------------------------------------------------- #
-# Temp directories: the snapshot (snap/), the release repository (repo/) and
-# one log per step (logs/) all live under one mktemp directory — never inside
-# the checkout. A dry run keeps it (path printed); every other exit removes it.
+# Temp directories: the snapshot (snap/), the release repository (repo/), one
+# log per step (logs/), the CHANGELOG of the commit (changelog.md) and the tree
+# listing of the release (tree.txt) all live under one mktemp directory — never
+# inside the checkout. A dry run keeps it (path printed); every other exit
+# removes it.
 # --------------------------------------------------------------------------- #
 
 TMP_ROOT="${TMPDIR:-/tmp}"
 TMP_ROOT="${TMP_ROOT%/}"
-WORK="$(mktemp -d "$TMP_ROOT/agy-hub-publish.XXXXXX")"
+WORK="$(mktemp -d "$TMP_ROOT/herald-publish.XXXXXX")"
 SNAP="$WORK/snap"
 REPO="$WORK/repo"
 LOGS="$WORK/logs"
+CHANGELOG_FILE="$WORK/changelog.md"
+TREE_FILE="$WORK/tree.txt"
 mkdir -p "$SNAP" "$REPO" "$LOGS"
 
 KEEP=0
@@ -280,6 +227,70 @@ trap 'exit 143' TERM
 # An unexpected failure of any kind is a refusal (exit 1), never git's 128.
 trap 'echo "error: unexpected failure (exit $?) — nothing was pushed" >&2; exit 1' ERR
 
+# --------------------------------------------------------------------------- #
+# 1. The commit, its version and its CHANGELOG entry. This is all that is read
+#    from the private checkout; nothing below writes there.
+# --------------------------------------------------------------------------- #
+
+if ! COMMIT="$(git -C "$ROOT" rev-parse --verify --quiet "$REF^{commit}" 2>/dev/null)"; then
+  refuse "unknown ref: $REF"
+fi
+SHORT="$(git -C "$ROOT" rev-parse --short "$COMMIT")"
+
+if ! PACKAGE="$(git -C "$ROOT" show "$COMMIT:package.json" 2>/dev/null)"; then
+  refuse "package.json is missing at $REF"
+fi
+
+# The changelog of the commit is written to the work directory and read by
+# path inside awk — never piped into it: under `set -o pipefail` an awk that
+# exits early (both rules below do, at the version's heading) SIGPIPEs its
+# writer as soon as the history below that heading is larger than the pipe
+# buffer, and the publication would fail. A dry run keeps the file with its
+# work directory, so the bytes the rules read can be inspected.
+if ! git -C "$ROOT" show "$COMMIT:CHANGELOG.md" >"$CHANGELOG_FILE" 2>/dev/null; then
+  refuse "CHANGELOG.md is missing at $REF"
+fi
+
+VERSION="$(printf '%s\n' "$PACKAGE" | sed -nE 's/^ *"version": *"([^"]+)".*$/\1/p' | sed -n '1p')"
+[[ -n "$VERSION" ]] || refuse "package.json at $REF names no version"
+
+# The top released entry: the first `## [...]` heading that is not Unreleased.
+HEADING="$(awk '/^## \[Unreleased\]/ {next} /^## \[/ {print; exit}' "$CHANGELOG_FILE")"
+HEADING_RE='^## \[([^]]+)\](.*)$'
+if [[ ! "$HEADING" =~ $HEADING_RE ]]; then
+  refuse "CHANGELOG.md at $REF has no released \`## [x.y.z]\` entry — add one for $VERSION first"
+fi
+TOP_VERSION="${BASH_REMATCH[1]}"
+if [[ "$TOP_VERSION" != "$VERSION" ]]; then
+  refuse "CHANGELOG.md names $TOP_VERSION but package.json is $VERSION — add a CHANGELOG entry for $VERSION first"
+fi
+
+# The headline is the first line of the version's CHANGELOG section body —
+# after its heading, before the next `## [` heading — that comes before the
+# first `###` subsection (a list under a `### Added` is not a headline), with a
+# leading `- ` stripped and trimmed (`First public release.` for 0.1.0). A
+# section with no such line keeps the heading text after its dash
+# (`## [0.1.0] — 2026-12-17` -> `2026-12-17`). A CRLF changelog (an editor
+# that keeps Windows line ends) loses its `\r` first — otherwise a "blank"
+# `\r` line reads as the section's lead. Plain `[ \t]` classes and
+# `index()`: the awk must run on macOS's awk and on mawk alike.
+HEADLINE="$(awk -v version="$VERSION" '
+  { sub(/\r$/, "") }
+  index($0, "## [" version "]") == 1 { in_section = 1; next }
+  in_section && /^## \[/ { exit }
+  in_section && /^###/ { exit }
+  in_section && /[^ \t]/ { print; exit }
+' "$CHANGELOG_FILE")"
+HEADLINE="$(printf '%s\n' "$HEADLINE" | sed -E 's/^[[:space:]]*-[[:space:]]+//; s/^[[:space:]]+//; s/[[:space:]]+$//')"
+if [[ -z "$HEADLINE" ]]; then
+  HEADLINE="$(printf '%s' "${BASH_REMATCH[2]}" | sed -E 's/^[[:space:]]*(-|—|–)[[:space:]]*//; s/[[:space:]]+$//')"
+fi
+SUBJECT="herald $VERSION"
+if [[ -n "$HEADLINE" ]]; then
+  SUBJECT="$SUBJECT — $HEADLINE"
+fi
+TAG="v$VERSION"
+
 # The release is committed under the public identity when one is given;
 # otherwise — a dry run only, since a push without one was refused at the
 # arguments — under the user's git identity, read in the release repository
@@ -293,7 +304,7 @@ else
   GIT_NAME="$(git -C "$WORK" config user.name || true)"
   GIT_EMAIL="$(git -C "$WORK" config user.email || true)"
   if [[ -z "$GIT_NAME" || -z "$GIT_EMAIL" ]]; then
-    refuse "user.name and user.email are not set — a release is committed under your git identity (or give --identity \"Name <email>\" / AGY_HUB_PUBLIC_IDENTITY)"
+    refuse "user.name and user.email are not set — a release is committed under your git identity (or give --identity \"Name <email>\" / HERALD_PUBLIC_IDENTITY)"
   fi
 fi
 
@@ -440,7 +451,10 @@ else
   echo "dry run — nothing was pushed"
 fi
 
-read -r FILES BYTES <<<"$(git -C "$REPO" ls-tree -r -l HEAD | awk '{files += 1; bytes += $4} END {print files, bytes}')"
+# The tree of the release for the summary: its listing is written to the work
+# directory and read by path — no awk in this script is ever piped into.
+git -C "$REPO" ls-tree -r -l HEAD >"$TREE_FILE"
+read -r FILES BYTES <<<"$(awk '{files += 1; bytes += $4} END {print files, bytes}' "$TREE_FILE")"
 echo "  remote:  $REMOTE"
 echo "  ref:     $REF ($COMMIT)"
 echo "  version: $VERSION"
@@ -448,11 +462,9 @@ echo "  tree:    $FILES files, $BYTES bytes"
 echo "  commit:  $COMMIT_ID $SUBJECT"
 echo "  tag:     $TAG ($TAG_ID)"
 echo "  identity: $GIT_NAME <$GIT_EMAIL>"
-# No public identity means a dry run (a push without one was refused at the
-# arguments): the preview was made under the git identity, and a push would
-# not be.
-if [[ -z "$PUBLIC_NAME" ]]; then
-  echo "  note:    dry run only — a push needs --identity \"<Name <email>>\" or AGY_HUB_PUBLIC_IDENTITY"
+# A push never carries this note: the gate above already refused a push without an identity.
+if [[ "$PUSH" == "0" && -z "$PUBLIC_NAME" ]]; then
+  echo "  note:    dry run only — a push needs --identity \"<Name <email>>\" or HERALD_PUBLIC_IDENTITY"
 fi
 if [[ "$UNCHANGED" == "1" ]]; then
   echo "  note:    the public main already carried this tree — its commit was tagged, not committed again"

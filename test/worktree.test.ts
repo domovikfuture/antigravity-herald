@@ -43,7 +43,7 @@ function commitFile(cwd: string, file: string, content: string, message: string)
 const roots: string[] = [];
 
 function makeRoot(): string {
-  const dir = mkdtempSync(join(tmpdir(), "agyhub-worktree-test-"));
+  const dir = mkdtempSync(join(tmpdir(), "herald-worktree-test-"));
   roots.push(dir);
   return dir;
 }
@@ -81,10 +81,10 @@ describe("ensureTaskWorktree", () => {
 
     expect(wt.reused).toBe(false);
     expect(wt.worktreePath).toBe(join(repoPath, ".worktrees", "t_wt0001abcd"));
-    expect(wt.branchName).toBe("agy-hub/t_wt0001abcd");
+    expect(wt.branchName).toBe("herald/t_wt0001abcd");
     expect(wt.baseCommit).toBe(baseCommit);
     expect(existsSync(wt.worktreePath)).toBe(true);
-    expect(gitSync(wt.worktreePath, ["rev-parse", "--abbrev-ref", "HEAD"]).stdout.trim()).toBe("agy-hub/t_wt0001abcd");
+    expect(gitSync(wt.worktreePath, ["rev-parse", "--abbrev-ref", "HEAD"]).stdout.trim()).toBe("herald/t_wt0001abcd");
     expect(gitSync(repoPath, ["worktree", "list", "--porcelain"]).stdout).toContain(wt.worktreePath);
     const exclude = readFileSync(join(repoPath, ".git", "info", "exclude"), "utf8");
     expect(exclude.split(".worktrees/").length - 1).toBe(1);
@@ -117,10 +117,10 @@ describe("ensureTaskWorktree", () => {
     expect(existsSync(first.worktreePath)).toBe(false);
 
     const again = await ensureTaskWorktree({ taskId, project });
-    expect(again.branchName).toBe("agy-hub/t_wt0003abcd");
+    expect(again.branchName).toBe("herald/t_wt0003abcd");
     expect(again.baseCommit).toBe(baseCommit);
     expect(existsSync(again.worktreePath)).toBe(true);
-    expect(gitSync(again.worktreePath, ["rev-parse", "--abbrev-ref", "HEAD"]).stdout.trim()).toBe("agy-hub/t_wt0003abcd");
+    expect(gitSync(again.worktreePath, ["rev-parse", "--abbrev-ref", "HEAD"]).stdout.trim()).toBe("herald/t_wt0003abcd");
   });
 
   test("reuses an existing branch passed via branchName", async () => {
@@ -132,8 +132,8 @@ describe("ensureTaskWorktree", () => {
     expectOk(gitSync(repoPath, ["worktree", "remove", "--force", first.worktreePath]), "worktree remove");
     expectOk(gitSync(repoPath, ["worktree", "prune"]), "worktree prune");
 
-    const again = await ensureTaskWorktree({ taskId, project, branchName: "agy-hub/t_wt0004abcd" });
-    expect(again.branchName).toBe("agy-hub/t_wt0004abcd");
+    const again = await ensureTaskWorktree({ taskId, project, branchName: "herald/t_wt0004abcd" });
+    expect(again.branchName).toBe("herald/t_wt0004abcd");
     expect(again.baseCommit).toBe(baseCommit);
   });
 
@@ -162,7 +162,7 @@ describe("ensureTaskWorktree", () => {
     const { repoPath } = setupRepo();
     const project = { slug: "sample", paths: [repoPath], defaultBranch: "main" };
     // A provided branch name is reused as-is (after sanitizing); the
-    // agy-hub/<taskId> prefix only applies to the implicit default.
+    // herald/<taskId> prefix only applies to the implicit default.
     const wt = await ensureTaskWorktree({ taskId: "t_wt0005abcd", project, branchName: "feature fix me!" });
     expect(wt.branchName).toBe("feature-fix-me-");
   });
@@ -226,7 +226,7 @@ describe("pushBranch", () => {
 
   test("throws on push failure", async () => {
     const { repoPath } = setupRepo();
-    await expect(pushBranch(repoPath, "agy-hub/nonexistent", "origin")).rejects.toThrow(/push failed/i);
+    await expect(pushBranch(repoPath, "herald/nonexistent", "origin")).rejects.toThrow(/push failed/i);
   });
 });
 

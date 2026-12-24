@@ -4,7 +4,8 @@
 // `buildCronJob` validates ONE user input (id pattern, uniqueness, exactly one
 // schedule kind, the §4.1 body-kind rule — `prompt` alone, `monitorCommand`
 // optionally with `prompt`, `scriptCommand` alone —, deliver/timezone pairing,
-// the interval grammar) and normalises it into a config job; the shared
+// the interval grammar, and — `cron add` only — a `project` that names a
+// configured `projects[].slug`) and normalises it into a config job; the shared
 // scheduler checks (`collectJobProblems`) then run on the produced job so
 // every message is the same no matter which command created the job.
 //
@@ -24,7 +25,7 @@ import {
   type CronJobStatus,
 } from "./scheduler";
 
-/** Ids accepted by `agy-hub cron add` and `/loop` (spec §5.1). */
+/** Ids accepted by `herald cron add` and `/loop` (spec §5.1). */
 export const CRON_JOB_ID_PATTERN = /^[a-z0-9][a-z0-9._-]*$/;
 
 export const CRON_JOB_KINDS = ["prompt", "monitor", "script"] as const;
@@ -42,11 +43,22 @@ export function jobKind(job: CronJobDefinition): CronJobKind {
  * and `collectJobProblems` (the daemon's config validation and `cron run`) so
  * the two cannot drift: at least one of prompt | monitorCommand | scriptCommand;
  * monitorCommand may carry a prompt; scriptCommand is exclusive; `deliver`
- * only with scriptCommand. `label` is the `job "<id>": ` prefix of each line.
+ * only with scriptCommand; `project`, when present, must be non-empty (shape
+ * only on the daemon's two-argument call). `label` is the `job "<id>": ` prefix
+ * of each line. When `projectSlugs` is given (cron add), `project` must also
+ * name one of them; without it an unknown slug passes so that a project
+ * removed later never stops its job (it runs without its facts; `herald
+ * doctor` warns).
  */
 export function jobBodyProblems(
-  body: { prompt?: string; monitorCommand?: string; scriptCommand?: string; deliver?: string },
+  body: { prompt?: string; monitorCommand?: string; scriptCommand?: string; deliver?: string; project?: string },
   label: string,
+  /**
+   * Configured `projects[].slug` values. When given (`cron add`), `project` must name one of them;
+   * the daemon's own validation (`collectJobProblems`) passes none, so a project removed later
+   * never stops its job (it runs without its facts; `herald doctor` warns).
+   */
+  projectSlugs?: readonly string[],
 ): string[] {
   const problems: string[] = [];
   const hasPrompt = body.prompt !== undefined;
@@ -60,6 +72,13 @@ export function jobBodyProblems(
   }
   if (body.deliver !== undefined && !hasScript) {
     problems.push(`${label}deliver is only valid together with scriptCommand`);
+  }
+  if (body.project !== undefined && body.project.trim().length === 0) {
+    // Shape check: shared by `cron add` and the daemon's config validation.
+    problems.push(`${label}project must be non-empty when present`);
+  } else if (body.project !== undefined && projectSlugs !== undefined && !projectSlugs.includes(body.project)) {
+    // Configured-slug check: `cron add` only (memory-facts II spec §4.2).
+    problems.push(`${label}project "${body.project}" is not configured — herald project add it first, or drop --project`);
   }
   return problems;
 }
@@ -113,6 +132,8 @@ export interface CronJobInput {
   monitorCommand?: string;
   scriptCommand?: string;
   deliver?: "always" | "on-change" | "non-empty" | "failure";
+  /** A configured `projects[].slug` (memory-facts II spec §4.2): the job's prompt runs get that project's facts appendix. */
+  project?: string;
   paused?: boolean;
 }
 
@@ -132,7 +153,8 @@ export type CronReloadOutcome =
  * schedule kind, the §4.1 body-kind rule — `prompt` alone, `monitorCommand`
  * optionally with `prompt` (the agent instruction for the changed-output
  * turn), `scriptCommand` alone —, `deliver` only with scriptCommand,
- * `timezone` only with `cron`, interval grammar) and normalises it into a
+ * `timezone` only with `cron`, interval grammar; `project` must name a
+ * configured slug when `projectSlugs` is given) and normalises it into a
  * config job; then runs `collectJobProblems([job], defaultTimezone)` so the
  * shared messages (cron pattern validity, non-empty bodies…) apply. Never throws.
  */
@@ -140,6 +162,12 @@ export function buildCronJob(
   input: CronJobInput,
   existingIds: readonly string[],
   defaultTimezone?: string,
+  /**
+   * Configured `projects[].slug` values. When given (`cron add`), `project` must name one of them;
+   * the daemon's own validation (`collectJobProblems`) passes none, so a project removed later
+   * never stops its job (it runs without its facts; `herald doctor` warns).
+   */
+  projectSlugs?: readonly string[],
 ): CronJobBuildResult {
   const label = `job "${input.id}": `;
   const problems: string[] = [];
@@ -165,9 +193,10 @@ export function buildCronJob(
     }
   }
 
-  // Body kinds (spec §4.1): one shared rule for `cron add` and the daemon's
-  // config validation, so the two cannot drift.
-  problems.push(...jobBodyProblems(input, label));
+  // Body kinds (spec §4.1) and the project rule (memory-facts II spec §4.2):
+  // one shared rule for `cron add` and the daemon's config validation, so the
+  // two cannot drift.
+  problems.push(...jobBodyProblems(input, label, projectSlugs));
   if (input.timezone !== undefined && input.cron === undefined) {
     problems.push(`${label}timezone is only valid together with cron`);
   }
@@ -175,11 +204,12 @@ export function buildCronJob(
   if (problems.length > 0) return { ok: false, problems };
 
   // Key order (only present keys; `paused` written only when true):
-  // id, cron, timezone, intervalSec, prompt, monitorCommand, scriptCommand, deliver, paused.
+  // id, cron, timezone, intervalSec, project, prompt, monitorCommand, scriptCommand, deliver, paused.
   const job: CronJobDefinition = { id: input.id };
   if (input.cron !== undefined) job.cron = input.cron;
   if (input.timezone !== undefined) job.timezone = input.timezone;
   if (intervalSec !== undefined) job.intervalSec = intervalSec;
+  if (input.project !== undefined) job.project = input.project;
   if (input.prompt !== undefined) job.prompt = input.prompt;
   if (input.monitorCommand !== undefined) job.monitorCommand = input.monitorCommand;
   if (input.scriptCommand !== undefined) job.scriptCommand = input.scriptCommand;
@@ -232,8 +262,8 @@ export function createCronControl(args: {
 
   return {
     add(input) {
-      const existing = loadConfig(homeDir).config.cronJobs;
-      const build = buildCronJob(input, existing.map((job) => job.id), defaultTimezone);
+      const { config } = loadConfig(homeDir);
+      const build = buildCronJob(input, config.cronJobs.map((job) => job.id), defaultTimezone, config.projects.map((project) => project.slug));
       if (!build.ok) return build;
       let jobs: CronJobDefinition[];
       try {

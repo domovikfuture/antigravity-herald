@@ -13,7 +13,7 @@ git handoff yourself in this single session.
    instead of guessing:
 
    ```bash
-   agy-hub task block <task-id> --question "Should the new flag default to on or off?"
+   herald task block <task-id> --question "Should the new flag default to on or off?"
    ```
 
 3. Follow the repository's own rules (`AGENTS.md`, `CONTRIBUTING.md`, lint

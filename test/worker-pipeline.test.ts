@@ -83,7 +83,7 @@ function commitFile(cwd: string, file: string, content: string, message: string)
 const roots: string[] = [];
 
 function setupRepo(): { repoPath: string } {
-  const root = mkdtempSync(join(tmpdir(), "agyhub-worker-test-"));
+  const root = mkdtempSync(join(tmpdir(), "herald-worker-test-"));
   roots.push(root);
   const originPath = join(root, "origin.git");
   expectOk(gitSync(root, ["init", "--bare", "--initial-branch=main", originPath]), "init --bare");
@@ -111,6 +111,52 @@ async function pollUntil(fn: () => boolean, timeoutMs: number, intervalMs = 20):
   }
   throw new Error("pollUntil: condition not met in time");
 }
+
+// ---------------------------------------------------------------------------
+// Load-proof timing. The pipeline arms the task timeout BEFORE it prepares
+// the workspace (up to six `git` spawns) and starts the session, so on a
+// loaded desktop the worker turn begins seconds after `runTaskPipeline` was
+// called (a release check at a load average of 6-7.5 spent ~300 ms per spawn:
+// longer than a 250 ms task timeout and than a 2 s poll deadline). No
+// assertion in the approvals/timeout runs below depends on that phase being
+// quick: every pipeline state is polled with LOAD_BUDGET_MS, a timeout that
+// must fire only after the turn began gets the same budget, and the per-test
+// timeout is what bounds a timeout or a stop that never comes.
+//
+// The same latency reaches every other real-pipeline test, which polls
+// nothing: each pays the git fixture (7 spawns) and, per run, the workspace
+// phase, one diff per judge round and the closing diff. That alone outruns
+// bun's default per-test timeout of 5 s, so each of them names its timeout,
+// and a run that does not test the timeout gets a task budget its clock
+// cannot spend inside the pipeline's own git phases.
+// ---------------------------------------------------------------------------
+
+/** Deadline for one polled pipeline state; also the budget a task timeout gets to reach the worker turn. */
+const LOAD_BUDGET_MS = 5000;
+/** Per-test timeout for the runs that wait out LOAD_BUDGET_MS: reaching the turn + the wait + the closing git phase + slack. */
+const TIMING_TEST_TIMEOUT_MS = 20_000;
+/**
+ * Task timeout of a run that does not test the timeout itself. The clock runs
+ * through the pipeline's own git phases; the longest, a two-round gated run,
+ * spawns git 24 times (workspace, the worker's commit, two judge diffs, two
+ * closing diffs) — four times the six spawns LOAD_BUDGET_MS carries. With the
+ * former 5 s that timer fired mid-run at ~0.35 s per spawn and turned `done`
+ * and `blocked` runs into `failed` ones.
+ */
+const PIPELINE_TASK_TIMEOUT_MS = 4 * LOAD_BUDGET_MS;
+/**
+ * Per-test timeout of a test that awaits real pipeline runs without waiting
+ * out a budget: TIMING_TEST_TIMEOUT_MS for each of the three gated runs the
+ * slowest test here awaits (49 git spawns with its fixture, ~27 s measured at
+ * ~0.35 s per spawn). It only lengthens a failing run.
+ */
+const PIPELINE_TEST_TIMEOUT_MS = 3 * TIMING_TEST_TIMEOUT_MS;
+/**
+ * Per-test timeout of the dispatcher tests: the dispatcher runs no git, but
+ * the 7 spawns of their fixture take 3-4 s of bun's 5 s default at ~0.35 s
+ * per spawn.
+ */
+const DISPATCHER_TEST_TIMEOUT_MS = 2 * LOAD_BUDGET_MS;
 
 // ---------------------------------------------------------------------------
 // Scripted in-memory FakeRunner (offline AgentRunner)
@@ -270,7 +316,7 @@ function makeHarness(opts: {
     maxJudgeRounds: opts.maxJudgeRounds,
     finalizerCommand: opts.finalizerCommand,
   });
-  const skillsHome = opts.skillsHome ?? mkdtempSync(join(tmpdir(), "agyhub-worker-skills-"));
+  const skillsHome = opts.skillsHome ?? mkdtempSync(join(tmpdir(), "herald-worker-skills-"));
   roots.push(skillsHome);
   const runner = new FakeRunner(opts.workerScripts);
   const judge = new FakeRunner(opts.judgeScripts ?? []);
@@ -296,7 +342,10 @@ function makeHarness(opts: {
     },
     runRepoChecks: async () => [{ command: "bun test", exitCode: 0, output: "42 pass" }],
     now: opts.now,
-    timeouts: { taskTimeoutMs: opts.taskTimeoutMs ?? 5000, approvalTimeoutMs: opts.approvalTimeoutMs ?? 5000 },
+    timeouts: {
+      taskTimeoutMs: opts.taskTimeoutMs ?? PIPELINE_TASK_TIMEOUT_MS,
+      approvalTimeoutMs: opts.approvalTimeoutMs ?? 5000,
+    },
   };
   return { db, config, repoPath, runner, judge, broker, pushCalls, finalizerCalls, deps, skillsHome };
 }
@@ -354,7 +403,7 @@ describe("prompt builders", () => {
 
     const fallback = buildTaskPrompt(task, config.projects[0]!, "gated");
     expect(fallback).toContain("--no-verify");
-    expect(fallback).toContain("agy-hub task block");
+    expect(fallback).toContain("herald task block");
     expect(fallback).toContain("never force-push");
     db.close();
   });
@@ -397,15 +446,15 @@ describe("worker session skills appendix", () => {
     const worktreePath = join(h.repoPath, ".worktrees", task.id);
     const expectedAppendix = renderWorkerSkillsAppendix(
       loadSkillCatalog({ homeDir: h.skillsHome, config: h.config, project: h.deps.project, repoPath: worktreePath }),
-      { cliBinPath: "agy-hub", maxChars: h.config.skills.maxIndexChars, skillsRepo: h.deps.project.skillsRepo },
+      { cliBinPath: "herald", maxChars: h.config.skills.maxIndexChars, skillsRepo: h.deps.project.skillsRepo },
     );
     expect(append).toBe(`${workflowText}\n\n${expectedAppendix}`);
     expect(append).toContain("Skills:");
     expect(append).toContain(`- hello — ${HELLO}`);
-    expect(append).toContain("Before starting, load every skill whose description matches the task: agy-hub skill show <name>.");
+    expect(append).toContain("Before starting, load every skill whose description matches the task: herald skill show <name>.");
     // The session cwd is the worktree, not the hub home.
     expect(h.runner.startCalls[0]!.cwd).toBe(worktreePath);
-  });
+  }, PIPELINE_TEST_TIMEOUT_MS);
 
   test("an empty skills home keeps the workflow text byte-for-byte (fresh and resumed sessions)", async () => {
     const h = makeHarness({
@@ -431,7 +480,7 @@ describe("worker session skills appendix", () => {
     expect(resumedAppend).toBe(resumedWorkflowText);
     expect(freshAppend).not.toContain("Skills:");
     expect(resumedAppend).not.toContain("Skills:");
-  });
+  }, PIPELINE_TEST_TIMEOUT_MS);
 
   test("skills.enabled false keeps the workflow text even with a skill present", async () => {
     const h = makeHarness({ mode: "single-pass", workerScripts: [[{ kind: "text", text: "done" }]] });
@@ -443,7 +492,7 @@ describe("worker session skills appendix", () => {
     const outcome = await runTaskPipeline(h.deps, task);
     expect(outcome.kind).toBe("done");
     expect(h.runner.startCalls[0]!.systemPromptAppend).toBe(workflowTextFromPrompt(h.runner.prompts[0]!.prompt));
-  });
+  }, PIPELINE_TEST_TIMEOUT_MS);
 
   test("skillsRepo write adds the repo-skill paragraph; read does not", async () => {
     const withWrite = makeHarness({ mode: "single-pass", workerScripts: [[{ kind: "text", text: "did it" }]] });
@@ -462,7 +511,7 @@ describe("worker session skills appendix", () => {
     const readAppend = withRead.runner.startCalls[0]!.systemPromptAppend!;
     expect(readAppend).toContain("- hello —");
     expect(readAppend).not.toContain(".agents/skills");
-  });
+  }, PIPELINE_TEST_TIMEOUT_MS);
 
   test("a repo-tier skill in the task workspace appears in the appendix", async () => {
     const h = makeHarness({ mode: "single-pass", workerScripts: [[{ kind: "text", text: "did it" }]] });
@@ -485,7 +534,7 @@ describe("worker session skills appendix", () => {
     expect(append).toContain("Skills:");
     expect(append).toContain("- repo-skill — Use when working inside this repository.");
     expect(h.runner.startCalls[0]!.cwd).toBe(workspace);
-  });
+  }, PIPELINE_TEST_TIMEOUT_MS);
 });
 
 // ---------------------------------------------------------------------------
@@ -512,7 +561,7 @@ describe("worker session project facts appendix", () => {
   function skillsAppendixOf(h: Harness, worktreePath: string): string {
     return renderWorkerSkillsAppendix(
       loadSkillCatalog({ homeDir: h.skillsHome, config: h.config, project: h.deps.project, repoPath: worktreePath }),
-      { cliBinPath: "agy-hub", maxChars: h.config.skills.maxIndexChars, skillsRepo: h.deps.project.skillsRepo },
+      { cliBinPath: "herald", maxChars: h.config.skills.maxIndexChars, skillsRepo: h.deps.project.skillsRepo },
     );
   }
 
@@ -540,7 +589,7 @@ describe("worker session project facts appendix", () => {
     // The judge gets the same facts alone (no workflow text, no skills), in each task's worktree.
     expect(h.judge.startCalls.map((call) => call.cwd)).toEqual([worktreePath, join(h.repoPath, ".worktrees", resumed.id)]);
     for (const call of h.judge.startCalls) expect(call.systemPromptAppend).toBe(FACTS_APPENDIX);
-  });
+  }, PIPELINE_TEST_TIMEOUT_MS);
 
   test("a home without a project facts file keeps the worker and judge prompts byte-identical; the judge session starts with `{ cwd }` only", async () => {
     const h = makeHarness({
@@ -558,7 +607,7 @@ describe("worker session project facts appendix", () => {
       `${workflowTextFromPrompt(h.runner.prompts[0]!.prompt)}\n\n${skillsAppendixOf(h, worktreePath)}`,
     );
     expect(h.judge.startCalls[0]!).toEqual({ cwd: worktreePath });
-  });
+  }, PIPELINE_TEST_TIMEOUT_MS);
 
   test("a comment-only project file (the untouched template) and an unreadable one contribute nothing", async () => {
     for (const kind of ["template", "unreadable"] as const) {
@@ -580,7 +629,7 @@ describe("worker session project facts appendix", () => {
       expect(h.runner.startCalls[0]!.systemPromptAppend).toBe(workflowTextFromPrompt(h.runner.prompts[0]!.prompt));
       expect(h.judge.startCalls[0]!).toEqual({ cwd: h.runner.startCalls[0]!.cwd });
     }
-  });
+  }, PIPELINE_TEST_TIMEOUT_MS);
 
   test("facts of another project never reach the task; a task whose slug is not configured takes the project owning its worktree", async () => {
     const h = makeHarness({
@@ -588,7 +637,7 @@ describe("worker session project facts appendix", () => {
       workerScripts: [[{ kind: "text", text: "did it" }], [{ kind: "text", text: "did it" }], [{ kind: "text", text: "did it" }]],
       judgeScripts: [[{ kind: "text", text: "Verdict: PASS" }], [{ kind: "text", text: "Verdict: PASS" }], [{ kind: "text", text: "Verdict: PASS" }]],
     });
-    const other = mkdtempSync(join(tmpdir(), "agyhub-worker-other-"));
+    const other = mkdtempSync(join(tmpdir(), "herald-worker-other-"));
     roots.push(other);
     h.deps = {
       ...h.deps,
@@ -617,7 +666,7 @@ describe("worker session project facts appendix", () => {
     expect(h.runner.startCalls[2]!.systemPromptAppend).toBe(
       `${workflowTextFromPrompt(h.runner.prompts[2]!.prompt)}\n\n${FACTS_APPENDIX}`,
     );
-  });
+  }, PIPELINE_TEST_TIMEOUT_MS);
 });
 
 // ---------------------------------------------------------------------------
@@ -672,13 +721,13 @@ describe("runTaskPipeline (gated)", () => {
     // Deterministic push: exactly once, with the right worktree + branch.
     expect(h.pushCalls.length).toBe(1);
     expect(h.pushCalls[0]!.worktreePath).toBe(join(h.repoPath, ".worktrees", task.id));
-    expect(h.pushCalls[0]!.branchName).toBe(`agy-hub/${task.id}`);
+    expect(h.pushCalls[0]!.branchName).toBe(`herald/${task.id}`);
 
     // Finalizer received the judge verdict and task context.
     expect(h.finalizerCalls.length).toBe(1);
     expect(h.finalizerCalls[0]!.ctx.judgeVerdict).toBe("PASS");
     expect(h.finalizerCalls[0]!.ctx.taskId).toBe(task.id);
-    expect(h.finalizerCalls[0]!.ctx.branchName).toBe(`agy-hub/${task.id}`);
+    expect(h.finalizerCalls[0]!.ctx.branchName).toBe(`herald/${task.id}`);
     expect(h.finalizerCalls[0]!.ctx.repoPath).toBe(h.repoPath);
 
     // The judge runner saw the diff, commits, and repo checks in its prompt.
@@ -706,7 +755,7 @@ describe("runTaskPipeline (gated)", () => {
     // Worker session closed after completion.
     expect(h.runner.closedSessions.length).toBe(1);
     expect(h.runner.cancelCalls.length).toBe(0);
-  });
+  }, PIPELINE_TEST_TIMEOUT_MS);
 
   test("blocks after maxJudgeRounds without pushing or finalizing, keeping the session", async () => {
     const h = makeHarness({
@@ -735,7 +784,7 @@ describe("runTaskPipeline (gated)", () => {
     expect(h.pushCalls.length).toBe(0);
     expect(h.finalizerCalls.length).toBe(0);
     expect(listTaskEvents(h.db, task.id).some((event) => event.kind === "completed")).toBe(false);
-  });
+  }, PIPELINE_TEST_TIMEOUT_MS);
 
   test("masks secrets from commit messages and finalizer output in the persisted summary and events", async () => {
     let workerRunner: FakeRunner | undefined;
@@ -794,7 +843,7 @@ describe("runTaskPipeline (gated)", () => {
     const completed = payloads.find((row) => row.kind === "completed");
     expect(completed?.payload_json).toContain("[REDACTED]");
     expect(h.finalizerCalls.length).toBe(1);
-  });
+  }, PIPELINE_TEST_TIMEOUT_MS);
 
   test("judge turn ending with quota text schedules a retry instead of blocking", async () => {
     const h = makeHarness({
@@ -821,7 +870,7 @@ describe("runTaskPipeline (gated)", () => {
     expect(kinds).not.toContain("completed");
     expect(kinds).not.toContain("failed");
     expect(kinds).not.toContain("blocked");
-  });
+  }, PIPELINE_TEST_TIMEOUT_MS);
 
   test("external stop during the judge turn leaves the task in_progress without failing it", async () => {
     const controller = new AbortController();
@@ -845,7 +894,7 @@ describe("runTaskPipeline (gated)", () => {
     expect(kinds).not.toContain("completed");
     expect(kinds).not.toContain("failed");
     expect(kinds).not.toContain("blocked");
-  });
+  }, PIPELINE_TEST_TIMEOUT_MS);
 });
 
 // ---------------------------------------------------------------------------
@@ -872,7 +921,7 @@ describe("runTaskPipeline (single-pass)", () => {
     expect(done.resultSummary).toContain("implemented and handed off");
     expect(done.resultSummary).toContain("Commits:");
     expect(h.runner.closedSessions.length).toBe(1);
-  });
+  }, PIPELINE_TEST_TIMEOUT_MS);
 });
 
 // ---------------------------------------------------------------------------
@@ -897,7 +946,7 @@ describe("runTaskPipeline error mapping", () => {
     expect(t.retryAfter).toBe(now + 900);
     expect(t.failCount).toBe(0);
     expect(listTaskEvents(h.db, task.id).some((event) => event.kind === "quota_retry")).toBe(true);
-  });
+  }, PIPELINE_TEST_TIMEOUT_MS);
 
   test("auth-required error blocks the task", async () => {
     const h = makeHarness({ mode: "single-pass", workerScripts: [[{ kind: "auth" }]] });
@@ -909,7 +958,7 @@ describe("runTaskPipeline error mapping", () => {
     const t = getTask(h.db, task.id)!;
     expect(t.status).toBe("blocked");
     expect(t.resultSummary).toContain("agy login");
-  });
+  }, PIPELINE_TEST_TIMEOUT_MS);
 
   test("generic error fails the task with redacted error_text", async () => {
     const h = makeHarness({
@@ -926,7 +975,7 @@ describe("runTaskPipeline error mapping", () => {
     expect(t.failCount).toBe(1);
     expect(t.errorText).toContain("[REDACTED]");
     expect(t.errorText).not.toContain(SECRET);
-  });
+  }, PIPELINE_TEST_TIMEOUT_MS);
 
   test("agent blocking the task itself stops the pipeline and keeps the question", async () => {
     const { repoPath } = setupRepo();
@@ -957,7 +1006,7 @@ describe("runTaskPipeline error mapping", () => {
       judgeRunner: new FakeRunner([]),
       approvals: broker,
       project: config.projects[0]!,
-      timeouts: { taskTimeoutMs: 5000, approvalTimeoutMs: 5000 },
+      timeouts: { taskTimeoutMs: PIPELINE_TASK_TIMEOUT_MS, approvalTimeoutMs: 5000 },
     };
 
     const outcome = await runTaskPipeline(deps, task);
@@ -966,7 +1015,7 @@ describe("runTaskPipeline error mapping", () => {
     const t = getTask(db, task.id)!;
     expect(t.status).toBe("blocked");
     expect(t.resultSummary).toBe("Which database engine should I use?");
-  });
+  }, PIPELINE_TEST_TIMEOUT_MS);
 });
 
 // ---------------------------------------------------------------------------
@@ -984,7 +1033,7 @@ describe("runTaskPipeline approvals", () => {
     const task = makeTask(h.db, "single-pass");
 
     const pending = runTaskPipeline(h.deps, task);
-    await pollUntil(() => getTask(h.db, task.id)?.status === "waiting_approval", 2000);
+    await pollUntil(() => getTask(h.db, task.id)?.status === "waiting_approval", LOAD_BUDGET_MS);
 
     const list = h.broker.listPending();
     expect(list.length).toBe(1);
@@ -1013,7 +1062,7 @@ describe("runTaskPipeline approvals", () => {
     const resolved = listTaskEvents(h.db, task.id).find((event) => event.kind === "approval_resolved");
     expect(resolved?.payload).toEqual({ decision: "allow" });
     expect(h.broker.hasPending()).toBe(false);
-  });
+  }, TIMING_TEST_TIMEOUT_MS);
 
   test("approval timeout denies, persists timeout status, and the task continues", async () => {
     const h = makeHarness({
@@ -1022,7 +1071,7 @@ describe("runTaskPipeline approvals", () => {
         [{ kind: "permission", title: "run shell", preview: "rm -rf tmp/build", text: "finished after deny" }],
       ],
       approvalTimeoutMs: 120,
-      taskTimeoutMs: 5000,
+      taskTimeoutMs: PIPELINE_TASK_TIMEOUT_MS,
     });
     const task = makeTask(h.db, "single-pass");
 
@@ -1034,7 +1083,7 @@ describe("runTaskPipeline approvals", () => {
     const rows = h.db.query<{ status: string }, []>("SELECT status FROM approvals").all();
     expect(rows.some((row) => row.status === "timeout")).toBe(true);
     expect(getTask(h.db, task.id)?.status).toBe("done");
-  });
+  }, TIMING_TEST_TIMEOUT_MS);
 
   test("waiting for an approval freezes the task timeout clock", async () => {
     const h = makeHarness({
@@ -1042,14 +1091,19 @@ describe("runTaskPipeline approvals", () => {
       workerScripts: [
         [{ kind: "permission", title: "run shell", preview: "bun install", text: "finished after slow approval" }],
       ],
-      taskTimeoutMs: 700,
-      approvalTimeoutMs: 5000,
+      // The clock is armed before the workspace phase, so the budget has to
+      // carry that phase; the approval below outlasts the whole budget.
+      taskTimeoutMs: LOAD_BUDGET_MS,
+      approvalTimeoutMs: 2 * LOAD_BUDGET_MS,
     });
     const task = makeTask(h.db, "single-pass");
 
     const pending = runTaskPipeline(h.deps, task);
-    await pollUntil(() => h.broker.listPending().length === 1, 2000);
-    await new Promise((resolve) => setTimeout(resolve, 900));
+    await pollUntil(() => h.broker.listPending().length === 1, LOAD_BUDGET_MS);
+    // Longer than the WHOLE task budget: however much of it the workspace phase
+    // spent before the clock froze, a running clock would have expired by now.
+    await new Promise((resolve) => setTimeout(resolve, LOAD_BUDGET_MS + 200));
+    expect(getTask(h.db, task.id)?.status).toBe("waiting_approval");
     const list = h.broker.listPending();
     h.broker.resolve(list[0]!.approvalId, true, "cli");
 
@@ -1057,7 +1111,7 @@ describe("runTaskPipeline approvals", () => {
     expect(outcome.kind).toBe("done");
     expect(getTask(h.db, task.id)?.status).toBe("done");
     expect(getTask(h.db, task.id)?.errorText).toBeNull();
-  });
+  }, TIMING_TEST_TIMEOUT_MS);
 });
 
 // ---------------------------------------------------------------------------
@@ -1069,19 +1123,26 @@ describe("runTaskPipeline timeouts", () => {
     const h = makeHarness({
       mode: "single-pass",
       workerScripts: [[{ kind: "hang" }]],
-      taskTimeoutMs: 250,
+      // Armed before the workspace phase, the timeout must give that phase the
+      // load budget: only a timeout firing while the worker hangs has a
+      // session to cancel.
+      taskTimeoutMs: LOAD_BUDGET_MS,
       approvalTimeoutMs: 5000,
     });
     const task = makeTask(h.db, "single-pass");
 
-    const outcome = await runTaskPipeline(h.deps, task);
+    const run = runTaskPipeline(h.deps, task);
+    // The worker has to be hanging before the timeout fires: poll for its
+    // prompt while the run is pending instead of trusting the budget.
+    await pollUntil(() => h.runner.prompts.length === 1, LOAD_BUDGET_MS);
+    const outcome = await run;
 
     expect(outcome.kind).toBe("failed");
     const t = getTask(h.db, task.id)!;
     expect(t.status).toBe("failed");
     expect(t.errorText).toMatch(/timed out/i);
     expect(h.runner.cancelCalls.length).toBe(1);
-  });
+  }, TIMING_TEST_TIMEOUT_MS);
 
   test("external stop leaves the task in_progress for startup recovery", async () => {
     const h = makeHarness({
@@ -1093,13 +1154,13 @@ describe("runTaskPipeline timeouts", () => {
     const controller = new AbortController();
 
     const pending = runTaskPipeline(h.deps, task, { signal: controller.signal });
-    await pollUntil(() => h.runner.prompts.length === 1, 2000);
+    await pollUntil(() => h.runner.prompts.length === 1, LOAD_BUDGET_MS);
     controller.abort();
 
     const outcome = await pending;
     expect(outcome.kind).toBe("stopped");
     expect(getTask(h.db, task.id)?.status).toBe("in_progress");
-  });
+  }, TIMING_TEST_TIMEOUT_MS);
 });
 
 // ---------------------------------------------------------------------------
@@ -1232,7 +1293,7 @@ describe("KanbanDispatcher", () => {
     await pollUntil(() => dispatcher.inProgress === 0, 2000);
     await dispatcher.stop();
     expect(dispatcher.isRunning).toBe(false);
-  });
+  }, DISPATCHER_TEST_TIMEOUT_MS);
 
   test("wake() picks up a new task well before the poll interval", async () => {
     const { dispatcher, db } = makeDispatcher({
@@ -1247,7 +1308,7 @@ describe("KanbanDispatcher", () => {
     await pollUntil(() => getTask(db, task.id)?.status === "in_progress", 5000);
     expect(Date.now() - t0).toBeLessThan(10_000);
     await dispatcher.stop();
-  });
+  }, DISPATCHER_TEST_TIMEOUT_MS);
 
   test("a failing poll tick (SQLITE_BUSY past busy_timeout) is reported via onError and the loop keeps dispatching", async () => {
     const { repoPath } = setupRepo();
@@ -1294,7 +1355,7 @@ describe("KanbanDispatcher", () => {
     await pollUntil(() => getTask(realDb, task.id)?.status === "in_progress", 5000);
     expect(errors).toHaveLength(1);
     await dispatcher.stop();
-  });
+  }, DISPATCHER_TEST_TIMEOUT_MS);
 
   test("start() recovers interrupted tasks and runs them", async () => {
     let pipelineCalls = 0;
@@ -1319,7 +1380,7 @@ describe("KanbanDispatcher", () => {
     const messages = db.query<{ content: string }, []>("SELECT content FROM messages").all();
     expect(messages.some((m) => m.content.includes("Recovered 1 task(s) after daemon restart"))).toBe(true);
     await dispatcher.stop();
-  });
+  }, DISPATCHER_TEST_TIMEOUT_MS);
 
   test("stop() aborts the in-flight pipeline", async () => {
     let sawAbort = false;
@@ -1340,7 +1401,7 @@ describe("KanbanDispatcher", () => {
     expect(sawAbort).toBe(true);
     expect(dispatcher.isRunning).toBe(false);
     expect(dispatcher.inProgress).toBe(0);
-  });
+  }, DISPATCHER_TEST_TIMEOUT_MS);
 
   test("resolveApproval delegates to the shared broker (first resolution wins)", async () => {
     const { dispatcher, db } = makeDispatcher({ pipeline: async () => ({ kind: "done" }) });
@@ -1358,7 +1419,7 @@ describe("KanbanDispatcher", () => {
       reason: "already_resolved",
     });
     expect(dispatcher.resolveApproval("a_missing00000", true, "cli")).toEqual({ ok: false, reason: "not_found" });
-  });
+  }, DISPATCHER_TEST_TIMEOUT_MS);
 
   test("honors retry_after with the injected clock", async () => {
     let now = 1000;
@@ -1378,7 +1439,7 @@ describe("KanbanDispatcher", () => {
     now = 1600;
     await pollUntil(() => getTask(db, task.id)?.status === "in_progress", 2000);
     await dispatcher.stop();
-  });
+  }, DISPATCHER_TEST_TIMEOUT_MS);
 
   test("emits approval_needed when a pipeline registers a pending approval", async () => {
     const { dispatcher, db, events } = makeDispatcher({ pipeline: async () => ({ kind: "done" }) });
@@ -1398,9 +1459,9 @@ describe("KanbanDispatcher", () => {
     expect(approvalEvents.length).toBe(1);
     expect(approvalEvents[0]!.approval.approvalId).toBe(pending.approvalId);
     await dispatcher.stop();
-  });
+  }, DISPATCHER_TEST_TIMEOUT_MS);
 
-  // `agy-hub task cancel` vs a running worker (Task 11, judge round 1)
+  // `herald task cancel` vs a running worker (Task 11, judge round 1)
 
   test("a tick whose pipeline settles after `task cancel` neither rejects nor resurrects the task", async () => {
     let finishPipeline: (() => void) | null = null;
@@ -1439,7 +1500,7 @@ describe("KanbanDispatcher", () => {
     expect(kinds).not.toContain("done");
     expect(kinds).not.toContain("failed");
     expect(kinds.at(-1)).toBe("cancelled");
-  });
+  }, DISPATCHER_TEST_TIMEOUT_MS);
 
   test("an approval waiter is released as soon as `task cancel` settles its row (no timeout wait)", async () => {
     const db = openDatabase(":memory:");

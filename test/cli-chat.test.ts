@@ -362,7 +362,7 @@ describe("runCliChat reconnect", () => {
       config,
       secrets: ["tok"],
       runnerFactory: () => runner,
-      cwd: "/tmp/agyhub-hub-tests",
+      cwd: "/tmp/herald-hub-tests",
       timeouts: { acpIdleTimeoutMs: 60, approvalTimeoutMs: 200 },
     });
     const token = "chat-reconnect-token";
@@ -471,7 +471,7 @@ async function makeChatHarness(): Promise<ChatHarness> {
     config,
     secrets: [],
     runnerFactory: () => runner,
-    cwd: "/tmp/agyhub-chat-tests",
+    cwd: "/tmp/herald-chat-tests",
     timeouts: { acpIdleTimeoutMs: 60_000, approvalTimeoutMs: 200 },
   });
   const userFiles: (string[] | undefined)[] = [];
@@ -504,7 +504,7 @@ afterEach(() => {
 
 describe("runCliChat /attach", () => {
   test("stages files, accumulates several and sends them with the next message", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "agyhub-chat-attach-"));
+    const dir = mkdtempSync(join(tmpdir(), "herald-chat-attach-"));
     attachTempDirs.push(dir);
     const png = join(dir, "shot.png");
     const pdf = join(dir, "doc.pdf");
@@ -561,7 +561,7 @@ describe("runCliChat /attach", () => {
   }, 8000);
 
   test("/attach followed by /exit keeps files staged and sends nothing", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "agyhub-chat-attach-exit-"));
+    const dir = mkdtempSync(join(tmpdir(), "herald-chat-attach-exit-"));
     attachTempDirs.push(dir);
     const png = join(dir, "shot.png");
     writeFileSync(png, PNG_BYTES);
@@ -602,7 +602,7 @@ describe("runCliChat /attach", () => {
 
 describe("parseAttachments", () => {
   test("accepts a valid list and returns Attachment objects", () => {
-    const dir = mkdtempSync(join(tmpdir(), "agyhub-parse-att-"));
+    const dir = mkdtempSync(join(tmpdir(), "herald-parse-att-"));
     attachTempDirs.push(dir);
     const png = join(dir, "shot.png");
     writeFileSync(png, PNG_BYTES);
@@ -635,7 +635,7 @@ describe("parseAttachments", () => {
   });
 
   test("POST /api/messages accepts attachments and rejects invalid ones with 400", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "agyhub-ws-post-"));
+    const dir = mkdtempSync(join(tmpdir(), "herald-ws-post-"));
     attachTempDirs.push(dir);
     const png = join(dir, "shot.png");
     writeFileSync(png, PNG_BYTES);

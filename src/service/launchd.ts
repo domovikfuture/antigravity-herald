@@ -1,10 +1,10 @@
 // macOS launchd user-agent management (spec section 5.7): a pure plist
 // renderer plus thin, injectable launchctl wrappers so the daemon can run as
-// a login service (`agy-hub service install`).
+// a login service (`herald service install`).
 //
 // Security guarantees:
 // - The rendered plist contains ZERO secrets: daemon.token and .env are never
-//   read here; the daemon loads them itself from AGY_HUB_HOME at runtime.
+//   read here; the daemon loads them itself from HERALD_HOME at runtime.
 // - Plists are written 0600 into the OS user's LaunchAgents dir (0700).
 
 import { chmodSync, existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
@@ -12,26 +12,37 @@ import * as path from "node:path";
 import { buildSafeAcpEnv } from "../acp/env";
 import { redactSecrets } from "../redact";
 import { errorMessage } from "../util";
+import { sanitizeServiceProfile, sourceServiceCommand, type ServiceCommand } from "./command";
 
 // ---------------------------------------------------------------------------
 // Types
 // ---------------------------------------------------------------------------
 
-/** Inputs for rendering the launchd plist (all caller-resolved, stays pure/sync). */
-export interface LaunchdPlistOptions {
+interface LaunchdPlistBaseOptions {
   /** OS home directory (holds Library/LaunchAgents). */
   osHomeDir: string;
-  /** Hub home directory (~/.agy-hub or $AGY_HUB_HOME); passed as --home. */
+  /** Hub home directory (~/.herald or $HERALD_HOME); passed as --home. */
   hubHomeDir: string;
   profile: string;
-  /** Bun executable used to run the CLI. */
-  bunPath: string;
-  /** Absolute path of the CLI script (src/cli.ts). */
-  cliScriptPath: string;
   /** Bin dir of the newest Node >= 24, or null when none was found. */
   nodeBinDir: string | null;
   /** Extra PATH directories appended after the sane default PATH. */
   extraEnvPaths?: string[];
+}
+
+/**
+ * Inputs for rendering the launchd plist (all caller-resolved, stays pure/sync).
+ * `ProgramArguments` is either an explicit `command` (a standalone executable
+ * runs itself, see `serviceCommandFor`) or the source-install pair
+ * `bunPath` + `cliScriptPath`, both required when `command` is absent.
+ */
+export interface LaunchdPlistOptions extends LaunchdPlistBaseOptions {
+  /** The exact daemon invocation; when given it wins over `bunPath` + `cliScriptPath`. */
+  command?: ServiceCommand;
+  /** Bun executable used to run the CLI (source install). */
+  bunPath?: string;
+  /** Absolute path of the CLI script (src/cli.ts) (source install). */
+  cliScriptPath?: string;
 }
 
 export interface LaunchctlResult {
@@ -81,16 +92,16 @@ function escapeXml(value: string): string {
 }
 
 /**
- * launchd label for a profile: `com.agyhub.<sanitized>` where sanitized keeps
+ * launchd label for a profile: `com.herald.<sanitized>` where sanitized keeps
  * [A-Za-z0-9.-] and replaces everything else with `-`. Throws when the
  * sanitized result is empty.
  */
 export function launchdLabel(profile: string): string {
-  const sanitized = profile.replace(/[^A-Za-z0-9.-]/g, "-");
+  const sanitized = sanitizeServiceProfile(profile);
   if (sanitized.length === 0) {
     throw new Error(`Cannot derive a launchd label from an empty profile name`);
   }
-  return `com.agyhub.${sanitized}`;
+  return `com.herald.${sanitized}`;
 }
 
 /** Absolute plist path under the OS home's LaunchAgents dir. */
@@ -98,10 +109,23 @@ export function launchAgentPath(homeDir: string, profile: string): string {
   return path.join(homeDir, "Library", "LaunchAgents", `${launchdLabel(profile)}.plist`);
 }
 
+/** The daemon invocation the plist runs: `opts.command`, else the source-install pair. */
+function plistCommand(opts: LaunchdPlistOptions): ServiceCommand {
+  if (opts.command !== undefined) return opts.command;
+  if (opts.bunPath === undefined || opts.cliScriptPath === undefined) {
+    throw new Error("renderLaunchdPlist needs either `command` or `bunPath` + `cliScriptPath`");
+  }
+  return sourceServiceCommand(opts.bunPath, opts.cliScriptPath, opts.hubHomeDir);
+}
+
 /**
  * Renders the launchd plist XML. Pure and synchronous: the caller resolves
  * the Node >= 24 bin dir (see resolveNode24BinDir) and passes it in. The
  * output never contains tokens or secrets.
+ *
+ * `ProgramArguments` is `opts.command` when given, else `<bun> run <cli.ts>
+ * daemon --home <hub home>` from `bunPath` + `cliScriptPath` — the source
+ * shape, byte for byte what earlier versions rendered.
  */
 export function renderLaunchdPlist(opts: LaunchdPlistOptions): string {
   const label = launchdLabel(opts.profile);
@@ -110,6 +134,8 @@ export function renderLaunchdPlist(opts: LaunchdPlistOptions): string {
     ...DEFAULT_PATH_SEGMENTS,
     ...(opts.extraEnvPaths ?? []),
   ].join(":");
+  const command = plistCommand(opts);
+  const argv = [command.program, ...command.args];
 
   const strings: string[] = [
     `<?xml version="1.0" encoding="UTF-8"?>`,
@@ -120,15 +146,13 @@ export function renderLaunchdPlist(opts: LaunchdPlistOptions): string {
     `  <string>${escapeXml(label)}</string>`,
     `  <key>ProgramArguments</key>`,
     `  <array>`,
-    ...[opts.bunPath, "run", opts.cliScriptPath, "daemon", "--home", opts.hubHomeDir].map(
-      (arg) => `    <string>${escapeXml(arg)}</string>`,
-    ),
+    ...argv.map((arg) => `    <string>${escapeXml(arg)}</string>`),
     `  </array>`,
     `  <key>WorkingDirectory</key>`,
     `  <string>${escapeXml(opts.hubHomeDir)}</string>`,
     `  <key>EnvironmentVariables</key>`,
     `  <dict>`,
-    `    <key>AGY_HUB_HOME</key>`,
+    `    <key>HERALD_HOME</key>`,
     `    <string>${escapeXml(opts.hubHomeDir)}</string>`,
     `    <key>PATH</key>`,
     `    <string>${escapeXml(pathValue)}</string>`,
@@ -373,7 +397,7 @@ export interface LaunchdServiceState {
 }
 
 /**
- * Snapshot of the launchd user agent for `agy-hub doctor`: runs the same
+ * Snapshot of the launchd user agent for `herald doctor`: runs the same
  * `launchctl print gui/<uid>/<label>` probe as launchctlServiceAction and
  * parses the (already redacted) tab-indented output. `pid` comes from a
  * `pid = <n>` line, `lastExitCode` from a `last exit code = <n>` line; when

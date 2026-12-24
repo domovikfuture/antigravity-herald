@@ -26,7 +26,7 @@ import { TelegramChannel, splitMessage, BLOCKED_QUESTION_EVENT } from "../src/ch
 
 const SECRET = "super-secret-hub-token-9f2";
 const TOKEN = "123456:TEST-TOKEN-xyz";
-const BOT_USERNAME = "agy_hub_test_bot";
+const BOT_USERNAME = "herald_test_bot";
 const BOT_INFO = {
   id: 42,
   is_bot: true as const,
@@ -47,7 +47,7 @@ const BOT_INFO = {
 };
 const OWNER_ID = 101;
 const CHAT_ID = 777000;
-const HUB_CWD = "/tmp/agyhub-telegram-tests";
+const HUB_CWD = "/tmp/herald-telegram-tests";
 
 function makeConfig(): AppConfig {
   return appConfigSchema.parse({
@@ -541,7 +541,7 @@ describe("telegram channel", () => {
       runUsage: async () => "usage: 42%",
     });
 
-    await h.channel.handleIncomingUpdate(textUpdate(OWNER_ID, "/new@agy_hub_test_bot"));
+    await h.channel.handleIncomingUpdate(textUpdate(OWNER_ID, "/new@herald_test_bot"));
     await pollUntil(() => h.mock.sendMessagePayloads().some((t) => t.includes("Hub session reset")));
 
     await h.channel.handleIncomingUpdate(textUpdate(OWNER_ID, "/usage"));

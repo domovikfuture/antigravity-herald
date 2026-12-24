@@ -9,7 +9,7 @@ import { currentRole, isHubRole, usageActorFromEnv, withRoleMarkers, withoutRole
 const tempDirs: string[] = [];
 
 function makeTempNvmBase(): string {
-  const dir = mkdtempSync(join(tmpdir(), "agyhub-nvm-"));
+  const dir = mkdtempSync(join(tmpdir(), "herald-nvm-"));
   tempDirs.push(dir);
   return dir;
 }
@@ -79,7 +79,7 @@ describe("resolveNode24BinDir", () => {
 
   test("returns null when the nvm base does not exist and PATH has no node >= 24 (no throw)", () => {
     withoutPathEnv(() => {
-      expect(resolveNode24BinDir(join(tmpdir(), "agyhub-no-such-nvm-base-xyz"))).toBeNull();
+      expect(resolveNode24BinDir(join(tmpdir(), "herald-no-such-nvm-base-xyz"))).toBeNull();
     });
   });
 
@@ -109,20 +109,20 @@ describe("resolveNode24BinDir", () => {
 
 describe("buildSafeAcpEnv", () => {
   const saved: Record<string, string | undefined> = {};
-  const touched = ["TELEGRAM_BOT_TOKEN", "DAEMON_TOKEN", "AGYHUB_TEST_KEEP_ME", "PATH"];
+  const touched = ["TELEGRAM_BOT_TOKEN", "DAEMON_TOKEN", "HERALD_TEST_KEEP_ME", "PATH"];
 
   test("strips hub secrets, keeps unrelated vars, extraPathDirs first, no undefined values", () => {
     for (const key of touched) saved[key] = process.env[key];
     process.env.TELEGRAM_BOT_TOKEN = "bot_secret_123";
     process.env.DAEMON_TOKEN = "daemon_secret_456";
-    process.env.AGYHUB_TEST_KEEP_ME = "stay";
+    process.env.HERALD_TEST_KEEP_ME = "stay";
     process.env.PATH = "/usr/local/bin:/usr/bin:/bin";
 
     try {
       const env = buildSafeAcpEnv(["/opt/extra/bin"]);
       expect(env.TELEGRAM_BOT_TOKEN).toBeUndefined();
       expect(env.DAEMON_TOKEN).toBeUndefined();
-      expect(env.AGYHUB_TEST_KEEP_ME).toBe("stay");
+      expect(env.HERALD_TEST_KEEP_ME).toBe("stay");
       const parts = env.PATH!.split(":");
       expect(parts[0]).toBe("/opt/extra/bin");
       expect(parts.filter((p) => p === "/opt/extra/bin")).toHaveLength(1);
@@ -203,54 +203,54 @@ describe("role env markers", () => {
   test("withRoleMarkers sets both keys without mutating the base", () => {
     const original = base();
     const env = withRoleMarkers(original, { role: "worker", project: "demo" });
-    expect(env.AGY_HUB_ROLE).toBe("worker");
-    expect(env.AGY_HUB_PROJECT).toBe("demo");
+    expect(env.HERALD_ROLE).toBe("worker");
+    expect(env.HERALD_PROJECT).toBe("demo");
     expect(env.PATH).toBe("/usr/bin:/bin");
     // The base object is never mutated.
-    expect(original.AGY_HUB_ROLE).toBeUndefined();
-    expect(original.AGY_HUB_PROJECT).toBeUndefined();
+    expect(original.HERALD_ROLE).toBeUndefined();
+    expect(original.HERALD_PROJECT).toBeUndefined();
     expect(Object.keys(original).sort()).toEqual(["HOME", "PATH"]);
   });
 
   test("withRoleMarkers with null removes pre-existing markers", () => {
-    const original = { ...base(), AGY_HUB_ROLE: "worker", AGY_HUB_PROJECT: "demo" };
+    const original = { ...base(), HERALD_ROLE: "worker", HERALD_PROJECT: "demo" };
     const env = withRoleMarkers(original, { role: null, project: null });
-    expect(env.AGY_HUB_ROLE).toBeUndefined();
-    expect(env.AGY_HUB_PROJECT).toBeUndefined();
+    expect(env.HERALD_ROLE).toBeUndefined();
+    expect(env.HERALD_PROJECT).toBeUndefined();
     // The base keeps its (inherited) markers.
-    expect(original.AGY_HUB_ROLE).toBe("worker");
+    expect(original.HERALD_ROLE).toBe("worker");
   });
 
   test("withoutRoleMarkers removes both markers from an inherited environment", () => {
-    const original = { ...base(), AGY_HUB_ROLE: "worker", AGY_HUB_PROJECT: "demo" };
+    const original = { ...base(), HERALD_ROLE: "worker", HERALD_PROJECT: "demo" };
     const env = withoutRoleMarkers(original);
-    expect(env.AGY_HUB_ROLE).toBeUndefined();
-    expect(env.AGY_HUB_PROJECT).toBeUndefined();
+    expect(env.HERALD_ROLE).toBeUndefined();
+    expect(env.HERALD_PROJECT).toBeUndefined();
     expect(env.PATH).toBe("/usr/bin:/bin");
-    expect(original.AGY_HUB_ROLE).toBe("worker");
+    expect(original.HERALD_ROLE).toBe("worker");
   });
 
   test("currentRole trims and treats blank as unset", () => {
-    expect(currentRole({ AGY_HUB_ROLE: "worker" })).toBe("worker");
-    expect(currentRole({ AGY_HUB_ROLE: "  judge  " })).toBe("judge");
+    expect(currentRole({ HERALD_ROLE: "worker" })).toBe("worker");
+    expect(currentRole({ HERALD_ROLE: "  judge  " })).toBe("judge");
     expect(currentRole({})).toBeNull();
-    expect(currentRole({ AGY_HUB_ROLE: "   " })).toBeNull();
-    expect(currentRole({ AGY_HUB_ROLE: "" })).toBeNull();
+    expect(currentRole({ HERALD_ROLE: "   " })).toBeNull();
+    expect(currentRole({ HERALD_ROLE: "" })).toBeNull();
   });
 
   test("isHubRole is true exactly for the hub's restricted roles", () => {
-    expect(isHubRole({ AGY_HUB_ROLE: "worker" })).toBe(true);
-    expect(isHubRole({ AGY_HUB_ROLE: "judge" })).toBe(true);
-    expect(isHubRole({ AGY_HUB_ROLE: "reflector" })).toBe(true);
-    expect(isHubRole({ AGY_HUB_ROLE: "curator" })).toBe(true);
+    expect(isHubRole({ HERALD_ROLE: "worker" })).toBe(true);
+    expect(isHubRole({ HERALD_ROLE: "judge" })).toBe(true);
+    expect(isHubRole({ HERALD_ROLE: "reflector" })).toBe(true);
+    expect(isHubRole({ HERALD_ROLE: "curator" })).toBe(true);
     expect(isHubRole({})).toBe(false);
-    expect(isHubRole({ AGY_HUB_ROLE: "   " })).toBe(false);
-    expect(isHubRole({ AGY_HUB_ROLE: "bystander" })).toBe(false);
+    expect(isHubRole({ HERALD_ROLE: "   " })).toBe(false);
+    expect(isHubRole({ HERALD_ROLE: "bystander" })).toBe(false);
   });
 
   test("usageActorFromEnv maps a set role to agent, otherwise user", () => {
-    expect(usageActorFromEnv({ AGY_HUB_ROLE: "worker" })).toBe("agent");
+    expect(usageActorFromEnv({ HERALD_ROLE: "worker" })).toBe("agent");
     expect(usageActorFromEnv({})).toBe("user");
-    expect(usageActorFromEnv({ AGY_HUB_ROLE: " " })).toBe("user");
+    expect(usageActorFromEnv({ HERALD_ROLE: " " })).toBe("user");
   });
 });

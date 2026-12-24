@@ -1,4 +1,4 @@
-// `agy-hub task retry <id>` / `agy-hub task cancel <id>` state transitions.
+// `herald task retry <id>` / `herald task cancel <id>` state transitions.
 
 import { afterAll, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -28,7 +28,7 @@ afterAll(() => {
 });
 
 function freshDb() {
-  const dir = mkdtempSync(join(tmpdir(), "agyhub-taskctl-"));
+  const dir = mkdtempSync(join(tmpdir(), "herald-taskctl-"));
   tempDirs.push(dir);
   const db = openDatabase(join(dir, "hub.db"));
   return db;

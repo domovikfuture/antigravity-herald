@@ -1,5 +1,7 @@
 # `agy-hub` Chat & Ops Implementation Plan (Tasks 19–26)
 
+*Renamed 2026-12-21: this project is now `herald` (npm package `antigravity-herald`); "agy-hub" below means herald.*
+
 > **For agentic workers:** one Kanban card = one task, TDD (`test` → `fail` →
 > `implement` → `pass` → `commit`), one clean `--no-ff` merge into local `main`, gates
 > re-run on `main`, worktree removed. Read the spec sections named in the card before

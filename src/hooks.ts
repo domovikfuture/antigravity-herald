@@ -8,7 +8,7 @@ import { errorMessage } from "./util";
 /**
  * Lifecycle event hooks (chat-ops spec §6): for every event the daemon fires,
  * each regular user-owned executable named `<event>` or `<event>.<ext>` in
- * `<home>/hooks/` runs with the JSON payload on stdin and `AGY_HUB_*`
+ * `<home>/hooks/` runs with the JSON payload on stdin and `HERALD_*`
  * environment variables. Fire-and-forget by contract: `runHooks` never throws
  * and never delays the event it observes.
  */
@@ -152,7 +152,7 @@ export function selectHookFiles(
 // Hook environment and payload
 // ---------------------------------------------------------------------------
 
-/** `{ ...baseEnv minus HUB_SECRET_ENV_KEYS, AGY_HUB_EVENT, AGY_HUB_HOME, AGY_HUB_HOOK }`. */
+/** `{ ...baseEnv minus HUB_SECRET_ENV_KEYS, HERALD_EVENT, HERALD_HOME, HERALD_HOOK }`. */
 export function buildHookEnv(args: {
   baseEnv: Record<string, string>;
   event: string;
@@ -165,9 +165,9 @@ export function buildHookEnv(args: {
     if (secretKeys.includes(key)) continue;
     env[key] = value;
   }
-  env.AGY_HUB_EVENT = args.event;
-  env.AGY_HUB_HOME = args.homeDir;
-  env.AGY_HUB_HOOK = args.hookPath;
+  env.HERALD_EVENT = args.event;
+  env.HERALD_HOME = args.homeDir;
+  env.HERALD_HOOK = args.hookPath;
   return env;
 }
 

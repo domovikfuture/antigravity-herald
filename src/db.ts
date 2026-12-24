@@ -199,8 +199,8 @@ const FTS_SOURCE: Record<FtsTable, string> = { messages_fts: "messages", tasks_f
  */
 export function probeFts5(db: Database): boolean {
   try {
-    db.exec("CREATE VIRTUAL TABLE temp.agy_hub_fts5_probe USING fts5(x)");
-    db.exec("DROP TABLE temp.agy_hub_fts5_probe");
+    db.exec("CREATE VIRTUAL TABLE temp.herald_fts5_probe USING fts5(x)");
+    db.exec("DROP TABLE temp.herald_fts5_probe");
     return true;
   } catch {
     return false;
@@ -353,7 +353,7 @@ const defaultSleep = (ms: number): Promise<void> => new Promise((resolve) => set
 /**
  * Runs a SQLite statement / transaction, retrying with jittered exponential
  * backoff while it fails with SQLITE_BUSY / SQLITE_LOCKED. The daemon, the CLI
- * (`agy-hub task create`) and `agy-hub cron run` all open the same hub.db, so
+ * (`herald task create`) and `herald cron run` all open the same hub.db, so
  * a writer may legitimately collide with the daemon's poll loop; busy_timeout
  * already covers short locks, this covers the rest. Non-busy errors propagate
  * untouched, and the last busy error is rethrown once `retries` is exhausted.

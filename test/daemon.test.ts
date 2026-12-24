@@ -25,7 +25,7 @@ import { CLI_VERSION } from "../src/version";
 import { openDatabase } from "../src/db";
 import { DEFAULT_CRON_SYSTEM_PROMPT_APPEND } from "../src/cron/scheduler";
 import type { MemoryFiles } from "../src/memory";
-import type { AgyAcpRunner, AgyAcpRunnerOptions } from "../src/acp/runner";
+import type { AgentRunner, AgyAcpRunner, AgyAcpRunnerOptions } from "../src/acp/runner";
 import type { KanbanDispatcher } from "../src/kanban/dispatcher";
 import type { HubOrchestrator } from "../src/hub/orchestrator";
 import { CronScheduler, type CronSchedulerDeps } from "../src/cron/scheduler";
@@ -50,7 +50,7 @@ const tempDirs: string[] = [];
 const seq: string[] = [];
 
 function makeHome(config: Record<string, unknown>): string {
-  const dir = mkdtempSync(join(tmpdir(), "agyhub-daemon-"));
+  const dir = mkdtempSync(join(tmpdir(), "herald-daemon-"));
   tempDirs.push(dir);
   ensureUserDirs(dir);
   writeFileSync(join(dir, "config.json"), JSON.stringify({ profile: "test", projects: [{ slug: "demo", paths: [dir] }], ...config }));
@@ -279,7 +279,7 @@ describe("runDaemon startup failure teardown", () => {
       },
     });
     await expect(promise).rejects.toThrow(
-      /at least one project is required — run "agy-hub project add <slug> --path <dir>"/,
+      /at least one project is required — run "herald project add <slug> --path <dir>"/,
     );
     expect(seq).toEqual([]);
     expect(opened).toBe(0);
@@ -401,6 +401,8 @@ describe("persona and memory wiring (chat-ops spec §7)", () => {
     runnerInstances.length = 0;
     capturedOrchestratorDeps = null;
     const home = makeHome({ wsPort: 47397 });
+    // Facts (memory-facts II spec §4.3): read from the home's memory files on each facts search.
+    writeFileSync(join(home, "memory.md"), "<!-- notes -->\nТесты: bun test\n");
     const log: string[] = [];
     const promise = runDaemon({
       homeDir: home,
@@ -422,7 +424,7 @@ describe("persona and memory wiring (chat-ops spec §7)", () => {
       expect(capturedOrchestratorDeps).not.toBeNull();
       // Teardown below emits SIGTERM: wait until the daemon registered its handler.
       await pollUntil(() => log.some((line) => line.includes("daemon ready")));
-      // A second connection, as `agy-hub send` would open one: the FTS5 triggers
+      // A second connection, as `herald send` would open one: the FTS5 triggers
       // index the row for the daemon's connection too (WAL).
       const db = openDatabase(join(home, "hub.db"));
       try {
@@ -432,7 +434,7 @@ describe("persona and memory wiring (chat-ops spec §7)", () => {
         db.close();
       }
       const deps = capturedOrchestratorDeps as unknown as {
-        search?: (query: string, options?: { limit?: number }) => Array<Record<string, unknown>>;
+        search?: (query: string, options?: { limit?: number; kinds?: "facts"[] }) => Array<Record<string, unknown>>;
       };
       expect(typeof deps.search).toBe("function");
       const hits = deps.search!("geo-bloc", { limit: 8 })!;
@@ -442,6 +444,11 @@ describe("persona and memory wiring (chat-ops spec §7)", () => {
       expect(String(hits[0]!.excerpt)).toMatch(/«geo-blocked»/);
       expect(deps.search!("крона")!).toHaveLength(1);
       expect(deps.search!("nothing-here")!).toEqual([]);
+      // `/search facts <query>`: the facts kind scans the home's memory files, read afresh per search.
+      expect(deps.search!("bun", { kinds: ["facts"] })).toEqual([{ kind: "facts", id: "memory#1", title: "memory.md", excerpt: "Тесты: «bun» test" }]);
+      writeFileSync(join(home, "memory.md"), "<!-- notes -->\nТесты: bun test\nherald search scans memory files\n");
+      expect(deps.search!("scans", { limit: 8, kinds: ["facts"] })).toEqual([{ kind: "facts", id: "memory#2", title: "memory.md", excerpt: "herald search «scans» memory files" }]);
+      expect(deps.search!("scans", { limit: 8 })).toEqual([]); // the default kinds never read the files
     } finally {
       process.emit("SIGTERM", "SIGTERM");
       await promise;
@@ -450,14 +457,14 @@ describe("persona and memory wiring (chat-ops spec §7)", () => {
 });
 
 describe("runner env role markers", () => {
-  test("worker and judge runners carry role markers, the hub runner none — even with an inherited AGY_HUB_ROLE", async () => {
+  test("worker and judge runners carry role markers, the hub runner none — even with an inherited HERALD_ROLE", async () => {
     seq.length = 0;
     runnerInstances.length = 0;
     capturedOrchestratorDeps = null;
     const home = makeHome({ wsPort: 47395 });
-    const savedRole = process.env.AGY_HUB_ROLE;
+    const savedRole = process.env.HERALD_ROLE;
     const log: string[] = [];
-    process.env.AGY_HUB_ROLE = "worker"; // inherited: must be stripped from the hub runner
+    process.env.HERALD_ROLE = "worker"; // inherited: must be stripped from the hub runner
     try {
       const promise = runDaemon({
         homeDir: home,
@@ -491,18 +498,18 @@ describe("runner env role markers", () => {
       expect(worker).toBeDefined();
       expect(judge).toBeDefined();
 
-      expect(worker!.options.env?.AGY_HUB_ROLE).toBe("worker");
-      expect(worker!.options.env?.AGY_HUB_PROJECT).toBe("demo");
-      expect(judge!.options.env?.AGY_HUB_ROLE).toBe("judge");
-      expect(judge!.options.env?.AGY_HUB_PROJECT).toBeUndefined();
+      expect(worker!.options.env?.HERALD_ROLE).toBe("worker");
+      expect(worker!.options.env?.HERALD_PROJECT).toBe("demo");
+      expect(judge!.options.env?.HERALD_ROLE).toBe("judge");
+      expect(judge!.options.env?.HERALD_PROJECT).toBeUndefined();
       // The hub runner carries neither marker; the inherited role is removed.
-      expect(hub!.options.env?.AGY_HUB_ROLE).toBeUndefined();
-      expect(hub!.options.env?.AGY_HUB_PROJECT).toBeUndefined();
+      expect(hub!.options.env?.HERALD_ROLE).toBeUndefined();
+      expect(hub!.options.env?.HERALD_PROJECT).toBeUndefined();
 
       expect(seq).toEqual(["dispatcher.start", "pipeline.done", "ws.close", "dispatcher.stop", "orchestrator.stop"]);
     } finally {
-      if (savedRole === undefined) delete process.env.AGY_HUB_ROLE;
-      else process.env.AGY_HUB_ROLE = savedRole;
+      if (savedRole === undefined) delete process.env.HERALD_ROLE;
+      else process.env.HERALD_ROLE = savedRole;
     }
   }, 15_000);
 
@@ -606,7 +613,7 @@ describe("cron hot reload (Task 21, chat-ops spec §5.2)", () => {
       expect(typeof reloadCron).toBe("function");
       expect(typeof cron.add).toBe("function");
 
-      // `agy-hub cron add` while the daemon runs: the CLI rewrote config.json …
+      // `herald cron add` while the daemon runs: the CLI rewrote config.json …
       mutateConfig(home, (root) => {
         root.cronJobs = [{ id: "late", intervalSec: 3600, prompt: "added while running" }];
       });
@@ -779,6 +786,55 @@ describe("cron skills append", () => {
     expect(plain.systemPromptAppend).toBeUndefined();
     db.close();
   });
+
+  test("buildCronSchedulerDeps passes homeDir and config through, so a prompt job with `project` gets the facts appendix (memory-facts II spec §4.2)", async () => {
+    const home = makeHome({});
+    mkdirSync(join(home, "projects", "demo"), { recursive: true });
+    writeFileSync(join(home, "projects", "demo", "memory.md"), "<!-- facts -->\n- Deploys go through scripts/deploy.sh\n");
+    const config = appConfigSchema.parse({
+      profile: "test",
+      projects: [{ slug: "demo", paths: [home] }],
+      cronJobs: [{ id: "brief", intervalSec: 60, project: "demo", prompt: "ping" }],
+    });
+    const db = openDatabase(":memory:");
+    const appendages: Array<string | undefined> = [];
+    const runnerFactory = (): AgentRunner => ({
+      startSession: async (opts) => {
+        appendages.push(opts.systemPromptAppend);
+        return { sessionId: "s1", agentCapabilities: {}, loadSessionSupported: true, systemPromptAppendSupported: true };
+      },
+      loadSession: async () => {
+        throw new Error("not used");
+      },
+      sendPrompt: async (sessionId) => ({ sessionId, stopReason: "end_turn", text: "ok", cancelled: false }),
+      cancel: async () => {},
+      closeSession: async () => {},
+      close: async () => {},
+    });
+    const base = {
+      config,
+      db,
+      secrets: [],
+      runnerFactory,
+      chat: { postSystemMessage: () => {} },
+      cwd: home,
+    };
+
+    const withHome = buildCronSchedulerDeps({ ...base, homeDir: home });
+    expect(withHome.homeDir).toBe(home);
+    expect(withHome.config).toBe(config);
+    const scheduler = new CronScheduler(withHome);
+    await scheduler.tickJob("brief");
+    scheduler.stop();
+    expect(appendages).toHaveLength(1);
+    expect(appendages[0]).toBe(`${buildCronSystemPromptAppend(config, home)}\n\nProject facts (demo) — what is true about this repository in every task:\n- Deploys go through scripts/deploy.sh`);
+
+    // Without homeDir the dep stays unset (no facts without a home); config is still passed.
+    const plain = buildCronSchedulerDeps(base);
+    expect(plain.homeDir).toBeUndefined();
+    expect(plain.config).toBe(config);
+    db.close();
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -911,8 +967,8 @@ describe("reflector hook (Task 16)", () => {
       await pollUntil(() => listTaskEvents(dispatcher.deps.db as Parameters<typeof createTask>[0], task.id).some((e) => e.kind === "skill_learned"));
 
       // Dedicated read-only runner: role marker, reflector model, hub home cwd, no project marker.
-      expect(reflector!.options.env?.AGY_HUB_ROLE).toBe("reflector");
-      expect(reflector!.options.env?.AGY_HUB_PROJECT).toBeUndefined();
+      expect(reflector!.options.env?.HERALD_ROLE).toBe("reflector");
+      expect(reflector!.options.env?.HERALD_PROJECT).toBeUndefined();
       expect(reflector!.options.model).toBe("gemini-4-hydrogen-low");
       expect(reflector!.options.cwd).toBe(home);
       expect(reflector!.startCalls).toHaveLength(1);
@@ -1103,8 +1159,8 @@ describe("curator scheduler (Task 17)", () => {
       const deps = capturedCuratorDeps!;
       const runner = deps.runnerFactory!() as unknown as ScriptedRunner;
       expect(runner.options).toMatchObject({ name: "curator", model: "gemini-4-hydrogen-low", cwd: home });
-      expect(runner.options.env?.AGY_HUB_ROLE).toBe("curator");
-      expect(runner.options.env?.AGY_HUB_PROJECT).toBeUndefined();
+      expect(runner.options.env?.HERALD_ROLE).toBe("curator");
+      expect(runner.options.env?.HERALD_PROJECT).toBeUndefined();
       // The idle gate reads the dispatcher's in-flight / pending-approval surface.
       expect(deps.isIdle!()).toBe(true);
 

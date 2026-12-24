@@ -1,4 +1,4 @@
-// Terminal chat client (`agy-hub chat`): a readline REPL speaking the
+// Terminal chat client (`herald chat`): a readline REPL speaking the
 // authenticated loopback WS/JSON protocol of src/channels/ws-server.ts.
 //
 // Pure helpers (parseChatInput, createChatRenderer) are exported separately
@@ -291,7 +291,7 @@ export const CHAT_EXIT_DISCONNECTED = 1;
  * Runs the interactive terminal chat, reconnecting after abnormal drops.
  * Never throws. Resolves with 0 after a normal exit (`/exit`, Ctrl-C, input
  * closed) and with 1 when the daemon could not be reached on the first
- * connect or the reconnect budget was exhausted, so `agy-hub chat` reports
+ * connect or the reconnect budget was exhausted, so `herald chat` reports
  * the failure through its process exit code.
  */
 export async function runCliChat(opts: CliChatOptions): Promise<number> {
@@ -418,7 +418,7 @@ export async function runCliChat(opts: CliChatOptions): Promise<number> {
   const scheduleReconnect = (code: number): void => {
     if (finishedOnce) return;
     if (reconnectAttempt >= maxReconnectAttempts) {
-      write(`Disconnected from agy-hub (code ${code})\n`);
+      write(`Disconnected from herald (code ${code})\n`);
       exitCode = CHAT_EXIT_DISCONNECTED;
       finish();
       return;
@@ -435,7 +435,7 @@ export async function runCliChat(opts: CliChatOptions): Promise<number> {
 
   const failFirstConnect = (): void => {
     if (finishedOnce) return;
-    write(`Cannot connect to ws://${host}:${opts.port} — is \`agy-hub daemon\` running?\n`);
+    write(`Cannot connect to ws://${host}:${opts.port} — is \`herald daemon\` running?\n`);
     exitCode = CHAT_EXIT_DISCONNECTED;
     finish();
   };

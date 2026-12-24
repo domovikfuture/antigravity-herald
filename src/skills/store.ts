@@ -560,7 +560,7 @@ export function resolveSkill(options: ResolveSkillOptions): SkillRecord | undefi
     explicit = options.config.projects.find((project) => project.slug === options.project);
     if (explicit === undefined) return undefined;
   }
-  const envSlug = env.AGY_HUB_PROJECT?.trim() ?? "";
+  const envSlug = env.HERALD_PROJECT?.trim() ?? "";
   const envProject =
     envSlug.length > 0 ? options.config.projects.find((project) => project.slug === envSlug) : undefined;
   const tierProject = explicit ?? envProject;

@@ -1,5 +1,7 @@
 # `agy-hub` MVP Implementation Plan
 
+*Renamed 2026-12-21: this project is now `herald` (npm package `antigravity-herald`); "agy-hub" below means herald.*
+
 > **For agentic workers:** Execute task-by-task following TDD (`test` -> `fail` -> `implement` -> `pass` -> `commit`). Each task builds a cleanly bounded module with unit/integration tests runnable offline via `bun test`. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Build `/Users/Shared/agy-hub`, an open-source TypeScript + Bun orchestrator daemon and CLI backed by `agy acp --stdio` (`@agentclientprotocol/sdk`), providing a unified Terminal ↔ Telegram chat room, SQLite Kanban queue with `git worktree` isolation, deterministic ACP permission guardrails, and zero-cost diff-gated cron monitoring.

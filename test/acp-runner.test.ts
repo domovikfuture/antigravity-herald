@@ -39,7 +39,7 @@ const tempDirs: string[] = [];
 const runners: AgyAcpRunner[] = [];
 
 function makeTempDir(): string {
-  const dir = mkdtempSync(join(tmpdir(), "agyhub-acp-"));
+  const dir = mkdtempSync(join(tmpdir(), "herald-acp-"));
   tempDirs.push(dir);
   return dir;
 }
@@ -155,7 +155,7 @@ describe("AgyAcpRunner session lifecycle", () => {
     const init = lines.find((line) => line.method === "initialize");
     expect(init).toBeDefined();
     expect(init!.params.protocolVersion).toBe(1);
-    expect(init!.params.clientInfo.name).toBe("agy-hub");
+    expect(init!.params.clientInfo.name).toBe("herald");
 
     const sessionNews = lines.filter((line) => line.method === "session/new");
     expect(sessionNews).toHaveLength(1);

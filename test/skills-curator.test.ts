@@ -107,7 +107,7 @@ afterAll(() => {
 });
 
 function makeHome(configOverrides: Record<string, unknown> = {}): { home: string; config: AppConfig } {
-  const home = mkdtempSync(join(tmpdir(), "agyhub-curator-"));
+  const home = mkdtempSync(join(tmpdir(), "herald-curator-"));
   tempDirs.push(home);
   ensureUserDirs(home);
   const raw = {

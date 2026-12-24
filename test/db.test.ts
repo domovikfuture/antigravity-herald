@@ -17,7 +17,7 @@ afterEach(() => {
 });
 
 function tempDbPath(): string {
-  const dir = mkdtempSync(join(tmpdir(), "agyhub-db-"));
+  const dir = mkdtempSync(join(tmpdir(), "herald-db-"));
   tempDirs.push(dir);
   return join(dir, "hub.db");
 }

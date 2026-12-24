@@ -379,7 +379,7 @@ describe("extractPaths", () => {
 });
 
 // ---------------------------------------------------------------------------
-// Skills surface (skills spec §6.4): the read-only `agy-hub skill` commands
+// Skills surface (skills spec §6.4): the read-only `herald skill` commands
 // carry no path and are allowed for a worktree-rooted session, while a direct
 // read or write of a hub-home skill file stays outside the workspace and asks.
 // No permission-rule change is needed — this pins the existing behaviour.
@@ -395,13 +395,13 @@ describe("skill CLI permission surface", () => {
   });
 
   test("skill show/list are allowed; reading or writing a hub skill file directly asks", () => {
-    const worktree = mkdtempSync(join(tmpdir(), "agyhub-perm-worktree-"));
+    const worktree = mkdtempSync(join(tmpdir(), "herald-perm-worktree-"));
     tempDirs.push(worktree);
-    const hubHome = mkdtempSync(join(tmpdir(), "agyhub-perm-hubhome-"));
+    const hubHome = mkdtempSync(join(tmpdir(), "herald-perm-hubhome-"));
     tempDirs.push(hubHome);
     const skillPath = join(hubHome, "skills", "x", "SKILL.md");
 
-    for (const command of ["agy-hub skill show deploy-checklist", "agy-hub skill list"]) {
+    for (const command of ["herald skill show deploy-checklist", "herald skill list"]) {
       const result = evaluatePermissionRequest(shellInput(command), baseGuardrails, { workspaceRoot: worktree });
       expect(result.decision).toBe("allow");
     }

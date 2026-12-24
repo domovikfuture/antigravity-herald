@@ -29,7 +29,7 @@ const activeDbs: Database[] = [];
 const activeStops: Array<() => Promise<void>> = [];
 
 function tempHome(): string {
-  const dir = mkdtempSync(join(tmpdir(), "agyhub-cron-script-"));
+  const dir = mkdtempSync(join(tmpdir(), "herald-cron-script-"));
   tempDirs.push(dir);
   return dir;
 }

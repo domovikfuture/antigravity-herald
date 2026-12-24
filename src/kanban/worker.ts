@@ -95,7 +95,7 @@ function defaultWorkflowInstructions(workflow: TaskWorkflow): string {
     );
   }
   lines.push(
-    'If you need a business or product decision, stop and ask by running: agy-hub task block <task-id> --question "your question".',
+    'If you need a business or product decision, stop and ask by running: herald task block <task-id> --question "your question".',
   );
   lines.push("End your final message with a short summary of what you did.");
   return lines.join("\n");
@@ -373,7 +373,7 @@ export class ApprovalBroker {
         this.finishEntry(entry, "deny", "timeout");
         onTimeout?.();
       }, timeoutMs);
-      // The row can be settled outside this process (`agy-hub task cancel`
+      // The row can be settled outside this process (`herald task cancel`
       // from the terminal writes the DB directly): release the waiter as soon
       // as the row is no longer pending instead of waiting for the timeout.
       waiter.poll = setInterval(() => {
@@ -382,7 +382,7 @@ export class ApprovalBroker {
           const record = getApprovalRecord(this.db, approvalId);
           if (record === null || record.status !== "pending") {
             entry.resolved = true;
-            // The row was settled outside this process (e.g. `agy-hub task
+            // The row was settled outside this process (e.g. `herald task
             // cancel`); report who the row says settled it when known.
             this.finishEntry(entry, "deny", record?.resolvedBy ?? "external");
           }
@@ -548,13 +548,13 @@ export async function defaultRunFinalizer(
 ): Promise<{ exitCode: number; stdout: string; stderr: string }> {
   const env: Record<string, string> = {
     ...buildSafeAcpEnv(),
-    AGY_HUB_TASK_ID: ctx.taskId,
-    AGY_HUB_BRANCH: ctx.branchName,
-    AGY_HUB_REPO_PATH: ctx.repoPath,
-    AGY_HUB_WORKTREE_PATH: ctx.worktreePath,
-    AGY_HUB_SUMMARY: ctx.summary,
-    AGY_HUB_JUDGE_VERDICT: ctx.judgeVerdict,
-    AGY_HUB_JUDGE_TEXT: ctx.judgeText,
+    HERALD_TASK_ID: ctx.taskId,
+    HERALD_BRANCH: ctx.branchName,
+    HERALD_REPO_PATH: ctx.repoPath,
+    HERALD_WORKTREE_PATH: ctx.worktreePath,
+    HERALD_SUMMARY: ctx.summary,
+    HERALD_JUDGE_VERDICT: ctx.judgeVerdict,
+    HERALD_JUDGE_TEXT: ctx.judgeText,
   };
   const proc = Bun.spawn(["/bin/sh", "-c", command], {
     cwd: ctx.worktreePath,
@@ -716,7 +716,7 @@ function renderTaskSkillsAppendix(deps: WorkerDeps, worktreePath: string): strin
       repoPath: worktreePath,
     });
     return renderWorkerSkillsAppendix(catalog, {
-      cliBinPath: "agy-hub",
+      cliBinPath: "herald",
       maxChars: deps.config.skills.maxIndexChars,
       skillsRepo: deps.project.skillsRepo,
     });
@@ -866,12 +866,12 @@ async function runPipelineInner(deps: WorkerDeps, taskInput: TaskRecord, opts: R
       }
       notify(
         task.id,
-        `Approval needed for ${pending.title}: ${pending.preview} (approve: agy-hub task approve ${pending.approvalId} / deny: agy-hub task deny ${pending.approvalId})`,
+        `Approval needed for ${pending.title}: ${pending.preview} (approve: herald task approve ${pending.approvalId} / deny: herald task deny ${pending.approvalId})`,
       );
       timeoutController.freeze();
       try {
         const decision = await deps.approvals.waitDecision(pending.approvalId, approvalTimeoutMs);
-        // `agy-hub task cancel` settles the row out-of-process: the waiter is
+        // `herald task cancel` settles the row out-of-process: the waiter is
         // released as "deny"; do not resume a task that is no longer waiting.
         if (getTask(db, task.id)?.status === "waiting_approval") {
           resumeTaskFromApproval(db, task.id, decision, now());
@@ -967,7 +967,7 @@ async function runPipelineInner(deps: WorkerDeps, taskInput: TaskRecord, opts: R
     };
 
     const completeAsDone = async (workerText: string, extra: string, judgeText?: string): Promise<PipelineOutcome> => {
-      // `agy-hub task cancel` while this worker was running: the user's
+      // `herald task cancel` while this worker was running: the user's
       // transition wins — never resurrect the task as done. A cancel followed
       // by `task retry` re-claims the task with a new started_at, so an old
       // run must not complete the new one either.

@@ -21,7 +21,7 @@ export interface EnsureTaskWorktreeOptions {
   workspaceKind?: "worktree" | "dir";
   /** Required for "dir": an existing checkout directory. */
   workspacePath?: string | null;
-  /** Reuse this existing branch when the worktree is missing; default `agy-hub/<taskId>`. */
+  /** Reuse this existing branch when the worktree is missing; default `herald/<taskId>`. */
   branchName?: string | null;
   /** Default `<repo>/.worktrees`. */
   worktreesDir?: string;
@@ -138,7 +138,7 @@ function parseWorktreeList(raw: string): WorktreeListEntry[] {
  * - "dir": the task owns an existing checkout; it is used as-is (never creates
  *   worktrees or branches).
  * - "worktree" (default): `<repo>/.worktrees/<taskId>` on branch
- *   `agy-hub/<taskId>` (or the provided branch). Existing registrations are
+ *   `herald/<taskId>` (or the provided branch). Existing registrations are
  *   reused; existing branches are re-attached after a prune; otherwise a new
  *   branch is created off `defaultBranch`. `.worktrees/` is added to
  *   `.git/info/exclude` (the tracked `.gitignore` is never touched).
@@ -185,7 +185,7 @@ export async function ensureTaskWorktree(opts: EnsureTaskWorktreeOptions): Promi
   // Kind "worktree" (default).
   const worktreesDir = opts.worktreesDir ?? join(repoPath, ".worktrees");
   const worktreePath = join(worktreesDir, opts.taskId);
-  const desiredBranch = sanitizeBranchName(opts.branchName ?? `agy-hub/${opts.taskId}`);
+  const desiredBranch = sanitizeBranchName(opts.branchName ?? `herald/${opts.taskId}`);
 
   // Best-effort fetch of the default branch when an origin remote exists.
   if (opts.fetch !== false) {
