@@ -7,9 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.2.0] — 2026-12-24
+## [0.2.1] — 2026-12-24
 
 Standalone executable with GitHub Releases, npm and Homebrew installs; Linux systemd unit; Hermes memory import/export.
+
+0.2.0 was tagged but never released: GitHub refused the release workflow on its first run (see Fixed) and the tag was removed, so this section carries the 0.2.0 notes.
 
 ### Added
 
@@ -31,6 +33,8 @@ Standalone executable with GitHub Releases, npm and Homebrew installs; Linux sys
 ### Fixed
 
 - `scripts/publish-snapshot.sh` reads the committed `CHANGELOG.md` by path: the top released heading and the headline were extracted through `printf … | awk`, and under `set -o pipefail` an awk that exits early — as both rules do at the version's heading — SIGPIPEs its writer once the released history below that heading outgrows the pipe buffer, so every publication of a long changelog stopped with exit 141 and no message. The file is written to the temp work directory first and every awk of the script reads a file; the headline rules are unchanged, and a dry run keeps `changelog.md` next to `snap/` and `repo/` for inspection.
+- `.github/workflows/release.yml`: the signing step's `if:` read the `secrets` context, which GitHub does not make available to a step condition — the workflow file was refused on every push, so no `v*` tag reached its gates, build or Release. The step is unconditional now and decides inside its script: without `APPLE_CERTIFICATE_BASE64` it prints a line and exits 0, and the macOS archives are published as built. `test/release-workflow.test.ts` pins that no `if:` of `release.yml` or `ci.yml` references a secret.
+- The launchd `herald service` tests of `test/cli.test.ts` and `test/build-binary.test.ts` passed no `--init` and followed the platform default — the systemd unit on Linux — while asserting the launchd plist; they pass `--init launchd` explicitly (tests only, no production change).
 
 ## [0.1.2] — 2026-12-21
 

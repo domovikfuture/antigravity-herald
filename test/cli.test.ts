@@ -2646,7 +2646,9 @@ describe("README CLI reference", () => {
 });
 
 // ---------------------------------------------------------------------------
-// service (launchd)
+// service (launchd) — every invocation passes `--init launchd`: without it the
+// platform decides (launchd on macOS, systemd on Linux), and these tests
+// assert the plist and the launchctl calls
 // ---------------------------------------------------------------------------
 
 describe("runCli service", () => {
@@ -2677,7 +2679,7 @@ describe("runCli service", () => {
       cliScriptPath: "/fake/herald/src/cli.ts",
     });
 
-    const code = await runCli(["--home", hubHome, "service", "install"], io);
+    const code = await runCli(["--home", hubHome, "service", "install", "--init", "launchd"], io);
     expect(code).toBe(0);
 
     const plistPath = join(osHome, "Library", "LaunchAgents", "com.herald.work.plist");
@@ -2706,7 +2708,7 @@ describe("runCli service", () => {
     const { calls, runner } = fakeLaunchctl([{ code: 0, stdout: "state = running", stderr: "" }]);
     const io = makeIO({ env: { HOME: osHome }, runLaunchctl: runner });
 
-    const code = await runCli(["--home", hubHome, "service", "status"], io);
+    const code = await runCli(["--home", hubHome, "service", "status", "--init", "launchd"], io);
     expect(code).toBe(0);
     const uid = typeof process.getuid === "function" ? process.getuid() : 501;
     expect(calls).toEqual([["print", `gui/${uid}/com.herald.my-profile`]]);
@@ -2721,7 +2723,7 @@ describe("runCli service", () => {
     writeConfig(hubHome);
     const { runner } = fakeLaunchctl([{ code: 3, stdout: "", stderr: "Could not find service" }]);
     const io = makeIO({ env: { HOME: osHome }, runLaunchctl: runner });
-    expect(await runCli(["--home", hubHome, "service", "status"], io)).toBe(0);
+    expect(await runCli(["--home", hubHome, "service", "status", "--init", "launchd"], io)).toBe(0);
     const status = JSON.parse(io.out().trim()) as { loaded: boolean; installed: boolean; state: string; running: boolean };
     expect(status.loaded).toBe(false);
     expect(status.installed).toBe(false);
@@ -2734,13 +2736,13 @@ describe("runCli service", () => {
     const hubHome = makeTempDir("herald-svc-hub7-");
     writeConfig(hubHome, { profile: "work" });
     await runCli(
-      ["--home", hubHome, "service", "install"],
+      ["--home", hubHome, "service", "install", "--init", "launchd"],
       makeIO({ env: { HOME: osHome }, runLaunchctl: fakeLaunchctl().runner }),
     );
 
     const bootedOut = fakeLaunchctl([{ code: 113, stdout: "", stderr: "Could not find service" }]);
     const stoppedIo = makeIO({ env: { HOME: osHome }, runLaunchctl: bootedOut.runner });
-    expect(await runCli(["--home", hubHome, "service", "status"], stoppedIo)).toBe(0);
+    expect(await runCli(["--home", hubHome, "service", "status", "--init", "launchd"], stoppedIo)).toBe(0);
     const stopped = JSON.parse(stoppedIo.out().trim()) as { state: string; installed: boolean; loaded: boolean; pid: unknown };
     expect(stopped.state).toBe("stopped");
     expect(stopped.installed).toBe(true);
@@ -2751,7 +2753,7 @@ describe("runCli service", () => {
       { code: 0, stdout: "com.herald.work = {\n\tstate = running\n\tpid = 4321\n\tlast exit code = 0\n}\n", stderr: "" },
     ]);
     const runningIo = makeIO({ env: { HOME: osHome }, runLaunchctl: running.runner });
-    expect(await runCli(["--home", hubHome, "service", "status"], runningIo)).toBe(0);
+    expect(await runCli(["--home", hubHome, "service", "status", "--init", "launchd"], runningIo)).toBe(0);
     const live = JSON.parse(runningIo.out().trim()) as { state: string; running: boolean; pid: number; lastExitCode: number };
     expect(live.state).toBe("running");
     expect(live.running).toBe(true);
@@ -2766,7 +2768,7 @@ describe("runCli service", () => {
     // Install first (fake launchctl), then uninstall.
     const install = fakeLaunchctl();
     await runCli(
-      ["--home", hubHome, "service", "install"],
+      ["--home", hubHome, "service", "install", "--init", "launchd"],
       makeIO({ env: { HOME: osHome }, runLaunchctl: install.runner }),
     );
     const plistPath = join(osHome, "Library", "LaunchAgents", "com.herald.work.plist");
@@ -2774,7 +2776,7 @@ describe("runCli service", () => {
 
     const { calls, runner } = fakeLaunchctl();
     const io = makeIO({ env: { HOME: osHome }, runLaunchctl: runner });
-    const code = await runCli(["--home", hubHome, "service", "uninstall"], io);
+    const code = await runCli(["--home", hubHome, "service", "uninstall", "--init", "launchd"], io);
     expect(code).toBe(0);
     const uid = typeof process.getuid === "function" ? process.getuid() : 501;
     expect(calls).toEqual([["bootout", `gui/${uid}/com.herald.work`]]);
@@ -2791,19 +2793,19 @@ describe("runCli service", () => {
     // Default fake: every launchctl call succeeds, so `print` reports loaded.
     const start = fakeLaunchctl();
     const startIo = makeIO({ env: { HOME: osHome }, runLaunchctl: start.runner });
-    expect(await runCli(["--home", hubHome, "service", "start"], startIo)).toBe(0);
+    expect(await runCli(["--home", hubHome, "service", "start", "--init", "launchd"], startIo)).toBe(0);
     expect(start.calls).toEqual([["print", target], ["kickstart", target]]);
     expect((JSON.parse(startIo.out().trim()) as { method: string; loaded: boolean }).method).toBe("kickstart");
 
     const stop = fakeLaunchctl();
     const stopIo = makeIO({ env: { HOME: osHome }, runLaunchctl: stop.runner });
-    expect(await runCli(["--home", hubHome, "service", "stop"], stopIo)).toBe(0);
+    expect(await runCli(["--home", hubHome, "service", "stop", "--init", "launchd"], stopIo)).toBe(0);
     expect(stop.calls).toEqual([["print", target], ["bootout", target]]);
     expect(JSON.parse(stopIo.out().trim()) as { loaded: boolean }).toMatchObject({ loaded: false, method: "bootout" });
 
     const restart = fakeLaunchctl();
     const restartIo = makeIO({ env: { HOME: osHome }, runLaunchctl: restart.runner });
-    expect(await runCli(["--home", hubHome, "service", "restart"], restartIo)).toBe(0);
+    expect(await runCli(["--home", hubHome, "service", "restart", "--init", "launchd"], restartIo)).toBe(0);
     expect(restart.calls).toEqual([["print", target], ["kickstart", "-k", target]]);
 
     // Booted out (print fails): start bootstraps the plist again; a failing bootstrap exits 1.
@@ -2813,7 +2815,7 @@ describe("runCli service", () => {
       { code: 5, stdout: "", stderr: "boom" },
     ]);
     const failingIo = makeIO({ env: { HOME: osHome }, runLaunchctl: failing.runner });
-    expect(await runCli(["--home", hubHome, "service", "start"], failingIo)).toBe(1);
+    expect(await runCli(["--home", hubHome, "service", "start", "--init", "launchd"], failingIo)).toBe(1);
     expect(failing.calls).toEqual([["print", target], ["bootstrap", `gui/${uid}`, plistPath]]);
     expect(failingIo.out()).toContain("\"stderr\":\"boom\"");
   });
@@ -2825,7 +2827,7 @@ describe("runCli service", () => {
     const uid = typeof process.getuid === "function" ? process.getuid() : 501;
     const { calls, runner } = fakeLaunchctl([{ code: 113, stdout: "", stderr: "Could not find service" }]);
     const io = makeIO({ env: { HOME: osHome }, runLaunchctl: runner });
-    expect(await runCli(["--home", hubHome, "service", "stop"], io)).toBe(0);
+    expect(await runCli(["--home", hubHome, "service", "stop", "--init", "launchd"], io)).toBe(0);
     expect(calls).toEqual([["print", `gui/${uid}/com.herald.work`]]);
     expect(JSON.parse(io.out().trim()) as { ok: boolean; loaded: boolean }).toMatchObject({ ok: true, loaded: false });
   });
@@ -2835,13 +2837,13 @@ describe("runCli service", () => {
     const emptyHome = makeTempDir("herald-svc-empty-");
     const { calls, runner } = fakeLaunchctl();
     const io = makeIO({ env: { HOME: osHome }, runLaunchctl: runner });
-    const code = await runCli(["--home", emptyHome, "service", "status", "--profile", "solo"], io);
+    const code = await runCli(["--home", emptyHome, "service", "status", "--init", "launchd", "--profile", "solo"], io);
     expect(code).toBe(0);
     const uid = typeof process.getuid === "function" ? process.getuid() : 501;
     expect(calls).toEqual([["print", `gui/${uid}/com.herald.solo`]]);
 
     const badIo = makeIO({ env: { HOME: osHome }, runLaunchctl: runner });
-    expect(await runCli(["--home", emptyHome, "service", "explode"], badIo)).toBe(1);
+    expect(await runCli(["--home", emptyHome, "service", "explode", "--init", "launchd"], badIo)).toBe(1);
     expect(badIo.err()).toContain("unknown service action");
   });
 
@@ -3214,7 +3216,7 @@ describe("runCli service", () => {
     const { calls, runner } = fakeLaunchctl();
     const io = makeIO({ env: { HOME: osHome }, runLaunchctl: runner, bunPath: "/fake/bun", cliScriptPath: "/fake/herald/src/cli.ts" });
 
-    expect(await runCli(["--home", hubHome, "service", "print"], io)).toBe(0);
+    expect(await runCli(["--home", hubHome, "service", "print", "--init", "launchd"], io)).toBe(0);
 
     const out = io.out();
     expect(out.startsWith("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")).toBe(true);
@@ -3255,7 +3257,7 @@ describe("runCli service", () => {
     const osHome = makeTempDir("herald-svc-os-print4-");
     const hubHome = makeTempDir("herald-svc-hub-print4-");
     const io = makeIO({ env: { HOME: osHome }, bunPath: "/fake/bun", cliScriptPath: "/fake/herald/src/cli.ts" });
-    expect(await runCli(["--home", hubHome, "service", "print", "--profile", "work", "--path", "/usr/local/opt/foo/bin"], io)).toBe(0);
+    expect(await runCli(["--home", hubHome, "service", "print", "--init", "launchd", "--profile", "work", "--path", "/usr/local/opt/foo/bin"], io)).toBe(0);
     expect(io.out()).toContain(":/usr/local/opt/foo/bin</string>");
   });
 
@@ -3264,14 +3266,14 @@ describe("runCli service", () => {
     const hubHome = makeTempDir("herald-svc-hub-bin-");
     writeConfig(hubHome, { profile: "work" });
     const printIo = makeIO({ env: { HOME: osHome }, bunPath: "/usr/local/bin/herald", cliScriptPath: undefined });
-    expect(await runCli(["--home", hubHome, "service", "print"], printIo)).toBe(0);
+    expect(await runCli(["--home", hubHome, "service", "print", "--init", "launchd"], printIo)).toBe(0);
     expect(printIo.out()).toContain(standaloneProgramArguments("/usr/local/bin/herald", hubHome));
     expect(printIo.out()).not.toContain("<string>run</string>");
 
     // Install needs neither bun nor the CLI script path: --bun/--cli stay source-install flags.
     const { calls, runner } = fakeLaunchctl();
     const io = makeIO({ env: { HOME: osHome }, runLaunchctl: runner, bunPath: "/usr/local/bin/herald", cliScriptPath: undefined });
-    expect(await runCli(["--home", hubHome, "service", "install"], io)).toBe(0);
+    expect(await runCli(["--home", hubHome, "service", "install", "--init", "launchd"], io)).toBe(0);
     const plist = readFileSync(join(osHome, "Library", "LaunchAgents", "com.herald.work.plist"), "utf8");
     expect(plist).toContain(standaloneProgramArguments("/usr/local/bin/herald", hubHome));
     expect(plist).not.toContain("<string>run</string>");

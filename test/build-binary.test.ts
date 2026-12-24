@@ -187,10 +187,12 @@ describe("scripts/build-binary.sh — one real native build", () => {
     expect(version.exitCode).toBe(0);
     expect(version.stdout.toString()).toBe(`{"name":"antigravity-herald","version":"${CLI_VERSION}"}\n`);
 
-    // `service print` renders the plist without a home: the executable is its
-    // own daemon program (src/paths.ts detectStandalone on a real binary).
+    // `service print --init launchd` renders the plist without a home: the
+    // executable is its own daemon program (src/paths.ts detectStandalone on a
+    // real binary); `--init` names the launchd agent on Linux too, where the
+    // default is the systemd unit.
     const home = join(tmp, "home");
-    const print = Bun.spawnSync([binary, "service", "print", "--home", home, "--profile", "build-test"], {
+    const print = Bun.spawnSync([binary, "service", "print", "--init", "launchd", "--home", home, "--profile", "build-test"], {
       stdout: "pipe",
       stderr: "pipe",
       env: { ...process.env, HOME: tmp },

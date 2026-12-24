@@ -126,7 +126,6 @@ jobs:
           path: dist
           merge-multiple: true
       - name: Sign and notarize the macOS archives (only when the Apple secrets are configured)
-        if: ${{ secrets.APPLE_CERTIFICATE_BASE64 != '' }}
         env:
           APPLE_CERTIFICATE_BASE64: ${{ secrets.APPLE_CERTIFICATE_BASE64 }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
@@ -134,7 +133,12 @@ jobs:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+        # The decision is made in the script, not in a step `if:`: GitHub does
+        # not make the secrets context available to a step condition, and a
+        # workflow whose `if:` reads a secret is refused before any job starts.
         run: |
+          [ -n "$APPLE_CERTIFICATE_BASE64" ] || { echo "Apple secrets not configured — the macOS archives are published as built"; exit 0; }
+
           # The certificate lives in a temporary keychain that exists for this
           # step only: created unlocked (nobody can answer a prompt on a
           # runner), put first on the keychain search list so codesign finds

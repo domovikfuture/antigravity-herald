@@ -2,13 +2,14 @@
 // workflow cannot run offline, so it is pinned as a contract — the trigger
 // (a `v*` tag push and nothing else), `permissions: contents: write`, the five
 // jobs and their order, the four matrix entries, the gate lines, the signing
-// step's condition, the npm job (pack, Node, publish with provenance), the
+// step's guard, the npm job (pack, Node, publish with provenance), the
 // Homebrew tap job (download the archives, hash them, render Formula/herald.rb,
 // commit and push), and where secrets may appear (those three steps only). A structural check stands
 // in for a YAML parser (the tree has none): no tabs, even indentation,
-// balanced `${{ }}`, one shape per step.
+// balanced `${{ }}`, one shape per step — and no `if:` that reads a secret,
+// here or in ci.yml.
 //
-// ci.yml and its "no secrets" pin live in test/release-scripts.test.ts.
+// ci.yml's other pins live in test/release-scripts.test.ts.
 
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
@@ -139,9 +140,28 @@ const APPLE_SECRETS = [
   "APPLE_APP_SPECIFIC_PASSWORD",
 ];
 
-/** The signing step's condition: the step runs only when the certificate secret exists. */
 const SIGNING_STEP_NAME = "Sign and notarize the macOS archives (only when the Apple secrets are configured)";
-const SIGNING_CONDITION = "if: ${{ secrets.APPLE_CERTIFICATE_BASE64 != '' }}";
+
+/**
+ * The signing step's guard, the first line of its script. A step `if:` cannot
+ * make this decision: GitHub's context availability lists for a step condition
+ * `github, needs, strategy, matrix, job, runner, env, vars, steps, inputs` —
+ * no `secrets` — and says "the listed contexts are only available for the given
+ * workflow key, and may not be used anywhere else". A workflow whose `if:` reads
+ * a secret is refused as a workflow file issue before any job starts. Inside
+ * the script the certificate is an environment variable: empty, the step
+ * prints its line and leaves with 0, so the job goes on and publishes the
+ * macOS archives as built.
+ */
+const SIGNING_GUARD =
+  '[ -n "$APPLE_CERTIFICATE_BASE64" ] || { echo "Apple secrets not configured — the macOS archives are published as built"; exit 0; }';
+const SIGNING_GUARD_NOTE = "Apple secrets not configured — the macOS archives are published as built";
+
+/** A job or step condition: the `if:` key, at any indentation, alone on its line or first in a `- ` item. */
+const IF_LINE = /^\s*(?:-\s*)?if:/;
+
+/** `text` as a regular expression matching a line that holds exactly `text` (any indentation). */
+const literal = (text: string): RegExp => new RegExp(`^ *${text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`);
 
 /** The npm job (distribution spec §4.3): its pack step, its publish step and the one secret that step reads. */
 const NPM_PACK_STEP_NAME = "Pack the tarball (its file list is printed)";
@@ -411,14 +431,14 @@ describe("release.yml — jobs", () => {
 });
 
 describe("release.yml — signing and secrets", () => {
-  test("the signing step is conditional on the certificate secret and reads exactly the six Apple secrets", () => {
+  test("the signing step reads exactly the six Apple secrets through its env and carries no `if:` — a step condition has no secrets context", () => {
     const signing = stepNamed(jobBlock("release"), SIGNING_STEP_NAME);
-    expect(signing.split("\n")[1]).toBe(`        ${SIGNING_CONDITION}`);
+    expect(signing).not.toMatch(/^ {8}if: /m);
 
     const referenced = secretReferences(workflow).map((reference) => reference.name).sort();
-    expect(referenced).toEqual([...APPLE_SECRETS, APPLE_SECRETS[0], NPM_TOKEN_SECRET, TAP_TOKEN_SECRET].sort());
+    expect(referenced).toEqual([...APPLE_SECRETS, NPM_TOKEN_SECRET, TAP_TOKEN_SECRET].sort());
 
-    const envBlock = signing.split("\n").slice(2, 9).join("\n");
+    const envBlock = signing.split("\n").slice(1, 8).join("\n");
     expect(envBlock).toBe(
       ["        env:", ...APPLE_SECRETS.map((name) => "          " + name + ": ${{ secrets." + name + " }}")].join("\n"),
     );
@@ -469,7 +489,7 @@ describe("release.yml — signing and secrets", () => {
     // token's names are written once each in the file: in their step's one
     // reference to them.
     const namesIn = (step: string) => secretReferences(step).map((reference) => reference.name);
-    expect(namesIn(blocks[0]!.text).sort()).toEqual([...APPLE_SECRETS, APPLE_SECRETS[0]].sort());
+    expect(namesIn(blocks[0]!.text).sort()).toEqual([...APPLE_SECRETS].sort());
     expect(namesIn(blocks[1]!.text)).toEqual([NPM_TOKEN_SECRET]);
     expect(namesIn(blocks[2]!.text)).toEqual([TAP_TOKEN_SECRET]);
     expect(workflow.match(/NPM_TOKEN/g)).toEqual([NPM_TOKEN_SECRET]);
@@ -477,7 +497,7 @@ describe("release.yml — signing and secrets", () => {
 
     // The pins above are only as good as this: each block is the step it
     // claims to be.
-    expect(inside(workflow.indexOf(SIGNING_CONDITION))).toBe(true);
+    expect(inside(workflow.indexOf(SIGNING_GUARD))).toBe(true);
     expect(inside(workflow.indexOf(NPM_TOKEN_ENV))).toBe(true);
     expect(inside(workflow.indexOf(TAP_TOKEN_LINE))).toBe(true);
   });
@@ -505,16 +525,18 @@ describe("release.yml — signing and secrets", () => {
     expect(code.join("\n")).not.toMatch(/\bset -[a-z]*x/);
 
     // The commands a secret value may appear in: the import, the signature,
-    // the notarization — and the one printf, which decodes the certificate
-    // into a file (its output never reaches the log).
+    // the notarization, the one printf (which decodes the certificate into a
+    // file — its output never reaches the log) and the guard, which tests the
+    // certificate for emptiness and prints a fixed line.
     const allowed = [
       /^ *security import "\$certificate" -k "\$keychain" -P "\$APPLE_CERTIFICATE_PASSWORD" -T \/usr\/bin\/codesign$/,
       /^ *codesign --force --options runtime --timestamp --sign "\$APPLE_SIGNING_IDENTITY" "\$dir\/herald"$/,
       /^ *--apple-id "\$APPLE_ID" --password "\$APPLE_APP_SPECIFIC_PASSWORD" --team-id "\$APPLE_TEAM_ID"$/,
       /^ *printf '%s' "\$APPLE_CERTIFICATE_BASE64" \| base64 --decode > "\$certificate"$/,
+      literal(SIGNING_GUARD),
     ];
     const usesSecret = code.filter((line) => /\$APPLE_/.test(line));
-    expect(usesSecret.length).toBe(4);
+    expect(usesSecret.length).toBe(5);
     for (const line of usesSecret) {
       expect(allowed.some((pattern) => pattern.test(line))).toBe(true);
     }
@@ -528,12 +550,69 @@ describe("release.yml — signing and secrets", () => {
     }
   });
 
-  test("without the secrets the release is still published: the signing step is the only conditional one", () => {
-    // The npm job is unconditional on purpose: without the npm token the
-    // publish step fails, the GitHub Release exists, and the job is re-run
-    // alone (distribution spec §7).
-    const conditions = lines.filter((line) => /^\s+if: /.test(line));
-    expect(conditions).toEqual([`        ${SIGNING_CONDITION}`]);
+  test("without the secrets the release is still published: no step is conditional, and the signing step's guard leaves with 0 before anything else runs", () => {
+    // No `if:` anywhere in the workflow. The npm job is unconditional on
+    // purpose: without the npm token the publish step fails, the GitHub
+    // Release exists, and the job is re-run alone (distribution spec §7). The
+    // signing step decides inside its script.
+    expect(lines.filter((line) => IF_LINE.test(line))).toEqual([]);
+
+    const signing = stepNamed(jobBlock("release"), SIGNING_STEP_NAME);
+    const script = signing.slice(signing.indexOf("        run: |\n") + "        run: |\n".length);
+    const code = script.split("\n").filter((line) => !/^\s*(#|$)/.test(line));
+    expect(code[0]).toBe(`          ${SIGNING_GUARD}`);
+
+    // The guard as the workflow runs it (`defaults.run.shell: bash` is
+    // `bash --noprofile --norc -eo pipefail`): without the certificate it
+    // prints its line and leaves with 0 — nothing after it runs, and the step
+    // is a success, so the checksums and the Release follow; with the
+    // certificate the script goes on.
+    const guard = code[0]!.trim();
+    for (const [certificate, outcome] of [
+      ["", { printed: SIGNING_GUARD_NOTE, goesOn: false }],
+      ["certificate", { printed: "", goesOn: true }],
+    ] as const) {
+      const run = Bun.spawnSync(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", `${guard}\necho after the guard`], {
+        env: { ...process.env, APPLE_CERTIFICATE_BASE64: certificate },
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      expect(run.exitCode).toBe(0);
+      expect(run.stderr.toString()).toBe("");
+      expect(run.stdout.toString()).toBe(
+        (outcome.printed ? `${outcome.printed}\n` : "") + (outcome.goesOn ? "after the guard\n" : ""),
+      );
+    }
+  });
+});
+
+describe("release.yml and ci.yml — no condition reads the secrets context", () => {
+  // GitHub's rule (Contexts reference › Context availability): a job's `if:`
+  // gets `github, needs, vars, inputs` and a step's `if:` gets `github, needs,
+  // strategy, matrix, job, runner, env, vars, steps, inputs` — "the listed
+  // contexts are only available for the given workflow key, and may not be
+  // used anywhere else", and the `secrets` context is not listed for either. A
+  // workflow that reads a secret there anyway is refused as a workflow file
+  // issue on every push: no job starts and no message names the line. A secret
+  // reaches a step through its `env:` and the script decides.
+  test("no `if:` of either workflow references a secret, in any spelling — and the check sees the rejected form", () => {
+    // The condition release.yml carried while GitHub refused its every push:
+    // the key is recognised and its one reference is found.
+    const rejected = "if: ${{ secrets.APPLE_CERTIFICATE_BASE64 != '' }}";
+    expect(IF_LINE.test(rejected)).toBe(true);
+    expect(secretReferences(rejected).map((reference) => reference.name)).toEqual([APPLE_SECRETS[0]]);
+    expect(rejected).toMatch(/\bsecrets[.[]/i);
+
+    for (const name of ["ci.yml", "release.yml"]) {
+      const text = readFileSync(join(repoRoot, ".github", "workflows", name), "utf8");
+      // Every `if:` line, comment or not: none of them names the secrets
+      // context — dotted, bracketed or bare.
+      const conditions = text.split("\n").filter((line) => IF_LINE.test(line));
+      for (const condition of conditions) {
+        expect(secretReferences(condition)).toEqual([]);
+        expect(condition).not.toMatch(/\bsecrets\b/i);
+      }
+    }
   });
 });
 
