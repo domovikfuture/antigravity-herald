@@ -65,6 +65,41 @@ describe("parseAgyUsageOutput", () => {
     expect(snap.entries[0]!.windowKind).toBe("five_hour");
   });
 
+  test("parses TTY space-separated reset timestamps and strips spinner CR prefixes", () => {
+    const ttyRaw = [
+      "\r⠋ Fetching usage...\r⠙ Fetching usage...\rQuota:",
+      "Gemini Models          Weekly Limit Remaining     97%   2026-12-30 16:55 +03",
+      "Gemini Models          Five Hour Limit Remaining  99%   2026-12-29 06:53 +03",
+      "Claude and GPT models  Weekly Limit Remaining     100%  ",
+    ].join("\n");
+    const snap = parseAgyUsageOutput(ttyRaw);
+    expect(snap.ok).toBe(true);
+    expect(snap.raw.startsWith("Quota:")).toBe(true);
+    expect(snap.entries).toEqual([
+      {
+        group: "Gemini Models",
+        window: "Weekly Limit Remaining",
+        windowKind: "weekly",
+        remainingPercent: 97,
+        resetAt: "2026-12-30T16:55:00+03:00",
+      },
+      {
+        group: "Gemini Models",
+        window: "Five Hour Limit Remaining",
+        windowKind: "five_hour",
+        remainingPercent: 99,
+        resetAt: "2026-12-29T06:53:00+03:00",
+      },
+      {
+        group: "Claude and GPT models",
+        window: "Weekly Limit Remaining",
+        windowKind: "weekly",
+        remainingPercent: 100,
+        resetAt: null,
+      },
+    ]);
+  });
+
   test("returns ok=false on empty output and preserves raw text when unstructured", () => {
     expect(parseAgyUsageOutput("   \n  ").ok).toBe(false);
     const custom = parseAgyUsageOutput("Custom quota summary line");

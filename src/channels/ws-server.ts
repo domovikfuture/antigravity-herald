@@ -136,6 +136,8 @@ export interface WsServerOptions {
   host?: string;
   /** Maximum accepted JSON body size in bytes; default 65536. */
   maxBodyBytes?: number;
+  /** HTTP idle timeout in seconds (10..255); default 120 so slow endpoints like /api/usage and /api/doctor never drop at Bun's 10s default. */
+  idleTimeoutSec?: number;
   /**
    * Called synchronously when an orchestrator handler throws for an incoming
    * frame (must NOT be async: a rejected promise from an async listener would
@@ -159,6 +161,9 @@ interface WsClientData {
   /** While a replay is being flushed, live events buffer here instead of the socket. */
   merger: ReplayMerger | null;
 }
+
+/** Default HTTP idle timeout in seconds for Bun.serve (covers ~11s `agy usage` & `herald doctor`). */
+export const DEFAULT_HTTP_IDLE_TIMEOUT_SEC = 120;
 
 /** Upper bound for one replay window (`?after=<id>`); clients page via reconnects. */
 const REPLAY_DEFAULT_LIMIT = 500;
@@ -830,9 +835,14 @@ export async function startWsServer(opts: WsServerOptions): Promise<WsServerHand
     }
   };
 
+  const idleTimeout = Math.max(
+    10,
+    Math.min(255, Math.floor(opts.idleTimeoutSec ?? DEFAULT_HTTP_IDLE_TIMEOUT_SEC)),
+  );
   const server = Bun.serve<WsClientData>({
     hostname: host,
     port: opts.port,
+    idleTimeout,
     fetch: (req, connection) => route(req, connection),
     websocket: {
       open: (ws) => {

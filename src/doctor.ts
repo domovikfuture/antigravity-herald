@@ -1362,20 +1362,45 @@ function suggestModelId(configured: string, available: readonly string[]): strin
   if (substringMatch !== undefined) return substringMatch;
 
   const targetParts = lower.split("-").filter((part) => part.length > 0);
+  const targetSet = new Set(targetParts);
   let best: string | null = null;
-  let bestShared = 0;
+  let bestCharScore = 0;
+  let bestTokenScore = 0;
+  let bestPrefix = 0;
+  let bestExtra = Number.POSITIVE_INFINITY;
   for (const id of available) {
     const parts = id.toLowerCase().split("-").filter((part) => part.length > 0);
-    let shared = 0;
-    while (shared < targetParts.length && shared < parts.length && targetParts[shared] === parts[shared]) {
-      shared += 1;
+    let prefix = 0;
+    while (prefix < targetParts.length && prefix < parts.length && targetParts[prefix] === parts[prefix]) {
+      prefix += 1;
     }
-    if (shared > bestShared) {
-      bestShared = shared;
+    const partSet = new Set(parts);
+    let sharedTokens = 0;
+    let sharedChars = 0;
+    for (const part of targetSet) {
+      if (partSet.has(part)) {
+        sharedTokens += 1;
+        sharedChars += part.length;
+      }
+    }
+    const extra = Math.abs(parts.length - targetParts.length);
+    // Weight shared hyphen tokens by character length so substantive family names
+    // ("helium", 6 chars) beat single-digit version tokens ("4", 1 char), e.g.
+    // `gemini-4-helium-medium` -> `gemini-helium-medium` over `gemini-4-neon-medium`.
+    if (
+      sharedChars > bestCharScore ||
+      (sharedChars === bestCharScore && sharedTokens > bestTokenScore) ||
+      (sharedChars === bestCharScore && sharedTokens === bestTokenScore && prefix > bestPrefix) ||
+      (sharedChars === bestCharScore && sharedTokens === bestTokenScore && prefix === bestPrefix && extra < bestExtra)
+    ) {
+      bestCharScore = sharedChars;
+      bestTokenScore = sharedTokens;
+      bestPrefix = prefix;
+      bestExtra = extra;
       best = id;
     }
   }
-  if (best !== null && (bestShared >= 2 || (bestShared === 1 && targetParts[0]!.length >= 3))) {
+  if (best !== null && (bestTokenScore >= 2 || (bestPrefix === 1 && targetParts[0]!.length >= 3))) {
     return best;
   }
   return null;

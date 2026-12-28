@@ -1576,6 +1576,27 @@ describe("models check", () => {
     expect(check.fix).toContain('set models.hub to "gemini-4-hydrogen-low"');
   });
 
+  test("checkModels matches shared hyphen tokens across extra version segments (gemini-4-helium-medium -> gemini-helium-medium)", () => {
+    const cfg = appConfigSchema.parse({
+      models: {
+        hub: "gemini-4-helium-medium",
+        worker: "gemini-4-helium-high",
+      },
+    });
+    const check = checkModels(cfg, {
+      availableModels: [
+        { modelId: "gemini-4-neon-high" },
+        { modelId: "gemini-4-neon-medium" },
+        { modelId: "gemini-helium-high" },
+        { modelId: "gemini-helium-medium" },
+        { modelId: "gemini-helium-low" },
+      ],
+    });
+    expect(check.status).toBe("warn");
+    expect(check.detail).toContain('models.hub: "gemini-4-helium-medium" is not available (did you mean "gemini-helium-medium"?)');
+    expect(check.detail).toContain('models.worker: "gemini-4-helium-high" is not available (did you mean "gemini-helium-high"?)');
+  });
+
   test("runDoctor wires ACP models into the models check", async () => {
     const home = makeHome({ models: { hub: "gemini-4-hydrogen" } });
     const result = await runDoctor(baseOptions(home));

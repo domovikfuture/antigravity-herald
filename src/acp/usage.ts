@@ -38,7 +38,29 @@ export interface ParsedUsageSnapshot {
 }
 
 const ISO_TIMESTAMP_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
+const SPACE_TIMESTAMP_RE = /^(\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2})(?::(\d{2}))?\s+(Z|[+-]\d{2}(?::?\d{2})?)$/;
 const PERCENT_RE = /^(\d{1,3})(?:\.\d+)?%$/;
+
+/**
+ * Normalizes both ISO-8601 (`2026-12-30T13:55:21Z`) and human TTY timestamps
+ * emitted by `agy usage` (`2026-12-30 16:55 +03`) into valid ISO-8601 strings
+ * that `Date.parse` accepts uniformly across Bun and browsers.
+ */
+function normalizeResetTimestamp(raw: string): string | null {
+  const s = raw.trim();
+  if (s.length === 0) return null;
+  if (ISO_TIMESTAMP_RE.test(s)) return s;
+  const m = SPACE_TIMESTAMP_RE.exec(s);
+  if (m === null) return null;
+  const datePart = m[1]!;
+  const hmPart = m[2]!;
+  const secPart = m[3] ?? "00";
+  let tz = m[4]!;
+  if (/^[+-]\d{2}$/.test(tz)) tz = `${tz}:00`;
+  else if (/^[+-]\d{4}$/.test(tz)) tz = `${tz.slice(0, 3)}:${tz.slice(3)}`;
+  const iso = `${datePart}T${hmPart}:${secPart}${tz}`;
+  return Number.isFinite(Date.parse(iso)) ? iso : null;
+}
 
 function classifyWindowKind(label: string): UsageWindowKind {
   const lower = label.toLowerCase();
@@ -59,8 +81,20 @@ export function parseAgyUsageOutput(raw: string, fetchedAt = Date.now()): Parsed
     return { ok: false, fetchedAt, entries: [], raw: "", error: "agy usage returned no output" };
   }
 
+  // Strip carriage-return spinner frames (e.g. `\r⠋ Fetching usage...\rQuota:`)
+  // keeping only the final overwritten content on each line.
+  const cleaned = trimmed
+    .split("\n")
+    .map((line) => {
+      const noCr = line.replace(/\r+$/, "");
+      const lastCr = noCr.lastIndexOf("\r");
+      return lastCr >= 0 ? noCr.slice(lastCr + 1) : noCr;
+    })
+    .join("\n")
+    .trim();
+
   const entries: UsageQuotaEntry[] = [];
-  for (const rawLine of trimmed.split(/\r?\n/)) {
+  for (const rawLine of cleaned.split("\n")) {
     const line = rawLine.trim();
     if (line.length === 0) continue;
     const cols = line.includes("\t")
@@ -77,7 +111,7 @@ export function parseAgyUsageOutput(raw: string, fetchedAt = Date.now()): Parsed
 
     const pct = Math.max(0, Math.min(100, Number.parseInt(pctMatch[1]!, 10)));
     const rawReset = cols[3] ?? "";
-    const resetAt = ISO_TIMESTAMP_RE.test(rawReset) ? rawReset : null;
+    const resetAt = normalizeResetTimestamp(rawReset);
     entries.push({
       group,
       window,
@@ -91,7 +125,7 @@ export function parseAgyUsageOutput(raw: string, fetchedAt = Date.now()): Parsed
     ok: true,
     fetchedAt,
     entries,
-    raw: trimmed,
+    raw: cleaned,
   };
 }
 

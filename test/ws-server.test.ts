@@ -389,4 +389,10 @@ describe("ws-server POST /api/reload and dynamic getMeta", () => {
       db.close();
     }
   });
+
+  test("DEFAULT_HTTP_IDLE_TIMEOUT_SEC exceeds Bun's 10s default so slow /api/usage and /api/doctor calls complete", async () => {
+    const { DEFAULT_HTTP_IDLE_TIMEOUT_SEC } = await import("../src/channels/ws-server");
+    expect(DEFAULT_HTTP_IDLE_TIMEOUT_SEC).toBeGreaterThanOrEqual(60);
+    expect(DEFAULT_HTTP_IDLE_TIMEOUT_SEC).toBeLessThanOrEqual(255);
+  });
 });

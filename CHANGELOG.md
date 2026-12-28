@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.1] — 2026-12-29
+
+Fix 10s Bun HTTP idle timeout on slow Control Plane endpoints (/api/usage, /api/doctor), TTY agy usage timestamp parsing, and doctor model suggestions.
+
+### Fixed
+
+- **HTTP idle timeout on slow Control Plane routes** (`src/channels/ws-server.ts`): raised `Bun.serve` `idleTimeout` from Bun's 10-second default to 120 seconds (`DEFAULT_HTTP_IDLE_TIMEOUT_SEC = 120`, configurable via `idleTimeoutSec`), fixing `Empty reply from server` disconnects when cold `GET /api/usage` (~10–12s), `GET /api/doctor`, `POST /api/memory/consolidate`, or `POST /api/cron/:id/run` calls take longer than 10 seconds.
+- **TTY `agy usage` timestamp & spinner parsing** (`src/acp/usage.ts`): `parseAgyUsageOutput` now normalizes space-separated TTY reset timestamps (e.g. `2026-12-30 16:55 +03` → `2026-12-30T16:55:00+03:00`) in addition to ISO-8601 UTC strings, and strips carriage-return spinner frames before parsing.
+- **Model suggestion ranking in `herald doctor`** (`src/doctor.ts`): `suggestModelId` now weights shared hyphenated tokens by character length so model family names beat single-digit version tokens (e.g. `gemini-4-helium-medium` suggests `gemini-helium-medium` instead of `gemini-4-neon-high`).
+
 ## [0.5.0] — 2026-12-29
 
 Control Plane REST APIs, modular Workbench Web UI v3 (4 sections, Light/Dark themes, ⌘K global search, image uploads), TUI v3 interactive pickers & macOS clipboard image paste, and fast darwin-arm64 CI builds.
