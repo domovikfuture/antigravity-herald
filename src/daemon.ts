@@ -24,6 +24,7 @@ import { HubOrchestrator, type HubSource } from "./hub/orchestrator";
 import type { HubWorkflowText } from "./hub/prompt";
 import { TelegramChannel } from "./channels/telegram";
 import { startWsServer, type ConfigReloadResult, type CronReloadResult, type WsServerHandle } from "./channels/ws-server";
+import { buildDaemonWsApi } from "./daemon-api";
 import {
   CronConfigError,
   CronScheduler,
@@ -1162,11 +1163,13 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
       profile: liveConfig.profile,
       version: CLI_VERSION,
       executionMode: liveConfig.execution.mode,
+      guardrailsMode: liveConfig.guardrails.mode,
       models: {
         hub: liveConfig.models.hub,
         worker: liveConfig.models.worker,
         judge: liveConfig.models.judge,
       },
+      availableModels: orchestrator.getAvailableModels?.() ?? [],
       telegramEnabled: (liveSecrets.TELEGRAM_BOT_TOKEN ?? "").length > 0,
       mcpCount: liveMcpCount,
       projects: liveConfig.projects.map((project) => ({
@@ -1218,6 +1221,29 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
       meta: buildMeta(),
       getMeta: buildMeta,
       getUsage,
+      api: buildDaemonWsApi({
+        homeDir,
+        db,
+        orchestrator,
+        getConfig: () => liveConfig,
+        getSecrets: () => liveSecrets,
+        getSecretValues: () => liveSecretValues,
+        getScheduler: () => scheduler,
+        reloadConfig,
+        reloadCron,
+        runnerFactory: (model, name) =>
+          new deps.AgyAcpRunner({
+            command: liveConfig.acp.command,
+            guardrails: liveConfig.guardrails,
+            permissionPolicy: "deny_all",
+            secretValues: liveSecretValues,
+            cwd: homeDir,
+            model,
+            name,
+            env: withRoleMarkers(buildSafeAcpEnv(), { role: "curator", project: null }),
+            onWarning: log,
+          }),
+      }),
       wakeDispatcher: () => dispatcher.wake(),
       getTaskActivity: (id) => dispatcher.getTaskActivity(id),
       getActiveTaskSummary: (id) => dispatcher.getActiveTaskSummary(id),

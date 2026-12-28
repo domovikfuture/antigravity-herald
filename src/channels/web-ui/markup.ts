@@ -1,0 +1,409 @@
+// Semantic HTML shell for Herald Web UI v3.
+// Zero inline event handlers (CSP-safe) and clean sentence-case copy.
+
+export const WEB_UI_MARKUP = `
+  <div id="unlock-screen" class="unlock-screen">
+    <form id="unlock-form" class="unlock-card">
+      <div class="unlock-brand">
+        <span class="unlock-brand-mark" aria-hidden="true">◆</span>
+        <h1 class="unlock-title">Herald workspace</h1>
+      </div>
+      <p class="unlock-sub">
+        Enter the local daemon token from <code>~/.herald/daemon.token</code> or open this page via <code>herald ui</code>.
+      </p>
+      <label class="field-label" for="unlock-token">Daemon token</label>
+      <input
+        id="unlock-token"
+        class="text-input mono"
+        type="password"
+        autocomplete="off"
+        spellcheck="false"
+        placeholder="Paste token from daemon.token"
+        required
+      />
+      <p class="field-help">Stored in browser sessionStorage for this tab only.</p>
+      <div style="margin-top: 14px; display: flex; justify-content: flex-end;">
+        <button id="unlock-submit" type="submit" class="btn btn-primary">Connect</button>
+      </div>
+      <div id="unlock-error" class="unlock-error" role="alert" hidden></div>
+    </form>
+  </div>
+
+  <div id="app" class="app-shell" hidden>
+    <header id="topbar" class="topbar">
+      <div class="topbar-left">
+        <span class="brand-mark">
+          <span class="brand-diamond" aria-hidden="true">◆</span>
+          <span>herald</span>
+        </span>
+        <span id="profile-badge" class="badge badge-mono">default</span>
+        <span id="ws-pill" class="badge" title="WebSocket connection state">
+          <span id="ws-dot" class="status-dot offline" aria-hidden="true"></span>
+          <span id="ws-label">Offline</span>
+        </span>
+        <span id="badge-worker" class="badge badge-info badge-mono" hidden></span>
+      </div>
+
+      <nav class="topbar-center seg-nav" aria-label="Primary navigation">
+        <button type="button" class="seg-btn active" data-section-tab="workspace">Workspace</button>
+        <button type="button" class="seg-btn" data-section-tab="studio">Memory &amp; Skills</button>
+        <button type="button" class="seg-btn" data-section-tab="settings">Settings &amp; Cron</button>
+        <button type="button" class="seg-btn" data-section-tab="health">Health &amp; Logs</button>
+      </nav>
+
+      <div class="topbar-right">
+        <div id="workspace-view-tabs" class="seg-nav" aria-label="Workspace layout">
+          <button type="button" class="seg-btn active" data-view-tab="split">Split</button>
+          <button type="button" class="seg-btn" data-view-tab="chat">Chat</button>
+          <button type="button" class="seg-btn" data-view-tab="kanban">Kanban</button>
+        </div>
+        <button type="button" id="quota-quick-btn" class="btn btn-sm" title="Check Antigravity quota">Quota</button>
+        <button type="button" id="palette-open-btn" class="btn btn-sm" title="Search and quick actions">
+          <span>Search</span>
+          <span class="kbd-hint">⌘K</span>
+        </button>
+        <button type="button" id="theme-toggle-btn" class="btn btn-sm" title="Switch light or dark theme">Light</button>
+        <button type="button" id="lock-btn" class="btn btn-sm" title="Clear session token">Lock</button>
+      </div>
+    </header>
+
+    <div class="main-container">
+      <!-- Section 1: Workspace (Chat + Kanban) -->
+      <main id="workspace" class="workspace" data-view="split">
+        <section class="panel chat-panel" aria-label="Chat">
+          <div class="panel-header">
+            <div class="panel-title-group">
+              <span class="panel-title">Chat</span>
+              <span id="chat-status" class="panel-subtitle">Idle</span>
+              <span id="badge-tg" class="badge" hidden>Telegram on</span>
+              <span id="badge-skills" class="badge badge-mono" hidden>0 skills</span>
+            </div>
+            <div class="panel-actions">
+              <button type="button" id="overview-toggle-btn" class="btn btn-sm" aria-pressed="false">Overview</button>
+              <button type="button" class="btn btn-sm" data-quick-cmd="/new">New chat</button>
+              <button type="button" id="scroll-bottom-btn" class="btn btn-sm" hidden>Latest ↓</button>
+            </div>
+          </div>
+
+          <div id="overview-slot" class="overview-slot" hidden></div>
+
+          <div id="transcript" class="transcript"></div>
+
+          <div id="approvals-bar" class="approvals-bar" hidden></div>
+
+          <form id="composer-form" class="composer">
+            <div id="slash-popover" class="slash-popover" role="listbox" aria-label="Slash commands" hidden></div>
+            <div id="staged-attachments" class="staged-attachments" hidden></div>
+            <textarea
+              id="composer-input"
+              class="composer-input"
+              rows="1"
+              placeholder="Write a message, paste an image, or type / for commands..."
+            ></textarea>
+            <div class="composer-footer">
+              <div class="composer-left-tools">
+                <input id="file-upload-input" type="file" multiple hidden />
+                <button type="button" id="attach-btn" class="btn btn-sm">Attach</button>
+                <span class="composer-hint">Type / for commands · Paste or drop images · Enter to send · Shift+Enter for new line</span>
+              </div>
+              <div class="composer-right-tools">
+                <button type="button" id="stop-btn" class="btn btn-danger btn-sm" hidden>Stop</button>
+                <button id="send-btn" type="submit" class="btn btn-primary btn-sm" disabled>Send</button>
+              </div>
+            </div>
+          </form>
+        </section>
+
+        <section class="panel kanban-panel" aria-label="Kanban">
+          <div class="panel-header">
+            <div class="panel-title-group">
+              <span class="panel-title">Kanban</span>
+              <span id="kanban-count" class="badge badge-mono">0</span>
+            </div>
+            <div class="panel-actions">
+              <button type="button" id="new-task-btn" class="btn btn-primary btn-sm">+ New task</button>
+            </div>
+          </div>
+
+          <div class="kanban-controls">
+            <div id="project-filters" class="project-filters"></div>
+            <input id="kanban-search" class="text-input kanban-search" type="search" placeholder="Filter tasks..." aria-label="Filter tasks" />
+          </div>
+
+          <div id="kanban-board" class="kanban-board"></div>
+        </section>
+      </main>
+
+      <!-- Section 2: Memory & Skills Studio -->
+      <section id="view-studio" class="page-view" aria-label="Memory and Skills Studio" hidden>
+        <div class="page-inner">
+          <div class="page-head">
+            <div>
+              <h1 class="page-title">Memory &amp; Skills Studio</h1>
+              <p class="page-subtitle">Edit persona and fact files within their character budgets, manage loaded skills, and roll back changes.</p>
+            </div>
+            <button type="button" id="studio-refresh-btn" class="btn btn-sm">Refresh</button>
+          </div>
+
+          <div class="studio-grid">
+            <div class="card">
+              <div class="card-head">
+                <h2 class="card-title">Memory files</h2>
+                <div id="memory-budget-badge" class="badge badge-mono">0 / 0 chars</div>
+              </div>
+              <div id="memory-file-tabs" class="project-filters"></div>
+              <div class="quota-bar-track">
+                <div id="memory-budget-bar" class="quota-bar-fill ok" style="width:0%"></div>
+              </div>
+              <textarea id="memory-editor" class="textarea-input" rows="16" placeholder="Select a memory file to edit..."></textarea>
+              <div class="card-head">
+                <span id="memory-file-path" class="muted mono" style="font-size:11px"></span>
+                <div class="panel-actions">
+                  <button type="button" id="memory-consolidate-btn" class="btn btn-sm">Consolidate</button>
+                  <button type="button" id="memory-save-btn" class="btn btn-primary btn-sm">Save file</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-head">
+                <h2 class="card-title">Loaded skills</h2>
+                <span id="skills-total-badge" class="badge badge-mono">0</span>
+              </div>
+              <input id="skills-filter-input" class="text-input" type="search" placeholder="Filter skills by name or scope..." aria-label="Filter skills" />
+              <div id="skills-problems-box" hidden></div>
+              <div id="skills-list" style="display:flex;flex-direction:column;gap:8px;"></div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h2 class="card-title">Change ledger</h2>
+              <span class="muted" style="font-size:12px">Recent skill and memory updates with rollback snapshots</span>
+            </div>
+            <div id="skills-ledger-wrap" class="table-wrap"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Section 3: Settings, Quota, Permissions, MCP & Cron -->
+      <section id="view-settings" class="page-view" aria-label="Settings and Automation" hidden>
+        <div class="page-inner">
+          <div class="page-head">
+            <div>
+              <h1 class="page-title">Settings &amp; Automation</h1>
+              <p class="page-subtitle">Monitor Antigravity quota, tune models and guardrails, toggle MCP servers, and run scheduled jobs.</p>
+            </div>
+            <div class="panel-actions">
+              <button type="button" id="reload-config-btn" class="btn btn-sm">Reload config</button>
+              <button type="button" id="settings-refresh-btn" class="btn btn-sm">Refresh</button>
+            </div>
+          </div>
+
+          <!-- Quota Card -->
+          <div class="card">
+            <div class="card-head">
+              <h2 class="card-title">Antigravity quota</h2>
+              <button type="button" id="settings-quota-btn" class="btn btn-sm">Check quota</button>
+            </div>
+            <div id="settings-quota-body" class="muted">Click "Check quota" to load current 5-hour and weekly limits.</div>
+          </div>
+
+          <div class="two-col">
+            <!-- Models & Execution -->
+            <form id="models-form" class="card">
+              <div class="card-head">
+                <h2 class="card-title">Models &amp; execution</h2>
+                <button type="submit" id="save-models-btn" class="btn btn-primary btn-sm">Save settings</button>
+              </div>
+              <div>
+                <label class="field-label" for="setting-exec-mode">Task execution mode</label>
+                <select id="setting-exec-mode" class="select-input">
+                  <option value="gated">Gated (worker + independent judge)</option>
+                  <option value="single-pass">Single-pass (worker only)</option>
+                </select>
+              </div>
+              <div class="form-grid" id="model-roles-grid"></div>
+              <p class="field-help">Leave a model blank to use the active ACP agent default.</p>
+            </form>
+
+            <!-- Guardrails & Permission Rules -->
+            <div class="card">
+              <div class="card-head">
+                <h2 class="card-title">Permissions &amp; guardrails</h2>
+                <span id="guardrails-mode-badge" class="badge badge-info">workspace</span>
+              </div>
+              <div id="guardrails-mode-seg" class="seg-nav" role="group" aria-label="Guardrails mode">
+                <button type="button" class="seg-btn" data-guard-mode="auto">auto</button>
+                <button type="button" class="seg-btn" data-guard-mode="workspace">workspace</button>
+                <button type="button" class="seg-btn" data-guard-mode="supervised-shell">supervised-shell</button>
+                <button type="button" class="seg-btn" data-guard-mode="strict">strict</button>
+              </div>
+              <p id="guardrails-mode-desc" class="field-help"></p>
+
+              <div>
+                <div class="field-label">Allowed read paths (outside workspace)</div>
+                <div id="rules-paths" class="rule-chips" style="margin-bottom:6px"></div>
+                <form id="add-path-form" class="inline-form">
+                  <input id="add-path-input" class="text-input mono" style="flex:1;min-width:160px" placeholder="/path/to/docs or ~/notes" />
+                  <button type="submit" class="btn btn-sm">Add path</button>
+                </form>
+              </div>
+
+              <div>
+                <div class="field-label">Allowed command patterns (regex)</div>
+                <div id="rules-cmds" class="rule-chips" style="margin-bottom:6px"></div>
+                <form id="add-cmd-form" class="inline-form">
+                  <input id="add-cmd-input" class="text-input mono" style="flex:1;min-width:160px" placeholder="^bun test" />
+                  <button type="submit" class="btn btn-sm">Add pattern</button>
+                </form>
+              </div>
+            </div>
+          </div>
+
+          <!-- AI Supervisor & Approval Audit Log -->
+          <div class="card">
+            <div class="card-head">
+              <h2 class="card-title">Permissions &amp; AI Supervisor audit log</h2>
+              <button type="button" id="audit-refresh-btn" class="btn btn-sm">Refresh log</button>
+            </div>
+            <div id="audit-table-wrap" class="table-wrap"></div>
+          </div>
+
+          <!-- MCP Servers -->
+          <div class="card">
+            <div class="card-head">
+              <h2 class="card-title">MCP servers</h2>
+              <span id="mcp-total-badge" class="badge badge-mono">0</span>
+            </div>
+            <div id="mcp-table-wrap" class="table-wrap"></div>
+          </div>
+
+          <!-- Cron Jobs -->
+          <div class="card">
+            <div class="card-head">
+              <h2 class="card-title">Scheduled jobs (Cron)</h2>
+              <span id="cron-total-badge" class="badge badge-mono">0</span>
+            </div>
+            <div id="cron-table-wrap" class="table-wrap"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Section 4: Health (Doctor) & Logs -->
+      <section id="view-health" class="page-view" aria-label="Health and Logs" hidden>
+        <div class="page-inner">
+          <div class="page-head">
+            <div>
+              <h1 class="page-title">Health &amp; Logs</h1>
+              <p class="page-subtitle">Run live daemon diagnostics and inspect redacted service logs.</p>
+            </div>
+            <div class="panel-actions">
+              <button type="button" id="doctor-run-btn" class="btn btn-primary btn-sm">Run diagnostics</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h2 class="card-title">System diagnostics (herald doctor)</h2>
+              <div id="doctor-summary-badges" class="task-badges"></div>
+            </div>
+            <div id="doctor-table-wrap" class="table-wrap"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h2 class="card-title">Daemon logs (redacted)</h2>
+              <div class="panel-actions">
+                <div id="log-file-tabs" class="seg-nav"></div>
+                <input id="log-filter-input" class="text-input" style="width:180px;padding:4px 8px;font-size:12px" type="search" placeholder="Filter lines..." aria-label="Filter log lines" />
+                <button type="button" id="logs-refresh-btn" class="btn btn-sm">Refresh</button>
+              </div>
+            </div>
+            <pre id="log-viewer" class="log-viewer">Open this tab or click Refresh to load daemon logs.</pre>
+          </div>
+        </div>
+      </section>
+    </div>
+  </div>
+
+  <!-- Backdrop -->
+  <div id="drawer-backdrop" class="backdrop" hidden></div>
+
+  <!-- Task Detail Drawer -->
+  <aside id="task-drawer" class="drawer" role="dialog" aria-modal="true" aria-label="Task details" hidden>
+    <div class="drawer-header">
+      <div style="min-width:0">
+        <div id="drawer-badges" class="task-badges"></div>
+        <h2 id="drawer-title">Task</h2>
+      </div>
+      <button type="button" id="drawer-close" class="btn btn-sm">Close</button>
+    </div>
+    <div id="drawer-body" class="drawer-body"></div>
+  </aside>
+
+  <!-- New Task Modal -->
+  <div id="new-task-modal-wrap" class="modal-wrap" hidden>
+    <form id="new-task-form" class="modal-card" role="dialog" aria-modal="true" aria-label="Create task">
+      <div class="card-head">
+        <h2 class="card-title">Create task</h2>
+        <button type="button" id="new-task-cancel" class="btn btn-sm">Cancel</button>
+      </div>
+      <div>
+        <label class="field-label" for="new-task-title">Title</label>
+        <input id="new-task-title" class="text-input" required placeholder="Short summary of the task" />
+      </div>
+      <div>
+        <label class="field-label" for="new-task-body">Instructions</label>
+        <textarea id="new-task-body" class="textarea-input" rows="5" placeholder="Details, acceptance criteria, or context..."></textarea>
+      </div>
+      <div class="form-grid">
+        <div>
+          <label class="field-label" for="new-task-project">Project</label>
+          <select id="new-task-project" class="select-input"></select>
+        </div>
+        <div>
+          <label class="field-label" for="new-task-workflow">Workflow</label>
+          <select id="new-task-workflow" class="select-input">
+            <option value="gated">Gated (worker + judge)</option>
+            <option value="single-pass">Single-pass</option>
+          </select>
+        </div>
+        <div>
+          <label class="field-label" for="new-task-priority">Priority</label>
+          <input id="new-task-priority" class="text-input mono" type="number" value="0" />
+        </div>
+        <div>
+          <label class="field-label" for="new-task-depends">Depends on (task IDs, comma-separated)</label>
+          <input id="new-task-depends" class="text-input mono" placeholder="t_abc123" />
+        </div>
+      </div>
+      <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:4px;">
+        <button type="submit" id="new-task-submit" class="btn btn-primary">Create task</button>
+      </div>
+    </form>
+  </div>
+
+  <!-- ⌘K Command Palette & Global Search -->
+  <div id="palette-wrap" class="modal-wrap" hidden>
+    <div id="palette-dialog" class="modal-card palette-card" role="dialog" aria-modal="true" aria-label="Command palette and search">
+      <div class="palette-input-wrap">
+        <input id="palette-input" class="palette-input" type="search" placeholder="Search tasks, chat, memory facts, or jump to an action..." autocomplete="off" />
+        <button type="button" id="palette-close" class="btn btn-xs">Esc</button>
+      </div>
+      <div id="palette-results" class="palette-results"></div>
+    </div>
+  </div>
+
+  <!-- Image Lightbox -->
+  <div id="lightbox" class="lightbox" role="dialog" aria-modal="true" aria-label="Image preview" hidden>
+    <img id="lightbox-img" alt="Attached image preview" />
+    <div class="panel-actions">
+      <span id="lightbox-caption" class="badge badge-mono"></span>
+      <button type="button" id="lightbox-close" class="btn btn-sm">Close</button>
+    </div>
+  </div>
+
+  <!-- Toast notifications -->
+  <div id="toast-region" class="toast-region" aria-live="polite"></div>
+`;

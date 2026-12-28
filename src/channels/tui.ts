@@ -4,6 +4,7 @@
 // per-tool elapsed timers, and local commands (`/tasks`, `/ui`, `/status`,
 // `/copy`, `/clear`). Zero alt-screen (`\x1b[?1049h`) and zero mouse tracking.
 
+import * as os from "node:os";
 import * as path from "node:path";
 import type { HandleResult, HubEvent } from "../hub/orchestrator";
 import type { ApprovalRecord, TaskRecord, TaskStatus } from "../kanban/state";
@@ -29,13 +30,22 @@ import {
   parseChatInput,
   type CliChatOptions,
 } from "./cli-chat";
-import { renderTasksCard, renderUsageCard, renderWelcomeBanner, type BannerData } from "./tui-banner";
+import {
+  renderHelpCard,
+  renderPickerCard,
+  renderTasksCard,
+  renderUsageCard,
+  renderWelcomeBanner,
+  type BannerData,
+  type TuiPickerState,
+} from "./tui-banner";
 import { MultiLineEditor, createKeyParser, type TuiKey } from "./tui-editor";
 import {
   detectImageProtocol,
   extractLocalImagePathsFromMarkdown,
   extractPastedFilePaths,
   renderInlineTerminalImage,
+  saveClipboardImageMac,
 } from "./tui-images";
 import {
   renderMarkdownLines,
@@ -121,6 +131,7 @@ export interface TuiState {
   scrollOffset: number;
   expandedTools?: boolean;
   streamingItem?: Extract<TuiItem, { kind: "assistant" }> | null;
+  picker?: TuiPickerState | null;
 }
 
 export interface TuiCommandEntry {
@@ -141,7 +152,8 @@ export const TUI_COMMAND_CATALOG: ReadonlyArray<TuiCommandEntry> = [
   { cmd: "/skills", description: "List loaded skills" },
   { cmd: "/loop", description: "Manage scheduled cron jobs", needsArgs: true },
   { cmd: "/search", description: "Search chat & task history", needsArgs: true },
-  { cmd: "/model", description: "Show or switch hub model" },
+  { cmd: "/model", description: "Pick or switch hub model" },
+  { cmd: "/permissions", description: "Pick or switch permission mode" },
   { cmd: "/approve", description: "Approve pending action", needsArgs: true },
   { cmd: "/a", description: "Approve pending action (alias)", needsArgs: true },
   { cmd: "/deny", description: "Deny pending action", needsArgs: true },
@@ -697,11 +709,13 @@ function buildFooterLine(
   const left = parts.join(` ${theme.dim("·")} `);
   const hasScopedApproval =
     approvalActive && (state.pendingApprovals[0]?.suggestedRule ?? null) !== null;
-  const hints = approvalActive
-    ? hasScopedApproval
-      ? "↑/↓ select · Enter confirm · y/s/a/n"
-      : "↑/↓ select · Enter confirm · y/n"
-    : "Shift+Enter newline · Ctrl+O tools · /help";
+  const hints = state.picker != null
+    ? "↑/↓ select · Enter apply · Esc cancel"
+    : approvalActive
+      ? hasScopedApproval
+        ? "↑/↓ select · Enter confirm · y/s/a/n"
+        : "↑/↓ select · Enter confirm · y/n"
+      : "Shift+Enter newline · Ctrl+O tools · /help";
   const leftWidth = visibleWidth(left);
   if (cols >= leftWidth + hints.length + 3) {
     return `${left}${" ".repeat(cols - leftWidth - hints.length)}${theme.dim(hints)}`;
@@ -783,9 +797,22 @@ export function buildDockRows(
     remaining -= slashLines.length;
   }
 
+  // Interactive picker card (/model or /permissions)
+  let pickerLines: string[] = [];
+  if (state.picker != null && remaining >= 3) {
+    const fullPicker = renderPickerCard(state.picker, safeCols, theme);
+    if (fullPicker.length <= remaining) {
+      pickerLines = fullPicker;
+      remaining -= pickerLines.length;
+    } else {
+      pickerLines = fullPicker.slice(0, remaining);
+      remaining = 0;
+    }
+  }
+
   // Interactive bordered approval card
   let approvalLines: string[] = [];
-  if (state.pendingApprovals.length > 0 && remaining >= 1) {
+  if (pickerLines.length === 0 && state.pendingApprovals.length > 0 && remaining >= 1) {
     const fullCard = renderApprovalCard(
       state.pendingApprovals,
       safeCols,
@@ -822,11 +849,21 @@ export function buildDockRows(
     }
   }
 
-  const lines: string[] = [...streamingLines, ...approvalLines, ...slashLines];
+  const lines: string[] = [...streamingLines, ...pickerLines, ...approvalLines, ...slashLines];
   const composerFirstInputRow = lines.length + (framedComposer ? 1 : 0);
 
   if (framedComposer) {
-    const badge = state.attachments.length > 0 ? theme.sky(`📎 ${state.attachments.length}`) : "";
+    let badge = "";
+    if (state.attachments.length > 0) {
+      const chips = state.attachments
+        .slice(0, 2)
+        .map((att) => `${sanitizeSingleLine(att.name)} (${formatBytes(att.bytes)})`)
+        .join(", ");
+      const extra = state.attachments.length > 2 ? ` +${state.attachments.length - 2}` : "";
+      const rawBadge = `📎 ${chips}${extra} · Esc clear`;
+      const maxBadgeCols = Math.max(8, safeCols - 8);
+      badge = theme.sky(truncateAnsi(rawBadge, maxBadgeCols));
+    }
     if (badge.length > 0 && safeCols >= 12) {
       const titleWidth = visibleWidth(badge);
       const fillCount = Math.max(0, safeCols - 5 - titleWidth);
@@ -916,22 +953,6 @@ function mapPendingToRecord(approval: {
   };
 }
 
-function formatHelpText(): string {
-  const lines = [
-    "Keys:",
-    "  Enter send · Shift+Enter / Alt+Enter / Ctrl+J / \\+Enter newline",
-    "  Tab complete slash command · ↑/↓ navigate history, palette, or approval card",
-    "  Ctrl+O toggle tool call details · Alt+Y approve · Alt+N deny",
-    "  Ctrl+C clear draft / exit · Ctrl+D exit · Ctrl+L clear & reprint banner",
-    "Commands:",
-  ];
-  const cmdWidth = Math.max(...TUI_COMMAND_CATALOG.map((e) => e.cmd.length));
-  for (const entry of TUI_COMMAND_CATALOG) {
-    lines.push(`  ${entry.cmd.padEnd(cmdWidth, " ")}  ${entry.description}`);
-  }
-  return lines.join("\n");
-}
-
 function formatHistoryDivider(cols: number, theme: TuiTheme): string {
   const label = "─── recent history ───";
   if (cols >= visibleWidth(label)) return theme.dim(label);
@@ -988,6 +1009,7 @@ export async function runTuiChat(opts: CliChatOptions): Promise<number> {
     scrollOffset: 0,
     expandedTools: false,
     streamingItem: null,
+    picker: null,
   };
 
   let exitCode = CHAT_EXIT_OK;
@@ -1600,6 +1622,203 @@ export async function runTuiChat(opts: CliChatOptions): Promise<number> {
     }
   };
 
+  const PERMISSION_MODE_DESCRIPTIONS: Record<string, string> = {
+    auto: "Autonomous inside workspace + AI supervisor for grey-zone requests",
+    workspace: "Auto-allow workspace edits; ask human for shell/outside-workspace",
+    "supervised-shell": "Ask human before every shell command",
+    strict: "Ask human before every write and shell action",
+  };
+
+  const openModelPicker = async (): Promise<void> => {
+    try {
+      const res = await fetch(`http://${host}:${opts.port}/api/config`, { headers: authHeaders });
+      if (cleanedUp) return;
+      if (!res.ok) {
+        sendFrame({ type: "command", command: "/model" });
+        return;
+      }
+      const data = (await res.json()) as {
+        models?: { hub?: string };
+        availableModels?: string[];
+      };
+      const currentHub = typeof data.models?.hub === "string" ? data.models.hub : "";
+      const available = Array.isArray(data.availableModels)
+        ? data.availableModels.filter((m): m is string => typeof m === "string" && m.length > 0)
+        : [];
+      const seen = new Set<string>();
+      const options: TuiPickerState["options"] = [
+        {
+          value: "",
+          label: "(agent default)",
+          description: "Use the ACP agent's active default model",
+          current: currentHub.length === 0,
+        },
+      ];
+      if (currentHub.length > 0 && !seen.has(currentHub)) {
+        seen.add(currentHub);
+        options.push({ value: currentHub, label: currentHub, current: true });
+      }
+      for (const id of available) {
+        if (seen.has(id)) continue;
+        seen.add(id);
+        options.push({ value: id, label: id, current: id === currentHub });
+      }
+      const initialIdx = Math.max(0, options.findIndex((o) => o.current));
+      state.picker = {
+        kind: "model",
+        title: "Select Hub Model",
+        subtitle:
+          available.length > 0
+            ? `${available.length} available models from ACP`
+            : "Start a chat turn once to populate available ACP models, or run /model <id>",
+        options,
+        selectedIndex: initialIdx,
+      };
+      scheduleRender();
+    } catch {
+      if (!cleanedUp) sendFrame({ type: "command", command: "/model" });
+    }
+  };
+
+  const applyPermissionMode = async (mode: string): Promise<void> => {
+    try {
+      const res = await fetch(`http://${host}:${opts.port}/api/config`, {
+        method: "PATCH",
+        headers: { ...authHeaders, "content-type": "application/json" },
+        body: JSON.stringify({ guardrailsMode: mode }),
+      });
+      if (cleanedUp) return;
+      const body = (await res.json()) as { ok?: boolean; error?: string };
+      if (!res.ok || !body.ok) {
+        commitLines(
+          formatNoticeBlock(
+            `failed to set permission mode: ${body.error ?? `HTTP ${res.status}`}`,
+            getSize().cols,
+            theme,
+            "error",
+          ),
+        );
+        return;
+      }
+      liveItemsCommitted = true;
+      commitLines(formatNoticeBlock(`✓ permission mode set to "${mode}"`, getSize().cols, theme, "system"));
+      void fetchStatus();
+    } catch {
+      if (!cleanedUp) {
+        commitLines(formatNoticeBlock("failed to update permission mode", getSize().cols, theme, "error"));
+      }
+    }
+  };
+
+  const openPermissionsPicker = async (arg: string): Promise<void> => {
+    const trimmed = arg.trim().toLowerCase();
+    if (trimmed.length > 0) {
+      if (!(trimmed in PERMISSION_MODE_DESCRIPTIONS)) {
+        commitLines(
+          formatNoticeBlock(
+            `unknown mode "${trimmed}" (expected auto|workspace|supervised-shell|strict)`,
+            getSize().cols,
+            theme,
+            "error",
+          ),
+        );
+        return;
+      }
+      await applyPermissionMode(trimmed);
+      return;
+    }
+    let currentMode = "workspace";
+    try {
+      const res = await fetch(`http://${host}:${opts.port}/api/config`, { headers: authHeaders });
+      if (res.ok) {
+        const data = (await res.json()) as { guardrails?: { mode?: string } };
+        if (typeof data.guardrails?.mode === "string") currentMode = data.guardrails.mode;
+      }
+    } catch {
+      // Fall back to default highlight.
+    }
+    if (cleanedUp) return;
+    const modes = ["auto", "workspace", "supervised-shell", "strict"] as const;
+    const options = modes.map((mode) => ({
+      value: mode,
+      label: mode,
+      description: PERMISSION_MODE_DESCRIPTIONS[mode],
+      current: mode === currentMode,
+    }));
+    state.picker = {
+      kind: "permissions",
+      title: "Select Permission Mode",
+      subtitle: `Current mode: ${currentMode}`,
+      options,
+      selectedIndex: Math.max(0, options.findIndex((o) => o.current)),
+    };
+    scheduleRender();
+  };
+
+  const applyPickerSelection = async (): Promise<void> => {
+    const picker = state.picker;
+    if (picker == null) return;
+    const selected = picker.options[picker.selectedIndex];
+    state.picker = null;
+    scheduleRender();
+    if (!selected) return;
+
+    if (picker.kind === "permissions") {
+      await applyPermissionMode(selected.value);
+      return;
+    }
+    try {
+      const res = await fetch(`http://${host}:${opts.port}/api/config`, {
+        method: "PATCH",
+        headers: { ...authHeaders, "content-type": "application/json" },
+        body: JSON.stringify({ models: { hub: selected.value } }),
+      });
+      if (cleanedUp) return;
+      const body = (await res.json()) as { ok?: boolean; error?: string; liveModelApplied?: boolean };
+      if (!res.ok || !body.ok) {
+        commitLines(
+          formatNoticeBlock(
+            `failed to switch model: ${body.error ?? `HTTP ${res.status}`}`,
+            getSize().cols,
+            theme,
+            "error",
+          ),
+        );
+        return;
+      }
+      liveItemsCommitted = true;
+      const label = selected.value.length > 0 ? selected.value : "(agent default)";
+      const suffix = body.liveModelApplied ? " (applied live)" : " (applies on next session)";
+      commitLines(formatNoticeBlock(`✓ hub model set to ${label}${suffix}`, getSize().cols, theme, "system"));
+      void fetchStatus();
+    } catch {
+      if (!cleanedUp) {
+        commitLines(formatNoticeBlock("failed to switch hub model", getSize().cols, theme, "error"));
+      }
+    }
+  };
+
+  const handlePasteClipboardImage = async (): Promise<void> => {
+    const defaultInbox = path.join(os.homedir(), ".herald", "inbox");
+    const saved = opts.pasteClipboardImage
+      ? await opts.pasteClipboardImage()
+      : await saveClipboardImageMac(defaultInbox);
+    if (cleanedUp) return;
+    if (saved === null) {
+      commitLines(
+        formatNoticeBlock(
+          "no image found in clipboard (paste a file path or use /attach <path>)",
+          getSize().cols,
+          theme,
+          "system",
+        ),
+      );
+      return;
+    }
+    stagePastedFiles([saved]);
+    scheduleRender();
+  };
+
   const handleLocalTasks = async (): Promise<void> => {
     try {
       const res = await fetch(`http://${host}:${opts.port}/api/tasks`, { headers: authHeaders });
@@ -1760,7 +1979,15 @@ export async function runTuiChat(opts: CliChatOptions): Promise<number> {
         }
         if (lower === "/help") {
           liveItemsCommitted = true;
-          commitLines([...formatNoticeBlock(formatHelpText(), getSize().cols, theme, "system"), ""]);
+          commitLines([...renderHelpCard(getSize().cols, theme), ""]);
+          break;
+        }
+        if (lower === "/model") {
+          await openModelPicker();
+          break;
+        }
+        if (lower === "/permissions" || lower.startsWith("/permissions ")) {
+          await openPermissionsPicker(parsed.command.trim().slice("/permissions".length));
           break;
         }
         if (lower === "/tasks") {
@@ -2115,6 +2342,31 @@ export async function runTuiChat(opts: CliChatOptions): Promise<number> {
   };
 
   const handleKey = (key: TuiKey): void => {
+    // 0. Interactive picker card (/model or /permissions) takes precedence.
+    if (state.picker !== null && state.picker !== undefined) {
+      const count = state.picker.options.length;
+      if (key.type === "up" && count > 0) {
+        state.picker.selectedIndex = (state.picker.selectedIndex - 1 + count) % count;
+        scheduleRender();
+        return;
+      }
+      if (key.type === "down" && count > 0) {
+        state.picker.selectedIndex = (state.picker.selectedIndex + 1) % count;
+        scheduleRender();
+        return;
+      }
+      if (key.type === "enter") {
+        void applyPickerSelection();
+        return;
+      }
+      if (key.type === "escape" || (key.type === "ctrl" && key.key === "c")) {
+        state.picker = null;
+        scheduleRender();
+        return;
+      }
+      return;
+    }
+
     const slashMatches = slashDismissed ? [] : matchSlashCommandEntries(editor.value);
     const slashOpen = slashMatches.length > 0;
     const approvalCardInteractive =
@@ -2296,7 +2548,13 @@ export async function runTuiChat(opts: CliChatOptions): Promise<number> {
       case "tab":
       case "page_up":
       case "page_down":
+        break;
       case "escape":
+        if (editor.isEmpty && state.attachments.length > 0) {
+          state.attachments.length = 0;
+          commitLines(formatNoticeBlock("cleared staged attachments", getSize().cols, theme, "system"));
+          scheduleRender();
+        }
         break;
       case "alt":
         if (key.key === "y") {
@@ -2351,6 +2609,8 @@ export async function runTuiChat(opts: CliChatOptions): Promise<number> {
           }
         } else if (key.key === "l") {
           redrawScreenPreservingTurn();
+        } else if (key.key === "v") {
+          void handlePasteClipboardImage();
         } else if (key.key === "c") {
           if (!editor.isEmpty) {
             editor.clear();

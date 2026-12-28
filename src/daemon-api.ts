@@ -1,0 +1,755 @@
+// Live daemon Control Plane wiring (`WsApiDeps`) backing Herald Web UI v3 and
+// TUI v3 interactive pickers, Memory & Skills Studio, Settings/Permissions/MCP/
+// Cron management, Global Search, Doctor diagnostics, and redacted Logs.
+
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import * as path from "node:path";
+import type { Database } from "bun:sqlite";
+import {
+  ConfigError,
+  type AppConfig,
+  type McpPermissionDecision,
+} from "./config";
+import { mutateConfig } from "./config-store";
+import { formatMcpVarStatus, mergeMcpServers } from "./acp/mcp";
+import { buildSafeAcpEnv } from "./acp/env";
+import { AgyAcpRunner, type AgentRunner } from "./acp/runner";
+import { jobKind, formatInterval } from "./cron/manager";
+import type { CronScheduler } from "./cron/scheduler";
+import { runDoctor, type DoctorResult } from "./doctor";
+import type { HubOrchestrator } from "./hub/orchestrator";
+import {
+  createProjectMemoryFile,
+  isMemoryFileKind,
+  isMemoryNearlyFull,
+  loadMemoryFiles,
+  loadProjectMemory,
+  memoryContributionChars,
+  memoryFilePath,
+  memoryLimit,
+  memoryPercentOf,
+  projectMemoryPath,
+  writeMemoryFileAtomic,
+} from "./memory";
+import { consolidateMemory, memorySkillIdFromLabel, rollbackMemoryFile, runConsolidateSession } from "./memory/consolidate";
+import { redactSecrets } from "./redact";
+import { loadFactDocuments, searchHub, type SearchKind } from "./search";
+import { rollbackSkill, setSkillDisabled } from "./skills/apply";
+import { pinSkill, unpinSkill } from "./skills/curator";
+import { appendLedger, newLedgerId, readLedger, writeFileBackup } from "./skills/ledger";
+import { withRoleMarkers } from "./skills/roles";
+import { loadSkillCatalog } from "./skills/store";
+import { readUsage } from "./skills/usage";
+import { errorMessage } from "./util";
+import { CLI_VERSION } from "./version";
+import {
+  describeConfigError,
+  readDaemonLogs,
+  type ConfigApiSnapshot,
+  type ConfigPatchInput,
+  type CronApiJob,
+  type MemoryFileItem,
+  type ModelRole,
+  type PermissionRuleMutationInput,
+  type SkillsApiSnapshot,
+  type WsApiDeps,
+} from "./channels/ws-api";
+import type { ConfigReloadResult, CronReloadResult } from "./channels/ws-server";
+
+export interface BuildDaemonWsApiDeps {
+  homeDir: string;
+  db: Database;
+  orchestrator: HubOrchestrator;
+  getConfig: () => AppConfig;
+  getSecrets: () => Record<string, string>;
+  getSecretValues: () => string[];
+  getScheduler: () => CronScheduler | null;
+  reloadConfig: () => ConfigReloadResult;
+  reloadCron: () => CronReloadResult;
+  runnerFactory?: (model: string | undefined, name: string) => AgentRunner;
+}
+
+function rawGuardrailsContainer(root: Record<string, unknown>, projectSlug?: string): Record<string, unknown> {
+  if (projectSlug === undefined) {
+    if (root.guardrails === null || typeof root.guardrails !== "object" || Array.isArray(root.guardrails)) {
+      root.guardrails = {};
+    }
+    return root.guardrails as Record<string, unknown>;
+  }
+  const projects = Array.isArray(root.projects) ? (root.projects as Array<Record<string, unknown>>) : [];
+  const project = projects.find((entry) => entry && typeof entry === "object" && entry.slug === projectSlug);
+  if (!project) {
+    throw new ConfigError(`unknown project "${projectSlug}"`);
+  }
+  if (project.guardrails === null || typeof project.guardrails !== "object" || Array.isArray(project.guardrails)) {
+    project.guardrails = {};
+  }
+  return project.guardrails as Record<string, unknown>;
+}
+
+function getRawStringArray(container: Record<string, unknown>, field: string): string[] {
+  const val = container[field];
+  if (!Array.isArray(val)) return [];
+  return val.filter((item): item is string => typeof item === "string");
+}
+
+function mcpSummary(entry: AppConfig["mcpServers"][number]): string {
+  if (entry.type === "stdio") {
+    return [entry.command, ...entry.args].join(" ");
+  }
+  return entry.url;
+}
+
+export function buildDaemonWsApi(deps: BuildDaemonWsApiDeps): WsApiDeps {
+  const { homeDir, db, orchestrator } = deps;
+
+  const getConfigSnapshot = (): ConfigApiSnapshot => {
+    const cfg = deps.getConfig();
+    const secrets = deps.getSecrets();
+    const secretVals = deps.getSecretValues();
+    const mcpServers: ConfigApiSnapshot["mcpServers"] = [];
+
+    for (const s of cfg.mcpServers) {
+      mcpServers.push({
+        name: s.name,
+        transport: s.type,
+        enabled: s.enabled,
+        roles: [...s.roles],
+        projectSlug: null,
+        summary: redactSecrets(mcpSummary(s), secretVals),
+        vars: formatMcpVarStatus(s, secrets),
+      });
+    }
+    for (const p of cfg.projects) {
+      for (const s of p.mcpServers ?? []) {
+        mcpServers.push({
+          name: s.name,
+          transport: s.type,
+          enabled: s.enabled,
+          roles: [...s.roles],
+          projectSlug: p.slug,
+          summary: redactSecrets(mcpSummary(s), secretVals),
+          vars: formatMcpVarStatus(s, secrets),
+        });
+      }
+    }
+
+    return {
+      profile: cfg.profile,
+      version: CLI_VERSION,
+      executionMode: cfg.execution.mode,
+      models: { ...cfg.models },
+      availableModels: orchestrator.getAvailableModels?.() ?? [],
+      guardrails: {
+        ...cfg.guardrails,
+        autoAllowSafeTools: [...cfg.guardrails.autoAllowSafeTools],
+        allowedReadPaths: [...cfg.guardrails.allowedReadPaths],
+        allowCommandPatterns: [...cfg.guardrails.allowCommandPatterns],
+        mcpPolicy: { ...cfg.guardrails.mcpPolicy },
+        requireApprovalPatterns: [...cfg.guardrails.requireApprovalPatterns],
+        denyPatterns: [...cfg.guardrails.denyPatterns],
+      },
+      projects: cfg.projects.map((p) => ({
+        slug: p.slug,
+        name: p.name,
+        defaultBranch: p.defaultBranch,
+        paths: [...p.paths],
+        ...(p.guardrails !== undefined ? { guardrails: p.guardrails } : {}),
+      })),
+      mcpServers,
+      skillsEnabled: cfg.skills.enabled,
+    };
+  };
+
+  const patchConfig = async (
+    patch: ConfigPatchInput,
+  ): Promise<{ ok: true; config: ConfigApiSnapshot; reload: ConfigReloadResult; liveModelApplied?: boolean } | { ok: false; error: string }> => {
+    try {
+      let liveModelApplied: boolean | undefined;
+      if (patch.models?.hub !== undefined) {
+        const currentHub = deps.getConfig().models.hub;
+        if (patch.models.hub !== currentHub && typeof orchestrator.applyLiveHubModel === "function") {
+          const live = await orchestrator.applyLiveHubModel(patch.models.hub);
+          if (!live.ok) {
+            return { ok: false, error: live.reason === "hub_busy" ? "Cannot switch hub model while a turn is running." : (live.reason ?? "Failed to switch hub model") };
+          }
+          liveModelApplied = live.applied;
+        }
+      }
+
+      mutateConfig(homeDir, (root) => {
+        if (patch.executionMode !== undefined) {
+          const exec =
+            root.execution !== null && typeof root.execution === "object" && !Array.isArray(root.execution)
+              ? { ...(root.execution as Record<string, unknown>) }
+              : {};
+          exec.mode = patch.executionMode;
+          root.execution = exec;
+        }
+        if (patch.guardrailsMode !== undefined) {
+          const container = rawGuardrailsContainer(root, patch.projectSlug);
+          container.mode = patch.guardrailsMode;
+        }
+        if (patch.models !== undefined) {
+          const models =
+            root.models !== null && typeof root.models === "object" && !Array.isArray(root.models)
+              ? { ...(root.models as Record<string, unknown>) }
+              : {};
+          for (const [role, value] of Object.entries(patch.models) as Array<[ModelRole, string]>) {
+            models[role] = value;
+          }
+          root.models = models;
+        }
+      });
+
+      const reload = deps.reloadConfig();
+      if (!reload.ok) {
+        return { ok: false, error: reload.error };
+      }
+      return { ok: true, config: getConfigSnapshot(), reload, liveModelApplied };
+    } catch (err) {
+      return { ok: false, error: describeConfigError(err) };
+    }
+  };
+
+  const mutatePermissionRule = (
+    op: "add" | "remove",
+    input: PermissionRuleMutationInput,
+  ): { ok: true; config: ConfigApiSnapshot; reload: ConfigReloadResult } | { ok: false; error: string } => {
+    try {
+      mutateConfig(homeDir, (root) => {
+        const container = rawGuardrailsContainer(root, input.projectSlug);
+        if (input.kind === "allowedReadPaths") {
+          const target = (input.value ?? "").trim();
+          if (target.length === 0) throw new ConfigError("path is required");
+          const current = getRawStringArray(container, "allowedReadPaths");
+          if (op === "add") {
+            if (!current.includes(target)) container.allowedReadPaths = [...current, target];
+          } else {
+            if (!current.includes(target)) throw new ConfigError(`allowed read path "${target}" not found`);
+            container.allowedReadPaths = current.filter((item) => item !== target);
+          }
+        } else if (input.kind === "allowCommandPatterns") {
+          const regex = (input.value ?? "").trim();
+          if (regex.length === 0) throw new ConfigError("regex pattern is required");
+          if (op === "add") {
+            try {
+              new RegExp(regex);
+            } catch (err) {
+              throw new ConfigError(`invalid regex "${regex}": ${errorMessage(err)}`);
+            }
+          }
+          const current = getRawStringArray(container, "allowCommandPatterns");
+          if (op === "add") {
+            if (!current.includes(regex)) container.allowCommandPatterns = [...current, regex];
+          } else {
+            if (!current.includes(regex)) throw new ConfigError(`command pattern "${regex}" not found`);
+            container.allowCommandPatterns = current.filter((item) => item !== regex);
+          }
+        } else {
+          const key = (input.key ?? "").trim();
+          if (key.length === 0) throw new ConfigError("mcpPolicy key is required");
+          const current =
+            container.mcpPolicy !== null && typeof container.mcpPolicy === "object" && !Array.isArray(container.mcpPolicy)
+              ? { ...(container.mcpPolicy as Record<string, unknown>) }
+              : {};
+          if (op === "add") {
+            if (input.decision !== "allow" && input.decision !== "ask" && input.decision !== "deny") {
+              throw new ConfigError("decision must be allow, ask, or deny");
+            }
+            current[key] = input.decision as McpPermissionDecision;
+          } else {
+            if (!(key in current)) throw new ConfigError(`mcpPolicy key "${key}" not found`);
+            delete current[key];
+          }
+          container.mcpPolicy = current;
+        }
+      });
+      const reload = deps.reloadConfig();
+      if (!reload.ok) return { ok: false, error: reload.error };
+      return { ok: true, config: getConfigSnapshot(), reload };
+    } catch (err) {
+      return { ok: false, error: describeConfigError(err) };
+    }
+  };
+
+  const toggleMcpServer = (
+    name: string,
+    enabled: boolean,
+    projectSlug?: string,
+  ): { ok: true; config: ConfigApiSnapshot; reload: ConfigReloadResult } | { ok: false; error: string } => {
+    try {
+      mutateConfig(homeDir, (root) => {
+        if (projectSlug === undefined) {
+          const list = Array.isArray(root.mcpServers) ? (root.mcpServers as Array<Record<string, unknown>>) : [];
+          const target = list.find((item) => item && typeof item === "object" && item.name === name);
+          if (!target) throw new ConfigError(`MCP server "${name}" not found`);
+          target.enabled = enabled;
+          root.mcpServers = list;
+        } else {
+          const projects = Array.isArray(root.projects) ? (root.projects as Array<Record<string, unknown>>) : [];
+          const project = projects.find((entry) => entry && typeof entry === "object" && entry.slug === projectSlug);
+          if (!project) throw new ConfigError(`unknown project "${projectSlug}"`);
+          const list = Array.isArray(project.mcpServers) ? (project.mcpServers as Array<Record<string, unknown>>) : [];
+          const existing = list.find((item) => item && typeof item === "object" && item.name === name);
+          if (existing) {
+            existing.enabled = enabled;
+          } else {
+            const cfg = deps.getConfig();
+            const merged = mergeMcpServers(cfg.mcpServers, cfg.projects.find((p) => p.slug === projectSlug)?.mcpServers);
+            const match = merged.find((s) => s.name === name);
+            if (!match) throw new ConfigError(`MCP server "${name}" not found`);
+            list.push({ ...match, enabled });
+          }
+          project.mcpServers = list;
+        }
+      });
+      const reload = deps.reloadConfig();
+      if (!reload.ok) return { ok: false, error: reload.error };
+      return { ok: true, config: getConfigSnapshot(), reload };
+    } catch (err) {
+      return { ok: false, error: describeConfigError(err) };
+    }
+  };
+
+  const listCronJobs = (): CronApiJob[] => {
+    const scheduler = deps.getScheduler();
+    const secretVals = deps.getSecretValues();
+    if (scheduler !== null) {
+      return scheduler.listJobs().map(({ job, state }) => ({
+        id: job.id,
+        kind: jobKind(job),
+        schedule: job.intervalSec !== undefined ? `every ${formatInterval(job.intervalSec)}` : (job.cron ?? ""),
+        projectSlug: job.project ?? null,
+        paused: job.paused === true,
+        deliver: job.deliver ?? null,
+        lastStatus: state?.lastStatus ?? null,
+        lastRunAt: state?.lastRunAt ?? null,
+        nextRunAt: state?.nextRunAt ?? null,
+        lastError: state?.lastError ? redactSecrets(state.lastError, secretVals) : null,
+        preview: redactSecrets((job.scriptCommand ?? job.monitorCommand ?? job.prompt ?? "").slice(0, 140), secretVals),
+      }));
+    }
+    return deps.getConfig().cronJobs.map((job) => ({
+      id: job.id,
+      kind: jobKind(job),
+      schedule: job.intervalSec !== undefined ? `every ${formatInterval(job.intervalSec)}` : (job.cron ?? ""),
+      projectSlug: job.project ?? null,
+      paused: job.paused === true,
+      deliver: job.deliver ?? null,
+      lastStatus: null,
+      lastRunAt: null,
+      nextRunAt: null,
+      lastError: null,
+      preview: redactSecrets((job.scriptCommand ?? job.monitorCommand ?? job.prompt ?? "").slice(0, 140), secretVals),
+    }));
+  };
+
+  const runCronJob = async (id: string): Promise<{ ok: true; status: string; detail?: string } | { ok: false; error: string }> => {
+    const scheduler = deps.getScheduler();
+    if (scheduler === null) return { ok: false, error: "cron scheduler is not running" };
+    try {
+      const result = await scheduler.tickJob(id);
+      return {
+        ok: true,
+        status: result.status,
+        detail: result.error ? redactSecrets(result.error, deps.getSecretValues()) : undefined,
+      };
+    } catch (err) {
+      return { ok: false, error: redactSecrets(errorMessage(err), deps.getSecretValues()) };
+    }
+  };
+
+  const setCronJobPaused = (
+    id: string,
+    paused: boolean,
+  ): { ok: true; jobs: CronApiJob[]; reload: CronReloadResult } | { ok: false; error: string } => {
+    try {
+      mutateConfig(homeDir, (root) => {
+        const jobs = Array.isArray(root.cronJobs) ? (root.cronJobs as Array<Record<string, unknown>>) : [];
+        const target = jobs.find((j) => j && typeof j === "object" && j.id === id);
+        if (!target) throw new ConfigError(`cron job "${id}" not found`);
+        if (paused) target.paused = true;
+        else delete target.paused;
+        root.cronJobs = jobs;
+      });
+      const reload = deps.reloadCron();
+      if (!reload.ok) return { ok: false, error: reload.error };
+      return { ok: true, jobs: listCronJobs(), reload };
+    } catch (err) {
+      return { ok: false, error: describeConfigError(err) };
+    }
+  };
+
+  const buildMemoryItem = (target: string): MemoryFileItem | null => {
+    const cfg = deps.getConfig();
+    if (isMemoryFileKind(target)) {
+      const loaded = loadMemoryFiles(homeDir, cfg);
+      const status = loaded.files.find((f) => f.kind === target);
+      if (!status) return null;
+      const filePath = memoryFilePath(homeDir, target);
+      let raw = "";
+      if (status.exists && !status.unreadable) {
+        try {
+          raw = readFileSync(filePath, "utf8");
+        } catch {
+          raw = "";
+        }
+      }
+      const chars = status.chars;
+      const limit = status.limit;
+      return {
+        target,
+        kind: target,
+        projectSlug: null,
+        label: `${target}.md`,
+        path: filePath,
+        raw,
+        chars,
+        limit,
+        percent: memoryPercentOf(chars, limit),
+        nearlyFull: isMemoryNearlyFull(chars, limit),
+        exists: status.exists,
+        unreadable: status.unreadable,
+      };
+    }
+    if (target.startsWith("project:")) {
+      const slug = target.slice("project:".length);
+      if (!cfg.projects.some((p) => p.slug === slug)) return null;
+      const status = loadProjectMemory(homeDir, slug, cfg);
+      const filePath = projectMemoryPath(homeDir, slug);
+      let raw = "";
+      if (status.exists && !status.unreadable) {
+        try {
+          raw = readFileSync(filePath, "utf8");
+        } catch {
+          raw = "";
+        }
+      }
+      return {
+        target,
+        kind: "project",
+        projectSlug: slug,
+        label: `projects/${slug}/memory.md`,
+        path: filePath,
+        raw,
+        chars: status.chars,
+        limit: status.limit,
+        percent: memoryPercentOf(status.chars, status.limit),
+        nearlyFull: isMemoryNearlyFull(status.chars, status.limit),
+        exists: status.exists,
+        unreadable: status.unreadable,
+      };
+    }
+    return null;
+  };
+
+  const listMemory = (): MemoryFileItem[] => {
+    const cfg = deps.getConfig();
+    const out: MemoryFileItem[] = [];
+    for (const kind of ["soul", "user", "memory"] as const) {
+      const item = buildMemoryItem(kind);
+      if (item) out.push(item);
+    }
+    for (const project of cfg.projects) {
+      const item = buildMemoryItem(`project:${project.slug}`);
+      if (item) out.push(item);
+    }
+    return out;
+  };
+
+  const writeMemory = (target: string, content: string): { ok: true; file: MemoryFileItem } | { ok: false; error: string } => {
+    const cfg = deps.getConfig();
+    let filePath: string;
+    let limit: number;
+    let label: string;
+    let ledgerSkillId: string | null = null;
+
+    if (isMemoryFileKind(target)) {
+      filePath = memoryFilePath(homeDir, target);
+      limit = memoryLimit(cfg, target);
+      label = `${target}.md`;
+      if (target === "user" || target === "memory") {
+        ledgerSkillId = memorySkillIdFromLabel(label);
+      }
+    } else if (target.startsWith("project:")) {
+      const slug = target.slice("project:".length);
+      if (!cfg.projects.some((p) => p.slug === slug)) {
+        return { ok: false, error: `unknown project "${slug}"` };
+      }
+      filePath = projectMemoryPath(homeDir, slug);
+      if (!existsSync(filePath)) {
+        createProjectMemoryFile(homeDir, slug);
+      }
+      limit = cfg.memory.projectMaxChars;
+      label = `projects/${slug}/memory.md`;
+      ledgerSkillId = memorySkillIdFromLabel(label);
+    } else {
+      return { ok: false, error: `invalid memory target "${target}"` };
+    }
+
+    const chars = memoryContributionChars(content);
+    if (chars > limit) {
+      return { ok: false, error: `${label} exceeds its character budget (${chars}/${limit} chars). Trim entries or consolidate first.` };
+    }
+
+    try {
+      const previous = existsSync(filePath) ? readFileSync(filePath, "utf8") : null;
+      mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
+      writeMemoryFileAtomic(filePath, content);
+      if (ledgerSkillId !== null && previous !== null && previous !== content) {
+        try {
+          const ledgerId = newLedgerId();
+          const backup = writeFileBackup(homeDir, ledgerSkillId, ledgerId, {
+            version: 1,
+            kind: "memory_consolidate",
+            skillId: ledgerSkillId,
+            target: filePath,
+            label,
+            content: previous,
+          });
+          appendLedger(homeDir, {
+            id: ledgerId,
+            action: "memory_consolidate",
+            actor: "user",
+            skillId: ledgerSkillId,
+            backup,
+            summary: `edited ${label} in Web UI Studio`,
+          });
+        } catch {
+          // Backup ledger failure is best-effort; file was already safely written.
+        }
+      }
+      const updated = buildMemoryItem(target);
+      if (!updated) return { ok: false, error: "failed to reload updated memory file" };
+      return { ok: true, file: updated };
+    } catch (err) {
+      return { ok: false, error: errorMessage(err) };
+    }
+  };
+
+  const runMemoryConsolidate = async (
+    target: string,
+    dryRun = false,
+  ): Promise<{ ok: true; summary: string; charsBefore?: number; charsAfter?: number; file?: MemoryFileItem } | { ok: false; error: string }> => {
+    const cfg = deps.getConfig();
+    if (target === "soul") {
+      return { ok: false, error: "soul.md is your persona prompt and cannot be auto-consolidated." };
+    }
+    let filePath: string;
+    let label: string;
+    let limit: number;
+    if (target === "user" || target === "memory") {
+      filePath = memoryFilePath(homeDir, target);
+      label = `${target}.md`;
+      limit = memoryLimit(cfg, target);
+    } else if (target.startsWith("project:")) {
+      const slug = target.slice("project:".length);
+      if (!cfg.projects.some((p) => p.slug === slug)) {
+        return { ok: false, error: `unknown project "${slug}"` };
+      }
+      filePath = projectMemoryPath(homeDir, slug);
+      label = `projects/${slug}/memory.md`;
+      limit = cfg.memory.projectMaxChars;
+    } else {
+      return { ok: false, error: `invalid memory target "${target}"` };
+    }
+
+    const runnerFactory =
+      deps.runnerFactory ??
+      ((model: string | undefined, name: string) =>
+        new AgyAcpRunner({
+          command: cfg.acp.command,
+          guardrails: cfg.guardrails,
+          permissionPolicy: "deny_all",
+          secretValues: deps.getSecretValues(),
+          cwd: homeDir,
+          model,
+          name,
+          env: withRoleMarkers(buildSafeAcpEnv(), { role: "curator", project: null }),
+        }));
+
+    try {
+      const outcome = await consolidateMemory({
+        homeDir,
+        path: filePath,
+        kindLabel: label,
+        limit,
+        secrets: deps.getSecretValues(),
+        dryRun,
+        runSession: async (prompt: string) => {
+          const runner = runnerFactory(cfg.models.curator || undefined, "memory-consolidate");
+          return runConsolidateSession(runner, {
+            cwd: homeDir,
+            prompt,
+            model: cfg.models.curator || undefined,
+            timeoutMs: cfg.memory.consolidateTimeoutSec * 1000,
+          });
+        },
+      });
+      if (!outcome.ok) {
+        return { ok: false, error: outcome.error };
+      }
+      const file = buildMemoryItem(target) ?? undefined;
+      const summary = dryRun
+        ? `Would consolidate ${label}: ${outcome.before} -> ${outcome.after} chars (${outcome.entriesBefore} -> ${outcome.entriesAfter} entries).`
+        : `Consolidated ${label}: ${outcome.before} -> ${outcome.after} chars (${outcome.entriesBefore} -> ${outcome.entriesAfter} entries).`;
+      return {
+        ok: true,
+        summary,
+        charsBefore: outcome.before,
+        charsAfter: outcome.after,
+        file,
+      };
+    } catch (err) {
+      return { ok: false, error: redactSecrets(errorMessage(err), deps.getSecretValues()) };
+    }
+  };
+
+  const listSkills = (): SkillsApiSnapshot => {
+    const cfg = deps.getConfig();
+    const catalog = loadSkillCatalog({ homeDir, config: cfg });
+    const usage = readUsage(homeDir);
+    const ledger = readLedger(homeDir);
+    const skills = catalog.skills.map((skill) => {
+      const u = usage.skills[skill.id];
+      return {
+        id: skill.id,
+        name: skill.name,
+        scope: skill.scope,
+        projectSlug: skill.projectSlug,
+        description: skill.description,
+        disabled: skill.disabled,
+        shadowed: skill.shadowedBy !== null,
+        pinned: u?.pinned === true,
+        views: u?.viewCount ?? 0,
+        patches: u?.patchCount ?? 0,
+        lastActivityAt: u?.lastActivityAt ?? null,
+      };
+    });
+    const recentLedger = ledger.entries
+      .slice(-40)
+      .reverse()
+      .map((entry) => ({
+        id: entry.id,
+        ts: entry.ts,
+        action: entry.action,
+        actor: entry.actor,
+        skillId: entry.skillId,
+        ...(entry.summary ? { reason: entry.summary } : {}),
+        ...(entry.backup ? { backup: entry.backup } : {}),
+      }));
+    return {
+      enabled: cfg.skills.enabled,
+      skills,
+      problems: catalog.problems.map((p) => ({ code: p.code, message: p.message, path: p.dir })),
+      ledger: recentLedger,
+    };
+  };
+
+  const mutateSkill = (
+    skillId: string,
+    action: "pin" | "unpin" | "enable" | "disable" | "rollback",
+    entryId?: string,
+  ): { ok: true; message: string; snapshot: SkillsApiSnapshot } | { ok: false; error: string } => {
+    const cfg = deps.getConfig();
+    try {
+      if (action === "pin") {
+        pinSkill(homeDir, skillId);
+        return { ok: true, message: `Pinned ${skillId}`, snapshot: listSkills() };
+      }
+      if (action === "unpin") {
+        unpinSkill(homeDir, skillId);
+        return { ok: true, message: `Unpinned ${skillId}`, snapshot: listSkills() };
+      }
+      if (action === "enable" || action === "disable") {
+        setSkillDisabled(homeDir, cfg, skillId, action === "disable");
+        deps.reloadConfig();
+        return { ok: true, message: `${action === "disable" ? "Disabled" : "Enabled"} ${skillId}`, snapshot: listSkills() };
+      }
+      // rollback (supports both skill IDs and memory/* IDs)
+      if (skillId.startsWith("memory/")) {
+        const res = rollbackMemoryFile(homeDir, skillId, entryId);
+        return { ok: true, message: `Rolled back ${res.target} (ledger ${res.ledgerId})`, snapshot: listSkills() };
+      }
+      const res = rollbackSkill(homeDir, cfg, skillId, { entry: entryId, secrets: deps.getSecretValues() });
+      return { ok: true, message: `Rolled back ${res.skillId} (ledger ${res.ledgerId})`, snapshot: listSkills() };
+    } catch (err) {
+      return { ok: false, error: redactSecrets(errorMessage(err), deps.getSecretValues()) };
+    }
+  };
+
+  const search = (query: string, kinds: SearchKind[], limit: number) => {
+    const cfg = deps.getConfig();
+    const secretVals = deps.getSecretValues();
+    const hits = searchHub(
+      db,
+      { query, kinds, limit },
+      {
+        facts: loadFactDocuments(homeDir, cfg),
+      },
+    );
+    return hits.map((hit) =>
+      "title" in hit
+        ? {
+            ...hit,
+            title: redactSecrets(hit.title, secretVals),
+            excerpt: redactSecrets(hit.excerpt, secretVals),
+          }
+        : {
+            ...hit,
+            excerpt: redactSecrets(hit.excerpt, secretVals),
+          },
+    );
+  };
+
+  let cachedDoctor: { at: number; result: DoctorResult } | null = null;
+  let inFlightDoctor: Promise<DoctorResult> | null = null;
+  const DOCTOR_CACHE_MS = 15_000;
+
+  const runDoctorCached = async (opts?: { force?: boolean }): Promise<DoctorResult> => {
+    if (!opts?.force && cachedDoctor !== null && Date.now() - cachedDoctor.at < DOCTOR_CACHE_MS) {
+      return cachedDoctor.result;
+    }
+    if (inFlightDoctor !== null) return inFlightDoctor;
+    const run = runDoctor({ homeDir, env: process.env });
+    inFlightDoctor = run;
+    try {
+      const result = await run;
+      cachedDoctor = { at: Date.now(), result };
+      return result;
+    } finally {
+      if (inFlightDoctor === run) inFlightDoctor = null;
+    }
+  };
+
+  const getLogs = (lines: number) => readDaemonLogs(homeDir, lines, deps.getSecretValues());
+
+  return {
+    getConfigSnapshot,
+    patchConfig,
+    mutatePermissionRule,
+    toggleMcpServer,
+    listCronJobs,
+    runCronJob,
+    setCronJobPaused,
+    listMemory,
+    writeMemory,
+    consolidateMemory: runMemoryConsolidate,
+    listSkills,
+    mutateSkill,
+    search,
+    runDoctor: runDoctorCached,
+    getLogs,
+    getInboxDir: () => path.join(homeDir, "inbox"),
+    getAllowedMediaRoots: () => {
+      const cfg = deps.getConfig();
+      const roots = [path.join(homeDir, "inbox"), path.join(homeDir, "tmp")];
+      for (const project of cfg.projects) {
+        for (const p of project.paths) roots.push(p);
+      }
+      return roots;
+    },
+    getSecretValues: deps.getSecretValues,
+  };
+}

@@ -581,6 +581,175 @@ export function listTaskEvents(db: Database, taskId: string): TaskEventRecord[] 
   }));
 }
 
+export interface TaskMetrics {
+  durationSec: number | null;
+  judgeRounds: number;
+  supervisorAllow: number;
+  supervisorDeny: number;
+  supervisorEscalate: number;
+  approvals: number;
+  eventCount: number;
+}
+
+/** Computes concise execution metrics for a task from its record and event timeline. */
+export function computeTaskMetrics(
+  task: TaskRecord,
+  events: readonly TaskEventRecord[],
+  nowSec = Math.floor(Date.now() / 1000),
+): TaskMetrics {
+  const endSec =
+    task.completedAt ??
+    (task.status === "done" || task.status === "failed" || task.status === "cancelled"
+      ? task.updatedAt
+      : nowSec);
+  const durationSec = task.startedAt !== null ? Math.max(0, endSec - task.startedAt) : null;
+  let judgeRounds = 0;
+  let supervisorAllow = 0;
+  let supervisorDeny = 0;
+  let supervisorEscalate = 0;
+  let approvals = 0;
+  for (const ev of events) {
+    if (ev.kind === "judge_verdict" || ev.kind === "judge_pass" || ev.kind === "judge_changes_requested") {
+      judgeRounds += 1;
+    } else if (ev.kind === "supervisor_allow") {
+      supervisorAllow += 1;
+    } else if (ev.kind === "supervisor_deny") {
+      supervisorDeny += 1;
+    } else if (ev.kind === "supervisor_escalate") {
+      supervisorEscalate += 1;
+    } else if (ev.kind === "waiting_approval") {
+      approvals += 1;
+    }
+  }
+  return {
+    durationSec,
+    judgeRounds,
+    supervisorAllow,
+    supervisorDeny,
+    supervisorEscalate,
+    approvals,
+    eventCount: events.length,
+  };
+}
+
+export interface PermissionAuditEntry {
+  id: string;
+  source: "supervisor" | "approval";
+  taskId: string | null;
+  taskTitle: string | null;
+  projectSlug: string | null;
+  decision: string;
+  tool: string;
+  reason: string;
+  resolvedBy: string | null;
+  createdAt: number;
+}
+
+/**
+ * Lists recent AI supervisor decisions (`task_events` `supervisor_*`) and human
+ * approval records (`approvals`), merged newest-first for CLI and Web UI audit logs.
+ */
+export function listPermissionAudit(
+  db: Database,
+  opts: { taskId?: string; limit?: number } = {},
+): PermissionAuditEntry[] {
+  const limit = Math.max(1, Math.min(200, Math.floor(opts.limit ?? 50)));
+  const taskId = opts.taskId?.trim() || null;
+
+  interface SupJoinRow {
+    id: number;
+    task_id: string;
+    kind: string;
+    payload_json: string;
+    created_at: number;
+    task_title: string | null;
+    project_slug: string | null;
+  }
+  const supSql = taskId
+    ? `SELECT e.id, e.task_id, e.kind, e.payload_json, e.created_at, t.title AS task_title, t.project_slug
+       FROM task_events e LEFT JOIN tasks t ON t.id = e.task_id
+       WHERE e.kind IN ('supervisor_allow', 'supervisor_deny', 'supervisor_escalate') AND e.task_id = ?
+       ORDER BY e.created_at DESC, e.id DESC LIMIT ?`
+    : `SELECT e.id, e.task_id, e.kind, e.payload_json, e.created_at, t.title AS task_title, t.project_slug
+       FROM task_events e LEFT JOIN tasks t ON t.id = e.task_id
+       WHERE e.kind IN ('supervisor_allow', 'supervisor_deny', 'supervisor_escalate')
+       ORDER BY e.created_at DESC, e.id DESC LIMIT ?`;
+  const supRows = taskId
+    ? db.query<SupJoinRow, [string, number]>(supSql).all(taskId, limit)
+    : db.query<SupJoinRow, [number]>(supSql).all(limit);
+
+  interface ApJoinRow {
+    id: string;
+    task_id: string | null;
+    preview: string;
+    status: string;
+    resolved_by: string | null;
+    created_at: number;
+    resolved_at: number | null;
+    task_title: string | null;
+    project_slug: string | null;
+  }
+  const apSql = taskId
+    ? `SELECT a.id, a.task_id, a.preview, a.status, a.resolved_by, a.created_at, a.resolved_at, t.title AS task_title, t.project_slug
+       FROM approvals a LEFT JOIN tasks t ON t.id = a.task_id
+       WHERE a.task_id = ?
+       ORDER BY COALESCE(a.resolved_at, a.created_at) DESC, a.id DESC LIMIT ?`
+    : `SELECT a.id, a.task_id, a.preview, a.status, a.resolved_by, a.created_at, a.resolved_at, t.title AS task_title, t.project_slug
+       FROM approvals a LEFT JOIN tasks t ON t.id = a.task_id
+       ORDER BY COALESCE(a.resolved_at, a.created_at) DESC, a.id DESC LIMIT ?`;
+  const apRows = taskId
+    ? db.query<ApJoinRow, [string, number]>(apSql).all(taskId, limit)
+    : db.query<ApJoinRow, [number]>(apSql).all(limit);
+
+  const merged: PermissionAuditEntry[] = [];
+  for (const row of supRows) {
+    const payload = parseJson<Record<string, unknown>>(row.payload_json, {});
+    const tool =
+      typeof payload.title === "string" && payload.title.length > 0
+        ? payload.title
+        : typeof payload.tool === "string"
+          ? payload.tool
+          : typeof payload.preview === "string"
+            ? payload.preview
+            : "tool";
+    const reason =
+      typeof payload.reason === "string"
+        ? payload.reason
+        : typeof payload.explanation === "string"
+          ? payload.explanation
+          : "";
+    merged.push({
+      id: `ev_${row.id}`,
+      source: "supervisor",
+      taskId: row.task_id,
+      taskTitle: row.task_title,
+      projectSlug: row.project_slug,
+      decision: row.kind.replace(/^supervisor_/, ""),
+      tool,
+      reason,
+      resolvedBy: "ai-supervisor",
+      createdAt: row.created_at,
+    });
+  }
+  for (const row of apRows) {
+    merged.push({
+      id: row.id,
+      source: "approval",
+      taskId: row.task_id,
+      taskTitle: row.task_title,
+      projectSlug: row.project_slug,
+      decision: row.status,
+      tool: row.preview,
+      reason: "",
+      resolvedBy: row.resolved_by,
+      createdAt: row.resolved_at ?? row.created_at,
+    });
+  }
+
+  merged.sort((a, b) => b.createdAt - a.createdAt || (a.id < b.id ? 1 : a.id > b.id ? -1 : 0));
+  return merged.slice(0, limit);
+}
+
 // ---------------------------------------------------------------------------
 // Worker-facing transitions & approval records (kanban/worker, kanban/dispatcher)
 // ---------------------------------------------------------------------------

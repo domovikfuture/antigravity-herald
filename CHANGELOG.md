@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0] — 2026-12-29
+
+Control Plane REST APIs, modular Workbench Web UI v3 (4 sections, Light/Dark themes, ⌘K global search, image uploads), TUI v3 interactive pickers & macOS clipboard image paste, and fast darwin-arm64 CI builds.
+
+### Added
+
+- **Bearer-authenticated Control Plane REST APIs** (`src/channels/ws-api.ts`, `src/daemon-api.ts`, `src/channels/ws-server.ts`): exposes full local workspace management over loopback behind the existing `daemon.token` gate — live config & model switching (`GET/PATCH /api/config`), permission rule CRUD (`POST/DELETE /api/permissions/rules`) and unified AI Supervisor / approval audit log (`GET /api/permissions/audit`), MCP server toggle (`POST /api/mcp/:name/toggle`), Cron inspection and manual run/pause/resume (`GET /api/cron`, `POST /api/cron/:id/{run,pause,resume}`), Memory file editor & consolidation (`GET/PUT /api/memory`, `POST /api/memory/consolidate`), Skills management & rollback (`GET /api/skills`, `POST /api/skills/:id/{pin,unpin,enable,disable,rollback}`), Global Search (`GET /api/search`), live Doctor diagnostics (`GET /api/doctor`), redacted Daemon Log viewer (`GET /api/logs`), image/file uploads (`POST /api/uploads`), and symlink-safe media streaming (`GET /api/media`). Also adds task metrics (`durationSec`, `judgeRounds`, supervisor decision counts) to `GET /api/tasks/:id` and `availableModels`/`guardrailsMode` to `GET /api/status`.
+- **`herald permissions audit` CLI** (`src/cli.ts`): read-only, secret-redacted audit trail merging AI Supervisor evaluations and human approval decisions (`--task <id>`, `--limit <n>`, `--json`).
+- **Modular Workbench Web UI v3** (`src/channels/web-ui/*`): refactored from a single 155 KB file into 6 clean modules (`styles.ts`, `markup.ts`, `script-core.ts`, `script-workspace.ts`, `script-studio.ts`, `index.ts`) with a zero-dependency, offline-ready Light & Dark Workbench token system:
+  - 4 primary sections: **Workspace** (Chat + Kanban split/single views, inline image thumbnails + Lightbox, drag-and-drop / clipboard paste / file picker uploads, one-click message-to-task & code-block copy, Task Detail Drawer with metrics, live activity, and diff), **Memory & Skills Studio** (budgeted `soul.md`/`user.md`/`memory.md` editor, consolidation, skills filter/pin/enable/disable, and rollback ledger), **Settings & Cron** (visual Quota Card, role model editors, 4-mode guardrails selector + allowlist chips, AI Supervisor audit log, MCP toggles, and Cron controls), and **Health & Logs** (interactive `herald doctor` diagnostics table and filterable redacted daemon logs).
+  - **`⌘K` / `Ctrl+K` Command Palette & Global Search** spanning quick actions, tasks, memory facts, and chat messages, plus responsive narrow/tablet layout support.
+- **TUI v3 interactive pickers & macOS clipboard paste** (`src/channels/tui.ts`, `src/channels/tui-banner.ts`, `src/channels/tui-editor.ts`, `src/channels/tui-images.ts`, `src/channels/cli-chat.ts`):
+  - Interactive arrow-key `/model` and `/permissions` pickers backed by live `GET/PATCH /api/config`.
+  - `Ctrl+V` macOS clipboard image paste (`osascript` PNG/TIFF + `sips` → `~/.herald/inbox/clipboard-<ts>.png`), composer attachment chip strip (`📎 name (size) · Esc clear`), grouped bordered `/help` card, and cleaned relative tool paths (`shortenToolPaths()`).
+
+### Changed
+
+- **Fast `darwin-arm64` CI release builds** (`.github/workflows/release.yml`): `build darwin-arm64` now builds on `macos-15-intel` using Bun cross-compilation (`--target bun-darwin-arm64`) plus native macOS `/usr/bin/codesign` (~40s) instead of waiting on congested Apple Silicon runner queues.
+
+### Fixed
+
+- **Web UI literal `\uXXXX` escape bug**: replaced `String.raw` template literals in HTML/CSS modules (`markup.ts`, `styles.ts`) with standard template literals and converted the `📎` attachment regex in `script-core.ts` to surrogate pairs, fixing Bun's `String.raw` transpiler emitting literal `\u00B7` / `\u2318` / `\u{1f4ce}` characters into rendered UI markup.
+- **Web UI header timer & drawer polish**: preserved active task ID/phase prefix on 1-second timer ticks in `#badge-worker`, prevented Event Timeline timestamp wrapping, and added optional guards on `orchestrator.getAvailableModels?.()` / `applyLiveHubModel` in `daemon.ts` and `daemon-api.ts`.
+
 ## [0.4.1] — 2026-12-29
 
 Visual /usage Quota Card, clickable file links & inline terminal images in TUI, agent-default model config, and OIDC npm Trusted Publishing.

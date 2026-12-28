@@ -1,0 +1,382 @@
+// Comprehensive tests for v0.5.0 Control Plane APIs (`src/channels/ws-api.ts`,
+// `src/daemon-api.ts`), `computeTaskMetrics`, `listPermissionAudit`, and
+// `herald permissions audit` CLI.
+
+import { describe, expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { runCli, type CliIO } from "../src/cli";
+import { appConfigSchema, loadConfig, type AppConfig } from "../src/config";
+import { openDatabase } from "../src/db";
+import { HubOrchestrator } from "../src/hub/orchestrator";
+import {
+  computeTaskMetrics,
+  createApprovalRecord,
+  createTask,
+  insertTaskEvent,
+  listPermissionAudit,
+  listTaskEvents,
+  resolveApprovalRecord,
+} from "../src/kanban/state";
+import { startWsServer } from "../src/channels/ws-server";
+import { buildDaemonWsApi } from "../src/daemon-api";
+
+const TOKEN = "ws-api-test-token-0123456789";
+
+function makePngBytes(): Buffer {
+  return Buffer.from([
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+    0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+    0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4, 0x89,
+  ]);
+}
+
+function makeTempHome(): { home: string; projectDir: string; cleanup: () => void } {
+  const root = mkdtempSync(join(tmpdir(), "herald-ws-api-"));
+  const home = join(root, "home");
+  const projectDir = join(root, "proj");
+  mkdirSync(join(home, "logs"), { recursive: true });
+  mkdirSync(join(home, "inbox"), { recursive: true });
+  mkdirSync(join(home, "skills", "test-skill"), { recursive: true });
+  mkdirSync(projectDir, { recursive: true });
+
+  writeFileSync(
+    join(home, "config.json"),
+    JSON.stringify(
+      {
+        profile: "studio-test",
+        wsPort: 47399,
+        execution: { mode: "gated" },
+        guardrails: { mode: "workspace" },
+        projects: [{ slug: "alpha", name: "Alpha", paths: [projectDir], defaultBranch: "main" }],
+        mcpServers: [
+          {
+            name: "docs",
+            type: "stdio",
+            command: "/usr/bin/env",
+            args: ["echo"],
+            enabled: true,
+            roles: ["hub", "worker"],
+          },
+        ],
+        cronJobs: [
+          {
+            id: "nightly-check",
+            intervalSec: 3600,
+            command: "echo ok",
+            deliver: "always",
+          },
+        ],
+      },
+      null,
+      2,
+    ) + "\n",
+    { mode: 0o600 },
+  );
+  writeFileSync(join(home, ".env"), "MY_SECRET=super-secret-value-xyz\n", { mode: 0o600 });
+  writeFileSync(join(home, "daemon.token"), `${TOKEN}\n`, { mode: 0o600 });
+  writeFileSync(join(home, "soul.md"), "Be concise and clear.\n", { mode: 0o600 });
+  writeFileSync(join(home, "user.md"), "- Prefers TypeScript.\n", { mode: 0o600 });
+  writeFileSync(join(home, "memory.md"), "- Repo uses bun test.\n", { mode: 0o600 });
+  writeFileSync(
+    join(home, "skills", "test-skill", "SKILL.md"),
+    "---\nname: test-skill\ndescription: Use when testing skills studio API.\n---\nAlways check tests.\n",
+    { mode: 0o600 },
+  );
+  writeFileSync(
+    join(home, "logs", "daemon.log"),
+    "line 1 ok\nline 2 leaked=super-secret-value-xyz\nline 3 ready\n",
+  );
+  return {
+    home,
+    projectDir,
+    cleanup: () => rmSync(root, { recursive: true, force: true }),
+  };
+}
+
+function makeCliIO(): CliIO & { out: () => string; err: () => string } {
+  let stdout = "";
+  let stderr = "";
+  return {
+    stdin: process.stdin,
+    stdout: { write: (s: string) => { stdout += s; return true; } } as unknown as CliIO["stdout"],
+    stderr: { write: (s: string) => { stderr += s; return true; } } as unknown as CliIO["stderr"],
+    env: {},
+    cwd: process.cwd(),
+    out: () => stdout,
+    err: () => stderr,
+  };
+}
+
+describe("v0.5.0 Control Plane APIs & Audit CLI", () => {
+  test("config, permissions rules, MCP toggle, audit log, metrics, memory, skills, cron, search, logs, uploads, and media security", async () => {
+    const { home, projectDir, cleanup } = makeTempHome();
+    const db = openDatabase(join(home, "hub.db"));
+    let liveConfig: AppConfig = loadConfig(home).config;
+    const secrets = { MY_SECRET: "super-secret-value-xyz" };
+    const secretVals = ["super-secret-value-xyz", TOKEN];
+
+    const orch = new HubOrchestrator({
+      db,
+      config: liveConfig,
+      secrets: secretVals,
+      runnerFactory: () => {
+        throw new Error("no ACP in ws-api test");
+      },
+    });
+
+    // Seed task + supervisor audit + approval + metrics
+    const task = createTask(db, { title: "Verify studio metrics", projectSlug: "alpha", workflow: "gated" }, 1000);
+    insertTaskEvent(db, task.id, "judge_verdict", { verdict: "CHANGES_REQUESTED" }, 1010);
+    insertTaskEvent(
+      db,
+      task.id,
+      "supervisor_allow",
+      { title: "read_file", reason: "safe read super-secret-value-xyz" },
+      1015,
+    );
+    insertTaskEvent(db, task.id, "waiting_approval", {}, 1020);
+    createApprovalRecord(db, { id: "ap_audit_1", taskId: task.id, preview: "git push origin feat" }, 1020);
+    resolveApprovalRecord(db, "ap_audit_1", "approved", "cli", 1025);
+
+    const events = listTaskEvents(db, task.id);
+    const metrics = computeTaskMetrics(task, events, 1050);
+    expect(metrics.judgeRounds).toBe(1);
+    expect(metrics.supervisorAllow).toBe(1);
+    expect(metrics.approvals).toBe(1);
+
+    const auditDirect = listPermissionAudit(db, { taskId: task.id });
+    expect(auditDirect.length).toBe(2);
+
+    const api = buildDaemonWsApi({
+      homeDir: home,
+      db,
+      orchestrator: orch,
+      getConfig: () => liveConfig,
+      getSecrets: () => secrets,
+      getSecretValues: () => secretVals,
+      getScheduler: () => null,
+      reloadConfig: () => {
+        liveConfig = loadConfig(home).config;
+        return {
+          ok: true,
+          reloaded: ["config"],
+          mcpCount: liveConfig.mcpServers.filter((s) => s.enabled).length,
+          projectCount: liveConfig.projects.length,
+          cron: { ok: true, count: 1, added: [], removed: [], updated: [] },
+        };
+      },
+      reloadCron: () => {
+        liveConfig = loadConfig(home).config;
+        return { ok: true, count: 1, added: [], removed: [], updated: [] };
+      },
+    });
+
+    const server = await startWsServer({
+      port: 0,
+      token: TOKEN,
+      orchestrator: orch,
+      db,
+      api,
+      meta: {
+        profile: liveConfig.profile,
+        version: "0.5.0",
+        executionMode: liveConfig.execution.mode,
+        guardrailsMode: liveConfig.guardrails.mode,
+        models: { hub: "", worker: "", judge: "" },
+        telegramEnabled: false,
+        projects: [{ slug: "alpha", name: "Alpha", defaultBranch: "main" }],
+      },
+    });
+
+    const auth = { authorization: `Bearer ${TOKEN}` };
+    const jsonAuth = { authorization: `Bearer ${TOKEN}`, "content-type": "application/json" };
+
+    try {
+      // 1. Auth gate on new routes
+      expect((await fetch(`${server.url}/api/config`)).status).toBe(401);
+      expect((await fetch(`${server.url}/api/memory`)).status).toBe(401);
+      expect((await fetch(`${server.url}/api/skills`)).status).toBe(401);
+      expect((await fetch(`${server.url}/api/permissions/audit`)).status).toBe(401);
+      expect((await fetch(`${server.url}/api/logs`)).status).toBe(401);
+
+      // 2. GET /api/config + PATCH /api/config (mode + models)
+      const cfgRes = await fetch(`${server.url}/api/config`, { headers: auth });
+      expect(cfgRes.status).toBe(200);
+      const cfg = (await cfgRes.json()) as { guardrails: { mode: string }; mcpServers: Array<{ name: string; enabled: boolean }> };
+      expect(cfg.guardrails.mode).toBe("workspace");
+      expect(cfg.mcpServers[0]?.enabled).toBe(true);
+
+      const patchRes = await fetch(`${server.url}/api/config`, {
+        method: "PATCH",
+        headers: jsonAuth,
+        body: JSON.stringify({ guardrailsMode: "auto", executionMode: "single-pass", models: { worker: "my-model" } }),
+      });
+      expect(patchRes.status).toBe(200);
+      const patched = (await patchRes.json()) as { ok: boolean; config: { guardrails: { mode: string }; executionMode: string; models: { worker: string } } };
+      expect(patched.ok).toBe(true);
+      expect(patched.config.guardrails.mode).toBe("auto");
+      expect(patched.config.executionMode).toBe("single-pass");
+      expect(patched.config.models.worker).toBe("my-model");
+
+      // 3. POST / DELETE /api/permissions/rules
+      const addRule = await fetch(`${server.url}/api/permissions/rules`, {
+        method: "POST",
+        headers: jsonAuth,
+        body: JSON.stringify({ kind: "allowedReadPaths", value: projectDir }),
+      });
+      expect(addRule.status).toBe(200);
+      expect(liveConfig.guardrails.allowedReadPaths).toContain(projectDir);
+
+      const rmRule = await fetch(`${server.url}/api/permissions/rules`, {
+        method: "DELETE",
+        headers: jsonAuth,
+        body: JSON.stringify({ kind: "allowedReadPaths", value: projectDir }),
+      });
+      expect(rmRule.status).toBe(200);
+      expect(liveConfig.guardrails.allowedReadPaths).not.toContain(projectDir);
+
+      // 4. GET /api/permissions/audit redacts secrets
+      const auditRes = await fetch(`${server.url}/api/permissions/audit`, { headers: auth });
+      expect(auditRes.status).toBe(200);
+      const auditBody = (await auditRes.json()) as { entries: Array<{ source: string; decision: string; reason: string }> };
+      expect(auditBody.entries.length).toBe(2);
+      expect(JSON.stringify(auditBody)).not.toContain("super-secret-value-xyz");
+      expect(JSON.stringify(auditBody)).toContain("[REDACTED]");
+
+      // 5. POST /api/mcp/:name/toggle
+      const mcpOff = await fetch(`${server.url}/api/mcp/docs/toggle`, {
+        method: "POST",
+        headers: jsonAuth,
+        body: JSON.stringify({ enabled: false }),
+      });
+      expect(mcpOff.status).toBe(200);
+      expect(liveConfig.mcpServers[0]?.enabled).toBe(false);
+
+      // 6. GET /api/cron + pause/resume
+      const cronList = await fetch(`${server.url}/api/cron`, { headers: auth });
+      expect(cronList.status).toBe(200);
+      expect(((await cronList.json()) as { jobs: Array<{ id: string }> }).jobs[0]?.id).toBe("nightly-check");
+      const cronPause = await fetch(`${server.url}/api/cron/nightly-check/pause`, { method: "POST", headers: auth });
+      expect(cronPause.status).toBe(200);
+      expect(liveConfig.cronJobs[0]?.paused).toBe(true);
+      const cronResume = await fetch(`${server.url}/api/cron/nightly-check/resume`, { method: "POST", headers: auth });
+      expect(cronResume.status).toBe(200);
+      expect(liveConfig.cronJobs[0]?.paused).toBeFalsy();
+
+      // 7. GET/PUT /api/memory (with char budget enforcement)
+      const memList = await fetch(`${server.url}/api/memory`, { headers: auth });
+      expect(memList.status).toBe(200);
+      const memFiles = ((await memList.json()) as { files: Array<{ target: string }> }).files;
+      expect(memFiles.map((f) => f.target)).toEqual(["soul", "user", "memory", "project:alpha"]);
+
+      const memPut = await fetch(`${server.url}/api/memory`, {
+        method: "PUT",
+        headers: jsonAuth,
+        body: JSON.stringify({ target: "memory", content: "- Repo uses bun test.\n- Updated in Studio.\n" }),
+      });
+      expect(memPut.status).toBe(200);
+
+      const memOver = await fetch(`${server.url}/api/memory`, {
+        method: "PUT",
+        headers: jsonAuth,
+        body: JSON.stringify({ target: "memory", content: "x".repeat(50_000) }),
+      });
+      expect(memOver.status).toBe(400);
+
+      // 8. GET /api/skills + pin/unpin/disable/enable
+      const skillsRes = await fetch(`${server.url}/api/skills`, { headers: auth });
+      expect(skillsRes.status).toBe(200);
+      const skillsSnap = (await skillsRes.json()) as { skills: Array<{ id: string; pinned: boolean; disabled: boolean }> };
+      expect(skillsSnap.skills.some((s) => s.id === "profile/test-skill")).toBe(true);
+
+      const pinRes = await fetch(`${server.url}/api/skills/${encodeURIComponent("profile/test-skill")}/pin`, {
+        method: "POST",
+        headers: auth,
+      });
+      expect(pinRes.status).toBe(200);
+      const disRes = await fetch(`${server.url}/api/skills/${encodeURIComponent("profile/test-skill")}/disable`, {
+        method: "POST",
+        headers: auth,
+      });
+      expect(disRes.status).toBe(200);
+      expect(liveConfig.skills.disabled).toContain("profile/test-skill");
+
+      // 9. GET /api/search finds tasks & facts
+      const searchRes = await fetch(`${server.url}/api/search?q=studio`, { headers: auth });
+      expect(searchRes.status).toBe(200);
+      const searchBody = (await searchRes.json()) as { hits: Array<{ kind: string }> };
+      expect(searchBody.hits.length).toBeGreaterThanOrEqual(2);
+
+      // 10. GET /api/logs redacts secrets
+      const logsRes = await fetch(`${server.url}/api/logs?lines=50`, { headers: auth });
+      expect(logsRes.status).toBe(200);
+      const logsJson = JSON.stringify(await logsRes.json());
+      expect(logsJson).toContain("line 3 ready");
+      expect(logsJson).not.toContain("super-secret-value-xyz");
+      expect(logsJson).toContain("[REDACTED]");
+
+      // 11. POST /api/uploads + GET /api/media security (allows inbox image, blocks outside/symlink escape)
+      const upRes = await fetch(`${server.url}/api/uploads`, {
+        method: "POST",
+        headers: jsonAuth,
+        body: JSON.stringify({
+          name: "screenshot.png",
+          mimeType: "image/png",
+          dataBase64: makePngBytes().toString("base64"),
+        }),
+      });
+      expect(upRes.status).toBe(201);
+      const uploaded = ((await upRes.json()) as { attachment: { path: string; kind: string } }).attachment;
+      expect(uploaded.kind).toBe("image");
+
+      const mediaOk = await fetch(
+        `${server.url}/api/media?path=${encodeURIComponent(uploaded.path)}&token=${encodeURIComponent(TOKEN)}`,
+      );
+      expect(mediaOk.status).toBe(200);
+      expect(mediaOk.headers.get("content-type")).toBe("image/png");
+      expect(mediaOk.headers.get("x-content-type-options")).toBe("nosniff");
+
+      // Symlink inside inbox pointing outside allowed roots must be rejected (403)
+      const outsideDir = mkdtempSync(join(tmpdir(), "herald-outside-"));
+      // Wait: tmpdir() is allowed; point to a real non-image or /etc/hosts via fake .png symlink
+      const escapeLink = join(home, "inbox", "escape.png");
+      symlinkSync("/etc/hosts", escapeLink);
+      const mediaEscape = await fetch(
+        `${server.url}/api/media?path=${encodeURIComponent(escapeLink)}&token=${encodeURIComponent(TOKEN)}`,
+      );
+      expect(mediaEscape.status).toBe(403);
+      rmSync(outsideDir, { recursive: true, force: true });
+
+      // 12. GET /api/tasks/:id returns metrics
+      const detailRes = await fetch(`${server.url}/api/tasks/${encodeURIComponent(task.id)}`, { headers: auth });
+      expect(detailRes.status).toBe(200);
+      const detail = (await detailRes.json()) as { metrics: { judgeRounds: number; supervisorAllow: number } };
+      expect(detail.metrics.judgeRounds).toBe(1);
+      expect(detail.metrics.supervisorAllow).toBe(1);
+
+      // 13. CLI `herald permissions audit` (text + --json, redacted, allowed under worker role)
+      const ioText = makeCliIO();
+      ioText.env.HERALD_ROLE = "worker";
+      expect(await runCli(["--home", home, "permissions", "audit", "--task", task.id], ioText)).toBe(0);
+      expect(ioText.out()).toContain("[supervisor:allow]");
+      expect(ioText.out()).toContain("[approval:approved]");
+      expect(ioText.out()).not.toContain("super-secret-value-xyz");
+
+      const ioJson = makeCliIO();
+      expect(await runCli(["--home", home, "permissions", "audit", "--json", "--limit", "10"], ioJson)).toBe(0);
+      const cliAudit = JSON.parse(ioJson.out()) as { entries: Array<{ decision: string }> };
+      expect(cliAudit.entries.length).toBe(2);
+    } finally {
+      await server.close();
+      await orch.stop();
+      db.close();
+      cleanup();
+    }
+  });
+});
+
+// Keep schema import used
+void appConfigSchema;

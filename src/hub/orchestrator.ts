@@ -791,6 +791,35 @@ export class HubOrchestrator {
     }
   }
 
+  /** Returns the most recently advertised ACP available model IDs. */
+  getAvailableModels(): string[] {
+    return [...this.lastAvailableModels];
+  }
+
+  /**
+   * Switches the live hub session model (when warm and idle) and updates the
+   * in-memory config. Returns applied=false when no session is currently warm
+   * so callers can still persist the default for the next session.
+   */
+  async applyLiveHubModel(modelId: string): Promise<{ ok: boolean; applied: boolean; reason?: string }> {
+    const trimmed = modelId.trim();
+    if (this.pumping) {
+      return { ok: false, applied: false, reason: "hub_busy" };
+    }
+    const runner = this.runner;
+    const sessionId = this.currentSessionId;
+    if (runner !== null && sessionId !== null && trimmed.length > 0 && runner.setModel !== undefined) {
+      const res = await runner.setModel(sessionId, trimmed);
+      if (res !== undefined && !res.applied) {
+        return { ok: true, applied: false, reason: res.reason ?? "not_supported" };
+      }
+      this.config = { ...this.config, models: { ...this.config.models, hub: trimmed } };
+      return { ok: true, applied: true };
+    }
+    this.config = { ...this.config, models: { ...this.config.models, hub: trimmed } };
+    return { ok: true, applied: false, reason: trimmed.length === 0 ? "reset_to_default" : "cold_session" };
+  }
+
   // --------------------------------------------------------------- idle reap
 
   private armReap(): void {

@@ -36,6 +36,7 @@ import {
   cancelTask,
   createTask,
   getTask,
+  listPermissionAudit,
   listTaskEvents,
   listTasks,
   retryTask,
@@ -461,6 +462,7 @@ export function helpText(): string {
     "      use ${ENV_VAR} placeholders from .env, never literal secrets). Mutations refuse",
     "      under HERALD_ROLE=worker|judge|reflector|curator.",
     "  permissions list [--project <slug>] [--json]",
+    "  permissions audit [--task <id>] [--limit <n>] [--json]",
     "  permissions set-mode <auto|workspace|supervised-shell|strict> [--project <slug>]",
     "  permissions allow-path <path> [--project <slug>]",
     "  permissions remove-path <path> [--project <slug>]",
@@ -2637,6 +2639,7 @@ async function cmdMcp(
 
 const PERMISSIONS_SUBCOMMANDS = [
   "list",
+  "audit",
   "set-mode",
   "allow-path",
   "remove-path",
@@ -2706,6 +2709,57 @@ async function cmdPermissions(
       `error: permissions mutations are reserved for the hub session (HERALD_ROLE=${currentRole(io.env)})\n`,
     );
     return 1;
+  }
+
+  if (sub === "audit") {
+    const dbPath = path.join(home, "hub.db");
+    const taskId = flags.task?.at(-1)?.trim() || undefined;
+    const rawLimit = flags.limit?.at(-1);
+    let limit = 50;
+    if (rawLimit !== undefined) {
+      if (!/^\d+$/.test(rawLimit) || Number.parseInt(rawLimit, 10) <= 0) {
+        io.stderr.write(`error: invalid --limit "${rawLimit}" (expected positive integer)\n`);
+        return 1;
+      }
+      limit = Math.min(200, Number.parseInt(rawLimit, 10));
+    }
+    const secrets = loadRedactionSecrets(home);
+    if (!existsSync(dbPath)) {
+      if (flags.json !== undefined) {
+        printJson(io.stdout, { entries: [] });
+      } else {
+        io.stdout.write("No permission audit entries yet.\n");
+      }
+      return 0;
+    }
+    const db = openDatabase(dbPath);
+    try {
+      const entries = listPermissionAudit(db, { taskId, limit }).map((entry) => ({
+        ...entry,
+        tool: redactSecrets(entry.tool, secrets),
+        reason: redactSecrets(entry.reason, secrets),
+      }));
+      if (flags.json !== undefined) {
+        printJson(io.stdout, { entries });
+        return 0;
+      }
+      if (entries.length === 0) {
+        io.stdout.write("No permission audit entries yet.\n");
+        return 0;
+      }
+      for (const entry of entries) {
+        const ts = new Date(entry.createdAt * 1000).toISOString().replace(/\.\d{3}Z$/, "Z");
+        const scope = entry.taskId ?? "hub";
+        const who = entry.resolvedBy ? ` by ${entry.resolvedBy}` : "";
+        const reason = entry.reason ? ` — ${entry.reason}` : "";
+        io.stdout.write(
+          `${ts}  [${entry.source}:${entry.decision}]  ${scope}  ${entry.tool}${who}${reason}\n`,
+        );
+      }
+      return 0;
+    } finally {
+      db.close();
+    }
   }
 
   const { config } = loadConfig(home);

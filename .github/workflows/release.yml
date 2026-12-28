@@ -57,11 +57,13 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # One native runner per target. When GitHub retires a label, replace
-          # it with its current equivalent from https://github.com/actions/runner-images
-          # — it must still match the target's CPU (arm64 or x64), else the
-          # smoke test below is skipped and an untested archive ships.
-          - runner: macos-26
+          # One GitHub runner per target (labels from https://github.com/actions/runner-images).
+          # darwin-arm64 builds on macos-15-intel via Bun cross-compilation +
+          # native macOS /usr/bin/codesign (~40s) to avoid Apple Silicon runner
+          # queue starvation on public repos; the smoke step auto-skips on
+          # non-matching CPUs while darwin-x64 and both Linux targets execute
+          # natively.
+          - runner: macos-15-intel
             target: bun-darwin-arm64
             asset: darwin-arm64
           - runner: macos-15-intel

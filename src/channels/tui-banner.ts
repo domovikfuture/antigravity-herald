@@ -382,3 +382,139 @@ export function renderUsageCard(
   out.push(bottomBorder(boxWidth, theme));
   return out;
 }
+
+export interface TuiPickerOption {
+  value: string;
+  label: string;
+  description?: string;
+  current?: boolean;
+}
+
+export interface TuiPickerState {
+  kind: "model" | "permissions";
+  title: string;
+  subtitle?: string;
+  options: TuiPickerOption[];
+  selectedIndex: number;
+}
+
+const MAX_PICKER_VISIBLE_ROWS = 8;
+
+/**
+ * Renders an interactive rounded bordered arrow-key picker card (used by
+ * `/model` and `/permissions` in TUI v3). Fits inside `cols` cleanly.
+ */
+export function renderPickerCard(
+  picker: TuiPickerState,
+  cols: number,
+  theme: TuiTheme,
+): string[] {
+  const safeCols = Math.max(1, Math.floor(cols));
+  const boxWidth = Math.min(safeCols, MAX_CARD_WIDTH);
+  const title = `${theme.sky("◆")} ${theme.bold(theme.bright(sanitizeSingleLine(picker.title)))}`;
+  const out: string[] = [topBorder(title, boxWidth, theme)];
+
+  if (picker.subtitle) {
+    out.push(boxLine(theme.muted(sanitizeSingleLine(picker.subtitle)), boxWidth, theme));
+  }
+
+  const total = picker.options.length;
+  if (total === 0) {
+    out.push(boxLine(theme.muted("No options available."), boxWidth, theme));
+    out.push(bottomBorder(boxWidth, theme));
+    return out;
+  }
+
+  const selected = Math.max(0, Math.min(total - 1, picker.selectedIndex));
+  const maxVisible = Math.min(MAX_PICKER_VISIBLE_ROWS, total);
+  let start = 0;
+  if (selected >= maxVisible) {
+    start = selected - maxVisible + 1;
+  }
+  const end = Math.min(total, start + maxVisible);
+
+  if (start > 0) {
+    out.push(boxLine(theme.dim(`  ↑ ${start} more above`), boxWidth, theme));
+  }
+  for (let i = start; i < end; i += 1) {
+    const opt = picker.options[i]!;
+    const isSel = i === selected;
+    const cursor = isSel ? theme.sky("❯") : " ";
+    const label = sanitizeSingleLine(opt.label);
+    const currentTag = opt.current ? ` ${theme.success("● active")}` : "";
+    const desc = opt.description ? `  ${theme.muted(sanitizeSingleLine(opt.description))}` : "";
+    const labelStyled = isSel ? theme.bold(theme.bright(label)) : theme.text(label);
+    out.push(boxLine(`${cursor} ${labelStyled}${currentTag}${desc}`, boxWidth, theme));
+  }
+  if (end < total) {
+    out.push(boxLine(theme.dim(`  ↓ ${total - end} more below`), boxWidth, theme));
+  }
+
+  out.push(boxLine(theme.dim("↑/↓ select · Enter apply · Esc cancel"), boxWidth, theme));
+  out.push(bottomBorder(boxWidth, theme));
+  return out;
+}
+
+/**
+ * Renders the grouped bordered `/help` card for TUI v3.
+ */
+export function renderHelpCard(cols: number, theme: TuiTheme): string[] {
+  const safeCols = Math.max(1, Math.floor(cols));
+  const boxWidth = Math.min(safeCols, MAX_CARD_WIDTH);
+  const title = `${theme.sky("◆")} ${theme.bold(theme.bright("Herald Help"))}`;
+  const out: string[] = [topBorder(title, boxWidth, theme)];
+
+  const groups: Array<{ heading: string; rows: Array<[string, string]> }> = [
+    {
+      heading: "Chat & Files",
+      rows: [
+        ["/new", "Start a fresh hub session"],
+        ["/stop", "Cancel the active turn and clear queued messages"],
+        ["/attach <path>", "Attach a local file (or paste/drop paths, Ctrl+V image on macOS)"],
+        ["/copy", "Copy the last assistant reply to clipboard"],
+        ["/clear", "Clear screen and reprint banner"],
+      ],
+    },
+    {
+      heading: "Board & History",
+      rows: [
+        ["/tasks", "Show Kanban board summary card"],
+        ["/task watch <id>", "Stream live worker output (/task unwatch to stop)"],
+        ["/search <query>", "Search chat, tasks, and memory facts"],
+        ["/skills", "List loaded skills"],
+        ["/loop <int> <text>", "Schedule or manage recurring cron jobs"],
+      ],
+    },
+    {
+      heading: "Quota & Settings",
+      rows: [
+        ["/usage", "Show Antigravity quota bars & local reset times"],
+        ["/model [id]", "Open interactive model picker or switch directly"],
+        ["/permissions [mode]", "Open permission mode picker (auto/workspace/supervised-shell/strict)"],
+        ["/status", "Refresh live daemon & board summary"],
+        ["/ui", "Open the local Web UI in your browser"],
+      ],
+    },
+    {
+      heading: "Shortcuts",
+      rows: [
+        ["Enter / Shift+Enter", "Send message / insert newline (also Alt+Enter, Ctrl+J, \\+Enter)"],
+        ["↑ / ↓", "Navigate input history, slash palette, or interactive pickers"],
+        ["Ctrl+O / Ctrl+L", "Toggle tool details / redraw screen"],
+        ["Ctrl+V / Esc", "Paste clipboard image (macOS) / dismiss picker or clear attachments"],
+        ["Ctrl+C / /exit", "Clear draft (or exit when empty) / exit Herald chat"],
+      ],
+    },
+  ];
+
+  groups.forEach((group, idx) => {
+    if (idx > 0) out.push(boxLine("", boxWidth, theme));
+    out.push(boxLine(theme.bold(theme.sky(group.heading)), boxWidth, theme));
+    for (const [cmd, desc] of group.rows) {
+      out.push(boxLine(`  ${padRightVisible(theme.bright(cmd), 20)}${theme.muted(desc)}`, boxWidth, theme));
+    }
+  });
+
+  out.push(bottomBorder(boxWidth, theme));
+  return out;
+}

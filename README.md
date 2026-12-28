@@ -112,7 +112,7 @@ git clone https://github.com/domovikfuture/antigravity-herald.git
 cd antigravity-herald
 bun install
 bun link                      # exposes the `herald` binary on your PATH
-herald --version              # prints {"name":"antigravity-herald","version":"0.4.1"} (version from package.json)
+herald --version              # prints {"name":"antigravity-herald","version":"0.5.0"} (version from package.json)
 ```
 
 Alternatively run it without linking: `bun run src/cli.ts <command>`.
@@ -227,6 +227,7 @@ All state-changing and listing commands print JSON to stdout; errors go to stder
 | `herald mcp remove <name> [--project <slug>]` | Remove an MCP server definition from profile or project `mcpServers` in `config.json` (atomic rewrite). Restart the daemon for changes to take effect. |
 | `herald mcp enable\|disable <name> [--project <slug>]` | Toggle `enabled` on an MCP server (with `--project`, creates a project-level override cloning the profile entry when overriding a profile server). Restart the daemon for changes to take effect. |
 | `herald permissions list [--project <slug>] [--json]` | Show effective guardrails (merged with `projects[].guardrails` when `--project` is passed): `mode`, `allowedReadPaths`, `allowCommandPatterns`, `mcpPolicy`, `requireApprovalPatterns`, and `denyPatterns`. |
+| `herald permissions audit [--task <id>] [--limit <n>] [--json]` | Show recent AI Supervisor verdicts (`allow` / `deny` / `escalate`) and human approval resolutions from `hub.db` (redacted, newest first). Read-only. |
 | `herald permissions set-mode <auto\|workspace\|supervised-shell\|strict> [--project <slug>]` | Set the guardrails mode at profile or project level (atomic rewrite + best-effort reload). Refused under `HERALD_ROLE=worker\|judge\|reflector\|curator`. |
 | `herald permissions allow-path\|remove-path <path> [--project <slug>]` | Add or remove a read-only outside-workspace directory in `allowedReadPaths` (never bypasses write/execute tools or symlinks escaping the allowed directory). Refused under hub roles. |
 | `herald permissions allow-cmd\|remove-cmd <regex> [--project <slug>]` | Add or remove a shell allowlist regex in `allowCommandPatterns` (validated as a RegExp; never bypasses `denyPatterns`, `requireApprovalPatterns`, or shell chaining). Refused under hub roles. |

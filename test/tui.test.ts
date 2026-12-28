@@ -19,7 +19,7 @@ import {
 import { startWsServer, type WsServerHandle } from "../src/channels/ws-server";
 import type { AgentRunner, StartSessionResult } from "../src/acp/runner";
 import { MultiLineEditor } from "../src/channels/tui-editor";
-import { CHAT_EXIT_DISCONNECTED, CHAT_EXIT_OK, runCliChat } from "../src/channels/cli-chat";
+import { CHAT_EXIT_DISCONNECTED, CHAT_EXIT_OK, formatToolCallSummary, runCliChat } from "../src/channels/cli-chat";
 import { createTheme } from "../src/channels/tui-theme";
 import { runCli } from "../src/cli";
 import {
@@ -1542,6 +1542,145 @@ describe("runTuiChat inline scrollback lifecycle", () => {
     } finally {
       await handle.close();
       db.close();
+    }
+  });
+
+  test("TUI v3: /permissions & /model arrow pickers, Ctrl+V clipboard paste, Esc attachment clear, /help card, and shortened tool paths", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "herald-tui-v3-"));
+    const clipPng = join(dir, "clip.png");
+    writeFileSync(
+      clipPng,
+      Buffer.from([
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+        0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+        0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+        0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4, 0x89,
+      ]),
+    );
+    const db = openDatabase(":memory:");
+    const config = appConfigSchema.parse({
+      profile: "tui-v3-test",
+      projects: [{ slug: "demo", paths: ["/tmp/demo"] }],
+    });
+    let currentMode: "auto" | "workspace" | "supervised-shell" | "strict" = "workspace";
+    let currentHubModel = "";
+    const orch = new HubOrchestrator({
+      db,
+      config,
+      secrets: [],
+      runnerFactory: () => {
+        throw new Error("no ACP needed");
+      },
+    });
+    const token = "tui-v3-token";
+    const handle: WsServerHandle = await startWsServer({
+      port: 0,
+      token,
+      orchestrator: orch,
+      db,
+      api: {
+        getConfigSnapshot: () => ({
+          profile: "tui-v3-test",
+          version: "0.5.0",
+          executionMode: "gated",
+          models: {
+            hub: currentHubModel,
+            worker: "",
+            complexWorker: "",
+            judge: "",
+            reflector: "",
+            curator: "",
+          },
+          availableModels: ["model-alpha", "model-beta"],
+          guardrails: {
+            ...config.guardrails,
+            mode: currentMode,
+          },
+          projects: [],
+          mcpServers: [],
+          skillsEnabled: true,
+        }),
+        patchConfig: async (patch) => {
+          if (patch.guardrailsMode) currentMode = patch.guardrailsMode;
+          if (patch.models?.hub !== undefined) currentHubModel = patch.models.hub;
+          return {
+            ok: true,
+            liveModelApplied: false,
+            config: {
+              profile: "tui-v3-test",
+              version: "0.5.0",
+              executionMode: "gated",
+              models: {
+                hub: currentHubModel,
+                worker: "",
+                complexWorker: "",
+                judge: "",
+                reflector: "",
+                curator: "",
+              },
+              availableModels: ["model-alpha", "model-beta"],
+              guardrails: {
+                ...config.guardrails,
+                mode: currentMode,
+              },
+              projects: [],
+              mcpServers: [],
+              skillsEnabled: true,
+            },
+            reload: { ok: true, reloaded: ["config"], mcpCount: 0, projectCount: 0, cron: { ok: true, count: 0 } },
+          };
+        },
+      },
+    });
+
+    const tty = createFakeTty(92, 26);
+    const runPromise = runTuiChat({
+      port: handle.port,
+      token,
+      input: tty.input,
+      output: tty.output,
+      pasteClipboardImage: async () => clipPng,
+    });
+
+    try {
+      await pollUntil(() => stripAnsi(tty.getOutput()).includes("● connected"), 3000);
+
+      // 1. /help renders bordered Herald Help card
+      tty.input.write("/help\r");
+      await pollUntil(() => stripAnsi(tty.getOutput()).includes("Herald Help"), 3000);
+      expect(stripAnsi(tty.getOutput())).toContain("/permissions");
+
+      // 2. /model opens interactive picker -> Down -> Enter picks model-alpha
+      tty.input.write("/model\r");
+      await pollUntil(() => stripAnsi(tty.getOutput()).includes("Select Hub Model"), 3000);
+      tty.input.write("\x1b[B\r"); // Down to model-alpha, then Enter
+      await pollUntil(() => stripAnsi(tty.getOutput()).includes("hub model set to model-alpha"), 3000);
+      expect(currentHubModel).toBe("model-alpha");
+
+      // 3. /permissions opens interactive picker -> Up (from workspace to auto) -> Enter
+      tty.input.write("/permissions\r");
+      await pollUntil(() => stripAnsi(tty.getOutput()).includes("Select Permission Mode"), 3000);
+      tty.input.write("\x1b[A\r"); // Up to auto, then Enter
+      await pollUntil(() => stripAnsi(tty.getOutput()).includes('permission mode set to "auto"'), 3000);
+      expect(String(currentMode)).toBe("auto");
+
+      // 4. Ctrl+V pastes clipboard image and shows filename chip; Esc clears staged attachments
+      tty.input.write("\x16");
+      await pollUntil(() => stripAnsi(tty.getOutput()).includes("clip.png"), 3000);
+      tty.input.write("\x1b");
+      await pollUntil(() => stripAnsi(tty.getOutput()).includes("cleared staged attachments"), 3000);
+
+      // 5. Tool call summary simplifies ugly ../../Shared/... paths
+      expect(formatToolCallSummary({ toolCallId: "t1", title: "File ../../Shared/agy-hub/src/config.ts" })).toBe(
+        "File src/config.ts",
+      );
+
+      tty.input.write("/exit\r");
+      expect(await runPromise).toBe(CHAT_EXIT_OK);
+    } finally {
+      await handle.close();
+      db.close();
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });

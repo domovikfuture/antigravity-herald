@@ -331,12 +331,25 @@ export const TOOL_CALL_SUMMARY_MAX_CHARS = 100;
  * Formats a tool call as a single compact status line (newlines and repeated
  * whitespace collapsed, truncated with `…` past `maxChars`).
  */
+/**
+ * Simplifies noisy relative parent paths (e.g. `../../Shared/agy-hub/src/config.ts`)
+ * and deep absolute paths inside tool call titles for clean TUI display.
+ */
+export function shortenToolPaths(text: string): string {
+  // Collapse `../../foo/bar/src/file.ts` -> `src/file.ts` (last 2–3 meaningful segments)
+  return text.replace(/(?:(?:\.\.\/)+)([^\s'"]+)/g, (_match, rest: string) => {
+    const parts = rest.split("/").filter(Boolean);
+    if (parts.length <= 2) return parts.join("/");
+    return parts.slice(-2).join("/");
+  });
+}
+
 export function formatToolCallSummary(
   toolCall: { toolCallId: string; title?: string | null; name?: string | null },
   maxChars = TOOL_CALL_SUMMARY_MAX_CHARS,
 ): string {
   const raw = toolCall.title ?? toolCall.name ?? toolCall.toolCallId;
-  const oneLine = raw.replace(/\s+/g, " ").trim();
+  const oneLine = shortenToolPaths(raw.replace(/\s+/g, " ").trim());
   if (oneLine.length <= maxChars) return oneLine;
   return `${oneLine.slice(0, Math.max(1, maxChars - 1)).trimEnd()}…`;
 }
@@ -559,6 +572,8 @@ export interface CliChatOptions {
   openUrl?: (url: string) => Promise<boolean>;
   /** Injectable clipboard writer for the TUI `/copy` command. */
   copyText?: (text: string) => Promise<boolean>;
+  /** Injectable clipboard image extractor for TUI `Ctrl+V` (default: macOS osascript -> inbox PNG). */
+  pasteClipboardImage?: () => Promise<string | null>;
 }
 
 /** Exit codes returned by runCliChat. */

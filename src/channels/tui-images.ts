@@ -1,7 +1,7 @@
 // Terminal inline image rendering (Kitty Graphics & iTerm2 OSC 1337) and
 // pasted/dropped local file path detection for `herald chat`.
 
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import {
@@ -269,4 +269,75 @@ export function renderInlineTerminalImage(
   const pngBytes = opts.transcodeToPng ? opts.transcodeToPng(filePath) : transcodeWithSips(filePath);
   if (pngBytes === null || !isPngBytes(pngBytes)) return null;
   return encodeKittyPngImage(pngBytes, opts.maxCols);
+}
+
+/**
+ * Extracts an image from the macOS clipboard into `<inboxDir>/clipboard-<ts>.png`
+ * using `osascript` (PNG directly, or TIFF transcoded to PNG via `sips`).
+ * Returns the saved file path on success, or `null` when unavailable/no image.
+ */
+export async function saveClipboardImageMac(
+  inboxDir: string,
+  opts: { platform?: NodeJS.Platform } = {},
+): Promise<string | null> {
+  if ((opts.platform ?? process.platform) !== "darwin") return null;
+  try {
+    mkdirSync(inboxDir, { recursive: true, mode: 0o700 });
+    const ts = Date.now();
+    const outPng = path.join(inboxDir, `clipboard-${ts}.png`);
+    const escapedPng = outPng.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+    // Try direct PNG clipboard class first; fall back to TIFF + sips conversion.
+    const pngScript = [
+      "try",
+      "  set imgData to the clipboard as «class PNGf»",
+      `  set f to open for access POSIX file "${escapedPng}" with write permission`,
+      "  set eof f to 0",
+      "  write imgData to f",
+      "  close access f",
+      '  return "ok"',
+      "on error",
+      '  return "none"',
+      "end try",
+    ].join("\n");
+    const pngProc = Bun.spawnSync(["osascript", "-e", pngScript], { stdout: "pipe", stderr: "ignore" });
+    if (pngProc.exitCode === 0 && pngProc.stdout.toString().trim() === "ok" && existsSync(outPng) && statSync(outPng).size > 0) {
+      chmodSync(outPng, 0o600);
+      return outPng;
+    }
+    rmSync(outPng, { force: true });
+
+    const tmpTiff = path.join(os.tmpdir(), `herald-clip-${ts}.tiff`);
+    const escapedTiff = tmpTiff.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+    const tiffScript = [
+      "try",
+      "  set imgData to the clipboard as TIFF picture",
+      `  set f to open for access POSIX file "${escapedTiff}" with write permission`,
+      "  set eof f to 0",
+      "  write imgData to f",
+      "  close access f",
+      '  return "ok"',
+      "on error",
+      '  return "none"',
+      "end try",
+    ].join("\n");
+    const tiffProc = Bun.spawnSync(["osascript", "-e", tiffScript], { stdout: "pipe", stderr: "ignore" });
+    try {
+      if (tiffProc.exitCode === 0 && tiffProc.stdout.toString().trim() === "ok" && existsSync(tmpTiff) && statSync(tmpTiff).size > 0) {
+        const sips = Bun.spawnSync(["sips", "-s", "format", "png", tmpTiff, "--out", outPng], {
+          stdout: "ignore",
+          stderr: "ignore",
+        });
+        if (sips.exitCode === 0 && existsSync(outPng) && statSync(outPng).size > 0) {
+          chmodSync(outPng, 0o600);
+          return outPng;
+        }
+      }
+    } finally {
+      rmSync(tmpTiff, { force: true });
+    }
+    rmSync(outPng, { force: true });
+    return null;
+  } catch {
+    return null;
+  }
 }

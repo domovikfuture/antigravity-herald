@@ -114,9 +114,9 @@ function matrixEntries(job: string): MatrixEntry[] {
   }));
 }
 
-/** The four targets of spec §4.2: one native GitHub runner per Bun target. */
+/** The four targets of spec §4.2: macOS builds use macos-15-intel (fast queue + native codesign), Linux uses native x64/arm64. */
 const MATRIX: MatrixEntry[] = [
-  { runner: "macos-26", target: "bun-darwin-arm64", asset: "darwin-arm64" },
+  { runner: "macos-15-intel", target: "bun-darwin-arm64", asset: "darwin-arm64" },
   { runner: "macos-15-intel", target: "bun-darwin-x64", asset: "darwin-x64" },
   { runner: "ubuntu-latest", target: "bun-linux-x64", asset: "linux-x64" },
   { runner: "ubuntu-24.04-arm", target: "bun-linux-arm64", asset: "linux-arm64" },

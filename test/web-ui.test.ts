@@ -745,7 +745,7 @@ describe("Embedded Local Web UI", () => {
     expect(res.headers.get("x-content-type-options")).toBe("nosniff");
     expect(res.headers.get("referrer-policy")).toBe("no-referrer");
     expect(res.headers.get("content-security-policy")).toBe(
-      "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self' ws://127.0.0.1:* ws://localhost:*; img-src 'self' data:",
+      "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self' ws://127.0.0.1:* ws://localhost:*; img-src 'self' data: blob:",
     );
 
     const html = await res.text();
@@ -792,13 +792,16 @@ describe("Embedded Local Web UI", () => {
       "Split",
       "Chat",
       "Kanban",
+      "Memory &amp; Skills",
+      "Settings &amp; Cron",
+      "Health &amp; Logs",
       "In Progress",
       "Needs Attention",
       "Queue",
       "Finished",
       "Approve once",
       "Deny",
-      "+ New Task",
+      "+ New task",
       "/new",
       "/stop",
       "/usage",
@@ -817,21 +820,21 @@ describe("Embedded Local Web UI", () => {
     const htmlWithoutScript = html.replace(/<script>[\s\S]*?<\/script>/g, "");
     expect(htmlWithoutScript).not.toMatch(/\son[a-z]+\s*=/i);
 
-    // Arctic Slate & Indigo palette tokens and user rail styling
+    // Workbench Light + Dark token twin and user rail styling
     for (const token of [
-      "#0b0e14",
-      "#101520",
-      "#141a24",
-      "#1e293b",
-      "#e2e8f0",
-      "#f1f5f9",
-      "#94a3b8",
-      "#38bdf8",
-      "#818cf8",
-      "#22c55e",
-      "#f59e0b",
-      "#ef4444",
-      "#131b29",
+      "#f7f8fa",
+      "#ffffff",
+      "#0f1218",
+      "#161b24",
+      "#1b212c",
+      "#2f6feb",
+      "#4b8bff",
+      "#1a7f37",
+      "#3fb960",
+      "#9a6700",
+      "#d9a93f",
+      "#d1242f",
+      "#e5534b",
     ]) {
       expect(html.toLowerCase()).toContain(token);
     }
@@ -2108,5 +2111,185 @@ describe("Embedded Local Web UI", () => {
     } finally {
       Date.now = realDateNow;
     }
+  });
+
+  test("Web UI v3 workbench: clean markup, theme toggle, section tabs, ⌘K palette, and staged attachments", async () => {
+    const html = renderWebUiHtml();
+    // Regression: never leak raw \uXXXX escapes into rendered HTML/CSS markup
+    // (Bun's String.raw transpiler emits literal \uXXXX for non-ASCII chars).
+    const beforeScript = html.slice(0, html.indexOf("<script"));
+    expect(beforeScript).not.toMatch(/\\u[0-9a-fA-F]{4}/);
+    expect(html).not.toMatch(/\\u\{[0-9a-fA-F]+\}/);
+    // Strict CSP hygiene: no inline event handler attributes in HTML shell
+    const bodyHtml = html.slice(html.indexOf("<body"), html.indexOf("<script"));
+    expect(bodyHtml).not.toMatch(/\son[a-z]+\s*=/i);
+    // Required Workbench v3 sections & modals
+    expect(bodyHtml).toContain('data-section-tab="workspace"');
+    expect(bodyHtml).toContain('data-section-tab="studio"');
+    expect(bodyHtml).toContain('data-section-tab="settings"');
+    expect(bodyHtml).toContain('data-section-tab="health"');
+    expect(bodyHtml).toContain('id="palette-wrap"');
+    expect(bodyHtml).toContain('id="lightbox"');
+    expect(bodyHtml).toContain('id="staged-attachments"');
+    expect(bodyHtml).toContain('id="theme-toggle-btn"');
+
+    const script = extractInlineScript(html);
+    const startMarker = 'var TOKEN_KEY = "herald_token";';
+    const endMarker = "// Wire events";
+    const startIdx = script.indexOf(startMarker);
+    const endIdx = script.indexOf(endMarker, startIdx);
+    const runtimeBody = script.slice(startIdx, endIdx);
+
+    const els = new Map<string, any>();
+    const makeEl = (id = "") => ({
+      id,
+      hidden: false,
+      disabled: false,
+      value: "",
+      textContent: "",
+      innerHTML: "",
+      style: {} as Record<string, string>,
+      attrs: {} as Record<string, string>,
+      classList: {
+        set: new Set<string>(),
+        toggle(c: string, on?: boolean) {
+          if (on === undefined) {
+            if (this.set.has(c)) this.set.delete(c);
+            else this.set.add(c);
+          } else if (on) this.set.add(c);
+          else this.set.delete(c);
+        },
+        add(c: string) { this.set.add(c); },
+        remove(c: string) { this.set.delete(c); },
+      },
+      setAttribute(k: string, v: string) { this.attrs[k] = String(v); },
+      getAttribute(k: string) { return this.attrs[k] ?? null; },
+      removeAttribute(k: string) { delete this.attrs[k]; },
+      focus() {},
+      querySelector() { return null; },
+      querySelectorAll() { return []; },
+    });
+    const getEl = (id: string) => {
+      if (!els.has(id)) els.set(id, makeEl(id));
+      return els.get(id)!;
+    };
+    const rootAttrs: Record<string, string> = {};
+    const store: Record<string, string> = {};
+    const fetchedPaths: string[] = [];
+
+    const doc = {
+      documentElement: {
+        setAttribute(k: string, v: string) { rootAttrs[k] = v; },
+        removeAttribute(k: string) { delete rootAttrs[k]; },
+      },
+      getElementById: getEl,
+      querySelectorAll() { return []; },
+      createElement() { return makeEl(); },
+    };
+
+    const factory = new Function(
+      "document",
+      "window",
+      "fetch",
+      "localStorage",
+      "sessionStorage",
+      "WebSocket",
+      "setTimeout",
+      "clearTimeout",
+      "setInterval",
+      "clearInterval",
+      `${runtimeBody}\nreturn { state, applyTheme, setSection, paletteFlatItems, renderStagedAttachments, lockSession };`,
+    );
+
+    const api = factory(
+      doc,
+      { location: { protocol: "http:", host: "127.0.0.1:47310" } },
+      (url: string) => {
+        fetchedPaths.push(url);
+        return Promise.resolve({
+          status: 200,
+          ok: true,
+          json: async () => ({
+            soul: "# Soul",
+            user: "# User",
+            memory: "# Memory",
+            projects: [],
+            skills: [],
+            ledger: [],
+            config: { models: {}, executionMode: "gated", guardrails: { mode: "interactive", rules: [] }, mcp: { servers: {} } },
+            availableModels: ["gemini-4-helium-medium"],
+            entries: [],
+            jobs: [],
+            checks: [],
+            files: [],
+          }),
+        });
+      },
+      {
+        getItem: (k: string) => store[k] ?? null,
+        setItem: (k: string, v: string) => { store[k] = v; },
+      },
+      { getItem: () => null, setItem() {}, removeItem() {} },
+      function MockWs() {},
+      () => 1,
+      () => {},
+      () => 1,
+      () => {},
+    );
+
+    // 1. Theme toggle updates data-theme + localStorage + button label
+    api.applyTheme("light");
+    expect(rootAttrs["data-theme"]).toBeUndefined();
+    expect(store["herald_theme"]).toBe("light");
+    expect(getEl("theme-toggle-btn").textContent).toBe("Dark");
+
+    api.applyTheme("dark");
+    expect(rootAttrs["data-theme"]).toBe("dark");
+    expect(store["herald_theme"]).toBe("dark");
+    expect(getEl("theme-toggle-btn").textContent).toBe("Light");
+
+    // 2. Section navigation triggers the right Control Plane endpoints
+    api.state.token = "tok-v3";
+    fetchedPaths.length = 0;
+    api.setSection("studio");
+    expect(api.state.section).toBe("studio");
+    expect(getEl("view-studio").hidden).toBe(false);
+    expect(getEl("workspace").hidden).toBe(true);
+    expect(fetchedPaths).toContain("/api/memory");
+    expect(fetchedPaths).toContain("/api/skills");
+
+    fetchedPaths.length = 0;
+    api.setSection("settings");
+    expect(fetchedPaths).toContain("/api/config");
+    expect(fetchedPaths.some((p) => p.startsWith("/api/permissions/audit"))).toBe(true);
+    expect(fetchedPaths).toContain("/api/cron");
+
+    fetchedPaths.length = 0;
+    api.setSection("health");
+    expect(fetchedPaths).toContain("/api/doctor");
+    expect(fetchedPaths.some((p) => p.startsWith("/api/logs"))).toBe(true);
+
+    // 3. Command Palette filters quick actions and merges live search hits
+    api.state.paletteQuery = "quota";
+    api.state.paletteHits = [
+      { kind: "tasks", id: "t_9", title: "Quota card", status: "done", excerpt: "Visual bar" },
+      { kind: "facts", id: "memory.md", title: "memory.md", excerpt: "quota reset" },
+    ];
+    const items = api.paletteFlatItems();
+    expect(items.some((i: any) => i.kind === "action" && i.title.includes("quota"))).toBe(true);
+    expect(items.some((i: any) => i.kind === "task" && i.title === "Quota card")).toBe(true);
+    expect(items.some((i: any) => i.kind === "fact" && i.title === "memory.md")).toBe(true);
+
+    // 4. Staged attachments render thumbnails + clear on lockSession
+    api.state.stagedAttachments = [
+      { kind: "image", name: "screen.png", path: "/tmp/inbox/screen.png", bytes: 2048, mimeType: "image/png" },
+    ];
+    api.renderStagedAttachments();
+    expect(getEl("staged-attachments").hidden).toBe(false);
+    expect(getEl("staged-attachments").innerHTML).toContain("screen.png");
+    expect(getEl("staged-attachments").innerHTML).toContain("/api/media?path=");
+
+    api.lockSession("locked");
+    expect(api.state.stagedAttachments).toEqual([]);
   });
 });

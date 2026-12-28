@@ -1,0 +1,1218 @@
+// Client-side Studio, Settings, Health/Logs, Command Palette (⌘K),
+// event wiring, and session bootstrap for Herald Web UI v3.
+
+export const WEB_UI_SCRIPT_STUDIO = String.raw`
+      // --- Section & View Navigation ---
+      function setSection(section) {
+        var allowed = { workspace: true, studio: true, settings: true, health: true };
+        var next = allowed[section] ? section : "workspace";
+        state.section = next;
+        var ws = byId("workspace");
+        var studio = byId("view-studio");
+        var settings = byId("view-settings");
+        var health = byId("view-health");
+        if (ws) ws.hidden = next !== "workspace";
+        if (studio) studio.hidden = next !== "studio";
+        if (settings) settings.hidden = next !== "settings";
+        if (health) health.hidden = next !== "health";
+        var viewTabs = byId("workspace-view-tabs");
+        if (viewTabs) viewTabs.hidden = next !== "workspace";
+        var navBtns = document.querySelectorAll("[data-section-tab]");
+        for (var i = 0; i < navBtns.length; i += 1) {
+          var active = navBtns[i].getAttribute("data-section-tab") === next;
+          navBtns[i].classList.toggle("active", active);
+        }
+        if (next === "studio") loadStudioData();
+        else if (next === "settings") loadSettingsData();
+        else if (next === "health") loadHealthData(false);
+      }
+
+      function setView(view) {
+        var next = view === "chat" || view === "kanban" ? view : "split";
+        state.view = next;
+        var ws = byId("workspace");
+        if (ws) ws.setAttribute("data-view", next);
+        var btns = document.querySelectorAll("[data-view-tab]");
+        for (var i = 0; i < btns.length; i += 1) {
+          btns[i].classList.toggle("active", btns[i].getAttribute("data-view-tab") === next);
+        }
+      }
+
+      // --- Section 2: Memory & Skills Studio ---
+      function loadStudioData() {
+        Promise.all([
+          apiFetch("/api/memory").then(function (r) { return r.ok ? r.json() : null; }).catch(function () { return null; }),
+          apiFetch("/api/skills").then(function (r) { return r.ok ? r.json() : null; }).catch(function () { return null; })
+        ]).then(function (res) {
+          if (res[0] && Array.isArray(res[0].files)) {
+            state.memoryFiles = res[0].files;
+            if (!state.memoryFiles.some(function (f) { return f.target === state.activeMemoryTarget; }) && state.memoryFiles.length > 0) {
+              state.activeMemoryTarget = state.memoryFiles[0].target;
+            }
+            renderMemoryStudio();
+          }
+          if (res[1]) {
+            state.skillsData = res[1];
+            renderSkillsStudio();
+          }
+        });
+      }
+
+      function currentMemoryFile() {
+        for (var i = 0; i < state.memoryFiles.length; i += 1) {
+          if (state.memoryFiles[i].target === state.activeMemoryTarget) return state.memoryFiles[i];
+        }
+        return state.memoryFiles[0] || null;
+      }
+
+      function renderMemoryStudio() {
+        var tabsEl = byId("memory-file-tabs");
+        var editor = byId("memory-editor");
+        var badge = byId("memory-budget-badge");
+        var bar = byId("memory-budget-bar");
+        var pathEl = byId("memory-file-path");
+        var consBtn = byId("memory-consolidate-btn");
+        if (tabsEl) {
+          tabsEl.innerHTML = state.memoryFiles.map(function (f) {
+            var active = f.target === state.activeMemoryTarget;
+            return '<button type="button" class="filter-pill' + (active ? " active" : "") + '" data-mem-target="' + escapeHtml(f.target) + '">' + escapeHtml(f.label) + "</button>";
+          }).join("");
+        }
+        var cur = currentMemoryFile();
+        if (!cur) return;
+        if (editor) editor.value = cur.raw || "";
+        if (badge) {
+          badge.textContent = cur.chars + " / " + cur.limit + " chars (" + cur.percent + "%)";
+          badge.className = "badge badge-mono" + (cur.percent >= 95 ? " badge-danger" : cur.nearlyFull ? " badge-warn" : "");
+        }
+        if (bar) {
+          var pct = Math.max(0, Math.min(100, cur.percent || 0));
+          bar.style.width = pct + "%";
+          bar.className = "quota-bar-fill " + (pct >= 95 ? "err" : pct >= 85 ? "warn" : "ok");
+        }
+        if (pathEl) pathEl.textContent = cur.path || "";
+        if (consBtn) consBtn.hidden = cur.target === "soul";
+      }
+
+      function renderSkillsStudio() {
+        var data = state.skillsData;
+        var listEl = byId("skills-list");
+        var badgeEl = byId("skills-total-badge");
+        var probEl = byId("skills-problems-box");
+        var ledgerWrap = byId("skills-ledger-wrap");
+        if (!data || !listEl) return;
+
+        var allSkills = Array.isArray(data.skills) ? data.skills : [];
+        if (badgeEl) badgeEl.textContent = String(allSkills.length);
+
+        if (probEl) {
+          if (Array.isArray(data.problems) && data.problems.length > 0) {
+            probEl.hidden = false;
+            probEl.innerHTML = data.problems.map(function (p) {
+              return '<div class="notice-chip notice-warn">' + escapeHtml(p.code + ": " + p.message) + "</div>";
+            }).join("");
+          } else {
+            probEl.hidden = true;
+            probEl.innerHTML = "";
+          }
+        }
+
+        var q = String(state.skillsFilter || "").trim().toLowerCase();
+        var filtered = allSkills.filter(function (s) {
+          if (!q) return true;
+          return (s.id + " " + s.name + " " + s.scope + " " + s.description).toLowerCase().indexOf(q) !== -1;
+        });
+
+        if (filtered.length === 0) {
+          listEl.innerHTML = '<div class="muted">' + (allSkills.length === 0 ? "No skills loaded yet." : "No skills match your filter.") + "</div>";
+        } else {
+          listEl.innerHTML = filtered.map(function (s) {
+            var pinAction = s.pinned ? "unpin" : "pin";
+            var toggleAction = s.disabled ? "enable" : "disable";
+            var canToggle = s.scope !== "repo";
+            return (
+              '<div class="stat-tile" style="display:flex;flex-direction:column;gap:6px">' +
+                '<div class="card-head">' +
+                  '<div class="task-badges">' +
+                    '<strong>' + escapeHtml(s.name) + "</strong>" +
+                    '<span class="badge badge-mono">' + escapeHtml(s.scope + (s.projectSlug ? ":" + s.projectSlug : "")) + "</span>" +
+                    (s.pinned ? '<span class="badge badge-info">pinned</span>' : "") +
+                    (s.disabled ? '<span class="badge badge-warn">disabled</span>' : "") +
+                    (s.shadowed ? '<span class="badge">shadowed</span>' : "") +
+                  "</div>" +
+                  '<div class="panel-actions">' +
+                    '<button type="button" class="btn btn-xs" data-skill-id="' + escapeHtml(s.id) + '" data-skill-action="' + pinAction + '">' + (s.pinned ? "Unpin" : "Pin") + "</button>" +
+                    (canToggle ? '<button type="button" class="btn btn-xs" data-skill-id="' + escapeHtml(s.id) + '" data-skill-action="' + toggleAction + '">' + (s.disabled ? "Enable" : "Disable") + "</button>" : "") +
+                  "</div>" +
+                "</div>" +
+                '<div class="muted" style="font-size:12px">' + escapeHtml(s.description) + "</div>" +
+                '<div class="mono muted" style="font-size:11px">views: ' + s.views + " · patches: " + s.patches + "</div>" +
+              "</div>"
+            );
+          }).join("");
+        }
+
+        if (ledgerWrap) {
+          var ledger = Array.isArray(data.ledger) ? data.ledger : [];
+          if (ledger.length === 0) {
+            ledgerWrap.innerHTML = '<div style="padding:12px" class="muted">No skill or memory changes recorded yet.</div>';
+          } else {
+            ledgerWrap.innerHTML =
+              '<table class="data-table"><thead><tr><th>Time</th><th>Action</th><th>Target</th><th>Actor</th><th>Summary</th><th></th></tr></thead><tbody>' +
+              ledger.map(function (entry) {
+                var rbBtn = entry.backup
+                  ? '<button type="button" class="btn btn-xs" data-skill-id="' + escapeHtml(entry.skillId) + '" data-skill-action="rollback" data-ledger-id="' + escapeHtml(entry.id) + '">Rollback</button>'
+                  : "";
+                return (
+                  "<tr>" +
+                    '<td class="mono">' + escapeHtml(formatDateTime(entry.ts)) + "</td>" +
+                    '<td class="mono">' + escapeHtml(entry.action) + "</td>" +
+                    '<td class="mono">' + escapeHtml(entry.skillId) + "</td>" +
+                    '<td>' + escapeHtml(entry.actor) + "</td>" +
+                    '<td class="muted">' + escapeHtml(entry.reason || "") + "</td>" +
+                    '<td style="text-align:right">' + rbBtn + "</td>" +
+                  "</tr>"
+                );
+              }).join("") +
+              "</tbody></table>";
+          }
+        }
+      }
+
+      // --- Section 3: Settings, Quota, Permissions, MCP & Cron ---
+      function renderSettingsQuota() {
+        var el = byId("settings-quota-body");
+        if (!el) return;
+        if (!state.usageData) {
+          el.innerHTML = '<span class="muted">Click "Check quota" to load current 5-hour and weekly limits.</span>';
+          return;
+        }
+        el.innerHTML = renderUsageCardInnerHtml(state.usageData);
+      }
+
+      function loadSettingsData() {
+        Promise.all([
+          apiFetch("/api/config").then(function (r) { return r.ok ? r.json() : null; }).catch(function () { return null; }),
+          apiFetch("/api/permissions/audit?limit=40").then(function (r) { return r.ok ? r.json() : null; }).catch(function () { return null; }),
+          apiFetch("/api/cron").then(function (r) { return r.ok ? r.json() : null; }).catch(function () { return null; })
+        ]).then(function (res) {
+          if (res[0]) state.configData = res[0];
+          if (res[1] && Array.isArray(res[1].entries)) state.auditEntries = res[1].entries;
+          if (res[2] && Array.isArray(res[2].jobs)) state.cronJobs = res[2].jobs;
+          renderSettingsView();
+        });
+      }
+
+      function renderSettingsView() {
+        renderSettingsQuota();
+        var cfg = state.configData;
+        if (!cfg) return;
+
+        var execSel = byId("setting-exec-mode");
+        if (execSel) execSel.value = cfg.executionMode || "gated";
+
+        var grid = byId("model-roles-grid");
+        if (grid) {
+          var avail = Array.isArray(cfg.availableModels) ? cfg.availableModels : [];
+          var datalistId = "herald-models-datalist";
+          var datalistHtml = '<datalist id="' + datalistId + '">' +
+            avail.map(function (m) { return '<option value="' + escapeHtml(m) + '"></option>'; }).join("") +
+          "</datalist>";
+          grid.innerHTML = datalistHtml + MODEL_ROLES.map(function (role) {
+            var val = (cfg.models && cfg.models[role.key]) || "";
+            return (
+              "<div>" +
+                '<label class="field-label" for="model-role-' + role.key + '">' + escapeHtml(role.label) + "</label>" +
+                '<input id="model-role-' + role.key + '" data-model-role="' + role.key + '" class="text-input mono" list="' + datalistId + '" value="' + escapeHtml(val) + '" placeholder="(agent default)" />' +
+              "</div>"
+            );
+          }).join("");
+        }
+
+        // Guardrails mode + rules
+        var g = cfg.guardrails || { mode: "workspace", allowedReadPaths: [], allowCommandPatterns: [] };
+        var modeBadge = byId("guardrails-mode-badge");
+        if (modeBadge) modeBadge.textContent = g.mode;
+        var modeDesc = byId("guardrails-mode-desc");
+        if (modeDesc) modeDesc.textContent = GUARDRAIL_MODE_DOCS[g.mode] || "";
+        var modeBtns = document.querySelectorAll("[data-guard-mode]");
+        for (var i = 0; i < modeBtns.length; i += 1) {
+          modeBtns[i].classList.toggle("active", modeBtns[i].getAttribute("data-guard-mode") === g.mode);
+        }
+
+        var pathsEl = byId("rules-paths");
+        if (pathsEl) {
+          var paths = Array.isArray(g.allowedReadPaths) ? g.allowedReadPaths : [];
+          pathsEl.innerHTML = paths.length === 0
+            ? '<span class="muted" style="font-size:12px">None configured</span>'
+            : paths.map(function (p) {
+                return '<span class="rule-chip"><span>' + escapeHtml(p) + '</span><button type="button" class="att-chip-rm" data-rm-rule="allowedReadPaths" data-rm-val="' + escapeHtml(p) + '" aria-label="Remove path">×</button></span>';
+              }).join("");
+        }
+
+        var cmdsEl = byId("rules-cmds");
+        if (cmdsEl) {
+          var cmds = Array.isArray(g.allowCommandPatterns) ? g.allowCommandPatterns : [];
+          cmdsEl.innerHTML = cmds.length === 0
+            ? '<span class="muted" style="font-size:12px">None configured</span>'
+            : cmds.map(function (c) {
+                return '<span class="rule-chip"><span>' + escapeHtml(c) + '</span><button type="button" class="att-chip-rm" data-rm-rule="allowCommandPatterns" data-rm-val="' + escapeHtml(c) + '" aria-label="Remove pattern">×</button></span>';
+              }).join("");
+        }
+
+        // Audit table
+        var auditWrap = byId("audit-table-wrap");
+        if (auditWrap) {
+          if (state.auditEntries.length === 0) {
+            auditWrap.innerHTML = '<div style="padding:12px" class="muted">No supervisor verdicts or human approvals recorded yet.</div>';
+          } else {
+            auditWrap.innerHTML =
+              '<table class="data-table"><thead><tr><th>Time</th><th>Source</th><th>Decision</th><th>Scope</th><th>Tool / Command</th><th>Reason</th></tr></thead><tbody>' +
+              state.auditEntries.map(function (e) {
+                var tone = e.decision === "allow" || e.decision === "approved"
+                  ? "badge-ok"
+                  : e.decision === "deny" || e.decision === "denied"
+                    ? "badge-danger"
+                    : "badge-warn";
+                return (
+                  "<tr>" +
+                    '<td class="mono">' + escapeHtml(formatDateTime(e.createdAt)) + "</td>" +
+                    '<td class="mono">' + escapeHtml(e.source) + "</td>" +
+                    '<td><span class="badge ' + tone + '">' + escapeHtml(e.decision) + "</span></td>" +
+                    '<td class="mono">' + escapeHtml(e.taskId || "hub") + "</td>" +
+                    '<td class="mono">' + escapeHtml(e.tool) + "</td>" +
+                    '<td class="muted">' + escapeHtml(e.reason || (e.resolvedBy ? "by " + e.resolvedBy : "")) + "</td>" +
+                  "</tr>"
+                );
+              }).join("") +
+              "</tbody></table>";
+          }
+        }
+
+        // MCP servers table
+        var mcpWrap = byId("mcp-table-wrap");
+        var mcpBadge = byId("mcp-total-badge");
+        var servers = Array.isArray(cfg.mcpServers) ? cfg.mcpServers : [];
+        if (mcpBadge) mcpBadge.textContent = String(servers.length);
+        if (mcpWrap) {
+          if (servers.length === 0) {
+            mcpWrap.innerHTML = '<div style="padding:12px" class="muted">No MCP servers configured. Add one with <code>herald mcp add</code>.</div>';
+          } else {
+            mcpWrap.innerHTML =
+              '<table class="data-table"><thead><tr><th>Server</th><th>Transport</th><th>Scope</th><th>Roles</th><th>Env vars</th><th>Status</th><th></th></tr></thead><tbody>' +
+              servers.map(function (s) {
+                var varsHtml = Array.isArray(s.vars) && s.vars.length > 0
+                  ? s.vars.map(function (v) {
+                      var vc = v.status === "set" ? "badge-ok" : v.status === "blocked" ? "badge-danger" : "badge-warn";
+                      return '<span class="badge badge-mono ' + vc + '">' + escapeHtml(v.name + ":" + v.status) + "</span>";
+                    }).join(" ")
+                  : '<span class="muted">none</span>';
+                return (
+                  "<tr>" +
+                    '<td><strong>' + escapeHtml(s.name) + '</strong><div class="mono muted" style="font-size:11px">' + escapeHtml(s.summary) + "</div></td>" +
+                    '<td class="mono">' + escapeHtml(s.transport) + "</td>" +
+                    '<td class="mono">' + escapeHtml(s.projectSlug || "profile") + "</td>" +
+                    '<td class="mono">' + escapeHtml((s.roles || []).join(", ")) + "</td>" +
+                    "<td>" + varsHtml + "</td>" +
+                    '<td><span class="badge ' + (s.enabled ? "badge-ok" : "") + '">' + (s.enabled ? "Enabled" : "Disabled") + "</span></td>" +
+                    '<td style="text-align:right"><button type="button" class="btn btn-xs" data-mcp-toggle="' + escapeHtml(s.name) + '" data-mcp-next="' + (s.enabled ? "0" : "1") + '" data-mcp-project="' + escapeHtml(s.projectSlug || "") + '">' + (s.enabled ? "Disable" : "Enable") + "</button></td>" +
+                  "</tr>"
+                );
+              }).join("") +
+              "</tbody></table>";
+          }
+        }
+
+        // Cron jobs table
+        var cronWrap = byId("cron-table-wrap");
+        var cronBadge = byId("cron-total-badge");
+        if (cronBadge) cronBadge.textContent = String(state.cronJobs.length);
+        if (cronWrap) {
+          if (state.cronJobs.length === 0) {
+            cronWrap.innerHTML = '<div style="padding:12px" class="muted">No scheduled jobs configured. Use <code>/loop</code> in chat or <code>herald cron add</code>.</div>';
+          } else {
+            cronWrap.innerHTML =
+              '<table class="data-table"><thead><tr><th>Job</th><th>Kind</th><th>Schedule</th><th>Last run</th><th>Next run</th><th>State</th><th></th></tr></thead><tbody>' +
+              state.cronJobs.map(function (job) {
+                var stateCls = job.paused ? "badge-warn" : job.lastStatus === "error" ? "badge-danger" : "badge-ok";
+                var stateText = job.paused ? "Paused" : (job.lastStatus || "Ready");
+                return (
+                  "<tr>" +
+                    '<td><strong>' + escapeHtml(job.id) + '</strong><div class="mono muted" style="font-size:11px">' + escapeHtml(job.preview || "") + "</div></td>" +
+                    '<td class="mono">' + escapeHtml(job.kind) + "</td>" +
+                    '<td class="mono">' + escapeHtml(job.schedule) + "</td>" +
+                    '<td class="mono">' + escapeHtml(formatDateTime(job.lastRunAt)) + "</td>" +
+                    '<td class="mono">' + escapeHtml(formatDateTime(job.nextRunAt)) + "</td>" +
+                    '<td><span class="badge ' + stateCls + '">' + escapeHtml(stateText) + "</span></td>" +
+                    '<td style="text-align:right"><div class="panel-actions">' +
+                      '<button type="button" class="btn btn-xs" data-cron-id="' + escapeHtml(job.id) + '" data-cron-action="run">Run now</button>' +
+                      '<button type="button" class="btn btn-xs" data-cron-id="' + escapeHtml(job.id) + '" data-cron-action="' + (job.paused ? "resume" : "pause") + '">' + (job.paused ? "Resume" : "Pause") + "</button>" +
+                    "</div></td>" +
+                  "</tr>"
+                );
+              }).join("") +
+              "</tbody></table>";
+          }
+        }
+      }
+
+      // --- Section 4: Health (Doctor) & Logs ---
+      function loadHealthData(forceDoctor) {
+        loadLogs();
+        if (state.doctorLoading) return;
+        state.doctorLoading = true;
+        var wrap = byId("doctor-table-wrap");
+        if (wrap && (!state.doctorData || forceDoctor)) {
+          wrap.innerHTML = '<div style="padding:12px" class="muted">Running diagnostics...</div>';
+        }
+        apiFetch("/api/doctor" + (forceDoctor ? "?refresh=1" : ""))
+          .then(function (r) { return r.ok ? r.json() : null; })
+          .then(function (data) {
+            if (data) {
+              state.doctorData = data;
+              renderDoctorView();
+            }
+          })
+          .catch(function () { toast("Failed to run diagnostics.", "error"); })
+          .finally(function () { state.doctorLoading = false; });
+      }
+
+      function renderDoctorView() {
+        var data = state.doctorData;
+        var wrap = byId("doctor-table-wrap");
+        var summaryEl = byId("doctor-summary-badges");
+        if (!data || !wrap) return;
+        var checks = Array.isArray(data.checks) ? data.checks : [];
+        var counts = { ok: 0, warn: 0, fail: 0, skip: 0 };
+        for (var i = 0; i < checks.length; i += 1) {
+          counts[checks[i].status] = (counts[checks[i].status] || 0) + 1;
+        }
+        if (summaryEl) {
+          summaryEl.innerHTML =
+            '<span class="badge badge-ok"><span class="status-dot ok"></span>' + counts.ok + " ok</span>" +
+            (counts.warn ? '<span class="badge badge-warn"><span class="status-dot warn"></span>' + counts.warn + " warn</span>" : "") +
+            (counts.fail ? '<span class="badge badge-danger"><span class="status-dot danger"></span>' + counts.fail + " fail</span>" : "") +
+            (counts.skip ? '<span class="badge">' + counts.skip + " skip</span>" : "");
+        }
+        wrap.innerHTML =
+          '<table class="data-table"><thead><tr><th>Status</th><th>Check</th><th>Summary</th><th>Fix hint</th></tr></thead><tbody>' +
+          checks.map(function (c) {
+            var cls = c.status === "ok" ? "badge-ok" : c.status === "warn" ? "badge-warn" : c.status === "fail" ? "badge-danger" : "";
+            var dot = c.status === "ok" ? "ok" : c.status === "warn" ? "warn" : c.status === "fail" ? "danger" : "";
+            return (
+              "<tr>" +
+                '<td><span class="badge ' + cls + '"><span class="status-dot ' + dot + '"></span>' + escapeHtml(c.status) + "</span></td>" +
+                '<td><strong>' + escapeHtml(c.label || c.id) + "</strong></td>" +
+                '<td>' + escapeHtml(c.summary || "") + "</td>" +
+                '<td class="muted">' + escapeHtml(c.fix || "") + "</td>" +
+              "</tr>"
+            );
+          }).join("") +
+          "</tbody></table>";
+      }
+
+      function loadLogs() {
+        apiFetch("/api/logs?lines=250")
+          .then(function (r) { return r.ok ? r.json() : null; })
+          .then(function (data) {
+            if (!data || !Array.isArray(data.files)) return;
+            state.logFiles = data.files;
+            if (!state.logFiles.some(function (f) { return f.name === state.activeLogFile; }) && state.logFiles.length > 0) {
+              state.activeLogFile = state.logFiles[0].name;
+            }
+            renderLogsView();
+          })
+          .catch(function () {});
+      }
+
+      function renderLogsView() {
+        var tabs = byId("log-file-tabs");
+        var viewer = byId("log-viewer");
+        if (tabs) {
+          tabs.innerHTML = state.logFiles.map(function (f) {
+            var active = f.name === state.activeLogFile;
+            return '<button type="button" class="seg-btn' + (active ? " active" : "") + '" data-log-file="' + escapeHtml(f.name) + '">' + escapeHtml(f.name) + "</button>";
+          }).join("");
+        }
+        if (!viewer) return;
+        var file = null;
+        for (var i = 0; i < state.logFiles.length; i += 1) {
+          if (state.logFiles[i].name === state.activeLogFile) { file = state.logFiles[i]; break; }
+        }
+        if (!file) {
+          viewer.textContent = "No daemon log files found in ~/.herald/logs yet.";
+          return;
+        }
+        var q = String(state.logFilter || "").trim().toLowerCase();
+        var lines = q
+          ? file.lines.filter(function (l) { return l.toLowerCase().indexOf(q) !== -1; })
+          : file.lines;
+        viewer.textContent = lines.length > 0 ? lines.join("\n") : "(no matching log lines)";
+      }
+
+      // --- ⌘K Command Palette & Global Search ---
+      var QUICK_ACTIONS = [
+        { id: "act-workspace", title: "Go to Workspace", sub: "Chat and Kanban board", run: function () { setSection("workspace"); } },
+        { id: "act-studio", title: "Go to Memory & Skills Studio", sub: "Edit memory files and manage skills", run: function () { setSection("studio"); } },
+        { id: "act-settings", title: "Go to Settings & Cron", sub: "Models, permissions, MCP, cron jobs", run: function () { setSection("settings"); } },
+        { id: "act-health", title: "Go to Health & Logs", sub: "Run herald doctor and inspect logs", run: function () { setSection("health"); } },
+        { id: "act-quota", title: "Check Antigravity quota", sub: "Refresh 5-hour and weekly limits", run: function () { setSection("workspace"); fetchAndRenderUsage(true); } },
+        { id: "act-new-task", title: "Create Kanban task", sub: "Open new task form", run: function () { setSection("workspace"); openNewTaskModal(); } },
+        { id: "act-reload", title: "Reload daemon config", sub: "Apply config.json changes without restart", run: function () { reloadDaemonConfig(); } },
+        { id: "act-theme", title: "Toggle light / dark theme", sub: "Switch Workbench appearance", run: function () { applyTheme(state.theme === "dark" ? "light" : "dark"); } }
+      ];
+
+      function openPalette() {
+        state.paletteOpen = true;
+        state.paletteQuery = "";
+        state.paletteHits = [];
+        state.paletteIndex = 0;
+        var wrap = byId("palette-wrap");
+        var backdrop = byId("drawer-backdrop");
+        var input = byId("palette-input");
+        if (wrap) wrap.hidden = false;
+        if (backdrop) backdrop.hidden = false;
+        if (input) { input.value = ""; input.focus(); }
+        renderPaletteResults();
+      }
+
+      function closePalette() {
+        state.paletteOpen = false;
+        var wrap = byId("palette-wrap");
+        var backdrop = byId("drawer-backdrop");
+        if (wrap) wrap.hidden = true;
+        if (backdrop && !state.drawerTaskId && byId("new-task-modal-wrap").hidden) backdrop.hidden = true;
+      }
+
+      function paletteFlatItems() {
+        var q = String(state.paletteQuery || "").trim().toLowerCase();
+        var items = [];
+        for (var i = 0; i < QUICK_ACTIONS.length; i += 1) {
+          var a = QUICK_ACTIONS[i];
+          if (!q || (a.title + " " + a.sub).toLowerCase().indexOf(q) !== -1) {
+            items.push({ kind: "action", title: a.title, sub: a.sub, badge: "Action", run: a.run });
+          }
+        }
+        for (var j = 0; j < state.paletteHits.length; j += 1) {
+          var h = state.paletteHits[j];
+          if (h.kind === "tasks") {
+            (function (hit) {
+              items.push({
+                kind: "task",
+                title: hit.title || hit.id,
+                sub: hit.excerpt || "",
+                badge: "Task · " + (hit.status || ""),
+                run: function () { setSection("workspace"); openTaskDrawer(hit.id); }
+              });
+            })(h);
+          } else if (h.kind === "facts") {
+            (function (hit) {
+              items.push({
+                kind: "fact",
+                title: hit.title || hit.id,
+                sub: hit.excerpt || "",
+                badge: "Memory",
+                run: function () {
+                  setSection("studio");
+                  if (hit.id === "user.md") state.activeMemoryTarget = "user";
+                  else if (hit.id === "memory.md") state.activeMemoryTarget = "memory";
+                  else if (hit.id && hit.id.indexOf("projects/") === 0) {
+                    state.activeMemoryTarget = "project:" + hit.id.split("/")[1];
+                  }
+                  renderMemoryStudio();
+                }
+              });
+            })(h);
+          } else {
+            items.push({
+              kind: "message",
+              title: (h.role || "chat") + " message",
+              sub: h.excerpt || "",
+              badge: "Chat",
+              run: function () { setSection("workspace"); }
+            });
+          }
+        }
+        return items;
+      }
+
+      function renderPaletteResults() {
+        var el = byId("palette-results");
+        if (!el) return;
+        var items = paletteFlatItems();
+        if (state.paletteIndex >= items.length) state.paletteIndex = 0;
+        if (items.length === 0) {
+          el.innerHTML = '<div style="padding:14px" class="muted">No matching commands or search hits.</div>';
+          return;
+        }
+        el.innerHTML = items.map(function (item, idx) {
+          return (
+            '<button type="button" class="palette-item' + (idx === state.paletteIndex ? " active" : "") + '" data-palette-idx="' + idx + '">' +
+              '<div class="palette-item-main">' +
+                '<span class="palette-item-title">' + escapeHtml(item.title) + "</span>" +
+                '<span class="palette-item-sub">' + escapeHtml(item.sub) + "</span>" +
+              "</div>" +
+              '<span class="badge badge-mono">' + escapeHtml(item.badge) + "</span>" +
+            "</button>"
+          );
+        }).join("");
+      }
+
+      function reloadDaemonConfig() {
+        apiFetch("/api/reload", { method: "POST" })
+          .then(function (r) { return r.json().then(function (b) { return { ok: r.ok, body: b }; }); })
+          .then(function (res) {
+            if (!res.ok || !res.body.ok) {
+              toast((res.body && res.body.error) || "Config reload failed.", "error");
+              return;
+            }
+            toast("Config reloaded.", "ok");
+            refreshStatus();
+            if (state.section === "settings") loadSettingsData();
+          })
+          .catch(function () { toast("Failed to reload config.", "error"); });
+      }
+
+      // --- Session Connect & Bootstrap ---
+      function connectWithToken(rawToken) {
+        var tok = String(rawToken || "").trim();
+        if (!tok) {
+          var err = byId("unlock-error");
+          if (err) { err.textContent = "Enter your daemon token to connect."; err.hidden = false; }
+          return Promise.resolve(false);
+        }
+        state.manualLock = false;
+        state.token = tok;
+        return apiFetch("/api/status")
+          .then(function (res) {
+            if (res.status === 401) {
+              lockSession("Invalid daemon token. Check ~/.herald/daemon.token and try again.");
+              return false;
+            }
+            if (!res.ok) {
+              lockSession("Daemon returned HTTP " + res.status + ".");
+              return false;
+            }
+            return res.json().then(function (statusData) {
+              if (state.manualLock || state.token !== tok) return false;
+              try { sessionStorage.setItem(TOKEN_KEY, tok); } catch (_) {}
+              state.status = statusData;
+              state.pendingApprovals = Array.isArray(statusData.pendingApprovals) ? statusData.pendingApprovals : [];
+              var unlock = byId("unlock-screen");
+              var shell = byId("app");
+              if (unlock) unlock.hidden = true;
+              if (shell) shell.hidden = false;
+              renderHeader();
+              renderOverview();
+              renderApprovals();
+              return apiFetch("/api/messages?tail=1&limit=100")
+                .then(function (r) { return r.ok ? r.json() : { messages: [] }; })
+                .then(function (msgData) {
+                  if (state.manualLock || state.token !== tok) return false;
+                  state.messages = [];
+                  state.seenMessageIds = Object.create(null);
+                  state.lastMessageId = 0;
+                  var msgs = Array.isArray(msgData.messages) ? msgData.messages : [];
+                  for (var i = 0; i < msgs.length; i += 1) upsertMessage(msgs[i]);
+                  renderTranscript(true);
+                  refreshTasks();
+                  connectWebSocket();
+                  if (!state.pollTimer) {
+                    state.pollTimer = setInterval(function () {
+                      if (!state.token || state.manualLock) return;
+                      refreshStatus();
+                      refreshTasks();
+                    }, 10000);
+                  }
+                  if (!state.tickTimer) {
+                    state.tickTimer = setInterval(updateLiveTimers, 1000);
+                  }
+                  return true;
+                });
+            });
+          })
+          .catch(function () {
+            lockSession("Could not reach Herald daemon on loopback.");
+            return false;
+          });
+      }
+
+      // Wire events
+      function bindUiEvents() {
+        if (!byId("unlock-form") || typeof byId("unlock-form").addEventListener !== "function") return;
+
+        byId("unlock-form").addEventListener("submit", function (e) {
+          e.preventDefault();
+          var btn = byId("unlock-submit");
+          btn.disabled = true;
+          connectWithToken(byId("unlock-token").value).finally(function () { btn.disabled = false; });
+        });
+
+        byId("topbar").addEventListener("click", function (e) {
+          var sec = e.target.closest("[data-section-tab]");
+          if (sec) { setSection(sec.getAttribute("data-section-tab")); return; }
+          var tab = e.target.closest("[data-view-tab]");
+          if (tab) { setView(tab.getAttribute("data-view-tab")); return; }
+        });
+
+        byId("quota-quick-btn").addEventListener("click", function () {
+          if (state.section === "workspace") fetchAndRenderUsage(true);
+          else { setSection("settings"); fetchAndRenderUsage(false); }
+        });
+        byId("palette-open-btn").addEventListener("click", openPalette);
+        byId("theme-toggle-btn").addEventListener("click", function () {
+          applyTheme(state.theme === "dark" ? "light" : "dark");
+        });
+        byId("lock-btn").addEventListener("click", function () { lockSession(); });
+
+        byId("overview-toggle-btn").addEventListener("click", function () {
+          state.overviewOpen = !state.overviewOpen;
+          renderHeader();
+          renderOverview();
+        });
+
+        byId("workspace").addEventListener("click", function (e) {
+          var qcmd = e.target.closest("[data-quick-cmd]");
+          if (qcmd) { sendMessageText(qcmd.getAttribute("data-quick-cmd")); return; }
+          var starter = e.target.closest("[data-starter-cmd]");
+          if (starter) { sendMessageText(starter.getAttribute("data-starter-cmd")); return; }
+          var lbBtn = e.target.closest("[data-lightbox-src]");
+          if (lbBtn) { openLightbox(lbBtn.getAttribute("data-lightbox-src"), lbBtn.getAttribute("data-lightbox-name")); return; }
+          var copyBtn = e.target.closest("[data-msg-copy]");
+          if (copyBtn) {
+            var m = state.messages[Number(copyBtn.getAttribute("data-msg-copy"))];
+            if (m && navigator.clipboard && navigator.clipboard.writeText) {
+              navigator.clipboard.writeText(m.content || "").then(function () { toast("Copied message.", "ok"); }).catch(function () {});
+            }
+            return;
+          }
+          var codeCopy = e.target.closest(".code-copy-btn");
+          if (codeCopy) {
+            var codeEl = codeCopy.parentNode && codeCopy.parentNode.querySelector("code");
+            if (codeEl && navigator.clipboard) {
+              navigator.clipboard.writeText(codeEl.textContent || "").then(function () { toast("Copied code.", "ok"); }).catch(function () {});
+            }
+            return;
+          }
+          var taskBtn = e.target.closest("[data-msg-task]");
+          if (taskBtn) {
+            var msg = state.messages[Number(taskBtn.getAttribute("data-msg-task"))];
+            if (msg) {
+              var raw = String(msg.content || "").trim();
+              var firstLine = raw.split("\n")[0].replace(/^[#*\-\s]+/, "").slice(0, 72);
+              openNewTaskModal({ title: firstLine || "Follow-up task", body: raw });
+            }
+            return;
+          }
+          var rmAtt = e.target.closest("[data-remove-att]");
+          if (rmAtt) {
+            state.stagedAttachments.splice(Number(rmAtt.getAttribute("data-remove-att")), 1);
+            renderStagedAttachments();
+            return;
+          }
+          var apBtn = e.target.closest("[data-approval-id]");
+          if (apBtn) {
+            resolveApprovalAction(
+              apBtn.getAttribute("data-approval-id"),
+              apBtn.getAttribute("data-approval-allow") === "1",
+              apBtn.getAttribute("data-approval-scope") || "once"
+            );
+            return;
+          }
+          var slashBtn = e.target.closest("[data-slash-idx]");
+          if (slashBtn) {
+            var matches = filterSlashCommands(byId("composer-input").value);
+            var entry = matches[Number(slashBtn.getAttribute("data-slash-idx"))];
+            if (entry) {
+              var inp = byId("composer-input");
+              if (!entry.needsArgs) {
+                inp.value = "";
+                hideSlashPopover();
+                autoResizeComposer();
+                sendMessageText(entry.cmd);
+              } else {
+                inp.value = entry.cmd + " ";
+                state.slashDismissed = true;
+                hideSlashPopover();
+                autoResizeComposer();
+                inp.focus();
+              }
+            }
+            return;
+          }
+          var pfBtn = e.target.closest("[data-project-filter]");
+          if (pfBtn) {
+            state.projectFilter = pfBtn.getAttribute("data-project-filter") || "all";
+            renderKanban();
+            return;
+          }
+          var taBtn = e.target.closest("[data-task-action]");
+          if (taBtn) {
+            e.stopPropagation();
+            runTaskAction(taBtn.getAttribute("data-task-id"), taBtn.getAttribute("data-task-action"));
+            return;
+          }
+          var card = e.target.closest("[data-open-task]");
+          if (card) {
+            openTaskDrawer(card.getAttribute("data-open-task"));
+          }
+        });
+
+        byId("transcript").addEventListener("toggle", function (e) {
+          var det = e.target;
+          if (det && det.getAttribute && det.getAttribute("data-tool-group")) {
+            state.expandedToolGroups[det.getAttribute("data-tool-group")] = Boolean(det.open);
+          }
+        }, true);
+
+        byId("transcript").addEventListener("scroll", updateScrollButton);
+        byId("scroll-bottom-btn").addEventListener("click", function () {
+          var el = byId("transcript");
+          if (el) el.scrollTop = el.scrollHeight;
+          updateScrollButton();
+        });
+
+        // Drag-and-drop images into chat
+        var tx = byId("transcript");
+        tx.addEventListener("dragover", function (e) { e.preventDefault(); tx.classList.add("drag-over"); });
+        tx.addEventListener("dragleave", function () { tx.classList.remove("drag-over"); });
+        tx.addEventListener("drop", function (e) {
+          e.preventDefault();
+          tx.classList.remove("drag-over");
+          var files = e.dataTransfer && e.dataTransfer.files;
+          if (files) {
+            for (var i = 0; i < files.length; i += 1) uploadFileToInbox(files[i]);
+          }
+        });
+
+        byId("attach-btn").addEventListener("click", function () { byId("file-upload-input").click(); });
+        byId("file-upload-input").addEventListener("change", function (e) {
+          var files = e.target.files;
+          if (files) {
+            for (var i = 0; i < files.length; i += 1) uploadFileToInbox(files[i]);
+          }
+          e.target.value = "";
+        });
+
+        byId("stop-btn").addEventListener("click", function () { sendMessageText("/stop"); });
+
+        var comp = byId("composer-input");
+        comp.addEventListener("input", function () {
+          state.slashDismissed = false;
+          state.slashIndex = 0;
+          autoResizeComposer();
+          renderSlashPopover();
+        });
+        comp.addEventListener("paste", function (e) {
+          var items = e.clipboardData && e.clipboardData.items;
+          if (!items) return;
+          for (var i = 0; i < items.length; i += 1) {
+            if (items[i].kind === "file") {
+              var f = items[i].getAsFile();
+              if (f) {
+                e.preventDefault();
+                uploadFileToInbox(f);
+              }
+            }
+          }
+        });
+        comp.addEventListener("keydown", function (e) {
+          var matches = state.slashDismissed ? [] : filterSlashCommands(comp.value);
+          if (matches.length > 0) {
+            if (e.key === "ArrowDown") { e.preventDefault(); state.slashIndex = (state.slashIndex + 1) % matches.length; renderSlashPopover(); return; }
+            if (e.key === "ArrowUp") { e.preventDefault(); state.slashIndex = (state.slashIndex - 1 + matches.length) % matches.length; renderSlashPopover(); return; }
+            if (e.key === "Escape") { e.preventDefault(); state.slashDismissed = true; hideSlashPopover(); return; }
+            if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey)) {
+              e.preventDefault();
+              var sel = matches[state.slashIndex] || matches[0];
+              if (!sel.needsArgs && e.key === "Enter") {
+                comp.value = "";
+                hideSlashPopover();
+                autoResizeComposer();
+                sendMessageText(sel.cmd);
+              } else {
+                comp.value = sel.cmd + (sel.needsArgs ? " " : "");
+                state.slashDismissed = true;
+                hideSlashPopover();
+                autoResizeComposer();
+              }
+              return;
+            }
+          }
+          if (e.key === "Enter" && !e.shiftKey) {
+            e.preventDefault();
+            byId("composer-form").dispatchEvent(new Event("submit", { cancelable: true }));
+          }
+        });
+
+        byId("composer-form").addEventListener("submit", function (e) {
+          e.preventDefault();
+          var val = comp.value;
+          comp.value = "";
+          hideSlashPopover();
+          autoResizeComposer();
+          sendMessageText(val);
+        });
+
+        byId("kanban-search").addEventListener("input", function (e) {
+          state.kanbanQuery = e.target.value;
+          renderKanban();
+        });
+
+        byId("new-task-btn").addEventListener("click", function () { openNewTaskModal(); });
+        byId("new-task-cancel").addEventListener("click", closeNewTaskModal);
+        byId("new-task-form").addEventListener("submit", function (e) {
+          e.preventDefault();
+          var title = byId("new-task-title").value.trim();
+          if (!title) return;
+          var body = byId("new-task-body").value;
+          var projectSlug = byId("new-task-project").value;
+          var workflow = byId("new-task-workflow").value;
+          var priority = Number(byId("new-task-priority").value) || 0;
+          var depsRaw = byId("new-task-depends").value.trim();
+          var dependsOn = depsRaw ? depsRaw.split(",").map(function (s) { return s.trim(); }).filter(Boolean) : [];
+          apiFetch("/api/tasks", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ title: title, body: body, projectSlug: projectSlug, workflow: workflow, priority: priority, dependsOn: dependsOn })
+          })
+            .then(function (r) { return r.json().then(function (b) { return { ok: r.ok, body: b }; }); })
+            .then(function (res) {
+              if (!res.ok) { toast((res.body && res.body.error) || "Could not create task.", "error"); return; }
+              closeNewTaskModal();
+              toast("Task created.", "ok");
+              refreshTasks();
+              refreshStatus();
+            })
+            .catch(function () { toast("Failed to create task.", "error"); });
+        });
+
+        // Drawer events
+        byId("drawer-close").addEventListener("click", closeDrawer);
+        byId("drawer-backdrop").addEventListener("click", function () {
+          closeDrawer();
+          closeNewTaskModal();
+          closePalette();
+        });
+        byId("drawer-body").addEventListener("click", function (e) {
+          var diffBtn = e.target.closest("#drawer-diff-refresh");
+          if (diffBtn && state.drawerTaskId) { loadTaskDiff(state.drawerTaskId); return; }
+          var ta = e.target.closest("[data-task-action]");
+          if (ta) runTaskAction(ta.getAttribute("data-task-id"), ta.getAttribute("data-task-action"));
+        });
+        byId("drawer-body").addEventListener("submit", function (e) {
+          if (e.target && e.target.id === "unblock-form" && state.drawerTaskId) {
+            e.preventDefault();
+            var ans = byId("unblock-answer").value.trim();
+            if (ans) runTaskAction(state.drawerTaskId, "unblock", { answer: ans });
+          }
+        });
+
+        // Studio events
+        byId("studio-refresh-btn").addEventListener("click", loadStudioData);
+        byId("memory-file-tabs").addEventListener("click", function (e) {
+          var btn = e.target.closest("[data-mem-target]");
+          if (btn) {
+            state.activeMemoryTarget = btn.getAttribute("data-mem-target");
+            renderMemoryStudio();
+          }
+        });
+        byId("memory-save-btn").addEventListener("click", function () {
+          var target = state.activeMemoryTarget;
+          var content = byId("memory-editor").value;
+          apiFetch("/api/memory", {
+            method: "PUT",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ target: target, content: content })
+          })
+            .then(function (r) { return r.json().then(function (b) { return { ok: r.ok, body: b }; }); })
+            .then(function (res) {
+              if (!res.ok || !res.body.ok) { toast((res.body && res.body.error) || "Save failed.", "error"); return; }
+              toast("Memory file saved.", "ok");
+              loadStudioData();
+            })
+            .catch(function () { toast("Failed to save memory file.", "error"); });
+        });
+        byId("memory-consolidate-btn").addEventListener("click", function () {
+          var btn = byId("memory-consolidate-btn");
+          btn.disabled = true;
+          toast("Consolidating memory file...");
+          apiFetch("/api/memory/consolidate", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ target: state.activeMemoryTarget, dryRun: false })
+          })
+            .then(function (r) { return r.json().then(function (b) { return { ok: r.ok, body: b }; }); })
+            .then(function (res) {
+              if (!res.ok || !res.body.ok) { toast((res.body && res.body.error) || "Consolidation skipped.", "warn"); return; }
+              toast(res.body.summary || "Consolidated.", "ok");
+              loadStudioData();
+            })
+            .catch(function () { toast("Memory consolidation failed.", "error"); })
+            .finally(function () { btn.disabled = false; });
+        });
+        byId("skills-filter-input").addEventListener("input", function (e) {
+          state.skillsFilter = e.target.value;
+          renderSkillsStudio();
+        });
+        byId("view-studio").addEventListener("click", function (e) {
+          var sk = e.target.closest("[data-skill-action]");
+          if (!sk) return;
+          var id = sk.getAttribute("data-skill-id");
+          var action = sk.getAttribute("data-skill-action");
+          var entryId = sk.getAttribute("data-ledger-id") || undefined;
+          var opts = { method: "POST" };
+          if (entryId) {
+            opts.headers = { "content-type": "application/json" };
+            opts.body = JSON.stringify({ entryId: entryId });
+          }
+          apiFetch("/api/skills/" + encodeURIComponent(id) + "/" + action, opts)
+            .then(function (r) { return r.json().then(function (b) { return { ok: r.ok, body: b }; }); })
+            .then(function (res) {
+              if (!res.ok || !res.body.ok) { toast((res.body && res.body.error) || "Skill update failed.", "error"); return; }
+              toast(res.body.message || "Updated.", "ok");
+              if (res.body.snapshot) { state.skillsData = res.body.snapshot; renderSkillsStudio(); }
+              loadStudioData();
+              refreshStatus();
+            })
+            .catch(function () { toast("Skill action failed.", "error"); });
+        });
+
+        // Settings events
+        byId("settings-refresh-btn").addEventListener("click", loadSettingsData);
+        byId("reload-config-btn").addEventListener("click", reloadDaemonConfig);
+        byId("settings-quota-btn").addEventListener("click", function () { fetchAndRenderUsage(false); });
+        byId("audit-refresh-btn").addEventListener("click", loadSettingsData);
+
+        byId("models-form").addEventListener("submit", function (e) {
+          e.preventDefault();
+          var models = {};
+          var inputs = document.querySelectorAll("[data-model-role]");
+          for (var i = 0; i < inputs.length; i += 1) {
+            models[inputs[i].getAttribute("data-model-role")] = inputs[i].value.trim();
+          }
+          var executionMode = byId("setting-exec-mode").value;
+          apiFetch("/api/config", {
+            method: "PATCH",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ executionMode: executionMode, models: models })
+          })
+            .then(function (r) { return r.json().then(function (b) { return { ok: r.ok, body: b }; }); })
+            .then(function (res) {
+              if (!res.ok || !res.body.ok) { toast((res.body && res.body.error) || "Failed to save settings.", "error"); return; }
+              state.configData = res.body.config;
+              renderSettingsView();
+              refreshStatus();
+              toast("Settings saved and reloaded.", "ok");
+            })
+            .catch(function () { toast("Failed to save settings.", "error"); });
+        });
+
+        byId("guardrails-mode-seg").addEventListener("click", function (e) {
+          var btn = e.target.closest("[data-guard-mode]");
+          if (!btn) return;
+          var mode = btn.getAttribute("data-guard-mode");
+          apiFetch("/api/config", {
+            method: "PATCH",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ guardrailsMode: mode })
+          })
+            .then(function (r) { return r.json().then(function (b) { return { ok: r.ok, body: b }; }); })
+            .then(function (res) {
+              if (!res.ok || !res.body.ok) { toast((res.body && res.body.error) || "Could not switch mode.", "error"); return; }
+              state.configData = res.body.config;
+              renderSettingsView();
+              toast("Permission mode set to " + mode + ".", "ok");
+            })
+            .catch(function () { toast("Failed to update permission mode.", "error"); });
+        });
+
+        byId("add-path-form").addEventListener("submit", function (e) {
+          e.preventDefault();
+          var inp = byId("add-path-input");
+          var val = inp.value.trim();
+          if (!val) return;
+          apiFetch("/api/permissions/rules", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ kind: "allowedReadPaths", value: val })
+          })
+            .then(function (r) { return r.json().then(function (b) { return { ok: r.ok, body: b }; }); })
+            .then(function (res) {
+              if (!res.ok || !res.body.ok) { toast((res.body && res.body.error) || "Failed to add path.", "error"); return; }
+              inp.value = "";
+              state.configData = res.body.config;
+              renderSettingsView();
+              toast("Allowed read path added.", "ok");
+            });
+        });
+
+        byId("add-cmd-form").addEventListener("submit", function (e) {
+          e.preventDefault();
+          var inp = byId("add-cmd-input");
+          var val = inp.value.trim();
+          if (!val) return;
+          apiFetch("/api/permissions/rules", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ kind: "allowCommandPatterns", value: val })
+          })
+            .then(function (r) { return r.json().then(function (b) { return { ok: r.ok, body: b }; }); })
+            .then(function (res) {
+              if (!res.ok || !res.body.ok) { toast((res.body && res.body.error) || "Failed to add pattern.", "error"); return; }
+              inp.value = "";
+              state.configData = res.body.config;
+              renderSettingsView();
+              toast("Allowed command pattern added.", "ok");
+            });
+        });
+
+        byId("view-settings").addEventListener("click", function (e) {
+          var rm = e.target.closest("[data-rm-rule]");
+          if (rm) {
+            apiFetch("/api/permissions/rules", {
+              method: "DELETE",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({ kind: rm.getAttribute("data-rm-rule"), value: rm.getAttribute("data-rm-val") })
+            })
+              .then(function (r) { return r.json(); })
+              .then(function (b) {
+                if (b && b.ok) { state.configData = b.config; renderSettingsView(); toast("Rule removed.", "ok"); }
+              });
+            return;
+          }
+          var mcp = e.target.closest("[data-mcp-toggle]");
+          if (mcp) {
+            var name = mcp.getAttribute("data-mcp-toggle");
+            var enabled = mcp.getAttribute("data-mcp-next") === "1";
+            var projectSlug = mcp.getAttribute("data-mcp-project") || undefined;
+            apiFetch("/api/mcp/" + encodeURIComponent(name) + "/toggle", {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({ enabled: enabled, projectSlug: projectSlug })
+            })
+              .then(function (r) { return r.json(); })
+              .then(function (b) {
+                if (b && b.ok) { state.configData = b.config; renderSettingsView(); refreshStatus(); toast("MCP server updated.", "ok"); }
+                else toast((b && b.error) || "Failed to toggle MCP server.", "error");
+              });
+            return;
+          }
+          var cron = e.target.closest("[data-cron-action]");
+          if (cron) {
+            var id = cron.getAttribute("data-cron-id");
+            var act = cron.getAttribute("data-cron-action");
+            apiFetch("/api/cron/" + encodeURIComponent(id) + "/" + act, { method: "POST" })
+              .then(function (r) { return r.json(); })
+              .then(function (b) {
+                if (!b || !b.ok) { toast((b && b.error) || "Cron action failed.", "error"); return; }
+                toast(act === "run" ? ("Job ran (" + b.status + ").") : ("Job " + act + "d."), "ok");
+                loadSettingsData();
+              });
+          }
+        });
+
+        // Health & Logs events
+        byId("doctor-run-btn").addEventListener("click", function () { loadHealthData(true); });
+        byId("logs-refresh-btn").addEventListener("click", loadLogs);
+        byId("log-file-tabs").addEventListener("click", function (e) {
+          var btn = e.target.closest("[data-log-file]");
+          if (btn) { state.activeLogFile = btn.getAttribute("data-log-file"); renderLogsView(); }
+        });
+        byId("log-filter-input").addEventListener("input", function (e) {
+          state.logFilter = e.target.value;
+          renderLogsView();
+        });
+
+        // Command Palette events
+        byId("palette-close").addEventListener("click", closePalette);
+        byId("palette-input").addEventListener("input", function (e) {
+          state.paletteQuery = e.target.value;
+          state.paletteIndex = 0;
+          renderPaletteResults();
+          if (state.paletteTimer) clearTimeout(state.paletteTimer);
+          var q = state.paletteQuery.trim();
+          if (!q) { state.paletteHits = []; renderPaletteResults(); return; }
+          state.paletteTimer = setTimeout(function () {
+            apiFetch("/api/search?q=" + encodeURIComponent(q) + "&limit=15")
+              .then(function (r) { return r.ok ? r.json() : null; })
+              .then(function (data) {
+                if (data && state.paletteQuery.trim() === q) {
+                  state.paletteHits = Array.isArray(data.hits) ? data.hits : [];
+                  renderPaletteResults();
+                }
+              })
+              .catch(function () {});
+          }, 160);
+        });
+        byId("palette-input").addEventListener("keydown", function (e) {
+          var items = paletteFlatItems();
+          if (e.key === "ArrowDown" && items.length > 0) {
+            e.preventDefault(); state.paletteIndex = (state.paletteIndex + 1) % items.length; renderPaletteResults();
+          } else if (e.key === "ArrowUp" && items.length > 0) {
+            e.preventDefault(); state.paletteIndex = (state.paletteIndex - 1 + items.length) % items.length; renderPaletteResults();
+          } else if (e.key === "Enter" && items[state.paletteIndex]) {
+            e.preventDefault(); var item = items[state.paletteIndex]; closePalette(); item.run();
+          } else if (e.key === "Escape") {
+            e.preventDefault(); closePalette();
+          }
+        });
+        byId("palette-results").addEventListener("click", function (e) {
+          var btn = e.target.closest("[data-palette-idx]");
+          if (!btn) return;
+          var items = paletteFlatItems();
+          var item = items[Number(btn.getAttribute("data-palette-idx"))];
+          if (item) { closePalette(); item.run(); }
+        });
+
+        // Lightbox events
+        byId("lightbox-close").addEventListener("click", closeLightbox);
+        byId("lightbox").addEventListener("click", function (e) {
+          if (e.target === byId("lightbox")) closeLightbox();
+        });
+
+        // Global keyboard shortcuts (⌘K / Ctrl+K, Escape)
+        document.addEventListener("keydown", function (e) {
+          if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+            if (!state.token) return;
+            e.preventDefault();
+            if (state.paletteOpen) closePalette();
+            else openPalette();
+            return;
+          }
+          if (e.key === "Escape") {
+            if (!byId("lightbox").hidden) { closeLightbox(); return; }
+            if (state.paletteOpen) { closePalette(); return; }
+            if (!byId("new-task-modal-wrap").hidden) { closeNewTaskModal(); return; }
+            if (state.drawerTaskId) { closeDrawer(); return; }
+          }
+        });
+      }
+
+      function bootstrap() {
+        initTheme();
+        bindUiEvents();
+        var initialToken = "";
+        try {
+          var hash = String((window.location && window.location.hash) || "");
+          var m = /#token=([^&]+)|[&]token=([^&]+)/.exec(hash);
+          var rawTok = m && (m[1] || m[2]);
+          if (rawTok) {
+            initialToken = decodeURIComponent(rawTok);
+            if (window.history && typeof window.history.replaceState === "function") {
+              window.history.replaceState(null, "", window.location.pathname + window.location.search);
+            }
+          }
+        } catch (_) {}
+        if (!initialToken) {
+          try { initialToken = sessionStorage.getItem(TOKEN_KEY) || ""; } catch (_) {}
+        }
+        if (initialToken) {
+          connectWithToken(initialToken);
+        }
+      }
+
+      if (typeof document !== "undefined" && document.readyState !== undefined) {
+        bootstrap();
+      }
+`;

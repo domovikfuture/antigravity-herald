@@ -9,6 +9,7 @@ import type { Database } from "bun:sqlite";
 import type { Server, ServerWebSocket } from "bun";
 import {
   cancelTask,
+  computeTaskMetrics,
   createTask,
   getTask,
   listMessagesSince,
@@ -33,6 +34,18 @@ import type { CronReloadOutcome } from "../cron/manager";
 import { errorMessage } from "../util";
 import { CLI_VERSION } from "../version";
 import { renderWebUiHtml } from "./web-ui";
+import { handleExtendedApiRoute, type WsApiDeps } from "./ws-api";
+
+export type {
+  ConfigApiSnapshot,
+  ConfigPatchInput,
+  CronApiJob,
+  LogTailItem,
+  MemoryFileItem,
+  PermissionRuleMutationInput,
+  SkillsApiSnapshot,
+  WsApiDeps,
+} from "./ws-api";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -57,7 +70,9 @@ export interface WsServerMeta {
   profile: string;
   version: string;
   executionMode: string;
+  guardrailsMode?: string;
   models: { hub: string; worker: string; judge: string };
+  availableModels?: string[];
   telegramEnabled: boolean;
   mcpCount?: number;
   projects: Array<{ slug: string; name: string; defaultBranch: string }>;
@@ -103,6 +118,8 @@ export interface WsServerOptions {
   getTaskDiff?: (task: TaskRecord) => Promise<TaskDiffSnapshot>;
   /** Optional hook returning structured Antigravity quota/usage data (`GET /api/usage`). */
   getUsage?: (opts?: { force?: boolean }) => Promise<ParsedUsageSnapshot>;
+  /** Extended Control Plane API callbacks (config, permissions, MCP, cron, memory, skills, search, doctor, logs, uploads). */
+  api?: WsApiDeps;
   /**
    * Hot reload of cron jobs (chat-ops spec §5.2): re-reads `config.json` and
    * applies `cronJobs` to the live scheduler. Called by `POST /api/cron/reload`
@@ -153,7 +170,7 @@ const WEB_UI_HEADERS = {
   "x-content-type-options": "nosniff",
   "referrer-policy": "no-referrer",
   "content-security-policy":
-    "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self' ws://127.0.0.1:* ws://localhost:*; img-src 'self' data:",
+    "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self' ws://127.0.0.1:* ws://localhost:*; img-src 'self' data: blob:",
 } as const;
 
 // ---------------------------------------------------------------------------
@@ -427,7 +444,9 @@ export async function startWsServer(opts: WsServerOptions): Promise<WsServerHand
       profile: meta.profile,
       version: meta.version,
       executionMode: meta.executionMode,
+      ...(meta.guardrailsMode !== undefined ? { guardrailsMode: meta.guardrailsMode } : {}),
       models: meta.models,
+      availableModels: meta.availableModels ?? orchestrator.getAvailableModels?.() ?? [],
       telegramEnabled: meta.telegramEnabled,
       mcpCount: meta.mcpCount ?? 0,
       projects: meta.projects,
@@ -530,9 +549,11 @@ export async function startWsServer(opts: WsServerOptions): Promise<WsServerHand
   const getTaskDetail = (taskId: string): Response => {
     const task = getTask(db, taskId);
     if (!task) return notFound();
+    const events = listTaskEvents(db, taskId);
     return json(200, {
       task,
-      events: listTaskEvents(db, taskId),
+      events,
+      metrics: computeTaskMetrics(task, events),
       activity: opts.getTaskActivity?.(taskId) ?? [],
     });
   };
@@ -781,6 +802,18 @@ export async function startWsServer(opts: WsServerOptions): Promise<WsServerHand
         if (req.method !== "POST") return methodNotAllowed();
         return await postApproval(decodeURIComponent(approvalMatch[1]!), req);
       }
+
+      const extended = await handleExtendedApiRoute({
+        req,
+        url,
+        pathname: path,
+        db,
+        api: opts.api,
+        maxBodyBytes,
+        isAuthorized,
+        isMediaAuthorized: isWsAuthorized,
+      });
+      if (extended !== null) return extended;
 
       return notFound();
     } catch {
