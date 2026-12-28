@@ -17,6 +17,7 @@ import {
   describeAttachment,
   formatBytes,
 } from "../media";
+import { extractPastedFilePaths } from "./tui-images";
 import { runTuiChat } from "./tui";
 
 // ---------------------------------------------------------------------------
@@ -290,7 +291,10 @@ export function parseChatInput(line: string): ChatInput {
     if (filePath === undefined) return { kind: "attach_usage" };
     return { kind: "attach", path: filePath };
   }
-  if (text.startsWith("/")) return { kind: "command", command: text };
+  // Only single-segment slash tokens (e.g. `/status`, `/model`, `/new`) are
+  // commands; filesystem paths like `/var/folders/.../pasted-image.png` are
+  // plain messages (or pasted attachments handled by the client).
+  if (/^\/[A-Za-z0-9_-]+$/.test(tokens[0] ?? "")) return { kind: "command", command: text };
   return { kind: "message", content: text };
 }
 
@@ -971,6 +975,16 @@ export async function runCliChat(opts: CliChatOptions): Promise<number> {
         return;
       }
       case "message": {
+        const pastedPaths = extractPastedFilePaths(parsed.content, DEFAULT_MAX_ATTACHMENT_BYTES);
+        if (pastedPaths.length > 0) {
+          for (const filePath of pastedPaths) {
+            if (pendingAttachments.some((a) => a.path === filePath)) continue;
+            const attachment = describeAttachment(filePath);
+            if (attachment !== null) pendingAttachments.push(attachment);
+          }
+          sendStagedMessage("");
+          return;
+        }
         sendStagedMessage(parsed.content);
         return;
       }

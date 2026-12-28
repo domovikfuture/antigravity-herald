@@ -768,6 +768,81 @@ const WEB_UI_HTML = String.raw`<!DOCTYPE html>
       padding: 11px 14px;
     }
 
+    .quota-card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 12px 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .quota-card-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--fg);
+    }
+
+    .quota-group {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .quota-group-title {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--fg);
+    }
+
+    .quota-row {
+      display: grid;
+      grid-template-columns: 70px minmax(90px, 1fr) 44px auto;
+      align-items: center;
+      gap: 10px;
+      font-size: 12px;
+    }
+
+    .quota-label {
+      color: var(--muted);
+      font-family: var(--font-mono);
+    }
+
+    .quota-bar-track {
+      height: 7px;
+      border-radius: 999px;
+      background: rgba(148, 163, 184, 0.16);
+      overflow: hidden;
+    }
+
+    .quota-bar-fill {
+      height: 100%;
+      border-radius: 999px;
+      transition: width 220ms ease;
+    }
+
+    .quota-bar-fill.ok { background: var(--success); }
+    .quota-bar-fill.warn { background: var(--warn); }
+    .quota-bar-fill.err { background: var(--danger); }
+
+    .quota-pct {
+      font-family: var(--font-mono);
+      font-weight: 600;
+      text-align: right;
+    }
+
+    .quota-reset {
+      font-size: 11px;
+      color: var(--muted);
+      font-family: var(--font-mono);
+      white-space: nowrap;
+    }
+
     .msg-time {
       font-size: 10.5px;
       color: var(--muted);
@@ -2121,12 +2196,16 @@ const WEB_UI_HTML = String.raw`<!DOCTYPE html>
         "Task ",
         "Recovered ",
         "Quota exhausted",
-        "Turn failed"
+        "Turn failed",
+        "Gemini Models\t",
+        "Claude and GPT models\t",
+        "agy usage failed:",
+        "agy usage returned no output"
       ];
       var SLASH_COMMANDS = [
         { cmd: "/new", description: "Start fresh hub session", needsArgs: false },
         { cmd: "/stop", description: "Cancel active turn & clear queue", needsArgs: false },
-        { cmd: "/usage", description: "Show session token & turn stats", needsArgs: false },
+        { cmd: "/usage", description: "Show Antigravity quota & reset times", needsArgs: false },
         { cmd: "/tasks", description: "List tasks & statuses", needsArgs: false },
         { cmd: "/skills", description: "List loaded skills", needsArgs: false },
         { cmd: "/loop", description: "Manage scheduled cron jobs", needsArgs: true },
@@ -2166,7 +2245,8 @@ const WEB_UI_HTML = String.raw`<!DOCTYPE html>
         drawerDetail: null,
         drawerDiff: null,
         diffReqId: 0,
-        drawerFocusUnblock: false
+        drawerFocusUnblock: false,
+        usageLoading: false
       };
 
       function byId(id) {
@@ -3025,6 +3105,10 @@ const WEB_UI_HTML = String.raw`<!DOCTYPE html>
           }).join("") + "</div>";
         }
 
+        if (msg.isUsage) {
+          return renderUsageCardHtml(msg.usageData, timeHtml);
+        }
+
         if (msg.isHelp) {
           return (
             '<article class="msg msg-help">' +
@@ -3843,6 +3927,108 @@ const WEB_UI_HTML = String.raw`<!DOCTYPE html>
         input.focus();
       }
 
+      function formatQuotaResetLocal(iso) {
+        if (!iso) return "";
+        var targetMs = Date.parse(iso);
+        if (!isFinite(targetMs)) return String(iso);
+        var diffMs = targetMs - Date.now();
+        var d = new Date(targetMs);
+        var hh = String(d.getHours()).padStart(2, "0");
+        var mm = String(d.getMinutes()).padStart(2, "0");
+        var wall = hh + ":" + mm;
+        if (diffMs <= 0) return "resetting now (" + wall + ")";
+        var totalMin = Math.max(1, Math.round(diffMs / 60000));
+        var days = Math.floor(totalMin / 1440);
+        var hours = Math.floor((totalMin % 1440) / 60);
+        var mins = totalMin % 60;
+        if (days >= 1) {
+          var months = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];
+          var dateStr = months[d.getMonth()] + " " + d.getDate() + " " + wall;
+          return (hours > 0 ? "in " + days + "d " + hours + "h" : "in " + days + "d") + " · " + dateStr;
+        }
+        if (hours >= 1) {
+          return (mins > 0 ? "in " + hours + "h " + String(mins).padStart(2, "0") + "m" : "in " + hours + "h") + " · " + wall;
+        }
+        return "in " + mins + "m · " + wall;
+      }
+
+      function renderUsageCardHtml(data, timeHtml) {
+        var head = '<div class="quota-card-head"><span>◆ Antigravity Quota</span>' + (timeHtml || "") + "</div>";
+        if (!data || !data.ok) {
+          var err = (data && (data.error || data.raw)) || "Could not fetch Antigravity quota.";
+          return '<article class="msg quota-card">' + head + '<div class="muted">' + escapeHtml(err) + "</div></article>";
+        }
+        var entries = Array.isArray(data.entries) ? data.entries : [];
+        if (entries.length === 0) {
+          return '<article class="msg quota-card">' + head + '<pre class="md-pre"><code>' + escapeHtml(data.raw || "No quota data") + "</code></pre></article>";
+        }
+        var order = [];
+        var byGroup = Object.create(null);
+        for (var i = 0; i < entries.length; i += 1) {
+          var e = entries[i];
+          if (!byGroup[e.group]) {
+            byGroup[e.group] = [];
+            order.push(e.group);
+          }
+          byGroup[e.group].push(e);
+        }
+        var groupsHtml = order.map(function (group) {
+          var rows = byGroup[group].slice().sort(function (a, b) {
+            var rank = function (k) { return k === "five_hour" ? 0 : k === "weekly" ? 1 : 2; };
+            return rank(a.windowKind) - rank(b.windowKind);
+          }).map(function (entry) {
+            var label = entry.windowKind === "five_hour" ? "5-hour" : (entry.windowKind === "weekly" ? "Weekly" : entry.window);
+            var pct = typeof entry.remainingPercent === "number" ? Math.max(0, Math.min(100, Math.round(entry.remainingPercent))) : 0;
+            var tone = pct >= 50 ? "ok" : (pct >= 20 ? "warn" : "err");
+            var reset = formatQuotaResetLocal(entry.resetAt);
+            return (
+              '<div class="quota-row">' +
+                '<span class="quota-label">' + escapeHtml(label) + "</span>" +
+                '<div class="quota-bar-track"><div class="quota-bar-fill ' + tone + '" style="width:' + pct + '%"></div></div>' +
+                '<span class="quota-pct">' + pct + "%</span>" +
+                '<span class="quota-reset">' + escapeHtml(reset ? ("resets " + reset) : "") + "</span>" +
+              "</div>"
+            );
+          }).join("");
+          return '<div class="quota-group"><div class="quota-group-title">' + escapeHtml(group) + "</div>" + rows + "</div>";
+        }).join("");
+        return '<article class="msg quota-card">' + head + groupsHtml + "</article>";
+      }
+
+      function fetchAndRenderUsage() {
+        if (state.usageLoading) {
+          toast("Checking Antigravity quota…");
+          return Promise.resolve();
+        }
+        state.usageLoading = true;
+        toast("Checking Antigravity quota…");
+        return apiFetch("/api/usage?refresh=1")
+          .then(function (res) {
+            if (res.status === 401) {
+              lockSession("Session expired. Re-enter daemon.token.");
+              return;
+            }
+            return res.json().then(function (data) {
+              state.messages.push({
+                id: 0,
+                role: "system",
+                source: "system",
+                isUsage: true,
+                usageData: data,
+                content: (data && data.raw) || "",
+                createdAt: Math.floor(Date.now() / 1000)
+              });
+              renderTranscript(true);
+            });
+          })
+          .catch(function () {
+            toast("Failed to fetch Antigravity quota", "error");
+          })
+          .finally(function () {
+            state.usageLoading = false;
+          });
+      }
+
       function appendClientHelp() {
         var lines = [
           "### Commands",
@@ -4210,6 +4396,9 @@ const WEB_UI_HTML = String.raw`<!DOCTYPE html>
         if (trimmed === "/help") {
           appendClientHelp();
           return Promise.resolve();
+        }
+        if (trimmed === "/usage") {
+          return fetchAndRenderUsage();
         }
         var isCommand = trimmed.charAt(0) === "/";
         return apiFetch("/api/messages", {

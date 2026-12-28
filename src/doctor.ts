@@ -1400,18 +1400,31 @@ export function checkModels(config: AppConfig | null, acpModels: unknown): Docto
   }
   const availableSet = new Set(available);
   const unknown: Array<{ role: (typeof MODEL_ROLES)[number]; configured: string; suggestion: string | null }> = [];
+  let configuredCount = 0;
+  let defaultCount = 0;
   for (const role of MODEL_ROLES) {
-    const configured = config.models[role];
+    const configured = config.models[role].trim();
+    if (configured.length === 0) {
+      defaultCount += 1;
+      continue;
+    }
+    configuredCount += 1;
     if (!availableSet.has(configured)) {
       unknown.push({ role, configured, suggestion: suggestModelId(configured, available) });
     }
   }
   if (unknown.length === 0) {
+    const summary =
+      configuredCount === 0
+        ? `using ACP agent defaults (${available.length} available)`
+        : defaultCount === 0
+          ? `all ${MODEL_ROLES.length} model roles valid (${available.length} available)`
+          : `${configuredCount} configured model role(s) valid, ${defaultCount} using agent default (${available.length} available)`;
     return {
       id: "models",
       label: "configured models",
       status: "ok",
-      summary: `all ${MODEL_ROLES.length} model roles valid (${available.length} available)`,
+      summary,
     };
   }
   const detailLines = unknown.map((entry) =>

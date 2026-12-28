@@ -1496,8 +1496,31 @@ describe("models check", () => {
     expect(checkModels(cfg, { availableModels: [] }).status).toBe("skip");
   });
 
-  test("checkModels returns ok when all 6 roles are valid", () => {
+  test("checkModels reports agent defaults when all roles are empty", () => {
     const cfg = appConfigSchema.parse({});
+    const check = checkModels(cfg, {
+      availableModels: [
+        { modelId: "gemini-4-hydrogen-low" },
+        { modelId: "gemini-4-hydrogen-medium" },
+      ],
+    });
+    expect(check.id).toBe("models");
+    expect(check.status).toBe("ok");
+    expect(check.summary).toBe("using ACP agent defaults (2 available)");
+    expect(check.fix).toBeUndefined();
+  });
+
+  test("checkModels returns ok when all 6 roles are valid", () => {
+    const cfg = appConfigSchema.parse({
+      models: {
+        hub: "gemini-4-hydrogen-low",
+        worker: "gemini-4-hydrogen-medium",
+        complexWorker: "gemini-4-hydrogen-high",
+        judge: "gemini-4-hydrogen-medium",
+        reflector: "gemini-4-hydrogen-low",
+        curator: "gemini-4-hydrogen-low",
+      },
+    });
     const check = checkModels(cfg, {
       availableModels: [
         { modelId: "gemini-4-hydrogen-low" },
@@ -1509,6 +1532,23 @@ describe("models check", () => {
     expect(check.status).toBe("ok");
     expect(check.summary).toContain("6 model roles valid");
     expect(check.fix).toBeUndefined();
+  });
+
+  test("checkModels reports mixed configured + agent default roles", () => {
+    const cfg = appConfigSchema.parse({
+      models: {
+        hub: "gemini-4-hydrogen-low",
+        worker: "gemini-4-hydrogen-medium",
+      },
+    });
+    const check = checkModels(cfg, {
+      availableModels: [
+        { modelId: "gemini-4-hydrogen-low" },
+        { modelId: "gemini-4-hydrogen-medium" },
+      ],
+    });
+    expect(check.status).toBe("ok");
+    expect(check.summary).toBe("2 configured model role(s) valid, 4 using agent default (2 available)");
   });
 
   test("checkModels warns with prefix/family suggestion for unknown models (e.g. gemini-4-hydrogen -> -low)", () => {

@@ -19,6 +19,7 @@ import { openDatabase } from "./db";
 import { buildSafeAcpEnv } from "./acp/env";
 import { countEnabledMcpServers, resolveMcpServersForRole } from "./acp/mcp";
 import { AgyAcpRunner, type AgentRunner } from "./acp/runner";
+import { fetchParsedUsage, type ParsedUsageSnapshot } from "./acp/usage";
 import { HubOrchestrator, type HubSource } from "./hub/orchestrator";
 import type { HubWorkflowText } from "./hub/prompt";
 import { TelegramChannel } from "./channels/telegram";
@@ -631,7 +632,7 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
       guardrails: liveConfig.guardrails,
       secretValues: liveSecretValues,
       cwd: homeDir,
-      model: liveConfig.models.hub,
+      model: liveConfig.models.hub || undefined,
       name: "hub",
       env: withoutRoleMarkers(buildSafeAcpEnv()),
       onWarning: log,
@@ -697,7 +698,7 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
         secretValues: secVals,
         cwd: task.workspacePath ?? homeDir,
         workspaceRoot: task.workspacePath ?? undefined,
-        model: cfg.models.worker,
+        model: cfg.models.worker || undefined,
         name: "worker",
         env: withRoleMarkers(buildSafeAcpEnv(), { role: "worker", project: task.projectSlug }),
         onWarning: log,
@@ -709,7 +710,7 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
         secretValues: secVals,
         cwd: task.workspacePath ?? homeDir,
         workspaceRoot: task.workspacePath ?? undefined,
-        model: cfg.models.judge,
+        model: cfg.models.judge || undefined,
         name: "judge",
         env: withRoleMarkers(buildSafeAcpEnv(), { role: "judge", project: null }),
         onWarning: log,
@@ -739,7 +740,7 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
                     permissionPolicy: "deny_all",
                     secretValues: secVals,
                     cwd: homeDir,
-                    model: projectGuardrails.supervisor.model ?? cfg.models.judge ?? cfg.models.hub,
+                    model: projectGuardrails.supervisor.model || cfg.models.judge || cfg.models.hub || undefined,
                     name: "supervisor",
                     env: withRoleMarkers(buildSafeAcpEnv(), { role: "judge", project: null }),
                     onWarning: log,
@@ -803,7 +804,7 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
         guardrails: liveConfig.guardrails,
         secretValues: liveSecretValues,
         cwd: homeDir,
-        model: liveConfig.models.reflector,
+        model: liveConfig.models.reflector || undefined,
         name: "reflector",
         env: withRoleMarkers(buildSafeAcpEnv(), { role: "reflector", project: null }),
         onWarning: log,
@@ -1136,7 +1137,7 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
             guardrails: liveConfig.guardrails,
             secretValues: liveSecretValues,
             cwd: homeDir,
-            model: liveConfig.models.curator,
+            model: liveConfig.models.curator || undefined,
             name: "curator",
             env: withRoleMarkers(buildSafeAcpEnv(), { role: "curator", project: null }),
             onWarning: log,
@@ -1181,6 +1182,27 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
         }
       },
     });
+    let cachedUsage: ParsedUsageSnapshot | null = null;
+    let inFlightUsage: Promise<ParsedUsageSnapshot> | null = null;
+    const USAGE_CACHE_TTL_MS = 15_000;
+    const getUsage = async (opts?: { force?: boolean }): Promise<ParsedUsageSnapshot> => {
+      if (!opts?.force && cachedUsage !== null && Date.now() - cachedUsage.fetchedAt < USAGE_CACHE_TTL_MS) {
+        return cachedUsage;
+      }
+      if (inFlightUsage !== null) return inFlightUsage;
+      const run = fetchParsedUsage({
+        redact: (text) => redactSecrets(text, liveSecretValues),
+      });
+      inFlightUsage = run;
+      try {
+        const snap = await run;
+        if (snap.ok) cachedUsage = snap;
+        return snap;
+      } finally {
+        if (inFlightUsage === run) inFlightUsage = null;
+      }
+    };
+
     ws = await deps.startWsServer({
       port: liveConfig.wsPort,
       token: daemonToken,
@@ -1195,6 +1217,7 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
       reloadConfig,
       meta: buildMeta(),
       getMeta: buildMeta,
+      getUsage,
       wakeDispatcher: () => dispatcher.wake(),
       getTaskActivity: (id) => dispatcher.getTaskActivity(id),
       getActiveTaskSummary: (id) => dispatcher.getActiveTaskSummary(id),

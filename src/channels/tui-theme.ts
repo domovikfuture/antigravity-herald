@@ -30,6 +30,10 @@ const SYSTEM_NOTICE_PREFIXES = [
   "Recovered ",
   "Quota exhausted",
   "Turn failed",
+  "Gemini Models\t",
+  "Claude and GPT models\t",
+  "agy usage failed:",
+  "agy usage returned no output",
 ] as const;
 
 /**
@@ -206,7 +210,8 @@ export function formatDuration(ms: number): string {
 export function shortenModelName(model: string, maxLen = 22): string {
   const trimmed = model.trim();
   const safeMax = Math.max(0, Math.floor(maxLen));
-  if (trimmed.length === 0 || safeMax === 0) return "";
+  if (safeMax === 0) return "";
+  if (trimmed.length === 0) return "default";
   if (trimmed.length <= safeMax) return trimmed;
 
   let candidate = trimmed;

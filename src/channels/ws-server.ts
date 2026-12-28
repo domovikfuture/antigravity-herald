@@ -24,6 +24,7 @@ import {
   type TaskWorkflow,
 } from "../kanban/state";
 import type { ApprovalScope } from "../acp/permissions";
+import { fetchParsedUsage, type ParsedUsageSnapshot } from "../acp/usage";
 import type { TaskActivityEvent } from "../kanban/worker";
 import { getTaskDiffSnapshot, type TaskDiffSnapshot } from "../kanban/worktree";
 import { checkDeliverableFile, type Attachment } from "../media";
@@ -100,6 +101,8 @@ export interface WsServerOptions {
   abortTask?: (taskId: string) => boolean;
   /** Optional hook returning a redacted diff snapshot for a task worktree. */
   getTaskDiff?: (task: TaskRecord) => Promise<TaskDiffSnapshot>;
+  /** Optional hook returning structured Antigravity quota/usage data (`GET /api/usage`). */
+  getUsage?: (opts?: { force?: boolean }) => Promise<ParsedUsageSnapshot>;
   /**
    * Hot reload of cron jobs (chat-ops spec §5.2): re-reads `config.json` and
    * applies `cronJobs` to the live scheduler. Called by `POST /api/cron/reload`
@@ -328,6 +331,34 @@ export async function startWsServer(opts: WsServerOptions): Promise<WsServerHand
   const unauthorized = (): Response => json(401, { error: "unauthorized" });
   const methodNotAllowed = (): Response => json(405, { error: "method_not_allowed" });
   const notFound = (): Response => json(404, { error: "not_found" });
+
+  let cachedUsage: ParsedUsageSnapshot | null = null;
+  let inFlightUsage: Promise<ParsedUsageSnapshot> | null = null;
+  const USAGE_CACHE_TTL_MS = 15_000;
+
+  const getUsage = async (url: URL): Promise<Response> => {
+    const refreshRaw = url.searchParams.get("refresh");
+    const force = refreshRaw === "1" || refreshRaw === "true";
+    if (opts.getUsage !== undefined) {
+      const snapshot = await opts.getUsage({ force });
+      return json(200, snapshot);
+    }
+    if (!force && cachedUsage !== null && Date.now() - cachedUsage.fetchedAt < USAGE_CACHE_TTL_MS) {
+      return json(200, cachedUsage);
+    }
+    if (inFlightUsage !== null) {
+      return json(200, await inFlightUsage);
+    }
+    const run = fetchParsedUsage();
+    inFlightUsage = run;
+    try {
+      const snapshot = await run;
+      if (snapshot.ok) cachedUsage = snapshot;
+      return json(200, snapshot);
+    } finally {
+      if (inFlightUsage === run) inFlightUsage = null;
+    }
+  };
 
   const getStatus = (): Response => {
     const counts: Record<TaskStatus, number> = {
@@ -669,6 +700,12 @@ export async function startWsServer(opts: WsServerOptions): Promise<WsServerHand
         if (!isAuthorized(req)) return unauthorized();
         if (req.method !== "GET") return methodNotAllowed();
         return getStatus();
+      }
+
+      if (path === "/api/usage") {
+        if (!isAuthorized(req)) return unauthorized();
+        if (req.method !== "GET") return methodNotAllowed();
+        return await getUsage(url);
       }
 
       if (path === "/api/tasks") {

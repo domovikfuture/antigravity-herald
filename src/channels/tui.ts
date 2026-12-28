@@ -8,6 +8,7 @@ import * as path from "node:path";
 import type { HandleResult, HubEvent } from "../hub/orchestrator";
 import type { ApprovalRecord, TaskRecord, TaskStatus } from "../kanban/state";
 import { formatPermissionRuleLabel, type ApprovalScope, type PermissionRuleSpec } from "../acp/permissions";
+import type { ParsedUsageSnapshot } from "../acp/usage";
 import {
   DEFAULT_MAX_ATTACHMENT_BYTES,
   type Attachment,
@@ -28,8 +29,14 @@ import {
   parseChatInput,
   type CliChatOptions,
 } from "./cli-chat";
-import { renderTasksCard, renderWelcomeBanner, type BannerData } from "./tui-banner";
+import { renderTasksCard, renderUsageCard, renderWelcomeBanner, type BannerData } from "./tui-banner";
 import { MultiLineEditor, createKeyParser, type TuiKey } from "./tui-editor";
+import {
+  detectImageProtocol,
+  extractLocalImagePathsFromMarkdown,
+  extractPastedFilePaths,
+  renderInlineTerminalImage,
+} from "./tui-images";
 import {
   renderMarkdownLines,
   sanitizeSingleLine,
@@ -106,6 +113,8 @@ export interface TuiState {
   busy: boolean;
   activeTool: string | null;
   activeToolStartedAtMs?: number | null;
+  localActivity?: string | null;
+  localActivityStartedAtMs?: number | null;
   spinnerFrame: number;
   queuedCount: number;
   attachments: Attachment[];
@@ -128,7 +137,7 @@ export const TUI_COMMAND_CATALOG: ReadonlyArray<TuiCommandEntry> = [
   { cmd: "/copy", description: "Copy last reply to clipboard" },
   { cmd: "/new", description: "Start fresh hub session" },
   { cmd: "/stop", description: "Cancel active turn & clear queue" },
-  { cmd: "/usage", description: "Show session token & turn stats" },
+  { cmd: "/usage", description: "Show Antigravity quota & reset times" },
   { cmd: "/skills", description: "List loaded skills" },
   { cmd: "/loop", description: "Manage scheduled cron jobs", needsArgs: true },
   { cmd: "/search", description: "Search chat & task history", needsArgs: true },
@@ -247,6 +256,15 @@ function toolElapsedMs(tc: TuiToolCall, nowMs: number): number | null {
  * for Telegram messages) in native terminal foreground with zero background fill.
  * Never emits a `You` label.
  */
+function formatAttachmentChip(filePath: string, theme: TuiTheme): string {
+  const safePath = sanitizeSingleLine(filePath);
+  if (theme.depth === "none" || !filePath.startsWith("/")) {
+    return theme.muted(`📎 ${safePath}`);
+  }
+  const encodedUrl = `file://${encodeURI(filePath)}`;
+  return `${theme.muted("📎 ")}\x1b]8;;${encodedUrl}\x1b\\${theme.muted(safePath)}\x1b]8;;\x1b\\`;
+}
+
 export function formatUserBlock(
   item: { source: string; content: string; files?: string[] },
   cols: number,
@@ -306,7 +324,7 @@ export function formatUserBlock(
 
   const fileWidth = Math.max(1, safeCols - contWidth);
   for (const file of item.files ?? []) {
-    const wrapped = wrapAnsiLine(theme.muted(`📎 ${sanitizeSingleLine(file)}`), fileWidth);
+    const wrapped = wrapAnsiLine(formatAttachmentChip(file, theme), fileWidth);
     for (const part of wrapped) {
       out.push(truncateAnsi(`${contPrefix}${part}`, safeCols));
     }
@@ -424,7 +442,7 @@ export function formatAssistantBlock(
   }
 
   for (const file of item.files ?? []) {
-    const fileLine = theme.muted(`📎 ${sanitizeSingleLine(file)}`);
+    const fileLine = formatAttachmentChip(file, theme);
     if (!emittedLead) {
       out.push(truncateAnsi(`${theme.sky("●")} ${fileLine}`, safeCols));
       emittedLead = true;
@@ -645,6 +663,16 @@ function buildFooterLine(
         ? truncateAnsi(`${safeTool}${elapsedPart}`, Math.max(10, Math.floor(cols / 3)))
         : "thinking…";
     parts.push(`${theme.warn(spinner)} ${theme.text(label)}`);
+  } else if (state.localActivity !== null && state.localActivity !== undefined && state.localActivity.length > 0) {
+    const elapsedPart =
+      state.localActivityStartedAtMs !== null && state.localActivityStartedAtMs !== undefined
+        ? ` ${formatDuration(Math.max(0, nowMs - state.localActivityStartedAtMs))}`
+        : "";
+    const label = truncateAnsi(
+      `${sanitizeSingleLine(state.localActivity)}${elapsedPart}`,
+      Math.max(12, Math.floor(cols / 2)),
+    );
+    parts.push(`${theme.sky(spinner)} ${theme.text(label)}`);
   } else if (state.activeTasks && state.activeTasks.length > 0) {
     const task = state.activeTasks[0]!;
     const elapsed =
@@ -930,6 +958,7 @@ export async function runTuiChat(opts: CliChatOptions): Promise<number> {
   const baseDelayMs = opts.reconnectBaseDelayMs ?? 500;
   const maxReconnectAttempts = opts.maxReconnectAttempts ?? 20;
   const theme = createTheme(detectColorDepth());
+  const imageProtocol = detectImageProtocol(process.env, Boolean(output.isTTY));
 
   const editor = new MultiLineEditor();
   const state: TuiState = {
@@ -951,6 +980,8 @@ export async function runTuiChat(opts: CliChatOptions): Promise<number> {
     busy: false,
     activeTool: null,
     activeToolStartedAtMs: null,
+    localActivity: null,
+    localActivityStartedAtMs: null,
     spinnerFrame: 0,
     queuedCount: 0,
     attachments: [],
@@ -1127,7 +1158,8 @@ export async function runTuiChat(opts: CliChatOptions): Promise<number> {
   };
 
   const syncSpinnerTimer = (): void => {
-    if (state.busy && !cleanedUp) {
+    const active = state.busy || (state.localActivity !== null && state.localActivity !== undefined && state.localActivity.length > 0);
+    if (active && !cleanedUp) {
       if (spinnerTimer === null) {
         spinnerTimer = setInterval(() => {
           state.spinnerFrame = (state.spinnerFrame + 1) % SPINNER_FRAMES.length;
@@ -1386,6 +1418,38 @@ export async function runTuiChat(opts: CliChatOptions): Promise<number> {
     }
   };
 
+  const commitInlineImages = (filePaths: readonly string[], maxCols: number): void => {
+    if (imageProtocol === "none" || filePaths.length === 0) return;
+    const seen = new Set<string>();
+    for (const filePath of filePaths) {
+      if (seen.has(filePath)) continue;
+      seen.add(filePath);
+      const seq = renderInlineTerminalImage(filePath, {
+        protocol: imageProtocol,
+        maxCols: Math.max(4, Math.floor(maxCols)),
+      });
+      if (seq !== null) commitLines([seq]);
+    }
+  };
+
+  const stagePastedFiles = (paths: readonly string[]): number => {
+    let added = 0;
+    const stagedNotices: string[] = [];
+    for (const filePath of paths) {
+      if (state.attachments.some((a) => a.path === filePath)) continue;
+      const attachment = describeAttachment(filePath);
+      if (attachment === null) continue;
+      state.attachments.push(attachment);
+      added += 1;
+      stagedNotices.push(`📎 attached: ${attachment.name} (${formatBytes(attachment.bytes)})`);
+    }
+    if (stagedNotices.length > 0) {
+      liveItemsCommitted = true;
+      commitLines(formatNoticeBlock(stagedNotices.join("\n"), getSize().cols, theme, "system"));
+    }
+    return added;
+  };
+
   const sendStagedMessage = (content: string): void => {
     if (ws === null || ws.readyState !== WebSocket.OPEN) {
       commitLines(formatNoticeBlock("(not connected)", getSize().cols, theme, "error"));
@@ -1412,6 +1476,7 @@ export async function runTuiChat(opts: CliChatOptions): Promise<number> {
       ),
       "",
     ]);
+    commitInlineImages(files, Math.min(32, getSize().cols - 4));
   };
 
   const formatTaskActivityLine = (activity: {
@@ -1502,6 +1567,37 @@ export async function runTuiChat(opts: CliChatOptions): Promise<number> {
     }
 
     commitLines(formatNoticeBlock("usage: /task watch <id> | /task unwatch", cols, theme, "system"));
+  };
+
+  let usageInFlight = false;
+  const handleLocalUsage = async (): Promise<void> => {
+    if (usageInFlight) return;
+    usageInFlight = true;
+    state.localActivity = "Checking quota…";
+    state.localActivityStartedAtMs = Date.now();
+    syncSpinnerTimer();
+    scheduleRender();
+    try {
+      const res = await fetch(`http://${host}:${opts.port}/api/usage?refresh=1`, { headers: authHeaders });
+      if (cleanedUp) return;
+      if (!res.ok) {
+        commitLines(formatNoticeBlock(`failed to fetch quota (HTTP ${res.status})`, getSize().cols, theme, "error"));
+        return;
+      }
+      const snapshot = (await res.json()) as ParsedUsageSnapshot;
+      liveItemsCommitted = true;
+      commitLines([...renderUsageCard(snapshot, getSize().cols, theme), ""]);
+    } catch {
+      if (!cleanedUp) {
+        commitLines(formatNoticeBlock("failed to fetch quota", getSize().cols, theme, "error"));
+      }
+    } finally {
+      usageInFlight = false;
+      state.localActivity = null;
+      state.localActivityStartedAtMs = null;
+      syncSpinnerTimer();
+      scheduleRender();
+    }
   };
 
   const handleLocalTasks = async (): Promise<void> => {
@@ -1671,6 +1767,10 @@ export async function runTuiChat(opts: CliChatOptions): Promise<number> {
           await handleLocalTasks();
           break;
         }
+        if (lower === "/usage") {
+          void handleLocalUsage();
+          break;
+        }
         if (/^\/task(?:\s+|$)/i.test(parsed.command.trim())) {
           const rest = parsed.command.trim().slice("/task".length);
           await handleLocalTaskCommand(rest);
@@ -1691,9 +1791,16 @@ export async function runTuiChat(opts: CliChatOptions): Promise<number> {
         sendFrame({ type: "command", command: parsed.command });
         break;
       }
-      case "message":
+      case "message": {
+        const pastedPaths = extractPastedFilePaths(parsed.content, DEFAULT_MAX_ATTACHMENT_BYTES);
+        if (pastedPaths.length > 0) {
+          stagePastedFiles(pastedPaths);
+          sendStagedMessage("");
+          break;
+        }
         sendStagedMessage(parsed.content);
         break;
+      }
     }
   };
 
@@ -1860,6 +1967,11 @@ export async function runTuiChat(opts: CliChatOptions): Promise<number> {
               ...(blockLines.length > 0 ? [""] : []),
               ...extraNotices,
             ]);
+            const inlineImages = [
+              ...(event.files ?? []),
+              ...extractLocalImagePathsFromMarkdown(finalText),
+            ];
+            commitInlineImages(inlineImages, Math.min(48, getSize().cols - 4));
           }
         }
         void fetchStatus();
@@ -2119,7 +2231,21 @@ export async function runTuiChat(opts: CliChatOptions): Promise<number> {
     }
 
     switch (key.type) {
-      case "paste":
+      case "paste": {
+        const pastedPaths = extractPastedFilePaths(key.text, DEFAULT_MAX_ATTACHMENT_BYTES);
+        if (pastedPaths.length > 0) {
+          stagePastedFiles(pastedPaths);
+          slashDismissed = false;
+          slashSelectedIndex = 0;
+          scheduleRender();
+          break;
+        }
+        editor.insertText(key.text);
+        slashDismissed = false;
+        slashSelectedIndex = 0;
+        scheduleRender();
+        break;
+      }
       case "text":
         editor.insertText(key.text);
         slashDismissed = false;

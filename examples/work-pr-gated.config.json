@@ -4,12 +4,7 @@
   "telegram": {
     "allowedUserIds": [123456789]
   },
-  "models": {
-    "hub": "gemini-4-hydrogen-low",
-    "worker": "gemini-4-hydrogen-medium",
-    "complexWorker": "gemini-4-hydrogen-high",
-    "judge": "gemini-4-hydrogen-medium"
-  },
+  "models": {},
   "runtime": {
     "maxInProgress": 1,
     "acpIdleTimeoutSec": 900,

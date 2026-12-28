@@ -1530,7 +1530,7 @@ describe("runCli memory", () => {
     });
     expect(entries[0]!.summary).toBe(`consolidated memory.md: ${before} → ${after} chars (2500), entries 2 → 1`);
     // The session: the reflector's setup with the curator model and cwd = the hub home; closed afterwards.
-    expect(session.calls.start).toEqual([{ cwd: home, model: "gemini-4-hydrogen-low", systemPromptAppend: CONSOLIDATE_SYSTEM_PROMPT_APPEND }]);
+    expect(session.calls.start).toEqual([{ cwd: home, model: "", systemPromptAppend: CONSOLIDATE_SYSTEM_PROMPT_APPEND }]);
     expect(session.calls.prompts[0]).toContain("Rewrite the entries of the fact file memory.md so it fits its limit again.");
     expect(session.calls.closedSessions).toEqual(["s-consolidate"]);
     expect(session.calls.closed).toBe(1);

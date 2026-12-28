@@ -706,6 +706,25 @@ describe("hub orchestrator", () => {
     expect(failing.ok).toBe(true);
     expect(failing.text).toContain("[REDACTED]");
     expect(failing.text).not.toContain(SECRET);
+
+    // Concurrent /usage calls coalesce into one runUsage invocation and one system message.
+    let calls = 0;
+    let releaseUsage!: (val: string) => void;
+    const h3 = makeHarness([], {
+      runUsage: async () => {
+        calls += 1;
+        return new Promise<string>((resolve) => {
+          releaseUsage = resolve;
+        });
+      },
+    });
+    const p1 = h3.orch.handleCommand("cli", "/usage");
+    const p2 = h3.orch.handleCommand("cli", "/usage");
+    releaseUsage("Gemini Models\tFive Hour Limit Remaining\t60%");
+    const [r1, r2] = await Promise.all([p1, p2]);
+    expect(calls).toBe(1);
+    expect(r1).toEqual(r2);
+    expect(messageEvents(h3.events).length).toBe(1);
   });
 
   test("buildHubSystemPrompt renders profile, projects, CLI and rules deterministically", () => {
@@ -715,7 +734,7 @@ describe("hub orchestrator", () => {
     });
     expect(prompt).toContain("Profile: tests");
     expect(prompt).toContain("Execution mode: gated");
-    expect(prompt).toContain("Hub model: gemini-4-hydrogen-low");
+    expect(prompt).toContain("Hub model: agent default");
     expect(prompt).toContain(`- demo (demo) branch=main paths=${PROJECT_PATH}`);
     expect(prompt).toContain('/usr/local/bin/herald task create --project <slug> --title "..."');
     // The approval id (not the task id) is what `task approve` takes; the

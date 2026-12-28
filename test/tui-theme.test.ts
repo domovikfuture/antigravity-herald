@@ -163,9 +163,11 @@ describe("formatDuration", () => {
 });
 
 describe("shortenModelName", () => {
-  test("keeps short model names intact", () => {
+  test("keeps short model names intact and defaults empty model to default", () => {
     expect(shortenModelName("gpt-5", 20)).toBe("gpt-5");
     expect(shortenModelName("gemini-4-hydrogen-low", 24)).toBe("gemini-4-hydrogen-low");
+    expect(shortenModelName("", 20)).toBe("default");
+    expect(shortenModelName("   ", 20)).toBe("default");
   });
 
   test("drops family/version or provider prefix when space is tight", () => {

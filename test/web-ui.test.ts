@@ -1568,6 +1568,33 @@ describe("Embedded Local Web UI", () => {
           }),
         };
       }
+      if (url === "/api/usage?refresh=1") {
+        return {
+          status: 200,
+          ok: true,
+          json: async () => ({
+            ok: true,
+            fetchedAt: 1_700_000_000_000,
+            entries: [
+              {
+                group: "Gemini Models",
+                window: "Five Hour Limit Remaining",
+                windowKind: "five_hour",
+                remainingPercent: 60,
+                resetAt: "2026-12-28T22:53:13Z",
+              },
+              {
+                group: "Gemini Models",
+                window: "Weekly Limit Remaining",
+                windowKind: "weekly",
+                remainingPercent: 55,
+                resetAt: "2026-12-30T13:55:21Z",
+              },
+            ],
+            raw: "Gemini Models\tFive Hour Limit Remaining\t60%\t2026-12-28T22:53:13Z",
+          }),
+        };
+      }
       if (url === "/api/tasks") {
         return {
           status: 200,
@@ -2066,6 +2093,18 @@ describe("Embedded Local Web UI", () => {
       expect(approvalsHtml).not.toContain("<script>");
       expect(approvalsHtml).toContain("&lt;script&gt;");
       expect(approvalsHtml).not.toContain("<b>search</b>");
+
+      // 15. /usage fetches GET /api/usage?refresh=1 and renders structured Quota Card (never POST /api/messages)
+      fetchCalls.length = 0;
+      api.state.messages = [];
+      await api.sendMessageText("/usage");
+      expect(fetchCalls).toEqual(["/api/usage?refresh=1"]);
+      const usageHtml = getEl("transcript").innerHTML;
+      expect(usageHtml).toContain("quota-card");
+      expect(usageHtml).toContain("Antigravity Quota");
+      expect(usageHtml).toContain("Gemini Models");
+      expect(usageHtml).toContain("60%");
+      expect(usageHtml).toContain("55%");
     } finally {
       Date.now = realDateNow;
     }

@@ -112,10 +112,10 @@ describe("loadConfig", () => {
     expect(config.profile).toBe("work");
     expect(config.wsPort).toBe(47310);
     expect(config.telegram.allowedUserIds).toEqual([]);
-    expect(config.models.hub).toBe("gemini-4-hydrogen-low");
-    expect(config.models.worker).toBe("gemini-4-hydrogen-medium");
-    expect(config.models.complexWorker).toBe("gemini-4-hydrogen-high");
-    expect(config.models.judge).toBe("gemini-4-hydrogen-medium");
+    expect(config.models.hub).toBe("");
+    expect(config.models.worker).toBe("");
+    expect(config.models.complexWorker).toBe("");
+    expect(config.models.judge).toBe("");
     expect(config.runtime).toEqual({
       maxInProgress: 1,
       acpIdleTimeoutSec: 900,
@@ -550,8 +550,8 @@ describe("skills config", () => {
         consolidateMinSkills: 4,
       },
     });
-    expect(parsed.models.reflector).toBe("gemini-4-hydrogen-low");
-    expect(parsed.models.curator).toBe("gemini-4-hydrogen-low");
+    expect(parsed.models.reflector).toBe("");
+    expect(parsed.models.curator).toBe("");
   });
 
   test("project.skillsRepo defaults to read and keeps explicit off|read|write", () => {

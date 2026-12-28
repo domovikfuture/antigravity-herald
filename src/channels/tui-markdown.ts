@@ -5,7 +5,9 @@ import { charDisplayWidth, stringDisplayWidth } from "./tui-editor";
 import { createTheme, type TuiTheme } from "./tui-theme";
 
 const RESET = "\x1b[0m";
+const OSC8_CLOSE = "\x1b]8;;\x1b\\";
 const MIN_TABLE_COL_WIDTH = 4;
+const FILE_LINE_FRAGMENT_RE = /#L(\d+)(?:-L?(\d+))?$/;
 
 // Matches CSI (incl. SGR) and OSC escape sequences.
 // eslint-disable-next-line no-control-regex
@@ -49,8 +51,17 @@ function updateActiveSgr(activeSgr: string, seq: string): string {
   return activeSgr + seq;
 }
 
-function closeStyledSegment(text: string, activeSgr: string): string {
-  return activeSgr.length > 0 ? `${text}${RESET}` : text;
+function updateActiveOsc8(activeOsc8: string, seq: string): string {
+  if (!seq.startsWith("\x1b]8;;")) return activeOsc8;
+  if (seq === OSC8_CLOSE || seq === "\x1b]8;;\x07") return "";
+  return seq;
+}
+
+function closeStyledSegment(text: string, activeSgr: string, activeOsc8 = ""): string {
+  let out = text;
+  if (activeOsc8.length > 0) out += OSC8_CLOSE;
+  if (activeSgr.length > 0) out += RESET;
+  return out;
 }
 
 /** Truncates an ANSI-styled line to at most `maxWidth` terminal display cells. */
@@ -64,6 +75,7 @@ export function truncateAnsi(line: string, maxWidth: number): string {
   let out = "";
   let width = 0;
   let activeSgr = "";
+  let activeOsc8 = "";
   let lastIndex = 0;
 
   ANSI_TOKEN_RE.lastIndex = 0;
@@ -80,23 +92,25 @@ export function truncateAnsi(line: string, maxWidth: number): string {
 
   while ((match = ANSI_TOKEN_RE.exec(line)) !== null) {
     if (match.index > lastIndex && !pushText(line.slice(lastIndex, match.index))) {
-      return `${out}…${activeSgr.length > 0 ? RESET : ""}`;
+      return `${out}…${activeOsc8.length > 0 ? OSC8_CLOSE : ""}${activeSgr.length > 0 ? RESET : ""}`;
     }
     const seq = match[0];
     out += seq;
     activeSgr = updateActiveSgr(activeSgr, seq);
+    activeOsc8 = updateActiveOsc8(activeOsc8, seq);
     lastIndex = match.index + seq.length;
   }
 
   if (lastIndex < line.length) {
     pushText(line.slice(lastIndex));
   }
-  return `${out}…${activeSgr.length > 0 ? RESET : ""}`;
+  return `${out}…${activeOsc8.length > 0 ? OSC8_CLOSE : ""}${activeSgr.length > 0 ? RESET : ""}`;
 }
 
 /**
  * Soft-wraps a single line containing ANSI escape sequences to `width` display
- * cells, closing and re-opening active SGR styling across every wrapped row.
+ * cells, closing and re-opening active SGR and OSC 8 hyperlink styling across
+ * every wrapped row.
  */
 export function wrapAnsiLine(line: string, width: number): string[] {
   const safeWidth = Math.max(1, Math.floor(width));
@@ -106,12 +120,20 @@ export function wrapAnsiLine(line: string, width: number): string[] {
   let row = "";
   let rowWidth = 0;
   let activeSgr = "";
-  let lastSpace: { rowBefore: string; sgrAtSpace: string; after: string; afterWidth: number } | null = null;
+  let activeOsc8 = "";
+  let lastSpace: {
+    rowBefore: string;
+    sgrAtSpace: string;
+    osc8AtSpace: string;
+    after: string;
+    afterWidth: number;
+  } | null = null;
 
   const pushSeq = (seq: string): void => {
     row += seq;
     if (lastSpace !== null) lastSpace.after += seq;
     activeSgr = updateActiveSgr(activeSgr, seq);
+    activeOsc8 = updateActiveOsc8(activeOsc8, seq);
   };
 
   const pushChar = (ch: string): void => {
@@ -120,28 +142,34 @@ export function wrapAnsiLine(line: string, width: number): string[] {
 
     if (rowWidth > 0 && rowWidth + chWidth > safeWidth) {
       if (isSpace) {
-        rows.push(closeStyledSegment(row, activeSgr));
-        row = activeSgr;
+        rows.push(closeStyledSegment(row, activeSgr, activeOsc8));
+        row = activeSgr + activeOsc8;
         rowWidth = 0;
         lastSpace = null;
         return;
       }
       if (lastSpace !== null && lastSpace.afterWidth + chWidth <= safeWidth) {
-        rows.push(closeStyledSegment(lastSpace.rowBefore, lastSpace.sgrAtSpace));
-        row = lastSpace.sgrAtSpace + lastSpace.after + ch;
+        rows.push(closeStyledSegment(lastSpace.rowBefore, lastSpace.sgrAtSpace, lastSpace.osc8AtSpace));
+        row = lastSpace.sgrAtSpace + lastSpace.osc8AtSpace + lastSpace.after + ch;
         rowWidth = lastSpace.afterWidth + chWidth;
         lastSpace = null;
         return;
       }
-      rows.push(closeStyledSegment(row, activeSgr));
-      row = activeSgr + ch;
+      rows.push(closeStyledSegment(row, activeSgr, activeOsc8));
+      row = activeSgr + activeOsc8 + ch;
       rowWidth = chWidth;
       lastSpace = null;
       return;
     }
 
     if (isSpace && rowWidth > 0) {
-      lastSpace = { rowBefore: row, sgrAtSpace: activeSgr, after: "", afterWidth: 0 };
+      lastSpace = {
+        rowBefore: row,
+        sgrAtSpace: activeSgr,
+        osc8AtSpace: activeOsc8,
+        after: "",
+        afterWidth: 0,
+      };
       row += ch;
       rowWidth += chWidth;
       return;
@@ -170,7 +198,7 @@ export function wrapAnsiLine(line: string, width: number): string[] {
   }
 
   if (row.length > 0 || rows.length === 0) {
-    rows.push(closeStyledSegment(row, activeSgr));
+    rows.push(closeStyledSegment(row, activeSgr, activeOsc8));
   }
   return rows;
 }
@@ -203,10 +231,91 @@ function findSingleDelimiter(text: string, from: number, marker: "*" | "_"): num
   return -1;
 }
 
+function parseMarkdownLink(text: string, start: number): { label: string; url: string; end: number } | null {
+  let depth = 0;
+  let labelEnd = -1;
+  for (let idx = start; idx < text.length; idx += 1) {
+    const ch = text[idx]!;
+    if (ch === "[") depth += 1;
+    else if (ch === "]") {
+      depth -= 1;
+      if (depth === 0) {
+        labelEnd = idx;
+        break;
+      }
+    }
+  }
+  if (labelEnd === -1 || text[labelEnd + 1] !== "(") return null;
+  const urlStart = labelEnd + 2;
+  let parenDepth = 1;
+  let urlEnd = -1;
+  for (let idx = urlStart; idx < text.length; idx += 1) {
+    const ch = text[idx]!;
+    if (ch === "(") parenDepth += 1;
+    else if (ch === ")") {
+      parenDepth -= 1;
+      if (parenDepth === 0) {
+        urlEnd = idx;
+        break;
+      }
+    }
+  }
+  if (urlEnd === -1) return null;
+  const url = text.slice(urlStart, urlEnd);
+  if (url.length === 0 || /\s/.test(url)) return null;
+  return {
+    label: text.slice(start + 1, labelEnd),
+    url,
+    end: urlEnd + 1,
+  };
+}
+
+function isSafeLinkUrl(url: string): "file" | "http" | null {
+  if (/[\x00-\x1f\x7f\s]/.test(url)) return null;
+  if (url.startsWith("file://")) return "file";
+  if (url.startsWith("https://") || url.startsWith("http://")) return "http";
+  return null;
+}
+
+function formatFileLinkDisplay(label: string, url: string): string {
+  const match = FILE_LINE_FRAGMENT_RE.exec(url);
+  if (!match) return label;
+  const startLine = match[1]!;
+  const endLine = match[2];
+  if (label.includes(`:${startLine}`)) return label;
+  return endLine !== undefined ? `${label}:${startLine}-${endLine}` : `${label}:${startLine}`;
+}
+
+function renderBoldContent(boldText: string, boldOpen: string, theme: TuiTheme): string {
+  if (!boldText.includes("`")) return `${boldOpen}${boldText}`;
+  let out = "";
+  let i = 0;
+  while (i < boldText.length) {
+    if (boldText[i] === "`") {
+      const end = boldText.indexOf("`", i + 1);
+      if (end > i + 1) {
+        const code = boldText.slice(i + 1, end);
+        out += `${boldOpen}${theme.sky(code)}`;
+        i = end + 1;
+        continue;
+      }
+    }
+    const nextTick = boldText.indexOf("`", i);
+    if (nextTick === -1) {
+      out += `${boldOpen}${boldText.slice(i)}`;
+      break;
+    }
+    out += `${boldOpen}${boldText.slice(i, nextTick)}`;
+    i = nextTick;
+  }
+  return out;
+}
+
 function renderInlineMarkdown(text: string, baseStyle: string, theme: TuiTheme): string {
   if (text.length === 0) return "";
   const boldOpen = theme.depth === "none" ? "" : "\x1b[1m";
   const italicOpen = theme.depth === "none" ? "" : "\x1b[3m";
+  const underlineOpen = theme.depth === "none" ? "" : "\x1b[4m";
   const reset = theme.reset;
   let out = baseStyle;
   let i = 0;
@@ -225,12 +334,38 @@ function renderInlineMarkdown(text: string, baseStyle: string, theme: TuiTheme):
       }
     }
 
-    // Bold (**...**)
+    // Markdown links: [label](url)
+    if (ch === "[") {
+      const link = parseMarkdownLink(text, i);
+      if (link !== null) {
+        const scheme = isSafeLinkUrl(link.url);
+        if (scheme === "file") {
+          const display = formatFileLinkDisplay(link.label, link.url);
+          if (theme.depth === "none") {
+            out += display;
+          } else {
+            out += `${reset}\x1b]8;;${link.url}\x1b\\${underlineOpen}${theme.sky(display)}${OSC8_CLOSE}${baseStyle}`;
+          }
+        } else if (scheme === "http") {
+          if (theme.depth === "none") {
+            out += link.label === link.url ? link.label : `${link.label} (${link.url})`;
+          } else {
+            out += `${reset}\x1b]8;;${link.url}\x1b\\${underlineOpen}${theme.sky(link.label)}${OSC8_CLOSE}${baseStyle}`;
+          }
+        } else {
+          out += link.label;
+        }
+        i = link.end;
+        continue;
+      }
+    }
+
+    // Bold (**...**) with nested inline code support.
     if (ch === "*" && text[i + 1] === "*") {
       const end = text.indexOf("**", i + 2);
       if (end > i + 2) {
         const boldText = text.slice(i + 2, end);
-        out += `${boldOpen}${boldText}${reset}${baseStyle}`;
+        out += `${renderBoldContent(boldText, boldOpen, theme)}${reset}${baseStyle}`;
         i = end + 2;
         continue;
       }

@@ -1016,12 +1016,15 @@ function parseProposal(value: unknown): Proposal | null {
   return proposal;
 }
 
+let lastProposalMs = 0;
+
 /** Store lessons for the user; returns the pending proposal (`p_<unix-ms>_<6 hex>`). */
 export function saveProposal(
   homeDir: string,
   input: { lessons: readonly Lesson[]; taskId?: string; actor?: SkillActor },
 ): Proposal {
-  const nowMs = Date.now();
+  const nowMs = Math.max(Date.now(), lastProposalMs + 1);
+  lastProposalMs = nowMs;
   const proposal: Proposal = {
     version: 1,
     id: `p_${nowMs}_${randomBytes(3).toString("hex")}`,

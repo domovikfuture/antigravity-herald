@@ -134,7 +134,7 @@ export function buildHubSystemPrompt(
   lines.push(`Profile: ${config.profile}`);
   lines.push(`Profile timezone: ${systemTimezone()}`);
   lines.push(`Execution mode: ${config.execution.mode}`);
-  lines.push(`Hub model: ${config.models.hub}`);
+  lines.push(`Hub model: ${config.models.hub || "agent default"}`);
   // User profile and hub memory right after the profile lines (spec §7).
   if (user.length > 0) {
     lines.push("");

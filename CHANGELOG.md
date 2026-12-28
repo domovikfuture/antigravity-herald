@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.1] — 2026-12-29
+
+Visual /usage Quota Card, clickable file links & inline terminal images in TUI, agent-default model config, and OIDC npm Trusted Publishing.
+
+### Added
+
+- **Structured `GET /api/usage` & visual Quota Card (TUI + Web UI)**: `src/acp/usage.ts` now parses `agy usage` output into structured quota buckets with local relative reset times (`in 1h 04m · 01:53`, `in 1d 15h · Dec 30 16:55`). Both TUI (`/usage`) and Web UI (`/usage`) show immediate loading feedback, deduplicate concurrent requests, and render a visual Quota Card with progress bars instead of raw tab-separated assistant bubbles.
+- **Auto-attached pasted/dropped files & inline terminal images in TUI**: pasting or dropping local file paths (including `/var/folders/...` screenshots, quoted/escaped paths, spaces, and `file://` URLs) now auto-stages attachments instead of triggering `Unknown command`; pressing Enter sends staged attachments even with an empty composer; `📎` lines emit clickable OSC 8 `file://` links; and images render inline in scrollback via **Kitty Graphics Protocol** (Ghostty/Kitty/Konsole, with macOS `sips` transcoding) or **iTerm2 `OSC 1337`** (iTerm2/WezTerm/Warp/VS Code/Tabby), overridable via `HERALD_TUI_IMAGES`.
+
+### Changed
+
+- **Agent-default `models.*` configuration**: all six role model fields (`hub`, `worker`, `complexWorker`, `judge`, `reflector`, `curator`) now default to `""` (the ACP agent's active default model) instead of hardcoded `gemini-4-hydrogen-*` strings; `herald doctor` cleanly skips unset roles and TUI displays `default` when no override is set.
+- **Tokenless npm Trusted Publishing (OIDC) & `macos-26` arm64 runner** (`.github/workflows/release.yml`): the `npm` job now publishes via GitHub Actions OIDC (`id-token: write`, Node 24) without a static `NPM_TOKEN`, and `build darwin-arm64` runs on `macos-26` to avoid `macos-15` queue timeouts.
+
+### Fixed
+
+- **TUI Markdown file/http links & bold inline code** (`src/channels/tui-markdown.ts`): `[config.ts](file:///.../config.ts#L12-L19)` now renders cleanly as `config.ts:12-19` with clickable OSC 8 hyperlinks (plain text under `NO_COLOR`), balanced-parenthesis URL parsing, unsafe scheme rejection, and OSC 8 preservation across line wrapping; inline `` `code` `` inside `**bold**` renders without raw backticks.
+- **Duplicate `/usage` replies & legacy notice classification**: concurrent `/usage` calls in `HubOrchestrator` coalesce into a single `agy usage` invocation, legacy raw `agy usage` rows in history are classified as system notices instead of `●` assistant prose, and `/usage` slash help text now accurately describes Antigravity quota & reset times.
+
 ## [0.4.0] — 2026-12-29
 
 Worker live activity & worktree diff viewer, 4-mode permissions with read-only AI supervisor, live /model & hot-reload, and configurable ACP backend.

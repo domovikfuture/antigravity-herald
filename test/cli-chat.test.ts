@@ -84,6 +84,12 @@ describe("parseChatInput", () => {
     expect(parseChatInput("/new extra args")).toEqual({ kind: "command", command: "/new extra args" });
   });
 
+  test("filesystem paths starting with / are treated as messages, not slash commands", () => {
+    const pasted = "/var/folders/kw/abc/T/def/pasted-image-20261229.png";
+    expect(parseChatInput(pasted)).toEqual({ kind: "message", content: pasted });
+    expect(parseChatInput("/tmp/my/photo.jpg")).toEqual({ kind: "message", content: "/tmp/my/photo.jpg" });
+  });
+
   test("plain text becomes a message", () => {
     expect(parseChatInput("hello hub")).toEqual({ kind: "message", content: "hello hub" });
     expect(parseChatInput("  trim me  ")).toEqual({ kind: "message", content: "trim me" });

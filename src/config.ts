@@ -80,12 +80,12 @@ const acpSchema = z
 
 const modelsSchema = z
   .object({
-    hub: z.string().default("gemini-4-hydrogen-low"),
-    worker: z.string().default("gemini-4-hydrogen-medium"),
-    complexWorker: z.string().default("gemini-4-hydrogen-high"),
-    judge: z.string().default("gemini-4-hydrogen-medium"),
-    reflector: z.string().default("gemini-4-hydrogen-low"),
-    curator: z.string().default("gemini-4-hydrogen-low"),
+    hub: z.string().default(""),
+    worker: z.string().default(""),
+    complexWorker: z.string().default(""),
+    judge: z.string().default(""),
+    reflector: z.string().default(""),
+    curator: z.string().default(""),
   })
   .prefault({});
 

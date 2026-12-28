@@ -1378,4 +1378,170 @@ describe("runTuiChat inline scrollback lifecycle", () => {
       db.close();
     }
   });
+
+  test("bracketed paste of an existing image auto-stages attachment and Enter sends it without Unknown command", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "herald-tui-paste-img-"));
+    const pngPath = join(dir, "pasted.png");
+    writeFileSync(
+      pngPath,
+      Buffer.from([
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+        0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+        0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+        0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4, 0x89,
+      ]),
+    );
+    const db = openDatabase(":memory:");
+    const config = appConfigSchema.parse({
+      profile: "paste-img-test",
+      projects: [{ slug: "demo", paths: ["/tmp/demo"] }],
+    });
+    const receivedPrompts: unknown[] = [];
+    const orch = new HubOrchestrator({
+      db,
+      config,
+      secrets: [],
+      runnerFactory: () => ({
+        startSession: async (): Promise<StartSessionResult> => ({
+          sessionId: "s_img",
+          agentCapabilities: { promptCapabilities: { image: true } },
+          loadSessionSupported: true,
+          systemPromptAppendSupported: true,
+        }),
+        loadSession: async (sessionId: string): Promise<StartSessionResult> => ({
+          sessionId,
+          agentCapabilities: { promptCapabilities: { image: true } },
+          loadSessionSupported: true,
+          systemPromptAppendSupported: true,
+        }),
+        sendPrompt: async (sessionId, prompt) => {
+          receivedPrompts.push(prompt);
+          return { sessionId, stopReason: "end_turn", text: "got image", cancelled: false };
+        },
+        cancel: async () => {},
+        closeSession: async () => {},
+        close: async () => {},
+      }),
+      cwd: dir,
+    });
+    const token = "tui-paste-img-token";
+    const handle: WsServerHandle = await startWsServer({ port: 0, token, orchestrator: orch, db });
+    const tty = createFakeTty(80, 24);
+    const prevEnv = process.env.HERALD_TUI_IMAGES;
+    process.env.HERALD_TUI_IMAGES = "kitty";
+    const runPromise = runTuiChat({
+      port: handle.port,
+      token,
+      input: tty.input,
+      output: tty.output,
+    });
+
+    try {
+      await pollUntil(() => stripAnsi(tty.getOutput()).includes("● connected"), 3000);
+      // Bracketed paste of the PNG path should auto-stage it instead of typing it as a slash command.
+      tty.input.write(`\x1b[200~${pngPath}\x1b[201~`);
+      await pollUntil(() => stripAnsi(tty.getOutput()).includes("attached: pasted.png"), 3000);
+      // Press Enter with empty editor to send the staged image attachment.
+      tty.input.write("\r");
+      await pollUntil(() => stripAnsi(tty.getOutput()).includes("got image"), 3000);
+
+      expect(stripAnsi(tty.getOutput())).not.toContain("Unknown command");
+      expect(receivedPrompts.length).toBe(1);
+      // User image inline Kitty preview emitted to scrollback.
+      expect(tty.getOutput()).toContain("\x1b_Gf=100,a=T,q=2,");
+
+      tty.input.write("/exit\r");
+      expect(await runPromise).toBe(CHAT_EXIT_OK);
+    } finally {
+      if (prevEnv === undefined) delete process.env.HERALD_TUI_IMAGES;
+      else process.env.HERALD_TUI_IMAGES = prevEnv;
+      await handle.close();
+      db.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("local /usage shows immediate checking spinner, deduplicates repeat calls, and renders bordered Quota Card", async () => {
+    const db = openDatabase(":memory:");
+    const config = appConfigSchema.parse({
+      profile: "usage-test",
+      projects: [{ slug: "demo", paths: ["/tmp/demo"] }],
+    });
+    let usageCalls = 0;
+    let releaseUsage!: () => void;
+    const orch = new HubOrchestrator({
+      db,
+      config,
+      secrets: [],
+      runnerFactory: () => {
+        throw new Error("should not spawn ACP for /usage");
+      },
+    });
+    const token = "tui-usage-token";
+    const handle: WsServerHandle = await startWsServer({
+      port: 0,
+      token,
+      orchestrator: orch,
+      db,
+      getUsage: async () => {
+        usageCalls += 1;
+        await new Promise<void>((resolve) => {
+          releaseUsage = resolve;
+        });
+        return {
+          ok: true,
+          fetchedAt: Date.now(),
+          entries: [
+            {
+              group: "Gemini Models",
+              window: "Five Hour Limit Remaining",
+              windowKind: "five_hour",
+              remainingPercent: 60,
+              resetAt: "2026-12-28T22:53:13Z",
+            },
+            {
+              group: "Gemini Models",
+              window: "Weekly Limit Remaining",
+              windowKind: "weekly",
+              remainingPercent: 55,
+              resetAt: "2026-12-30T13:55:21Z",
+            },
+          ],
+          raw: "Gemini Models\tFive Hour Limit Remaining\t60%\t2026-12-28T22:53:13Z",
+        };
+      },
+    });
+    const tty = createFakeTty(86, 24);
+    const runPromise = runTuiChat({
+      port: handle.port,
+      token,
+      input: tty.input,
+      output: tty.output,
+    });
+
+    try {
+      await pollUntil(() => stripAnsi(tty.getOutput()).includes("● connected"), 3000);
+      tty.input.write("/usage\r");
+      await pollUntil(() => stripAnsi(tty.getOutput()).includes("Checking quota"), 3000);
+      // Typing /usage a second time while in-flight must not trigger a duplicate fetch.
+      tty.input.write("/usage\r");
+      await new Promise((r) => setTimeout(r, 30));
+      expect(usageCalls).toBe(1);
+
+      releaseUsage();
+      await pollUntil(() => stripAnsi(tty.getOutput()).includes("Antigravity Quota"), 3000);
+      const plain = stripAnsi(tty.getOutput());
+      expect(plain).toContain("Gemini Models");
+      expect(plain).toContain("5-hour");
+      expect(plain).toContain("Weekly");
+      expect(plain).toContain("60%");
+      expect(plain).toContain("55%");
+
+      tty.input.write("/exit\r");
+      expect(await runPromise).toBe(CHAT_EXIT_OK);
+    } finally {
+      await handle.close();
+      db.close();
+    }
+  });
 });

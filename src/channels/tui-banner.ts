@@ -1,6 +1,7 @@
 // Pure Hermes-style welcome banner and /tasks Kanban summary card for the TUI.
 
 import type { TaskRecord, TaskStatus } from "../kanban/state";
+import { formatUsageReset, type ParsedUsageSnapshot, type UsageQuotaEntry } from "../acp/usage";
 import { sanitizeSingleLine, truncateAnsi, visibleWidth } from "./tui-markdown";
 import { formatDuration, shortenModelName, type TuiTheme } from "./tui-theme";
 
@@ -279,6 +280,104 @@ export function renderTasksCard(
     out.push(boxLine("", boxWidth, theme));
     out.push(boxLine(theme.muted(`+${omitted} more (open /ui for full board)`), boxWidth, theme));
   }
+
+  out.push(bottomBorder(boxWidth, theme));
+  return out;
+}
+
+function shortWindowLabel(entry: UsageQuotaEntry): string {
+  if (entry.windowKind === "five_hour") return "5-hour";
+  if (entry.windowKind === "weekly") return "Weekly";
+  return sanitizeSingleLine(entry.window)
+    .replace(/\s*Limit\s+Remaining\s*$/i, "")
+    .trim() || "Quota";
+}
+
+function renderQuotaBar(percent: number, width: number, theme: TuiTheme): string {
+  const safeWidth = Math.max(6, Math.floor(width));
+  const clamped = Math.max(0, Math.min(100, Math.round(percent)));
+  const filled = Math.round((clamped / 100) * safeWidth);
+  const empty = Math.max(0, safeWidth - filled);
+  const fillStr = "█".repeat(filled);
+  const emptyStr = "░".repeat(empty);
+  const colorize = clamped >= 50 ? theme.success : clamped >= 20 ? theme.warn : theme.error;
+  return `${colorize(fillStr)}${theme.dim(emptyStr)}`;
+}
+
+/**
+ * Renders the `/usage` bordered Quota Card with visual progress bars,
+ * color-coded remaining percentages, and human-readable local reset times.
+ * Falls back cleanly to error/raw lines when `entries` is empty.
+ */
+export function renderUsageCard(
+  snapshot: ParsedUsageSnapshot,
+  cols: number,
+  theme: TuiTheme,
+  nowMs = Date.now(),
+): string[] {
+  const safeCols = Math.max(1, Math.floor(cols));
+  const boxWidth = Math.min(safeCols, MAX_CARD_WIDTH);
+  const innerWidth = Math.max(1, boxWidth - 4);
+
+  const title = `${theme.sky("◆")} ${theme.bold(theme.bright("Antigravity Quota"))}`;
+  const out: string[] = [topBorder(title, boxWidth, theme)];
+
+  if (!snapshot.ok) {
+    const errMsg = sanitizeSingleLine(snapshot.error ?? (snapshot.raw || "Failed to fetch quota"));
+    out.push(boxLine(`${theme.error("✕")} ${theme.error(errMsg)}`, boxWidth, theme));
+    out.push(bottomBorder(boxWidth, theme));
+    return out;
+  }
+
+  if (snapshot.entries.length === 0) {
+    const rawLines = snapshot.raw
+      .split(/\r?\n/)
+      .map((line) => sanitizeSingleLine(line).trim())
+      .filter((line) => line.length > 0);
+    if (rawLines.length === 0) {
+      out.push(boxLine(theme.muted("No quota information available."), boxWidth, theme));
+    } else {
+      for (const line of rawLines) {
+        out.push(boxLine(theme.text(line), boxWidth, theme));
+      }
+    }
+    out.push(bottomBorder(boxWidth, theme));
+    return out;
+  }
+
+  // Group entries by model family preserving order; within each group show
+  // 5-hour before Weekly when both exist.
+  const groupOrder: string[] = [];
+  const grouped = new Map<string, UsageQuotaEntry[]>();
+  for (const entry of snapshot.entries) {
+    if (!grouped.has(entry.group)) {
+      groupOrder.push(entry.group);
+      grouped.set(entry.group, []);
+    }
+    grouped.get(entry.group)!.push(entry);
+  }
+
+  const barWidth = innerWidth >= 68 ? 20 : innerWidth >= 52 ? 14 : 10;
+  const labelWidth = 9;
+
+  groupOrder.forEach((groupName, gIdx) => {
+    if (gIdx > 0) out.push(boxLine("", boxWidth, theme));
+    out.push(boxLine(theme.bold(theme.bright(sanitizeSingleLine(groupName))), boxWidth, theme));
+    const entries = [...(grouped.get(groupName) ?? [])].sort((a, b) => {
+      const rank = (kind: UsageQuotaEntry["windowKind"]) => (kind === "five_hour" ? 0 : kind === "weekly" ? 1 : 2);
+      return rank(a.windowKind) - rank(b.windowKind);
+    });
+    for (const entry of entries) {
+      const label = padRightVisible(theme.muted(shortWindowLabel(entry)), labelWidth);
+      const pct = entry.remainingPercent ?? 0;
+      const bar = renderQuotaBar(pct, barWidth, theme);
+      const pctColor = pct >= 50 ? theme.success : pct >= 20 ? theme.warn : theme.error;
+      const pctStr = padRightVisible(theme.bold(pctColor(`${pct}%`)), 5);
+      const resetText = formatUsageReset(entry.resetAt, nowMs);
+      const resetPart = resetText.length > 0 ? ` ${theme.dim(`resets ${resetText}`)}` : "";
+      out.push(boxLine(`  ${label}${bar}  ${pctStr}${resetPart}`, boxWidth, theme));
+    }
+  });
 
   out.push(bottomBorder(boxWidth, theme));
   return out;

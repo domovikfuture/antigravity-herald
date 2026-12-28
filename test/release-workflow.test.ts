@@ -116,7 +116,7 @@ function matrixEntries(job: string): MatrixEntry[] {
 
 /** The four targets of spec §4.2: one native GitHub runner per Bun target. */
 const MATRIX: MatrixEntry[] = [
-  { runner: "macos-15", target: "bun-darwin-arm64", asset: "darwin-arm64" },
+  { runner: "macos-26", target: "bun-darwin-arm64", asset: "darwin-arm64" },
   { runner: "macos-15-intel", target: "bun-darwin-x64", asset: "darwin-x64" },
   { runner: "ubuntu-latest", target: "bun-linux-x64", asset: "linux-x64" },
   { runner: "ubuntu-24.04-arm", target: "bun-linux-arm64", asset: "linux-arm64" },
@@ -165,11 +165,9 @@ const IF_LINE = /^\s*(?:-\s*)?if:/;
 /** `text` as a regular expression matching a line that holds exactly `text` (any indentation). */
 const literal = (text: string): RegExp => new RegExp(`^ *${text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`);
 
-/** The npm job (distribution spec §4.3): its pack step, its publish step and the one secret that step reads. */
+/** The npm job (distribution spec §4.3): its pack step and OIDC publish step (no static token). */
 const NPM_PACK_STEP_NAME = "Pack the tarball (its file list is printed)";
 const NPM_PUBLISH_STEP_NAME = "Publish to npm (with provenance)";
-const NPM_TOKEN_SECRET = "NPM_TOKEN";
-const NPM_TOKEN_ENV = "          NODE_AUTH_TOKEN: ${{ secrets." + NPM_TOKEN_SECRET + " }}";
 
 /**
  * The npm job's own permissions: the provenance signature is made with the
@@ -406,7 +404,7 @@ describe("release.yml — jobs", () => {
     expect(steps[3]).toContain("        run: bun pm pack\n");
   });
 
-  test("npm: setup-node with Node 24 and the npm registry (it writes the .npmrc that reads NODE_AUTH_TOKEN); `npm publish --access public --provenance`", () => {
+  test("npm: setup-node with Node 24 and the npm registry; tokenless OIDC `npm publish --access public --provenance`", () => {
     const npm = jobBlock("npm");
     const npmLines = npm.split("\n");
     const setupIndex = npmLines.indexOf("      - uses: actions/setup-node@v7");
@@ -416,10 +414,10 @@ describe("release.yml — jobs", () => {
     );
 
     const publish = stepNamed(npm, NPM_PUBLISH_STEP_NAME);
-    expect(publish).toContain(`${NPM_TOKEN_ENV}\n`);
+    expect(publish).not.toContain("NODE_AUTH_TOKEN");
+    expect(publish).not.toContain("NPM_TOKEN");
+    expect(publish).not.toContain("secrets.");
     expect(publish).toContain("        run: npm publish --access public --provenance\n");
-    // The token is scoped to the publish step: no other step of the job gets it.
-    expect(stepsOf(npm).filter((step) => step.includes("NODE_AUTH_TOKEN"))).toEqual([publish]);
   });
 
   test("npm: grants `id-token: write` for the provenance signature and `contents: read` for its checkout — one of the two jobs with its own permissions", () => {
@@ -438,7 +436,7 @@ describe("release.yml — signing and secrets", () => {
     expect(signing).not.toMatch(/^ {8}if: /m);
 
     const referenced = secretReferences(workflow).map((reference) => reference.name).sort();
-    expect(referenced).toEqual([...APPLE_SECRETS, NPM_TOKEN_SECRET, TAP_TOKEN_SECRET].sort());
+    expect(referenced).toEqual([...APPLE_SECRETS, TAP_TOKEN_SECRET].sort());
 
     const envBlock = signing.split("\n").slice(1, 8).join("\n");
     expect(envBlock).toBe(
@@ -468,10 +466,9 @@ describe("release.yml — signing and secrets", () => {
     expect(signing).toContain("for archive in dist/herald-darwin-*.zip; do");
   });
 
-  test("secret names appear in their steps only — the Apple secrets in the signing step, the npm token in the publish step, the tap token in the tap checkout; never in another step, job or comment", () => {
+  test("secret names appear in their steps only — the Apple secrets in the signing step and the tap token in the tap checkout; npm uses OIDC with no token secret", () => {
     const blocks = [
       stepNamed(jobBlock("release"), SIGNING_STEP_NAME),
-      stepNamed(jobBlock("npm"), NPM_PUBLISH_STEP_NAME),
       tapCheckoutStep(),
     ].map((step) => {
       const start = workflow.indexOf(step);
@@ -482,42 +479,35 @@ describe("release.yml — signing and secrets", () => {
 
     // Every reference to the secrets context — dotted or bracketed, any case —
     // and every APPLE_, NPM_TOKEN or HOMEBREW_TAP_TOKEN name, wherever it sits
-    // in the file: inside one of the three steps.
+    // in the file: inside one of the two steps.
     const occurrences = [...workflow.matchAll(/\bsecrets[.[]|APPLE_[A-Z0-9_]+|NPM_TOKEN|HOMEBREW_TAP_TOKEN/gi)];
-    expect(occurrences.length).toBeGreaterThan(7);
+    expect(occurrences.length).toBeGreaterThan(6);
     for (const occurrence of occurrences) expect(inside(occurrence.index)).toBe(true);
 
-    // Each step reads exactly its own secrets, and the npm token's and the tap
-    // token's names are written once each in the file: in their step's one
-    // reference to them.
+    // Each step reads exactly its own secrets; NPM_TOKEN never appears anywhere.
     const namesIn = (step: string) => secretReferences(step).map((reference) => reference.name);
     expect(namesIn(blocks[0]!.text).sort()).toEqual([...APPLE_SECRETS].sort());
-    expect(namesIn(blocks[1]!.text)).toEqual([NPM_TOKEN_SECRET]);
-    expect(namesIn(blocks[2]!.text)).toEqual([TAP_TOKEN_SECRET]);
-    expect(workflow.match(/NPM_TOKEN/g)).toEqual([NPM_TOKEN_SECRET]);
+    expect(namesIn(blocks[1]!.text)).toEqual([TAP_TOKEN_SECRET]);
+    expect(workflow).not.toMatch(/NPM_TOKEN/i);
+    expect(workflow).not.toContain("NODE_AUTH_TOKEN");
     expect(workflow.match(/HOMEBREW_TAP_TOKEN/g)).toEqual([TAP_TOKEN_SECRET]);
 
     // The pins above are only as good as this: each block is the step it
     // claims to be.
     expect(inside(workflow.indexOf(SIGNING_GUARD))).toBe(true);
-    expect(inside(workflow.indexOf(NPM_TOKEN_ENV))).toBe(true);
     expect(inside(workflow.indexOf(TAP_TOKEN_LINE))).toBe(true);
   });
 
-  test("the npm token is never echoed: it reaches npm through NODE_AUTH_TOKEN only, and no step of the npm job traces or prints anything", () => {
+  test("the npm job uses tokenless OIDC and runs only install, pack, and publish", () => {
     const npm = jobBlock("npm");
     const code = npm.split("\n").filter((line) => !/^\s*#/.test(line));
     expect(code.join("\n")).not.toMatch(/\bset -[a-z]*x/);
-    // The one line that names the token variable is the publish step's env line.
-    expect(code.filter((line) => line.includes("NODE_AUTH_TOKEN"))).toEqual([NPM_TOKEN_ENV]);
-    // The job's run lines are the three commands it is made of: nothing else
-    // runs between them — no echo, printf, cat, env or printenv.
+    expect(code.filter((line) => line.includes("NODE_AUTH_TOKEN"))).toEqual([]);
     const commands = code.flatMap((line) => {
       const command = /^ {6}- run: (.+)$|^ {8}run: (.+)$/.exec(line);
       return command ? [command[1] ?? command[2]] : [];
     });
     expect(commands).toEqual(["bun install --frozen-lockfile", "bun pm pack", "npm publish --access public --provenance"]);
-    // (`env:` is the key that hands the token over; a command named env is not allowed.)
     expect(code.filter((line) => /\b(echo|printf|cat|printenv|tee)\b|\benv(?!:)/.test(line))).toEqual([]);
   });
 

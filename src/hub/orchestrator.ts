@@ -288,6 +288,7 @@ export class HubOrchestrator {
   private turnCounter = 0;
   private pumping = false;
   private stopped = false;
+  private inFlightUsage: Promise<HandleResult> | null = null;
 
   constructor(private readonly deps: HubDeps) {
     this.db = deps.db;
@@ -925,16 +926,29 @@ export class HubOrchestrator {
   }
 
   private async commandUsage(): Promise<HandleResult> {
-    let text: string;
-    try {
-      const runUsage = this.deps.runUsage ?? defaultRunUsage;
-      text = redactSecrets(await runUsage(), this.secrets);
-    } catch (err) {
-      text = redactSecrets(describeError(err), this.secrets);
+    if (this.inFlightUsage !== null) {
+      return this.inFlightUsage;
     }
-    this.postSystemMessage(text);
-    this.emit({ type: "usage", text });
-    return { ok: true, command: "usage", text };
+    const run = (async (): Promise<HandleResult> => {
+      let text: string;
+      try {
+        const runUsage = this.deps.runUsage ?? defaultRunUsage;
+        text = redactSecrets(await runUsage(), this.secrets);
+      } catch (err) {
+        text = redactSecrets(describeError(err), this.secrets);
+      }
+      this.postSystemMessage(text);
+      this.emit({ type: "usage", text });
+      return { ok: true, command: "usage", text };
+    })();
+    this.inFlightUsage = run;
+    try {
+      return await run;
+    } finally {
+      if (this.inFlightUsage === run) {
+        this.inFlightUsage = null;
+      }
+    }
   }
 
   private commandTasks(): HandleResult {
@@ -1089,13 +1103,14 @@ export class HubOrchestrator {
     const rest = stripCommandWord(cmd).trim();
     if (rest.length === 0) {
       const m = this.config.models;
+      const fmt = (value: string): string => (value.trim().length > 0 ? value : "(agent default)");
       const lines = [
-        `hub: ${m.hub}`,
-        `worker: ${m.worker}`,
-        `complexWorker: ${m.complexWorker}`,
-        `judge: ${m.judge}`,
-        `reflector: ${m.reflector}`,
-        `curator: ${m.curator}`,
+        `hub: ${fmt(m.hub)}`,
+        `worker: ${fmt(m.worker)}`,
+        `complexWorker: ${fmt(m.complexWorker)}`,
+        `judge: ${fmt(m.judge)}`,
+        `reflector: ${fmt(m.reflector)}`,
+        `curator: ${fmt(m.curator)}`,
         this.lastAvailableModels.length > 0
           ? `available: ${this.lastAvailableModels.join(", ")}`
           : "available: (shown after a session starts)",

@@ -330,4 +330,63 @@ describe("ws-server POST /api/reload and dynamic getMeta", () => {
       db.close();
     }
   });
+
+  test("GET /api/usage enforces auth/method and serves structured quota snapshot with refresh flag", async () => {
+    const db = openDatabase(":memory:");
+    const orch = makeOrchestrator(db);
+    const seenForces: boolean[] = [];
+    const server = await startWsServer({
+      port: 0,
+      token: TOKEN,
+      orchestrator: orch,
+      db,
+      getUsage: async (o) => {
+        seenForces.push(o?.force === true);
+        return {
+          ok: true,
+          fetchedAt: 1_700_000_000_000,
+          entries: [
+            {
+              group: "Gemini Models",
+              window: "Five Hour Limit Remaining",
+              windowKind: "five_hour",
+              remainingPercent: 60,
+              resetAt: "2026-12-28T22:53:13Z",
+            },
+          ],
+          raw: "Gemini Models\tFive Hour Limit Remaining\t60%\t2026-12-28T22:53:13Z",
+        };
+      },
+    });
+    try {
+      expect((await fetch(`${server.url}/api/usage`)).status).toBe(401);
+      expect(
+        (
+          await fetch(`${server.url}/api/usage`, {
+            method: "POST",
+            headers: { authorization: `Bearer ${TOKEN}` },
+          })
+        ).status,
+      ).toBe(405);
+
+      const res1 = await fetch(`${server.url}/api/usage`, {
+        headers: { authorization: `Bearer ${TOKEN}` },
+      });
+      expect(res1.status).toBe(200);
+      expect(await res1.json()).toMatchObject({
+        ok: true,
+        entries: [{ group: "Gemini Models", windowKind: "five_hour", remainingPercent: 60 }],
+      });
+
+      const res2 = await fetch(`${server.url}/api/usage?refresh=1`, {
+        headers: { authorization: `Bearer ${TOKEN}` },
+      });
+      expect(res2.status).toBe(200);
+      expect(seenForces).toEqual([false, true]);
+    } finally {
+      await server.close();
+      await orch.stop();
+      db.close();
+    }
+  });
 });

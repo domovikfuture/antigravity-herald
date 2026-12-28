@@ -197,3 +197,78 @@ describe("renderMarkdownLines", () => {
     expect(lines.some((l) => l.includes("baz qux"))).toBe(true);
   });
 });
+
+describe("markdown links (OSC 8) and bold inline code", () => {
+  test("renders file:// links with clean line numbers and OSC 8 hyperlinks in color mode", () => {
+    const md =
+      "Updated [config.json](file:///Users/your-user/.herald/config.json#L12-L19) and [config.json](file:///Users/your-user/.herald/config.json#L14) and [config.ts:80](file:///Users/your-user/src/app/src/config.ts#L80).";
+
+    const plain = renderMarkdownLines(md, 120, plainTheme).join("\n");
+    expect(plain).toBe("Updated config.json:12-19 and config.json:14 and config.ts:80.");
+    expect(plain).not.toContain("file://");
+    expect(plain).not.toContain("\x1b]");
+
+    const styled = renderMarkdownLines(md, 120, trueTheme).join("\n");
+    expect(styled).toContain("\x1b]8;;file:///Users/your-user/.herald/config.json#L12-L19\x1b\\");
+    expect(styled).toContain("config.json:12-19");
+    expect(styled).toContain("\x1b]8;;file:///Users/your-user/.herald/config.json#L14\x1b\\");
+    expect(styled).toContain("config.json:14");
+    expect(styled).toContain("config.ts:80");
+    expect(styled).not.toContain("config.ts:80:80");
+    expect(styled).toContain("\x1b]8;;\x1b\\");
+    expect(stripTerminalEscapes(styled)).toBe(plain);
+  });
+
+  test("renders http(s) links with OSC 8 in color mode and label (url) in NO_COLOR", () => {
+    const md = "See [docs](https://example.com/docs) and [https://example.com](https://example.com).";
+    const plain = renderMarkdownLines(md, 120, plainTheme).join("\n");
+    expect(plain).toBe("See docs (https://example.com/docs) and https://example.com.");
+
+    const styled = renderMarkdownLines(md, 120, trueTheme).join("\n");
+    expect(styled).toContain("\x1b]8;;https://example.com/docs\x1b\\");
+    expect(styled).toContain("\x1b]8;;https://example.com\x1b\\");
+    expect(stripTerminalEscapes(styled)).toBe("See docs and https://example.com.");
+  });
+
+  test("strips unsafe URL schemes from markdown links", () => {
+    const md = "Avoid [click](javascript:alert(1)) links.";
+    const plain = renderMarkdownLines(md, 80, plainTheme).join("\n");
+    const styled = renderMarkdownLines(md, 80, trueTheme).join("\n");
+    expect(plain).toBe("Avoid click links.");
+    expect(styled).not.toContain("\x1b]8;;");
+    expect(styled).not.toContain("javascript:");
+  });
+
+  test("wrapAnsiLine and truncateAnsi close and reopen OSC 8 hyperlinks cleanly", () => {
+    const link = "\x1b]8;;https://example.com/long\x1b\\\x1b[4malpha beta gamma\x1b[0m\x1b]8;;\x1b\\";
+    const wrapped = wrapAnsiLine(link, 10);
+    expect(wrapped.length).toBe(2);
+    expect(wrapped[0]!).toContain("\x1b]8;;\x1b\\");
+    expect(wrapped[1]!).toContain("\x1b]8;;https://example.com/long\x1b\\");
+    expect(wrapped[1]!).toContain("\x1b]8;;\x1b\\");
+    // Balanced open/close count on each row.
+    for (const row of wrapped) {
+      const opens = (row.match(/\x1b\]8;;https:\/\/example\.com\/long\x1b\\/g) ?? []).length;
+      const closes = (row.match(/\x1b\]8;;\x1b\\/g) ?? []).length;
+      expect(opens).toBe(closes);
+    }
+
+    const truncated = truncateAnsi(link, 8);
+    expect(visibleWidth(truncated)).toBe(8);
+    expect(truncated).toContain("\x1b]8;;\x1b\\");
+    expect(truncated.endsWith("\x1b[0m")).toBe(true);
+    expect(stripTerminalEscapes(truncated)).toBe("alpha b…");
+  });
+
+  test("renders inline code inside bold text without literal backticks", () => {
+    const md = "Set **`gemini-4-helium-medium`** as default (and **`foo` bar**).";
+    const plain = renderMarkdownLines(md, 80, plainTheme).join("\n");
+    expect(plain).toBe("Set gemini-4-helium-medium as default (and foo bar).");
+    expect(plain).not.toContain("`");
+
+    const styled = renderMarkdownLines(md, 80, trueTheme).join("\n");
+    expect(styled).not.toContain("`");
+    expect(styled).toContain("\x1b[1m\x1b[38;2;56;189;248mgemini-4-helium-medium\x1b[0m");
+    expect(styled).toContain("\x1b[1m bar\x1b[0m");
+  });
+});

@@ -1046,7 +1046,7 @@ describe("reflector hook (Task 16)", () => {
       // Dedicated read-only runner: role marker, reflector model, hub home cwd, no project marker.
       expect(reflector!.options.env?.HERALD_ROLE).toBe("reflector");
       expect(reflector!.options.env?.HERALD_PROJECT).toBeUndefined();
-      expect(reflector!.options.model).toBe("gemini-4-hydrogen-low");
+      expect(reflector!.options.model).toBeUndefined();
       expect(reflector!.options.cwd).toBe(home);
       expect(reflector!.startCalls).toHaveLength(1);
       expect(reflector!.startCalls[0]!.cwd).toBe(home);
@@ -1235,7 +1235,8 @@ describe("curator scheduler (Task 17)", () => {
       // Dedicated read-only runner: curator role marker, curator model, hub home cwd, no project marker.
       const deps = capturedCuratorDeps!;
       const runner = deps.runnerFactory!() as unknown as ScriptedRunner;
-      expect(runner.options).toMatchObject({ name: "curator", model: "gemini-4-hydrogen-low", cwd: home });
+      expect(runner.options).toMatchObject({ name: "curator", cwd: home });
+      expect(runner.options.model).toBeUndefined();
       expect(runner.options.env?.HERALD_ROLE).toBe("curator");
       expect(runner.options.env?.HERALD_PROJECT).toBeUndefined();
       // The idle gate reads the dispatcher's in-flight / pending-approval surface.

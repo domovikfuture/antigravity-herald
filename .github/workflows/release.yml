@@ -15,10 +15,10 @@
 #            scripts/render-formula.ts turns the hashes into the tap's
 #            Formula/herald.rb, committed as `herald <version>`
 #
-# The Apple secrets are read by the signing step of `release` only, the npm token
-# by the publish step of `npm` only, the Homebrew tap token by the checkout of
-# the tap repository in `tap` only; ci.yml stays secret-free. Nothing here
-# publishes outside a `v*` tag push.
+# The Apple secrets are read by the signing step of `release` only, and the
+# Homebrew tap token by the checkout of the tap repository in `tap` only; `npm`
+# authenticates via OIDC Trusted Publishing (`id-token: write`, no static token),
+# and ci.yml stays secret-free. Nothing here publishes outside a `v*` tag push.
 name: Release
 
 on:
@@ -61,7 +61,7 @@ jobs:
           # it with its current equivalent from https://github.com/actions/runner-images
           # — it must still match the target's CPU (arm64 or x64), else the
           # smoke test below is skipped and an untested archive ships.
-          - runner: macos-15
+          - runner: macos-26
             target: bun-darwin-arm64
             asset: darwin-arm64
           - runner: macos-15-intel
@@ -199,13 +199,10 @@ jobs:
   # The npm package, beside `release` (it needs the gates only). Bun packs the
   # tarball from the `files` whitelist — the file list is printed here, the
   # same listing test/package-json.test.ts pins — and npm uploads the package
-  # to the registry with a provenance signature. The signature is made with
-  # the OIDC token of the run, so this job — the only one — grants
+  # to the registry with a provenance signature using OIDC Trusted Publishing
+  # (no static token secret). The OIDC token of the run requires
   # `id-token: write`; a job-level permissions block replaces the
   # workflow-level one, hence the explicit `contents: read` its checkout needs.
-  # The npm token is a repository secret: missing or invalid, this job fails
-  # after the tag was pushed and the GitHub Release exists — fix the secret and
-  # re-run this job alone.
   npm:
     needs: gates
     runs-on: ubuntu-latest
@@ -218,15 +215,13 @@ jobs:
       - run: bun install --frozen-lockfile
       - name: Pack the tarball (its file list is printed)
         run: bun pm pack
-      # setup-node writes the .npmrc that points npm at the public registry; it
-      # takes the credentials from the environment at publish time.
+      # setup-node writes the .npmrc that points npm at the public registry;
+      # npm CLI authenticates automatically via the GitHub Actions OIDC token.
       - uses: actions/setup-node@v7
         with:
           node-version: 24
           registry-url: https://registry.npmjs.org
       - name: Publish to npm (with provenance)
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         # --access public: the package has no scope and is published under its
         # bare name the first time; --provenance: the registry keeps the signed
         # statement of which commit and workflow built the tarball — it requires
