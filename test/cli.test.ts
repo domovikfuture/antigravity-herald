@@ -3261,6 +3261,108 @@ describe("runCli service", () => {
     expect(io.out()).toContain(":/usr/local/opt/foo/bin</string>");
   });
 
+  test("service print/install include agy and herald bin dirs on PATH without duplicates", async () => {
+    const osHome = makeTempDir("herald-svc-os-bins-");
+    const hubHome = makeTempDir("herald-svc-hub-bins-");
+    const agyBin = makeTempDir("herald-agy-bin-");
+    const heraldBin = makeTempDir("herald-cli-bin-");
+    writeFileSync(join(agyBin, "agy"), "#!/bin/sh\n");
+    writeFileSync(join(heraldBin, "herald"), "#!/bin/sh\n");
+    writeConfig(hubHome, { profile: "work" });
+
+    const envPath = `${agyBin}:${heraldBin}:/opt/homebrew/bin`;
+    const launchdIo = makeIO({
+      env: { HOME: osHome, PATH: envPath },
+      bunPath: "/fake/bun",
+      cliScriptPath: "/fake/herald/src/cli.ts",
+    });
+    expect(await runCli(["--home", hubHome, "service", "print", "--init", "launchd"], launchdIo)).toBe(0);
+    const plistPathLine = launchdIo
+      .out()
+      .split("\n")
+      .find((_line, index, lines) => lines[index - 1]?.trim() === "<key>PATH</key>");
+    expect(plistPathLine).toBeDefined();
+    const plistSegments = plistPathLine!.replace(/^\s*<string>/, "").replace(/<\/string>\s*$/, "").split(":");
+    expect(plistSegments).toContain(agyBin);
+    expect(plistSegments).toContain(heraldBin);
+    expect(plistSegments.filter((seg) => seg === "/opt/homebrew/bin")).toHaveLength(1);
+    expect(new Set(plistSegments).size).toBe(plistSegments.length);
+
+    const systemdIo = makeIO({
+      env: { HOME: osHome, PATH: envPath },
+      platform: "linux",
+      bunPath: "/fake/bun",
+      cliScriptPath: "/fake/herald/src/cli.ts",
+    });
+    expect(await runCli(["--home", hubHome, "service", "print", "--init", "systemd"], systemdIo)).toBe(0);
+    const unitPathLine = systemdIo
+      .out()
+      .split("\n")
+      .find((line) => line.startsWith("Environment=PATH="));
+    expect(unitPathLine).toBeDefined();
+    const unitSegments = unitPathLine!.slice("Environment=PATH=".length).split(":");
+    expect(unitSegments).toContain(agyBin);
+    expect(unitSegments).toContain(heraldBin);
+    expect(new Set(unitSegments).size).toBe(unitSegments.length);
+
+    const { runner } = fakeLaunchctl();
+    const installIo = makeIO({
+      env: { HOME: osHome, PATH: envPath },
+      runLaunchctl: runner,
+      bunPath: "/fake/bun",
+      cliScriptPath: "/fake/herald/src/cli.ts",
+    });
+    expect(await runCli(["--home", hubHome, "service", "install", "--init", "launchd"], installIo)).toBe(0);
+    const installedPlist = readFileSync(join(osHome, "Library", "LaunchAgents", "com.herald.work.plist"), "utf8");
+    expect(installedPlist).toContain(agyBin);
+    expect(installedPlist).toContain(heraldBin);
+  });
+
+  test("service print falls back to <HOME>/.local/bin when agy is absent from PATH", async () => {
+    const osHome = makeTempDir("herald-svc-os-fallback-");
+    const hubHome = makeTempDir("herald-svc-hub-fallback-");
+    const localBin = join(osHome, ".local", "bin");
+    mkdirSync(localBin, { recursive: true });
+    writeFileSync(join(localBin, "agy"), "#!/bin/sh\n");
+    writeConfig(hubHome, { profile: "work" });
+
+    const launchdIo = makeIO({
+      env: { HOME: osHome },
+      bunPath: "/fake/bun",
+      cliScriptPath: "/fake/herald/src/cli.ts",
+    });
+    expect(await runCli(["--home", hubHome, "service", "print", "--init", "launchd"], launchdIo)).toBe(0);
+    expect(launchdIo.out()).toContain(localBin);
+
+    const systemdIo = makeIO({
+      env: { HOME: osHome },
+      platform: "linux",
+      bunPath: "/fake/bun",
+      cliScriptPath: "/fake/herald/src/cli.ts",
+    });
+    expect(await runCli(["--home", hubHome, "service", "print", "--init", "systemd"], systemdIo)).toBe(0);
+    expect(systemdIo.out()).toContain(localBin);
+  });
+
+  test("a standalone executable in a non-default dir includes its own dir in launchd PATH", async () => {
+    const osHome = makeTempDir("herald-svc-os-bin-path-");
+    const hubHome = makeTempDir("herald-svc-hub-bin-path-");
+    writeConfig(hubHome, { profile: "work" });
+    const printIo = makeIO({
+      env: { HOME: osHome },
+      bunPath: "/custom/herald-dir/herald",
+      cliScriptPath: undefined,
+    });
+    expect(await runCli(["--home", hubHome, "service", "print", "--init", "launchd"], printIo)).toBe(0);
+    const plistPathLine = printIo
+      .out()
+      .split("\n")
+      .find((_line, index, lines) => lines[index - 1]?.trim() === "<key>PATH</key>");
+    expect(plistPathLine).toBeDefined();
+    const segments = plistPathLine!.replace(/^\s*<string>/, "").replace(/<\/string>\s*$/, "").split(":");
+    expect(segments).toContain("/custom/herald-dir");
+  });
+
   test("a standalone executable prints and installs itself as ProgramArguments (no bun run cli.ts)", async () => {
     const osHome = makeTempDir("herald-svc-os-bin-");
     const hubHome = makeTempDir("herald-svc-hub-bin-");

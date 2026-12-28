@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.2] — 2026-12-28
+
+Include agy and herald bin directories in launchd/systemd service PATH.
+
+### Fixed
+
+- `herald service install` and `herald service print` (launchd and systemd) now include the resolved `agy` bin directory (from `PATH`, or `~/.local/bin` when `agy` exists there), the `herald` bin directory, and (for standalone installs on macOS) the executable's directory in the service `PATH`, deduplicated in order. Previously, a service launched without a login shell could miss `agy` (for example under `~/.local/bin`) and fail on the first turn.
+
 ## [0.2.1] — 2026-12-24
 
 Standalone executable with GitHub Releases, npm and Homebrew installs; Linux systemd unit; Hermes memory import/export.

@@ -129,11 +129,11 @@ function plistCommand(opts: LaunchdPlistOptions): ServiceCommand {
  */
 export function renderLaunchdPlist(opts: LaunchdPlistOptions): string {
   const label = launchdLabel(opts.profile);
-  const pathValue = [
+  const pathValue = [...new Set([
     ...(opts.nodeBinDir !== null ? [opts.nodeBinDir] : []),
     ...DEFAULT_PATH_SEGMENTS,
     ...(opts.extraEnvPaths ?? []),
-  ].join(":");
+  ].filter((segment) => segment.length > 0))].join(":");
   const command = plistCommand(opts);
   const argv = [command.program, ...command.args];
 

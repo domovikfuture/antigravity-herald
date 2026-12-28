@@ -3378,7 +3378,7 @@ async function cmdService(
           hubHomeDir: home,
           profile,
           nodeBinDir: resolveNode24BinDir(),
-          extraEnvPaths: collectList(flags, "path"),
+          extraEnvPaths: resolveServiceExtraPaths(io, osHome, command, flags),
           env: io.env,
           command,
         }),
@@ -3391,7 +3391,7 @@ async function cmdService(
         hubHomeDir: home,
         profile,
         nodeBinDir: resolveNode24BinDir(),
-        extraEnvPaths: collectList(flags, "path"),
+        extraEnvPaths: resolveServiceExtraPaths(io, osHome, command, flags),
         command,
       }),
     );
@@ -3420,7 +3420,7 @@ async function cmdService(
       profile,
       command,
       nodeBinDir: resolveNode24BinDir(),
-      extraEnvPaths: collectList(flags, "path"),
+      extraEnvPaths: resolveServiceExtraPaths(io, osHome, command, flags),
       ...(runLaunchctl !== undefined ? { runLaunchctl } : {}),
     });
     printJson(io.stdout, {
@@ -3513,6 +3513,36 @@ function resolveServiceCommand(io: CliIO, flags: Record<string, string[]>, home:
 }
 
 /**
+ * Resolves extra PATH entries for generated launchd/systemd service files:
+ * the `agy` bin directory (from `PATH`, else `~/.local/bin` when `agy` lives
+ * there), the `herald` bin directory, the standalone executable's directory,
+ * and any `--path` flags, deduplicated in order.
+ */
+function resolveServiceExtraPaths(
+  io: CliIO,
+  osHome: string,
+  command: ServiceCommand,
+  flags: Record<string, string[]>,
+): string[] {
+  const extra: string[] = [];
+  const agyPath = locateOnPath("agy", io.env);
+  if (agyPath !== null) {
+    extra.push(path.dirname(agyPath));
+  } else if (existsSync(path.join(osHome, ".local", "bin", "agy"))) {
+    extra.push(path.join(osHome, ".local", "bin"));
+  }
+  const heraldPath = locateOnPath("herald", io.env);
+  if (heraldPath !== null) {
+    extra.push(path.dirname(heraldPath));
+  }
+  if (detectStandalone(command.program)) {
+    extra.push(path.dirname(command.program));
+  }
+  extra.push(...collectList(flags, "path"));
+  return [...new Set(extra.filter((dir) => dir.length > 0))];
+}
+
+/**
  * The systemd half of `herald service`: the default on Linux, everywhere
  * with `--init systemd`. The same verbs as the launchd half over a user unit
  * (`~/.config/systemd/user/herald-<profile>.service`, or under
@@ -3553,7 +3583,7 @@ async function cmdSystemdService(
       hubHomeDir: home,
       profile,
       nodeBinDir: resolveNode24BinDir(),
-      extraEnvPaths: collectList(flags, "path"),
+      extraEnvPaths: resolveServiceExtraPaths(io, osHome, command, flags),
       env: io.env,
       command,
     };

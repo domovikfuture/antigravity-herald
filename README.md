@@ -110,7 +110,7 @@ git clone https://github.com/domovikfuture/antigravity-herald.git
 cd antigravity-herald
 bun install
 bun link                      # exposes the `herald` binary on your PATH
-herald --version              # prints {"name":"antigravity-herald","version":"0.2.1"} (version from package.json)
+herald --version              # prints {"name":"antigravity-herald","version":"0.2.2"} (version from package.json)
 ```
 
 Alternatively run it without linking: `bun run src/cli.ts <command>`.
@@ -270,7 +270,7 @@ The generated plist:
 
 - Label `com.herald.<profile>` (unsafe characters are replaced by `-`).
 - `ProgramArguments`: a source install runs `<bun> run <repo>/src/cli.ts daemon --home <hub home>` — the absolute path of the checkout you ran `install` from, so re-run `install` after moving it; a standalone executable runs itself, `<herald> daemon --home <hub home>` — under Homebrew that is the path inside the Cellar of the installed version, so run `install` again after `brew upgrade`. `--bun <path>` and `--cli <path>` override the two paths of a source install.
-- `EnvironmentVariables`: `HERALD_HOME` and a `PATH` that starts with the resolved Node `>= 24` bin directory, so `agy acp --stdio` starts correctly without a login shell.
+- `EnvironmentVariables`: `HERALD_HOME` and a `PATH` that starts with the resolved Node `>= 24` bin directory, followed by sane defaults and automatically discovered `agy` and `herald` bin directories (e.g. `~/.local/bin`, plus the standalone executable's directory) — deduplicated, so `agy acp --stdio` and `herald` subcommands work without a login shell.
 - `KeepAlive` and `RunAtLoad` are `true`: the daemon starts at login and is restarted after a crash.
 - `StandardOutPath` / `StandardErrorPath`: `~/.herald/logs/daemon.log` and `daemon.err.log` (read them with `herald logs`).
 - The plist contains no tokens. Secrets stay in `~/.herald/.env` and `daemon.token`.
@@ -308,7 +308,7 @@ RestartSec=5
 WantedBy=default.target
 ```
 
-`--path <dir>` entries are appended to that `PATH`; `ExecStart` tokens follow systemd's quoting rules (whitespace and shell meta characters quoted, `$` and `%` escaped), so a hub home with spaces survives. `state` means the same four values as on macOS, with `loaded` true for every unit state other than `inactive` and `unknown`: a unit that failed or is in the `Restart=on-failure` restart loop (`failed`, `activating`) reports `loaded-not-running`, and `status` also prints `enabled` and the raw `activeState`. `install` restarts a daemon that was already running onto the new unit and exits 1 (after the JSON summary) when that restart fails. `herald doctor` runs the same check on Linux in place of the launchd one. A user unit only runs while the account has a login session unless lingering is enabled (`loginctl enable-linger "$USER"`), and the daemon's output goes to the journal (`journalctl --user -u herald-<profile> -f`) — `herald logs` reads the files launchd writes and finds none here.
+`--path <dir>` entries are appended to that `PATH` (along with the automatically discovered `agy` and `herald` bin directories, e.g. `~/.local/bin`, deduplicated); `ExecStart` tokens follow systemd's quoting rules (whitespace and shell meta characters quoted, `$` and `%` escaped), so a hub home with spaces survives. `state` means the same four values as on macOS, with `loaded` true for every unit state other than `inactive` and `unknown`: a unit that failed or is in the `Restart=on-failure` restart loop (`failed`, `activating`) reports `loaded-not-running`, and `status` also prints `enabled` and the raw `activeState`. `install` restarts a daemon that was already running onto the new unit and exits 1 (after the JSON summary) when that restart fails. `herald doctor` runs the same check on Linux in place of the launchd one. A user unit only runs while the account has a login session unless lingering is enabled (`loginctl enable-linger "$USER"`), and the daemon's output goes to the journal (`journalctl --user -u herald-<profile> -f`) — `herald logs` reads the files launchd writes and finds none here.
 
 Without `systemctl` on `PATH` (a Mac, a minimal container) `install --init systemd` still writes the unit file — so it can be reviewed or copied to a Linux machine — and then refuses with the two commands to run there (`systemctl --user daemon-reload && systemctl --user enable --now herald-<profile>.service`); every other action refuses the same way with its own command.
 

@@ -103,6 +103,20 @@ describe("renderLaunchdPlist", () => {
     expect(plist).toContain("<key>HERALD_HOME</key>");
   });
 
+  test("PATH deduplicates entries while preserving first-occurrence order", () => {
+    const plist = renderLaunchdPlist(
+      plistOptions({ extraEnvPaths: ["/opt/homebrew/bin", "/custom/bin", "/custom/bin", ""] }),
+    );
+    const pathLine = plist
+      .split("\n")
+      .find((_line, index, lines) => lines[index - 1]?.trim() === "<key>PATH</key>");
+    expect(pathLine).toBeDefined();
+    const value = pathLine!.replace(/^\s*<string>/, "").replace(/<\/string>\s*$/, "");
+    expect(value).toBe(
+      "/Users/someone/.nvm/versions/node/v24.22.2/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:/custom/bin",
+    );
+  });
+
   test("omits the node bin dir when null", () => {
     const plist = renderLaunchdPlist(plistOptions({ nodeBinDir: null }));
     expect(plist.startsWith("/opt/homebrew/bin")).toBe(false);
