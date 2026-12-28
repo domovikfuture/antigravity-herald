@@ -21,18 +21,22 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { readFileSync, statSync } from "node:fs";
 import { Readable, Writable } from "node:stream";
 import * as acp from "@agentclientprotocol/sdk";
-import type { GuardrailsConfig } from "../config";
+import { DEFAULT_ACP_COMMAND, type GuardrailsConfig } from "../config";
 import { formatBytes, guessMime, MAX_IMAGE_PROMPT_BYTES } from "../media";
-import { redactSecrets } from "../redact";
+import { redactSecrets, redactSecretsDeep } from "../redact";
+import { CLI_VERSION } from "../version";
 import { buildSafeAcpEnv } from "./env";
 import { filterMcpServersByCapabilities } from "./mcp";
 import {
   evaluatePermissionRequest,
   extractPaths,
   formatPermissionPreview,
+  isSupervisorEligible,
   pickPermissionOption,
+  suggestRuleForRequest,
   type PermissionDecision,
   type PermissionEvalInput,
+  type PermissionRuleSpec,
 } from "./permissions";
 
 // ---------------------------------------------------------------------------
@@ -46,7 +50,7 @@ export const QUOTA_ERROR_CODE = -32003;
 const AUTH_REQUIRED_ERROR_CODE = -32000;
 
 /** Default spawn command; NEVER extended with --dangerously-skip-permissions. */
-const DEFAULT_COMMAND = ["agy", "acp", "--stdio"];
+const DEFAULT_COMMAND = [...DEFAULT_ACP_COMMAND];
 
 /** Default ms to wait for the agent's `initialize` response. */
 const DEFAULT_INITIALIZE_TIMEOUT_MS = 30_000;
@@ -112,6 +116,37 @@ export function modelToSessionConfigChanges(model: string): SessionConfigChange[
   }
   changes.push({ configId: "model", value: trimmed });
   return changes;
+}
+
+/**
+ * Extracts unique, trimmed, non-empty model IDs from an ACP `models` payload
+ * (`{ availableModels: [{ modelId }] }` or string arrays).
+ */
+export function extractAvailableModelIds(models: unknown): string[] {
+  let rawList: unknown[] | null = null;
+  if (Array.isArray(models)) {
+    rawList = models;
+  } else if (models !== null && typeof models === "object") {
+    const candidate = (models as { availableModels?: unknown }).availableModels;
+    if (Array.isArray(candidate)) rawList = candidate;
+  }
+  if (rawList === null) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of rawList) {
+    let rawId: unknown;
+    if (typeof item === "string") {
+      rawId = item;
+    } else if (item !== null && typeof item === "object") {
+      rawId = (item as { modelId?: unknown }).modelId;
+    }
+    if (typeof rawId !== "string") continue;
+    const id = rawId.trim();
+    if (id.length === 0 || seen.has(id)) continue;
+    seen.add(id);
+    out.push(id);
+  }
+  return out;
 }
 
 /** Message/data signature of quota errors (never matches a bare "429" number alone). */
@@ -194,6 +229,38 @@ function quotaSignatureMatch(code: unknown, message: string | undefined, data: u
   if (code === QUOTA_ERROR_CODE || code === 429) return true;
   const haystack = `${message ?? ""}\n${safeStringify(data)}`;
   return QUOTA_ERROR_PATTERN.test(haystack);
+}
+
+/** Whether a session response advertised at least one config option. */
+function hasAdvertisedConfigOptions(value: unknown): boolean {
+  if (Array.isArray(value)) return value.length > 0;
+  if (typeof value === "object" && value !== null) return Object.keys(value).length > 0;
+  return false;
+}
+
+/** Whether a session response advertised models. */
+function hasAdvertisedModels(value: unknown): boolean {
+  if (typeof value !== "object" || value === null) return false;
+  const available = (value as { availableModels?: unknown }).availableModels;
+  if (Array.isArray(available)) return available.length > 0;
+  return Object.keys(value).length > 0;
+}
+
+/**
+ * Whether an error from `session/set_config_option` indicates the agent does
+ * not support that method or config option (as opposed to rejecting a model ID).
+ */
+function isUnsupportedConfigOptionError(err: unknown): boolean {
+  const code =
+    err instanceof acp.RequestError || err instanceof AcpError
+      ? err.code
+      : typeof err === "object" && err !== null
+        ? (err as { code?: unknown }).code
+        : undefined;
+  const message = err instanceof Error ? err.message : String(err);
+  if (code === -32601) return true;
+  if (/unknown\s+model|invalid\s+model/i.test(message)) return false;
+  return /method not found|unknown config|unsupported config/i.test(message);
 }
 
 /** JSON.stringify that never throws and never yields "undefined". */
@@ -292,6 +359,9 @@ export interface AcpPermissionRequest {
   preview: string;
   options: AcpPermissionOptionView[];
   reason: string;
+  suggestedRule?: PermissionRuleSpec | null;
+  /** True only in `auto` mode for grey-zone `ask` requests eligible for the AI supervisor. */
+  supervisorEligible?: boolean;
   /** Aborts when the agent cancels or the connection closes. */
   signal: AbortSignal;
 }
@@ -357,6 +427,16 @@ export interface AgentRunner {
     opts?: { systemPromptAppend?: string; model?: string; mcpServers?: acp.McpServer[] },
   ): Promise<StartSessionResult>;
   sendPrompt(sessionId: string, prompt: string | PromptBlock[], opts?: SendPromptOptions): Promise<AcpTurnResult>;
+  /** Optional live model switch on an active session via `session/set_config_option`. */
+  setModel?(sessionId: string, model: string): Promise<{ applied: boolean; reason?: string } | void>;
+  /** Optional session-scoped permission rule addition. */
+  addSessionRule?(rule: PermissionRuleSpec): void;
+  /** Optional live guardrails update. */
+  updateGuardrails?(guardrails: GuardrailsConfig): void;
+  /** Optional live workspace root update (e.g. after worktree creation). */
+  setWorkspaceRoot?(root: string): void;
+  /** Optional live secret list update for redaction. */
+  updateSecrets?(secrets: string[]): void;
   cancel(sessionId: string): Promise<void>;
   /** Best-effort ACP session/close when advertised; never throws. */
   closeSession(sessionId: string): Promise<void>;
@@ -374,6 +454,13 @@ export interface AgyAcpRunnerOptions {
   cwd?: string;
   /** Guardrails for the permission policy engine. REQUIRED. */
   guardrails: GuardrailsConfig;
+  /**
+   * Permission evaluation mode:
+   * - `"guardrails"` (default): evaluate requests against guardrails + workspaceRoot.
+   * - `"deny_all"`: unconditionally deny every inbound permission request
+   *   (used for read-only helper runners such as judge and supervisor).
+   */
+  permissionPolicy?: "guardrails" | "deny_all";
   /** Absolute workspace root used by the policy engine. */
   workspaceRoot?: string;
   /**
@@ -385,7 +472,7 @@ export interface AgyAcpRunnerOptions {
   model?: string;
   /** Secret values redacted from previews, error messages, and stderr tails. */
   secretValues?: string[];
-  /** clientInfo sent during initialize; default { name: "herald", version: "0.1.0" }. */
+  /** clientInfo sent during initialize; default { name: "herald", version: CLI_VERSION }. */
   clientInfo?: { name: string; version: string };
   /** Default 30000 ms for the initialize handshake. */
   initializeTimeoutMs?: number;
@@ -563,7 +650,10 @@ function toPromptContent(prompt: string | PromptBlock[]): acp.ContentBlock[] {
 /** One ACP child process (`agy acp --stdio` or a test mock) with session API. */
 export class AgyAcpRunner implements AgentRunner {
   private readonly options: AgyAcpRunnerOptions;
-  private readonly secrets: string[];
+  private guardrails: GuardrailsConfig;
+  private workspaceRoot: string | undefined;
+  private sessionRules: PermissionRuleSpec[] = [];
+  private secrets: string[];
   private readonly killGraceMs: number;
   private readonly cancelGraceMs: number;
   private readonly stderrTailBytes: number;
@@ -576,6 +666,7 @@ export class AgyAcpRunner implements AgentRunner {
   private readonly exitWaiters: Array<() => void> = [];
   private stderrRaw = "";
   private readonly turns = new Map<string, ActiveTurn>();
+  private readonly sessionModelMeta = new Map<string, { configOptions?: unknown; models?: unknown }>();
   private startPromise: Promise<acp.ClientContext> | undefined;
   private startDeferred: Deferred<acp.ClientContext> | undefined;
   private isClosedFlag = false;
@@ -587,7 +678,9 @@ export class AgyAcpRunner implements AgentRunner {
 
   constructor(options: AgyAcpRunnerOptions) {
     this.options = options;
-    this.secrets = options.secretValues ?? [];
+    this.guardrails = options.guardrails;
+    this.workspaceRoot = options.workspaceRoot;
+    this.secrets = options.secretValues ? [...options.secretValues] : [];
     this.killGraceMs = options.killGraceMs ?? DEFAULT_KILL_GRACE_MS;
     this.cancelGraceMs = options.cancelGraceMs ?? DEFAULT_CANCEL_GRACE_MS;
     this.stderrTailBytes = options.stderrTailBytes ?? DEFAULT_STDERR_TAIL_BYTES;
@@ -639,13 +732,17 @@ export class AgyAcpRunner implements AgentRunner {
       // The real agent reports `models`/`configOptions` on session/new but
       // ignores `_meta.antigravity.model`; the hub model is applied through
       // session/set_config_option, whose response carries the new state.
-      const configOptions = await this.applyModel(agent, response.sessionId, opts.model);
+      const advertisedConfigOptions = readPath(response, "configOptions");
+      const advertisedModels = readPath(response, "models");
+      const advertised = { configOptions: advertisedConfigOptions, models: advertisedModels };
+      this.sessionModelMeta.set(response.sessionId, advertised);
+      const applied = await this.applyModel(agent, response.sessionId, opts.model, advertised);
       return {
         sessionId: response.sessionId,
         modes: response.modes ?? undefined,
         meta: response._meta ?? undefined,
-        models: readPath(response, "models"),
-        configOptions: configOptions ?? readPath(response, "configOptions"),
+        models: advertisedModels,
+        configOptions: applied.configOptions ?? advertisedConfigOptions,
         agentCapabilities: capabilities,
         loadSessionSupported: capabilities.loadSession === true,
         systemPromptAppendSupported: appendSupported,
@@ -689,13 +786,15 @@ export class AgyAcpRunner implements AgentRunner {
         modes?: unknown;
         _meta?: unknown;
       };
-      const configOptions = await this.applyModel(agent, sessionId, opts.model);
+      const advertised = { configOptions: response.configOptions, models: response.models };
+      this.sessionModelMeta.set(sessionId, advertised);
+      const applied = await this.applyModel(agent, sessionId, opts.model, advertised);
       return {
         sessionId,
         modes: response.modes ?? undefined,
         meta: response._meta ?? undefined,
         models: response.models,
-        configOptions: configOptions ?? response.configOptions,
+        configOptions: applied.configOptions ?? response.configOptions,
         agentCapabilities: capabilities,
         loadSessionSupported: true,
         systemPromptAppendSupported: appendSupported,
@@ -706,35 +805,84 @@ export class AgyAcpRunner implements AgentRunner {
   }
 
   /**
+   * Switches the model of an active session via `session/set_config_option`.
+   * Rejects with a redacted AcpError if the agent refuses the model ID.
+   * Returns `{ applied: false, reason }` when the backend omits
+   * `configOptions`/`models` or reports `session/set_config_option` unsupported.
+   */
+  async setModel(sessionId: string, model: string): Promise<{ applied: boolean; reason?: string }> {
+    this.assertOpen();
+    const trimmed = model.trim();
+    if (trimmed.length === 0) {
+      throw new AcpError("Model ID must not be empty");
+    }
+    const agent = await this.ensureConnection();
+    try {
+      const result = await this.applyModel(agent, sessionId, trimmed, this.sessionModelMeta.get(sessionId));
+      if (!result.applied) {
+        return { applied: false, reason: this.redact(result.reason ?? "model switch not applied") };
+      }
+      return { applied: true };
+    } catch (err) {
+      throw this.wrapAgentError(err);
+    }
+  }
+
+  /**
    * Applies the hub model (session-level override, else runner default) via
-   * `session/set_config_option`. Returns the agent's `configOptions` after the
-   * change, or undefined when no model is configured / nothing was returned.
-   * A model the agent rejects (JSON-RPC -32602 "Unknown model ID") fails the
-   * session instead of silently running on a different model.
+   * `session/set_config_option`. Returns `{ applied, configOptions, reason }`.
+   * Non-agy ACP backends that omit `configOptions`/`models` or do not support
+   * `session/set_config_option` log a redacted warning instead of crashing.
+   * When `configOptions` or `models` are advertised and the agent explicitly
+   * rejects the model ID (e.g. JSON-RPC -32602 "Unknown model ID"), the error
+   * propagates so the session fails instead of silently running another model.
    */
   private async applyModel(
     agent: acp.ClientContext,
     sessionId: string,
     sessionModel: string | undefined,
-  ): Promise<unknown> {
+    advertised?: { configOptions?: unknown; models?: unknown },
+  ): Promise<{ applied: boolean; configOptions?: unknown; reason?: string }> {
     const model = sessionModel ?? this.options.model;
-    if (model === undefined || model.trim().length === 0) return undefined;
+    if (model === undefined || model.trim().length === 0) {
+      return { applied: false, reason: "empty model ID" };
+    }
+    if (
+      advertised !== undefined &&
+      !hasAdvertisedConfigOptions(advertised.configOptions) &&
+      !hasAdvertisedModels(advertised.models)
+    ) {
+      const reason = `ACP agent did not advertise configOptions or models; skipping model selection "${model}"`;
+      this.emitWarning(reason);
+      return { applied: false, reason };
+    }
     let configOptions: unknown;
     for (const change of modelToSessionConfigChanges(model)) {
-      const response = (await agent.request(acp.methods.agent.session.setConfigOption, {
-        sessionId,
-        configId: change.configId,
-        value: change.value,
-      } satisfies acp.SetSessionConfigOptionRequest)) as acp.SetSessionConfigOptionResponse;
-      if (response && typeof response === "object" && "configOptions" in response) {
-        configOptions = readPath(response, "configOptions") ?? configOptions;
+      try {
+        const response = (await agent.request(acp.methods.agent.session.setConfigOption, {
+          sessionId,
+          configId: change.configId,
+          value: change.value,
+        } satisfies acp.SetSessionConfigOptionRequest)) as acp.SetSessionConfigOptionResponse;
+        if (response && typeof response === "object" && "configOptions" in response) {
+          configOptions = readPath(response, "configOptions") ?? configOptions;
+        }
+      } catch (err) {
+        if (isUnsupportedConfigOptionError(err)) {
+          const detail = err instanceof Error ? err.message : String(err);
+          const reason = `ACP agent does not support session/set_config_option (${change.configId}): ${detail}`;
+          this.emitWarning(reason);
+          return { applied: false, configOptions, reason };
+        }
+        throw err;
       }
     }
-    return configOptions;
+    return { applied: true, configOptions };
   }
 
   /** Best-effort ACP session/close when the agent advertises it; never throws. */
   async closeSession(sessionId: string): Promise<void> {
+    this.sessionModelMeta.delete(sessionId);
     const capabilities = this.agentCapabilities;
     if (!capabilities || !capabilities.sessionCapabilities?.close) return;
     try {
@@ -822,6 +970,28 @@ export class AgyAcpRunner implements AgentRunner {
     }
   }
 
+  /** Adds a session-scoped permission rule (deduplicated). */
+  addSessionRule(rule: PermissionRuleSpec): void {
+    const key = JSON.stringify(rule);
+    if (this.sessionRules.some((existing) => JSON.stringify(existing) === key)) return;
+    this.sessionRules.push(rule);
+  }
+
+  /** Replaces active guardrails for subsequent permission evaluations. */
+  updateGuardrails(guardrails: GuardrailsConfig): void {
+    this.guardrails = guardrails;
+  }
+
+  /** Updates the workspace root used for permission boundary checks. */
+  setWorkspaceRoot(root: string): void {
+    this.workspaceRoot = root;
+  }
+
+  /** Replaces the secret values redacted from previews, errors, and logs. */
+  updateSecrets(secrets: string[]): void {
+    this.secrets = [...secrets];
+  }
+
   // -------------------------------------------------------------------------
   // Lifecycle
   // -------------------------------------------------------------------------
@@ -836,6 +1006,7 @@ export class AgyAcpRunner implements AgentRunner {
     this.closeStarted = true;
     this.isClosedFlag = true;
     this.startPromise = undefined;
+    this.sessionRules = [];
 
     try {
       this.conn?.close();
@@ -847,6 +1018,7 @@ export class AgyAcpRunner implements AgentRunner {
 
     const turns = [...this.turns.values()];
     this.turns.clear();
+    this.sessionModelMeta.clear();
     for (const turn of turns) {
       this.settleTurn(turn, () => {
         turn.reject?.(new AcpError("Runner is closed"));
@@ -944,7 +1116,7 @@ export class AgyAcpRunner implements AgentRunner {
       );
 
       const initializeTimeoutMs = this.options.initializeTimeoutMs ?? DEFAULT_INITIALIZE_TIMEOUT_MS;
-      const clientInfo = this.options.clientInfo ?? { name: "herald", version: "0.1.0" };
+      const clientInfo = this.options.clientInfo ?? { name: "herald", version: CLI_VERSION };
       const request = this.agentlessInitialize(conn.agent, clientInfo);
       const response = await withTimeout(
         request,
@@ -1152,9 +1324,6 @@ export class AgyAcpRunner implements AgentRunner {
       rawInput: toolCall.rawInput,
       paths: (toolCall.locations ?? []).map((location) => location.path),
     };
-    const result = evaluatePermissionRequest(input, this.options.guardrails, {
-      workspaceRoot: this.options.workspaceRoot,
-    });
     const options: AcpPermissionOptionView[] = params.options.map((option) => ({
       optionId: option.optionId,
       name: option.name,
@@ -1165,13 +1334,39 @@ export class AgyAcpRunner implements AgentRunner {
     // ApprovalBroker and the channels redact again (defence in depth).
     const preview = formatPermissionPreview(input, this.secrets);
     const title = this.redact(toolCall.title ?? toolCall.name ?? "tool");
-    const reason = this.redact(result.reason);
     const requestId: string | number | null = ctx.requestId ?? null;
     const turn = this.turns.get(params.sessionId);
 
     const emitEvent = (event: Extract<AcpTurnEvent, { type: "permission_request" }>): void => {
       if (turn) this.emitToTurn(turn, event);
     };
+
+    if (this.options.permissionPolicy === "deny_all") {
+      emitEvent({
+        type: "permission_request",
+        sessionId: params.sessionId,
+        requestId,
+        toolCallId: toolCall.toolCallId,
+        kind,
+        title,
+        preview,
+        options,
+        decision: "deny",
+        reason: "Denied by runner permission policy (deny_all)",
+        autoResolved: "deny",
+      });
+      return this.responseForDecision(params.options, "deny");
+    }
+
+    const evalContext = {
+      workspaceRoot: this.workspaceRoot,
+      sessionRules: this.sessionRules,
+    };
+    const result = evaluatePermissionRequest(input, this.guardrails, evalContext);
+    const suggestedRule =
+      result.decision === "ask" ? suggestRuleForRequest(input, result, evalContext) : null;
+    const supervisorEligible = isSupervisorEligible(input, result, this.guardrails);
+    const reason = this.redact(result.reason);
 
     // Policy decided without a human: answer immediately.
     if (result.decision === "allow" || result.decision === "deny") {
@@ -1255,6 +1450,8 @@ export class AgyAcpRunner implements AgentRunner {
             preview,
             options,
             reason,
+            suggestedRule,
+            supervisorEligible,
             signal: ctx.signal,
           });
           settle(decision);
@@ -1426,6 +1623,7 @@ export class AgyAcpRunner implements AgentRunner {
   private failAllTurns(error: AcpError): void {
     const turns = [...this.turns.values()];
     this.turns.clear();
+    this.sessionModelMeta.clear();
     for (const turn of turns) {
       this.settleTurn(turn, () => {
         this.emitToTurn(turn, {
@@ -1472,11 +1670,12 @@ export class AgyAcpRunner implements AgentRunner {
     return readPath(this.agentCapabilities, "_meta", "antigravity", "systemPrompt", "append") === true;
   }
 
-  /** Wraps a thrown agent-side error into an AcpError with code/data. */
+  /** Wraps a thrown agent-side error into an AcpError with redacted code/data. */
   private wrapAgentError(err: unknown): AcpError {
     if (err instanceof AcpError) return err;
     const code = err instanceof acp.RequestError ? err.code : undefined;
-    const data = err instanceof acp.RequestError ? err.data : undefined;
+    const rawData = err instanceof acp.RequestError ? err.data : undefined;
+    const data = rawData === undefined ? undefined : redactSecretsDeep(rawData, this.secrets);
     const message = err instanceof Error ? err.message : String(err);
     return new AcpError(this.redact(message), { code, data, stderrTail: this.stderrTail });
   }

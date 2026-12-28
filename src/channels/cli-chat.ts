@@ -8,6 +8,7 @@ import * as readline from "node:readline";
 import * as path from "node:path";
 import { PassThrough } from "node:stream";
 import { StringDecoder } from "node:string_decoder";
+import { formatPermissionRuleLabel, type ApprovalScope } from "../acp/permissions";
 import type { HandleResult, HubEvent } from "../hub/orchestrator";
 import {
   DEFAULT_MAX_ATTACHMENT_BYTES,
@@ -25,7 +26,7 @@ import { runTuiChat } from "./tui";
 export type ChatInput =
   | { kind: "empty" }
   | { kind: "exit" }
-  | { kind: "approval"; allow: boolean; id: string }
+  | { kind: "approval"; allow: boolean; id: string; scope?: ApprovalScope }
   | { kind: "approval_usage" }
   | { kind: "attach"; path: string }
   | { kind: "attach_usage" }
@@ -272,7 +273,15 @@ export function parseChatInput(line: string): ChatInput {
   if (isApprovalHead) {
     const id = tokens[1];
     if (id === undefined) return { kind: "approval_usage" };
-    return { kind: "approval", allow: APPROVAL_ALIASES.has(head), id };
+    const allow = APPROVAL_ALIASES.has(head);
+    const flag = tokens[2]?.toLowerCase();
+    if (allow && flag === "--session") {
+      return { kind: "approval", allow: true, id, scope: "session" };
+    }
+    if (allow && flag === "--always") {
+      return { kind: "approval", allow: true, id, scope: "always" };
+    }
+    return { kind: "approval", allow, id };
   }
   if (ATTACH_COMMANDS.has(head)) {
     // Client-side only (spec §3.5): the path stays on this machine and is
@@ -468,12 +477,21 @@ export function createChatRenderer(write: (text: string) => void): ChatRenderer 
         case "approval_needed": {
           const approval = event.approval;
           const scope = approval.taskId === null ? "hub turn" : `task ${approval.taskId}`;
-          write(
-            `🔐 APPROVAL REQUIRED  ${approval.approvalId}  (${scope})\n` +
-              `   ${approval.title}\n` +
-              `   ${approval.preview}\n` +
-              `   → /approve ${approval.approvalId}   |   /deny ${approval.approvalId}\n`,
-          );
+          const lines = [
+            `🔐 APPROVAL REQUIRED  ${approval.approvalId}  (${scope})`,
+            `   ${approval.title}`,
+          ];
+          if (approval.reason) lines.push(`   Reason: ${approval.reason}`);
+          lines.push(`   ${approval.preview}`);
+          if (approval.suggestedRule) {
+            lines.push(`   Rule: ${formatPermissionRuleLabel(approval.suggestedRule)}`);
+            lines.push(
+              `   → /approve ${approval.approvalId}  |  /approve ${approval.approvalId} --session  |  /approve ${approval.approvalId} --always  |  /deny ${approval.approvalId}`,
+            );
+          } else {
+            lines.push(`   → /approve ${approval.approvalId}   |   /deny ${approval.approvalId}`);
+          }
+          write(`${lines.join("\n")}\n`);
           break;
         }
         case "stopped": {
@@ -918,17 +936,24 @@ export async function runCliChat(opts: CliChatOptions): Promise<number> {
       }
       case "approval": {
         try {
+          const payload: { allow: boolean; source: string; scope?: ApprovalScope } = {
+            allow: parsed.allow,
+            source: "cli",
+          };
+          if (parsed.scope !== undefined) payload.scope = parsed.scope;
           const res = await fetch(`http://${host}:${opts.port}/api/approvals/${encodeURIComponent(parsed.id)}`, {
             method: "POST",
             headers: { ...authHeaders, "content-type": "application/json" },
-            body: JSON.stringify({ allow: parsed.allow, source: "cli" }),
+            body: JSON.stringify(payload),
           });
           if (res.status === 401) {
             write("unauthorized: check daemon.token\n");
           } else {
             const body = (await res.json().catch(() => null)) as { ok?: boolean; reason?: string } | null;
             if (res.ok && body?.ok === true) {
-              write(parsed.allow ? `✅ approved ${parsed.id}\n` : `❌ denied ${parsed.id}\n`);
+              const scopeTag =
+                parsed.allow && parsed.scope && parsed.scope !== "once" ? ` (${parsed.scope})` : "";
+              write(parsed.allow ? `✅ approved ${parsed.id}${scopeTag}\n` : `❌ denied ${parsed.id}\n`);
             } else if (body?.reason === "already_resolved") {
               write("already resolved\n");
             } else {

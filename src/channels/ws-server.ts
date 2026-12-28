@@ -19,9 +19,13 @@ import {
   retryTask,
   unblockTask,
   type StoredMessage,
+  type TaskRecord,
   type TaskStatus,
   type TaskWorkflow,
 } from "../kanban/state";
+import type { ApprovalScope } from "../acp/permissions";
+import type { TaskActivityEvent } from "../kanban/worker";
+import { getTaskDiffSnapshot, type TaskDiffSnapshot } from "../kanban/worktree";
 import { checkDeliverableFile, type Attachment } from "../media";
 import type { HubEvent, HubOrchestrator } from "../hub/orchestrator";
 import type { CronReloadOutcome } from "../cron/manager";
@@ -35,6 +39,17 @@ import { renderWebUiHtml } from "./web-ui";
 
 /** One shape for the reload result on both sides of `POST /api/cron/reload` (chat-ops spec §5.2). */
 export type CronReloadResult = CronReloadOutcome;
+
+/** Unified reload result returned by `POST /api/reload`. */
+export type ConfigReloadResult =
+  | {
+      ok: true;
+      reloaded: string[];
+      mcpCount: number;
+      projectCount: number;
+      cron: CronReloadResult;
+    }
+  | { ok: false; error: string };
 
 /** Non-secret daemon metadata exposed by `GET /api/status` for local UI clients. */
 export interface WsServerMeta {
@@ -71,14 +86,32 @@ export interface WsServerOptions {
   db: Database;
   /** Optional non-secret runtime metadata served by `GET /api/status`. */
   meta?: WsServerMeta;
+  /** Optional dynamic provider for `meta` (used after hot reload); overrides `meta`. */
+  getMeta?: () => WsServerMeta;
   /** Optional hook invoked after task creation, retry, or unblock to wake the dispatcher immediately. */
   wakeDispatcher?: () => void;
+  /** Optional hook returning buffered live worker activity events for a task. */
+  getTaskActivity?: (taskId: string) => TaskActivityEvent[];
+  /** Optional hook returning the latest live phase/tool summary for an active task. */
+  getActiveTaskSummary?: (
+    taskId: string,
+  ) => { phase: string; lastTool: string | null; lastActivityAt: number } | null;
+  /** Optional hook aborting an in-flight worker immediately after cancelling a task. */
+  abortTask?: (taskId: string) => boolean;
+  /** Optional hook returning a redacted diff snapshot for a task worktree. */
+  getTaskDiff?: (task: TaskRecord) => Promise<TaskDiffSnapshot>;
   /**
    * Hot reload of cron jobs (chat-ops spec §5.2): re-reads `config.json` and
    * applies `cronJobs` to the live scheduler. Called by `POST /api/cron/reload`
    * after `herald cron add|remove|pause|resume`. Absent → that route answers 501.
    */
   reloadCron?: () => CronReloadResult;
+  /**
+   * Unified hot reload (`POST /api/reload`): re-reads `config.json` and
+   * atomically applies config, models, projects, MCP servers, and cron jobs.
+   * Absent → that route answers 501.
+   */
+  reloadConfig?: () => ConfigReloadResult;
   /** Loopback address only; default "127.0.0.1". */
   host?: string;
   /** Maximum accepted JSON body size in bytes; default 65536. */
@@ -312,15 +345,26 @@ export async function startWsServer(opts: WsServerOptions): Promise<WsServerHand
       title: string;
       projectSlug: string;
       startedAt: number | null;
+      phase?: string;
+      lastTool?: string | null;
+      lastActivityAt?: number;
     }> = [];
     for (const task of listTasks(db)) {
       counts[task.status] = (counts[task.status] ?? 0) + 1;
       if (task.status === "in_progress") {
+        const live = opts.getActiveTaskSummary?.(task.id) ?? null;
         activeTasks.push({
           id: task.id,
           title: task.title,
           projectSlug: task.projectSlug,
           startedAt: task.startedAt,
+          ...(live !== null
+            ? {
+                phase: live.phase,
+                lastTool: live.lastTool,
+                lastActivityAt: live.lastActivityAt,
+              }
+            : {}),
         });
       }
     }
@@ -332,7 +376,7 @@ export async function startWsServer(opts: WsServerOptions): Promise<WsServerHand
       }
       return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
     });
-    const meta: WsServerMeta = opts.meta ?? {
+    const meta: WsServerMeta = opts.getMeta?.() ?? opts.meta ?? {
       profile: "default",
       version: CLI_VERSION,
       executionMode: "gated",
@@ -359,7 +403,10 @@ export async function startWsServer(opts: WsServerOptions): Promise<WsServerHand
       skillsCount,
       counts,
       activeTasks,
-      pendingApprovals: listPendingApprovals(db),
+      pendingApprovals: listPendingApprovals(db).map((row) => {
+        const meta = orchestrator.getPendingApprovalMeta?.(row.id);
+        return meta ? { ...row, ...meta } : row;
+      }),
     });
   };
 
@@ -390,25 +437,26 @@ export async function startWsServer(opts: WsServerOptions): Promise<WsServerHand
     if (body.body !== undefined && typeof body.body !== "string") {
       return json(400, { error: "invalid_body" });
     }
+    const currentMeta = opts.getMeta?.() ?? opts.meta;
     let projectSlug: string;
     const rawProject = body.projectSlug;
-    if (rawProject === undefined && opts.meta !== undefined && opts.meta.projects.length > 0) {
-      projectSlug = opts.meta.projects[0]!.slug;
+    if (rawProject === undefined && currentMeta !== undefined && currentMeta.projects.length > 0) {
+      projectSlug = currentMeta.projects[0]!.slug;
     } else if (typeof rawProject === "string" && rawProject.trim().length > 0) {
       projectSlug = rawProject.trim();
     } else {
       return json(400, { error: "invalid_project" });
     }
     if (
-      opts.meta !== undefined &&
-      opts.meta.projects.length > 0 &&
-      !opts.meta.projects.some((project) => project.slug === projectSlug)
+      currentMeta !== undefined &&
+      currentMeta.projects.length > 0 &&
+      !currentMeta.projects.some((project) => project.slug === projectSlug)
     ) {
       return json(400, { error: "unknown_project" });
     }
     let workflow: TaskWorkflow;
     if (body.workflow === undefined) {
-      workflow = opts.meta?.executionMode === "single-pass" ? "single-pass" : "gated";
+      workflow = currentMeta?.executionMode === "single-pass" ? "single-pass" : "gated";
     } else if (body.workflow === "single-pass" || body.workflow === "gated") {
       workflow = body.workflow;
     } else {
@@ -451,7 +499,35 @@ export async function startWsServer(opts: WsServerOptions): Promise<WsServerHand
   const getTaskDetail = (taskId: string): Response => {
     const task = getTask(db, taskId);
     if (!task) return notFound();
-    return json(200, { task, events: listTaskEvents(db, taskId) });
+    return json(200, {
+      task,
+      events: listTaskEvents(db, taskId),
+      activity: opts.getTaskActivity?.(taskId) ?? [],
+    });
+  };
+
+  const getTaskDiff = async (taskId: string): Promise<Response> => {
+    const task = getTask(db, taskId);
+    if (!task) return notFound();
+    if (opts.getTaskDiff !== undefined) {
+      return json(200, await opts.getTaskDiff(task));
+    }
+    const projects = (opts.getMeta?.() ?? opts.meta)?.projects ?? [];
+    const project = projects.find((candidate) => candidate.slug === task.projectSlug);
+    const defaultBranch = project?.defaultBranch ?? "main";
+    if (!task.workspacePath) {
+      return json(200, {
+        available: false,
+        reason: "no_workspace",
+        branch: null,
+        baseBranch: defaultBranch,
+        diff: "",
+        truncated: false,
+        commits: [],
+        dirtyFiles: [],
+      } satisfies TaskDiffSnapshot);
+    }
+    return json(200, await getTaskDiffSnapshot(task.workspacePath, defaultBranch));
   };
 
   const postTaskAction = async (
@@ -468,6 +544,7 @@ export async function startWsServer(opts: WsServerOptions): Promise<WsServerHand
       }
       if (action === "cancel") {
         const task = cancelTask(db, taskId, "cli");
+        opts.abortTask?.(taskId);
         return json(200, { task });
       }
       const parsed = await readJsonBody(req, maxBodyBytes);
@@ -539,10 +616,17 @@ export async function startWsServer(opts: WsServerOptions): Promise<WsServerHand
   const postApproval = async (approvalId: string, req: Request): Promise<Response> => {
     const parsed = await readJsonBody(req, maxBodyBytes);
     if (!parsed.ok) return json(parsed.status, { error: parsed.error });
-    const body = parsed.body as { allow?: unknown; source?: unknown };
+    const body = parsed.body as { allow?: unknown; source?: unknown; scope?: unknown };
     if (typeof body.allow !== "boolean") return json(400, { error: "invalid_body" });
+    let scope: ApprovalScope = "once";
+    if (body.scope !== undefined) {
+      if (body.scope !== "once" && body.scope !== "session" && body.scope !== "always") {
+        return json(400, { error: "invalid_scope" });
+      }
+      scope = body.scope;
+    }
     const source = typeof body.source === "string" && body.source.length > 0 ? body.source : "cli";
-    return json(200, orchestrator.resolveApproval(approvalId, body.allow, source));
+    return json(200, orchestrator.resolveApproval(approvalId, body.allow, source, scope));
   };
 
   const route = async (req: Request, server: Server<WsClientData>): Promise<Response | undefined> => {
@@ -603,6 +687,15 @@ export async function startWsServer(opts: WsServerOptions): Promise<WsServerHand
         return await postTaskAction(taskId, taskActionMatch[2] as "retry" | "cancel" | "unblock", req);
       }
 
+      const taskDiffMatch = /^\/api\/tasks\/([^/]+)\/diff$/.exec(path);
+      if (taskDiffMatch !== null) {
+        if (!isAuthorized(req)) return unauthorized();
+        if (req.method !== "GET") return methodNotAllowed();
+        const taskId = decodePathSegment(taskDiffMatch[1]!);
+        if (taskId === null) return json(400, { error: "invalid_id" });
+        return await getTaskDiff(taskId);
+      }
+
       const taskDetailMatch = /^\/api\/tasks\/([^/]+)$/.exec(path);
       if (taskDetailMatch !== null) {
         if (!isAuthorized(req)) return unauthorized();
@@ -623,6 +716,16 @@ export async function startWsServer(opts: WsServerOptions): Promise<WsServerHand
         if (!isAuthorized(req)) return unauthorized();
         if (req.method !== "POST") return methodNotAllowed();
         return await postNotice(req);
+      }
+
+      if (path === "/api/reload") {
+        if (!isAuthorized(req)) return unauthorized();
+        if (req.method !== "POST") return methodNotAllowed();
+        // The body is never read: the daemon re-reads config.json itself.
+        if (opts.reloadConfig === undefined) return json(501, { error: "reload_unavailable" });
+        const result = opts.reloadConfig();
+        if (!result.ok) return json(400, { ok: false, error: result.error });
+        return json(200, result);
       }
 
       if (path === "/api/cron/reload") {

@@ -26,14 +26,19 @@ import { MAX_IMAGE_PROMPT_BYTES } from "../src/media";
 
 /** Guardrails mirrored from the permissions test suite. */
 const baseGuardrails: GuardrailsConfig = {
+  mode: "workspace",
   autoAllowReadInsideWorkspace: true,
   autoAllowSafeTools: ["read_file", "grep_search", "find_by_name"],
+  allowedReadPaths: [],
+  allowCommandPatterns: [],
+  mcpPolicy: {},
   requireApprovalPatterns: [
     "git\\s+push.*\\b(main|master)\\b",
     "prisma\\s+migrate\\s+reset",
     "DROP\\s+(TABLE|DATABASE)",
   ],
   denyPatterns: ["--no-verify", "git\\s+push\\s+.*--force"],
+  supervisor: { timeoutSec: 20 },
 };
 
 const tempDirs: string[] = [];
@@ -425,6 +430,7 @@ describe("AgyAcpRunner permission handling", () => {
     expect(requests[0]!.kind).toBe("tool");
     expect(requests[0]!.reason).toContain("approval");
     expect(requests[0]!.preview).toContain("git push origin main");
+    expect(requests[0]!.supervisorEligible).toBe(false);
     // Real agent offers exactly {allow: allow_once, deny: reject_once}.
     expect(requests[0]!.options.map((option) => option.optionId)).toEqual(["allow", "deny"]);
 
@@ -435,6 +441,31 @@ describe("AgyAcpRunner permission handling", () => {
     expect(permissionEvent!.autoResolved).toBeUndefined();
     expect(typeof permissionEvent!.resolve).toBe("function");
     expect(result.text).toContain("permission=allow");
+  }, 20_000);
+
+  test("sets supervisorEligible on AcpPermissionRequest in auto mode", async () => {
+    const { runner, root } = makeTestScope({
+      guardrails: { ...baseGuardrails, mode: "auto" },
+    });
+    const session = await runner.startSession({ cwd: root });
+    const requests: AcpPermissionRequest[] = [];
+
+    await runner.sendPrompt(session.sessionId, "[permission:cat /etc/hosts]", {
+      onPermissionRequest: async (request): Promise<"allow" | "deny"> => {
+        requests.push(request);
+        return "deny";
+      },
+    });
+    await runner.sendPrompt(session.sessionId, "[permission:npm publish]", {
+      onPermissionRequest: async (request): Promise<"allow" | "deny"> => {
+        requests.push(request);
+        return "deny";
+      },
+    });
+
+    expect(requests).toHaveLength(2);
+    expect(requests[0]!.supervisorEligible).toBe(true);
+    expect(requests[1]!.supervisorEligible).toBe(false);
   }, 20_000);
 
   test("resolves through event.resolve once; later resolve calls return false", async () => {
@@ -872,6 +903,88 @@ describe("live-verified agy 1.5.30 wire shapes", () => {
     expect((caught as AcpError).message).toContain("Unknown model ID: not-a-real-model");
   }, 20_000);
 
+  test("setModel updates active session via session/set_config_option and rejects unknown model IDs", async () => {
+    const { runner, root, logFile } = makeTestScope();
+    const created = await runner.startSession({ cwd: root });
+    const applied = await runner.setModel(created.sessionId, "gemini-4-hydrogen-high");
+    expect(applied).toEqual({ applied: true });
+    const sets = readLogLines(logFile).filter(
+      (line) => line.method === "session/set_config_option" && line.params.sessionId === created.sessionId,
+    );
+    expect(sets.map((line) => [line.params.configId, line.params.value])).toEqual([
+      ["model", "gemini-4-hydrogen"],
+      ["thought_level", "high"],
+    ]);
+
+    let caught: unknown;
+    try {
+      await runner.setModel(created.sessionId, "not-a-real-model");
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(AcpError);
+    expect((caught as AcpError).code).toBe(-32602);
+
+    await expect(runner.setModel(created.sessionId, "   ")).rejects.toBeInstanceOf(AcpError);
+  }, 20_000);
+
+  test("wrapAgentError redacts secrets inside JSON-RPC error data", async () => {
+    const dir = makeTempDir();
+    const secret = "SECRET_ERR_DATA_XYZ_99";
+    const script = join(dir, "err-data-mock.ts");
+    writeFileSync(
+      script,
+      `
+import readline from "node:readline";
+function send(msg) { process.stdout.write(JSON.stringify(msg) + "\\n"); }
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  const trimmed = line.trim();
+  if (!trimmed) return;
+  const msg = JSON.parse(trimmed);
+  if (msg.id === undefined) return;
+  if (msg.method === "initialize") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentCapabilities: {}, agentInfo: { name: "mock", version: "1" } } });
+    return;
+  }
+  if (msg.method === "session/new") {
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      error: {
+        code: -32602,
+        message: "bad param ${secret}",
+        data: { nested: { token: "${secret}" }, "${secret}": "val" },
+      },
+    });
+    return;
+  }
+});
+`,
+      "utf8",
+    );
+    const runner = new AgyAcpRunner({
+      command: [process.execPath, "run", script],
+      guardrails: baseGuardrails,
+      workspaceRoot: dir,
+      secretValues: [secret],
+      env: buildSafeAcpEnv(),
+    });
+    runners.push(runner);
+    let caught: unknown;
+    try {
+      await runner.startSession({ cwd: dir });
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(AcpError);
+    const acpErr = caught as AcpError;
+    expect(acpErr.message).not.toContain(secret);
+    expect(acpErr.message).toContain("[REDACTED]");
+    expect(JSON.stringify(acpErr.data)).not.toContain(secret);
+    expect(JSON.stringify(acpErr.data)).toContain("[REDACTED]");
+  }, 20_000);
+
   test("session/load replays history before answering and the replay never leaks into the next turn", async () => {
     const { runner, root } = makeTestScope();
     const session = await runner.startSession({ cwd: root });
@@ -1134,5 +1247,72 @@ describe("AgyAcpRunner image prompt blocks", () => {
       .prompt as Array<{ type: string; mimeType?: string }>;
     expect(blocks[1]!.mimeType).toBe("image/jpeg");
     expect(blocks[2]!.mimeType).toBe("image/webp");
+  }, 20_000);
+});
+
+describe("C1 and I5 runner security controls", () => {
+  test("permissionPolicy deny_all denies even safe commands without consulting handler", async () => {
+    const { runner, root } = makeTestScope({ permissionPolicy: "deny_all" });
+    const session = await runner.startSession({ cwd: root });
+    const events: AcpTurnEvent[] = [];
+    let handlerCalled = 0;
+    const result = await runner.sendPrompt(session.sessionId, "[permission:npm test]", {
+      onEvent: (event) => events.push(event),
+      onPermissionRequest: async (): Promise<"allow" | "deny"> => {
+        handlerCalled += 1;
+        return "allow";
+      },
+    });
+
+    expect(handlerCalled).toBe(0);
+    const permissionEvent = events.find(
+      (event): event is Extract<AcpTurnEvent, { type: "permission_request" }> => event.type === "permission_request",
+    );
+    expect(permissionEvent).toBeDefined();
+    expect(permissionEvent!.decision).toBe("deny");
+    expect(permissionEvent!.autoResolved).toBe("deny");
+    expect(permissionEvent!.reason).toContain("deny_all");
+    expect(result.text).toContain("permission=deny");
+  }, 20_000);
+
+  test("setWorkspaceRoot updates permission boundary dynamically", async () => {
+    const { runner, root } = makeTestScope({ workspaceRoot: undefined });
+    const session = await runner.startSession({ cwd: root });
+    const events: AcpTurnEvent[] = [];
+    runner.setWorkspaceRoot(root);
+
+    const result = await runner.sendPrompt(session.sessionId, "[permission:cat /etc/hosts]", {
+      onEvent: (event) => events.push(event),
+      onPermissionRequest: async (): Promise<"allow" | "deny"> => "deny",
+    });
+
+    const permissionEvent = events.find(
+      (event): event is Extract<AcpTurnEvent, { type: "permission_request" }> => event.type === "permission_request",
+    );
+    expect(permissionEvent).toBeDefined();
+    expect(permissionEvent!.decision).toBe("ask");
+    expect(permissionEvent!.reason).toContain("outside");
+    expect(result.text).toContain("permission=deny");
+  }, 20_000);
+
+  test("updateSecrets redacts newly added secrets on subsequent permission events", async () => {
+    const { runner, root } = makeTestScope({ secretValues: [] });
+    const session = await runner.startSession({ cwd: root });
+    const rotated = "rotated-secret-value-9911";
+    runner.updateSecrets([rotated]);
+    const events: AcpTurnEvent[] = [];
+
+    await runner.sendPrompt(session.sessionId, `[permission:cat /outside/${rotated}/file]`, {
+      onEvent: (event) => events.push(event),
+      onPermissionRequest: async (): Promise<"allow" | "deny"> => "deny",
+    });
+
+    const permissionEvent = events.find(
+      (event): event is Extract<AcpTurnEvent, { type: "permission_request" }> => event.type === "permission_request",
+    );
+    expect(permissionEvent).toBeDefined();
+    expect(permissionEvent!.preview).not.toContain(rotated);
+    expect(permissionEvent!.preview).toContain("[REDACTED]");
+    expect(permissionEvent!.title).not.toContain(rotated);
   }, 20_000);
 });

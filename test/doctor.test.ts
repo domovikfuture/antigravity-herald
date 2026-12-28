@@ -7,16 +7,19 @@ import { appendFileSync, chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  checkModels,
   defaultAcpHandshake,
   defaultQuickCheck,
   describeLaunchdState,
   describeSystemdState,
+  extractAvailableModelIds,
   formatDoctorReport,
   locateOnPath,
   runDoctor,
   satisfiesMinVersion,
   type DoctorOptions,
 } from "../src/doctor";
+import { appConfigSchema } from "../src/config";
 import type { LaunchdServiceState } from "../src/service/launchd";
 import type { SystemdServiceState } from "../src/service/systemd";
 import { ensureUserDirs } from "../src/config";
@@ -73,7 +76,18 @@ function baseOptions(home: string, overrides: Partial<DoctorOptions> = {}): Doct
     bunVersion: "1.4.0",
     node24BinDir: "/fake/nvm/v24.22.2/bin",
     locateAgy: () => "/fake/bin/agy",
-    runAcpHandshake: async () => ({ ok: true, loadSession: true, systemPromptAppend: true }),
+    runAcpHandshake: async () => ({
+      ok: true,
+      loadSession: true,
+      systemPromptAppend: true,
+      models: {
+        availableModels: [
+          { modelId: "gemini-4-hydrogen-low" },
+          { modelId: "gemini-4-hydrogen-medium" },
+          { modelId: "gemini-4-hydrogen-high" },
+        ],
+      },
+    }),
     telegramGetMe: async () => ({ ok: true, id: 42, username: "hub_bot" }),
     readLaunchdState: async () => launchdState(),
     quickCheck: () => ({ ok: true, detail: "quick_check: ok; schema version 3" }),
@@ -152,6 +166,7 @@ describe("runDoctor", () => {
       "sqlite",
       "launchd",
       "mcp",
+      "models",
     ]);
     for (const check of result.checks) {
       expect([check.status, check.id]).toEqual(["ok", check.id]);
@@ -166,7 +181,7 @@ describe("runDoctor", () => {
     const text = formatDoctorReport(result);
     expect(text).toContain("herald doctor — no blocking issues");
     expect(text).toContain("[ok  ] Bun runtime: Bun 1.4.0");
-    expect(text).toContain("16 check(s): 16 ok, 0 warning(s), 0 failed, 0 skipped");
+    expect(text).toContain("17 check(s): 17 ok, 0 warning(s), 0 failed, 0 skipped");
     expect(text).not.toContain(TOKEN);
     expect(text).not.toContain(DAEMON_TOKEN);
   });
@@ -222,7 +237,7 @@ describe("runDoctor", () => {
         },
       }),
     );
-    expect(result.checks).toHaveLength(16);
+    expect(result.checks).toHaveLength(17);
     expect(byId(result, "agy-acp").status).toBe("fail");
     expect(byId(result, "agy-acp").detail).toContain("ECONNREFUSED");
   });
@@ -666,7 +681,7 @@ describe("runDoctor", () => {
     expect(text).toMatch(/\[WARN\] launchd service: launchd agent not installed/);
     expect(text).toMatch(/\[FAIL\] agy CLI: /);
     expect(text).toMatch(/\[skip\] agy acp handshake: skipped/);
-    expect(text).toMatch(/16 check\(s\): 12 ok, 1 warning\(s\), 2 failed, 1 skipped/);
+    expect(text).toMatch(/17 check\(s\): 12 ok, 1 warning\(s\), 2 failed, 2 skipped/);
     expect(text).toMatch(/fix: Run `herald service install`/);
   });
 
@@ -734,6 +749,7 @@ describe("runDoctor", () => {
       "sqlite",
       "systemd",
       "mcp",
+      "models",
     ]);
     const check = byId(result, "systemd");
     expect(check.label).toBe("systemd service");
@@ -821,7 +837,7 @@ describe("runDoctor", () => {
     );
     const text = formatDoctorReport(result);
     expect(text).toMatch(/\[WARN\] systemd service: systemd user unit not installed/);
-    expect(text).toContain("16 check(s): 14 ok, 1 warning(s), 0 failed, 1 skipped");
+    expect(text).toContain("17 check(s): 15 ok, 1 warning(s), 0 failed, 1 skipped");
     expect(text).not.toContain("launchd service");
   });
 
@@ -1449,6 +1465,84 @@ describe("mcp check (Task 5)", () => {
     );
     expect(byId(doctorResult, "mcp").status).toBe("warn");
     expect(byId(doctorResult, "mcp").detail).toContain("agent did not advertise http MCP capability");
+  });
+});
+
+describe("models check", () => {
+  test("extractAvailableModelIds supports availableModels objects and string arrays with trimming/dedupe", () => {
+    expect(
+      extractAvailableModelIds({
+        availableModels: [
+          { modelId: " gemini-4-hydrogen-low " },
+          { modelId: "gemini-4-hydrogen-low" },
+          { modelId: "" },
+          { modelId: "   " },
+          { modelId: "gemini-4-hydrogen-high" },
+          { name: "no-id" },
+        ],
+      }),
+    ).toEqual(["gemini-4-hydrogen-low", "gemini-4-hydrogen-high"]);
+
+    expect(extractAvailableModelIds([" alpha ", "alpha", "beta", "", 42])).toEqual(["alpha", "beta"]);
+    expect(extractAvailableModelIds(undefined)).toEqual([]);
+    expect(extractAvailableModelIds(null)).toEqual([]);
+    expect(extractAvailableModelIds({})).toEqual([]);
+  });
+
+  test("checkModels skips when config is null or handshake omitted models", () => {
+    const cfg = appConfigSchema.parse({});
+    expect(checkModels(null, { availableModels: [{ modelId: "gemini-4-hydrogen-low" }] }).status).toBe("skip");
+    expect(checkModels(cfg, undefined).status).toBe("skip");
+    expect(checkModels(cfg, { availableModels: [] }).status).toBe("skip");
+  });
+
+  test("checkModels returns ok when all 6 roles are valid", () => {
+    const cfg = appConfigSchema.parse({});
+    const check = checkModels(cfg, {
+      availableModels: [
+        { modelId: "gemini-4-hydrogen-low" },
+        { modelId: "gemini-4-hydrogen-medium" },
+        { modelId: "gemini-4-hydrogen-high" },
+      ],
+    });
+    expect(check.id).toBe("models");
+    expect(check.status).toBe("ok");
+    expect(check.summary).toContain("6 model roles valid");
+    expect(check.fix).toBeUndefined();
+  });
+
+  test("checkModels warns with prefix/family suggestion for unknown models (e.g. gemini-4-hydrogen -> -low)", () => {
+    const cfg = appConfigSchema.parse({
+      models: {
+        hub: "gemini-4-hydrogen",
+        worker: "gemini-4-hydrogen-medium",
+        complexWorker: "gemini-4-hydrogen-high",
+        judge: "gemini-4-hydrogen-medium",
+        reflector: "gemini-4-hydrogen-low",
+        curator: "claude-opus-typo",
+      },
+    });
+    const check = checkModels(cfg, {
+      availableModels: [
+        { modelId: "gemini-4-hydrogen-low" },
+        { modelId: "gemini-4-hydrogen-medium" },
+        { modelId: "gemini-4-hydrogen-high" },
+        { modelId: "claude-opus-5-5" },
+      ],
+    });
+    expect(check.status).toBe("warn");
+    expect(check.detail).toContain('models.hub: "gemini-4-hydrogen" is not available (did you mean "gemini-4-hydrogen-low"?)');
+    expect(check.detail).toContain('models.curator: "claude-opus-typo" is not available (did you mean "claude-opus-5-5"?)');
+    expect(check.fix).toContain('set models.hub to "gemini-4-hydrogen-low"');
+  });
+
+  test("runDoctor wires ACP models into the models check", async () => {
+    const home = makeHome({ models: { hub: "gemini-4-hydrogen" } });
+    const result = await runDoctor(baseOptions(home));
+    const check = byId(result, "models");
+    expect(check.status).toBe("warn");
+    expect(check.detail).toContain("gemini-4-hydrogen-low");
+    expect(result.ok).toBe(true);
   });
 });
 

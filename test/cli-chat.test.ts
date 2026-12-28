@@ -108,6 +108,26 @@ describe("parseChatInput", () => {
       content: "/Users/me/file\nsecond line",
     });
   });
+
+  test("/approve supports --session and --always flags; /deny ignores scope", () => {
+    expect(parseChatInput("/approve a_1 --session")).toEqual({
+      kind: "approval",
+      allow: true,
+      id: "a_1",
+      scope: "session",
+    });
+    expect(parseChatInput("/a a_1 --always")).toEqual({
+      kind: "approval",
+      allow: true,
+      id: "a_1",
+      scope: "always",
+    });
+    expect(parseChatInput("/deny a_1 --always")).toEqual({
+      kind: "approval",
+      allow: false,
+      id: "a_1",
+    });
+  });
 });
 
 describe("createChatRenderer", () => {

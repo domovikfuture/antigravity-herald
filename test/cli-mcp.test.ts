@@ -66,7 +66,7 @@ function readRawConfig(home: string): Record<string, unknown> {
   return JSON.parse(readFileSync(join(home, "config.json"), "utf8")) as Record<string, unknown>;
 }
 
-const RESTART_NOTE = "note: restart the daemon (herald service restart) for changes to take effect";
+const RESTART_NOTE = "note: daemon not running — the change applies on its next start";
 const DEMO_SECRET_VALUE = "demo_secret_value_not_real_987654";
 const DEMO_DAEMON_VALUE = "demo_daemon_token_not_real_654321";
 const DEMO_BOT_VALUE = "demo_telegram_value_not_real_123456";
@@ -675,5 +675,40 @@ describe("herald mcp role guard", () => {
         expect(readFileSync(join(home, "config.json"), "utf8")).toBe(before);
       }
     }
+  });
+});
+
+describe("herald mcp hot reload", () => {
+  test("mcp add triggers best-effort POST /api/reload when daemon.token is present", async () => {
+    const home = makeTempDir("herald-mcp-reload-");
+    writeConfig(home, { wsPort: 47999 });
+    writeFileSync(join(home, "daemon.token"), DEMO_DAEMON_VALUE, { mode: 0o600 });
+    const calls: Array<{ url: string; method?: string; auth?: string | null }> = [];
+    const io = makeIO({
+      fetch: (async (input: string | URL | Request, init?: RequestInit) => {
+        const headers = new Headers(init?.headers);
+        calls.push({ url: String(input), method: init?.method, auth: headers.get("authorization") });
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            reloaded: ["config", "models", "projects", "mcp", "cron"],
+            mcpCount: 1,
+            projectCount: 0,
+            cron: { ok: true, count: 0, added: [], removed: [], updated: [] },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }) as typeof fetch,
+    });
+    expect(
+      await runCli(
+        ["--home", home, "mcp", "add", "docs", "--transport", "http", "--url", "http://127.0.0.1:0/mcp"],
+        io,
+      ),
+    ).toBe(0);
+    expect(calls).toEqual([
+      { url: "http://127.0.0.1:47999/api/reload", method: "POST", auth: `Bearer ${DEMO_DAEMON_VALUE}` },
+    ]);
+    expect(io.err()).toContain("daemon reloaded");
   });
 });

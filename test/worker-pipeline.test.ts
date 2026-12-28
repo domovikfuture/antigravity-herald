@@ -1131,7 +1131,12 @@ describe("runTaskPipeline approvals", () => {
     expect(messages.some((m) => m.content.startsWith("Approval needed for run shell"))).toBe(true);
     expect(messages.some((m) => m.content.includes(SECRET))).toBe(false);
 
-    expect(h.broker.resolve(list[0]!.approvalId, true, "cli")).toEqual({ ok: true });
+    expect(h.broker.resolve(list[0]!.approvalId, true, "cli")).toEqual({
+      ok: true,
+      scope: "once",
+      suggestedRule: null,
+      taskId: task.id,
+    });
     expect(h.broker.resolve(list[0]!.approvalId, false, "cli")).toEqual({
       ok: false,
       reason: "already_resolved",
@@ -1500,7 +1505,12 @@ describe("KanbanDispatcher", () => {
       preview: "git push origin release",
     });
 
-    expect(dispatcher.resolveApproval(pending.approvalId, true, "cli")).toEqual({ ok: true });
+    expect(dispatcher.resolveApproval(pending.approvalId, true, "cli")).toEqual({
+      ok: true,
+      scope: "once",
+      suggestedRule: null,
+      taskId: task.id,
+    });
     expect(dispatcher.resolveApproval(pending.approvalId, false, "cli")).toEqual({
       ok: false,
       reason: "already_resolved",

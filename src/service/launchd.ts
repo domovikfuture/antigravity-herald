@@ -244,17 +244,55 @@ export interface InstallLaunchdResult {
   bootstrap: LaunchctlResult;
 }
 
+const BOOTOUT_POLL_ATTEMPTS = 20;
+const BOOTOUT_POLL_INTERVAL_MS = 100;
+const BOOTSTRAP_RETRY_DELAYS_MS = [200, 500, 1000] as const;
+
+const defaultSleep = (ms: number): Promise<void> =>
+  new Promise((resolve) => setTimeout(resolve, ms));
+
+/** True when `launchctl bootstrap` failed with the transient bootout-race I/O error. */
+function isTransientBootstrapError(result: LaunchctlResult): boolean {
+  return (
+    result.code === 5 ||
+    /Bootstrap failed:\s*5\b|Input\/output error/i.test(`${result.stderr}\n${result.stdout}`)
+  );
+}
+
+/** Runs `launchctl bootstrap gui/<uid> <plistPath>` with backoff retries on transient bootout races. */
+async function bootstrapWithRetry(
+  run: LaunchctlRunner,
+  uid: number,
+  plistPath: string,
+  sleep: (ms: number) => Promise<void>,
+): Promise<LaunchctlResult> {
+  let bootstrap = await run(["bootstrap", `gui/${uid}`, plistPath]);
+  for (const delayMs of BOOTSTRAP_RETRY_DELAYS_MS) {
+    if (bootstrap.code === 0 || !isTransientBootstrapError(bootstrap)) break;
+    await sleep(delayMs);
+    bootstrap = await run(["bootstrap", `gui/${uid}`, plistPath]);
+  }
+  return bootstrap;
+}
+
 /**
  * Installs the launchd user agent:
  * - mkdir -p `<osHome>/Library/LaunchAgents` (0700),
- * - bootout the old service when a plist already exists (errors ignored),
+ * - bootout the old service when a plist already exists (errors ignored) and
+ *   poll `launchctl print` until it is unloaded,
  * - write the plist (0600),
- * - `launchctl bootstrap gui/<uid> <plistPath>`; throws with stderr on failure.
+ * - `launchctl bootstrap gui/<uid> <plistPath>` with backoff retries on
+ *   transient `Bootstrap failed: 5: Input/output error`; throws with stderr on
+ *   failure.
  */
 export async function installLaunchdService(
-  opts: LaunchdPlistOptions & { runLaunchctl?: LaunchctlRunner },
+  opts: LaunchdPlistOptions & {
+    runLaunchctl?: LaunchctlRunner;
+    sleep?: (ms: number) => Promise<void>;
+  },
 ): Promise<InstallLaunchdResult> {
   const run = opts.runLaunchctl ?? defaultLaunchctlRunner;
+  const sleep = opts.sleep ?? defaultSleep;
   const uid = requireUid();
   const label = launchdLabel(opts.profile);
   const agentsDir = path.join(opts.osHomeDir, "Library", "LaunchAgents");
@@ -263,14 +301,24 @@ export async function installLaunchdService(
 
   let bootout: LaunchctlResult | null = null;
   if (existsSync(plistPath)) {
-    bootout = await run(["bootout", `gui/${uid}/${label}`]);
+    const target = `gui/${uid}/${label}`;
+    bootout = await run(["bootout", target]);
+    // launchd returns from bootout asynchronously; wait until `print` stops
+    // seeing the old service before bootstrapping the replacement.
+    for (let attempt = 0; attempt < BOOTOUT_POLL_ATTEMPTS; attempt += 1) {
+      const print = await run(["print", target]);
+      if (print.code !== 0) break;
+      if (attempt < BOOTOUT_POLL_ATTEMPTS - 1) {
+        await sleep(BOOTOUT_POLL_INTERVAL_MS);
+      }
+    }
   }
 
   writeFileSync(plistPath, renderLaunchdPlist(opts), { mode: 0o600 });
   // mode only applies at creation: tighten a pre-existing loose plist too.
   chmodSync(plistPath, 0o600);
 
-  const bootstrap = await run(["bootstrap", `gui/${uid}`, plistPath]);
+  const bootstrap = await bootstrapWithRetry(run, uid, plistPath, sleep);
   if (bootstrap.code !== 0) {
     const detail = bootstrap.stderr.trim() || bootstrap.stdout.trim() || `exit code ${bootstrap.code}`;
     throw new Error(`launchctl bootstrap failed for ${label}: ${detail}`);
@@ -335,9 +383,15 @@ export async function uninstallLaunchdService(opts: {
  */
 export async function launchctlServiceAction(
   action: LaunchctlServiceAction,
-  opts: { profile: string; osHomeDir?: string; runLaunchctl?: LaunchctlRunner },
+  opts: {
+    profile: string;
+    osHomeDir?: string;
+    runLaunchctl?: LaunchctlRunner;
+    sleep?: (ms: number) => Promise<void>;
+  },
 ): Promise<LaunchctlActionStatus> {
   const run = opts.runLaunchctl ?? defaultLaunchctlRunner;
+  const sleep = opts.sleep ?? defaultSleep;
   const uid = requireUid();
   const label = launchdLabel(opts.profile);
   const target = `gui/${uid}/${label}`;
@@ -380,7 +434,12 @@ export async function launchctlServiceAction(
       method: "bootstrap",
     };
   }
-  const bootstrap = await run(["bootstrap", `gui/${uid}`, launchAgentPath(opts.osHomeDir, opts.profile)]);
+  const bootstrap = await bootstrapWithRetry(
+    run,
+    uid,
+    launchAgentPath(opts.osHomeDir, opts.profile),
+    sleep,
+  );
   return { ...bootstrap, loaded: bootstrap.code === 0, method: "bootstrap" };
 }
 

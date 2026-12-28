@@ -14,12 +14,16 @@ import {
   ConfigError,
   defaultHomeDir,
   ensureUserDirs,
+  GUARDRAILS_MODES,
   loadConfig,
   loadSecrets,
   MCP_ROLES,
   mcpServerConfigSchema,
+  mergeGuardrails,
   readDaemonToken,
   type AppConfig,
+  type GuardrailsMode,
+  type McpPermissionDecision,
   type McpRole,
   type McpServerConfig,
   type ProjectConfig,
@@ -401,9 +405,13 @@ export function helpText(): string {
     "      copies the example workflow files into workflows/.",
     "  doctor [--json]",
     "      Check Bun, Node >= 24, the agy CLI + live `agy acp` handshake, config.json,",
-    "      .env/daemon.token permissions, Telegram getMe, hub.db integrity and the launchd",
-    "      service (the systemd user unit on Linux); prints actionable fixes. Exit 1 when",
-    "      any check fails.",
+    "      .env/daemon.token permissions, Telegram getMe, hub.db integrity, configured models,",
+    "      MCP servers, and the launchd service (the systemd user unit on Linux); prints",
+    "      actionable fixes. Exit 1 when any check fails.",
+    "  reload",
+    "      Ask the running daemon to atomically reload config.json (models, projects, MCP",
+    "      servers, and cron jobs) without restarting. Prints the JSON response; exit 1 if",
+    "      the daemon is unreachable or rejects the reload.",
     "  logs [--task <id>] [--lines <n>] [--json]",
     "      Tail logs/daemon.log + daemon.err.log (default 100 lines, secrets redacted),",
     "      or the event/message timeline of one task with --task.",
@@ -452,6 +460,15 @@ export function helpText(): string {
     "      Manage profile- and project-level MCP servers in config.json (atomic rewrite;",
     "      use ${ENV_VAR} placeholders from .env, never literal secrets). Mutations refuse",
     "      under HERALD_ROLE=worker|judge|reflector|curator.",
+    "  permissions list [--project <slug>] [--json]",
+    "  permissions set-mode <auto|workspace|supervised-shell|strict> [--project <slug>]",
+    "  permissions allow-path <path> [--project <slug>]",
+    "  permissions remove-path <path> [--project <slug>]",
+    "  permissions allow-cmd <regex> [--project <slug>]",
+    "  permissions remove-cmd <regex> [--project <slug>]",
+    "  permissions mcp <key> <allow|ask|deny> [--project <slug>]",
+    "      Inspect or update profile- and project-level guardrails in config.json (atomic rewrite",
+    "      + best-effort reload). Mutations refuse under HERALD_ROLE=worker|judge|reflector|curator.",
     "  memory show [--file soul|user|memory] [--project <slug>]",
     "      Print soul.md (persona), user.md and memory.md with their size and limit; --file picks one.",
     "      One line per existing project facts file follows; --project <slug> prints that project's file.",
@@ -1296,12 +1313,12 @@ async function cmdTask(
 // project commands
 // ---------------------------------------------------------------------------
 
-function projectAdd(
+async function projectAdd(
   io: CliIO,
   flags: Record<string, string[]>,
   home: string,
   slug: string | undefined,
-): number {
+): Promise<number> {
   if (slug === undefined || slug.length === 0) {
     io.stderr.write("error: missing project slug (usage: project add <slug> --path <path>)\n");
     return 1;
@@ -1383,7 +1400,7 @@ function projectAdd(
   }
   writeFileSync(configPath, `${JSON.stringify(root, null, 2)}\n`);
   printJson(io.stdout, parsed.data.projects.find((project) => project.slug === slug));
-  return 0;
+  return await notifyDaemonReload(io, home, parsed.data.wsPort, "/api/reload");
 }
 
 // ---------------------------------------------------------------------------
@@ -1667,6 +1684,7 @@ async function cmdCurator(
   const runnerFactory = consolidate
     ? (): AgentRunner =>
         new AgyAcpRunner({
+          command: config.acp.command,
           guardrails: config.guardrails,
           secretValues: values,
           cwd: home,
@@ -1793,12 +1811,12 @@ async function cmdDoctor(io: CliIO, flags: Record<string, string[]>, home: strin
 // project commands
 // ---------------------------------------------------------------------------
 
-function cmdProject(
+async function cmdProject(
   io: CliIO,
   flags: Record<string, string[]>,
   positionals: string[],
   home: string,
-): number {
+): Promise<number> {
   const sub = positionals[1];
   if (sub === "list") {
     const { config } = loadConfig(home);
@@ -1806,7 +1824,7 @@ function cmdProject(
     return 0;
   }
   if (sub === "add") {
-    return projectAdd(io, flags, home, positionals[2]);
+    return await projectAdd(io, flags, home, positionals[2]);
   }
   io.stderr.write(`error: unknown project subcommand "${sub ?? ""}" (expected add|list)\n`);
   return 1;
@@ -1966,7 +1984,7 @@ async function cmdCron(
       }
       throw err;
     }
-    return code === 0 ? await reloadDaemonCron(io, config.wsPort, home) : code;
+    return code === 0 ? await notifyDaemonReload(io, home, config.wsPort, "/api/cron/reload") : code;
   }
 
   if (sub === "list") {
@@ -2002,6 +2020,7 @@ async function cmdCron(
     try {
       const runnerFactory = (): AgentRunner =>
         new AgyAcpRunner({
+          command: config.acp.command,
           guardrails: config.guardrails,
           secretValues: values,
           cwd: home,
@@ -2158,14 +2177,19 @@ function readDaemonTokenOrNote(io: CliIO, home: string): string | null {
 }
 
 /**
- * Best-effort `POST /api/cron/reload` after a cron config rewrite (chat-ops
- * spec §5.1). The change is already on disk, so every failure is a note on
- * stderr and the exit code stays 0: daemon down → "applies on its next start".
+ * Best-effort `POST /api/cron/reload` or `POST /api/reload` after a config
+ * rewrite. The change is already on disk, so every failure is a note on stderr
+ * and the exit code stays 0: daemon down → "applies on its next start".
  */
-async function reloadDaemonCron(io: CliIO, wsPort: number, home: string): Promise<number> {
+async function notifyDaemonReload(
+  io: CliIO,
+  home: string,
+  wsPort: number,
+  endpoint: "/api/cron/reload" | "/api/reload",
+): Promise<number> {
   const token = readDaemonTokenOrNote(io, home);
   if (token === null) return 0;
-  const url = `http://127.0.0.1:${wsPort}/api/cron/reload`;
+  const url = `http://127.0.0.1:${wsPort}${endpoint}`;
   let response: Response;
   try {
     response = await (io.fetch ?? fetch)(url, {
@@ -2177,9 +2201,21 @@ async function reloadDaemonCron(io: CliIO, wsPort: number, home: string): Promis
     io.stderr.write("note: daemon not running — the change applies on its next start\n");
     return 0;
   }
-  let payload: { count?: unknown; error?: unknown } | null = null;
+  let payload: {
+    count?: unknown;
+    mcpCount?: unknown;
+    projectCount?: unknown;
+    cron?: { count?: unknown };
+    error?: unknown;
+  } | null = null;
   try {
-    payload = (await response.json()) as { count?: unknown; error?: unknown };
+    payload = (await response.json()) as {
+      count?: unknown;
+      mcpCount?: unknown;
+      projectCount?: unknown;
+      cron?: { count?: unknown };
+      error?: unknown;
+    };
   } catch {
     payload = null;
   }
@@ -2190,8 +2226,66 @@ async function reloadDaemonCron(io: CliIO, wsPort: number, home: string): Promis
     );
     return 0;
   }
+  if (endpoint === "/api/reload") {
+    const parts: string[] = [];
+    if (typeof payload?.projectCount === "number") parts.push(`${payload.projectCount} project(s)`);
+    if (typeof payload?.mcpCount === "number") parts.push(`${payload.mcpCount} mcp`);
+    if (typeof payload?.cron?.count === "number") parts.push(`${payload.cron.count} job(s)`);
+    io.stderr.write(`daemon reloaded (${parts.length > 0 ? parts.join(", ") : "ok"})\n`);
+    return 0;
+  }
   const count = payload?.count;
   io.stderr.write(`daemon reloaded (${typeof count === "number" ? `${count} job(s)` : "ok"})\n`);
+  return 0;
+}
+
+/**
+ * `herald reload`: calls `POST /api/reload` on the running daemon using
+ * `daemon.token`, prints the JSON response, and exits 1 if the daemon is
+ * unreachable or rejects the reload.
+ */
+async function cmdReload(io: CliIO, home: string): Promise<number> {
+  const { config, secrets } = loadConfig(home);
+  const redactionValues = secretValuesOf(secrets);
+  const token = secrets.DAEMON_TOKEN ?? "";
+  if (token.length === 0) {
+    io.stderr.write(
+      `error: daemon token not found at ${path.join(home, "daemon.token")}; run "herald init" first\n`,
+    );
+    return 1;
+  }
+  const url = `http://127.0.0.1:${config.wsPort}/api/reload`;
+  let response: Response;
+  try {
+    response = await (io.fetch ?? fetch)(url, {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}` },
+      signal: AbortSignal.timeout(10_000),
+    });
+  } catch (err) {
+    io.stderr.write(
+      `error: daemon not reachable at ${url} (${redactSecrets(errorMessage(err), redactionValues)})\n`,
+    );
+    return 1;
+  }
+  let payload: unknown = null;
+  try {
+    payload = await response.json();
+  } catch {
+    payload = { ok: false, error: `HTTP ${response.status}` };
+  }
+  const redacted = JSON.parse(redactSecrets(JSON.stringify(payload), redactionValues)) as unknown;
+  printJson(io.stdout, redacted);
+  if (!response.ok) {
+    return 1;
+  }
+  if (
+    redacted !== null &&
+    typeof redacted === "object" &&
+    (redacted as { ok?: unknown }).ok === false
+  ) {
+    return 1;
+  }
   return 0;
 }
 
@@ -2202,7 +2296,6 @@ async function reloadDaemonCron(io: CliIO, wsPort: number, home: string): Promis
 const MCP_SUBCOMMANDS = ["list", "add", "remove", "enable", "disable"] as const;
 const MCP_MUTATING_SUBS: ReadonlySet<string> = new Set(["add", "remove", "enable", "disable"]);
 const MCP_TRANSPORTS = ["stdio", "http", "sse"] as const;
-const MCP_RESTART_NOTE = "note: restart the daemon (herald service restart) for changes to take effect\n";
 const MCP_SECRET_LIKE_KEY_RE = /TOKEN|SECRET|KEY|PASSWORD|AUTH/i;
 const MCP_ENV_PLACEHOLDER_RE = /\$\{[A-Za-z_][A-Za-z0-9_]*\}/;
 
@@ -2495,8 +2588,7 @@ async function cmdMcp(
     io.stdout.write(
       `added mcp server "${server.name}" (${server.type}, ${server.enabled ? "enabled" : "disabled"}, roles=${server.roles.join(",")}${projectSlug !== undefined ? `, project=${projectSlug}` : ""})\n`,
     );
-    io.stderr.write(MCP_RESTART_NOTE);
-    return 0;
+    return await notifyDaemonReload(io, home, config.wsPort, "/api/reload");
   }
 
   if (sub === "remove") {
@@ -2509,8 +2601,7 @@ async function cmdMcp(
       container.mcpServers = list.filter((entry) => entry.name !== name);
     });
     io.stdout.write(`removed mcp server "${name}"${projectSlug !== undefined ? ` (project=${projectSlug})` : ""}\n`);
-    io.stderr.write(MCP_RESTART_NOTE);
-    return 0;
+    return await notifyDaemonReload(io, home, config.wsPort, "/api/reload");
   }
 
   const nextEnabled = sub === "enable";
@@ -2537,8 +2628,243 @@ async function cmdMcp(
   io.stdout.write(
     `${nextEnabled ? "enabled" : "disabled"} mcp server "${name}"${projectSlug !== undefined ? ` (project=${projectSlug})` : ""}\n`,
   );
-  io.stderr.write(MCP_RESTART_NOTE);
-  return 0;
+  return await notifyDaemonReload(io, home, config.wsPort, "/api/reload");
+}
+
+// ---------------------------------------------------------------------------
+// permissions
+// ---------------------------------------------------------------------------
+
+const PERMISSIONS_SUBCOMMANDS = [
+  "list",
+  "set-mode",
+  "allow-path",
+  "remove-path",
+  "allow-cmd",
+  "remove-cmd",
+  "mcp",
+] as const;
+
+const PERMISSIONS_MUTATING_SUBS = new Set<string>([
+  "set-mode",
+  "allow-path",
+  "remove-path",
+  "allow-cmd",
+  "remove-cmd",
+  "mcp",
+]);
+
+function rawGuardrailsContainer(root: Record<string, unknown>, projectSlug?: string): Record<string, unknown> {
+  if (projectSlug !== undefined) {
+    const projects = Array.isArray(root.projects) ? (root.projects as Record<string, unknown>[]) : [];
+    const target = projects.find((entry) => entry.slug === projectSlug);
+    if (target === undefined) {
+      throw new ConfigError(`unknown project "${projectSlug}"`);
+    }
+    if (
+      target.guardrails === undefined ||
+      target.guardrails === null ||
+      typeof target.guardrails !== "object" ||
+      Array.isArray(target.guardrails)
+    ) {
+      target.guardrails = {};
+    }
+    return target.guardrails as Record<string, unknown>;
+  }
+  if (
+    root.guardrails === undefined ||
+    root.guardrails === null ||
+    typeof root.guardrails !== "object" ||
+    Array.isArray(root.guardrails)
+  ) {
+    root.guardrails = {};
+  }
+  return root.guardrails as Record<string, unknown>;
+}
+
+function getRawStringArray(container: Record<string, unknown>, field: string): string[] {
+  const value = container[field];
+  if (!Array.isArray(value)) return [];
+  return value.filter((item): item is string => typeof item === "string");
+}
+
+async function cmdPermissions(
+  io: CliIO,
+  flags: Record<string, string[]>,
+  positionals: string[],
+  home: string,
+): Promise<number> {
+  const sub = positionals[1];
+  if (sub === undefined || !(PERMISSIONS_SUBCOMMANDS as readonly string[]).includes(sub)) {
+    io.stderr.write(
+      `error: unknown permissions subcommand "${sub ?? ""}" (expected ${PERMISSIONS_SUBCOMMANDS.join("|")})\n`,
+    );
+    return 1;
+  }
+  if (PERMISSIONS_MUTATING_SUBS.has(sub) && isHubRole(io.env)) {
+    io.stderr.write(
+      `error: permissions mutations are reserved for the hub session (HERALD_ROLE=${currentRole(io.env)})\n`,
+    );
+    return 1;
+  }
+
+  const { config } = loadConfig(home);
+  const project = resolveMcpProject(config, flags, io);
+  if (project === null) return 1;
+  const projectSlug = project?.slug;
+  const scopeTag = projectSlug !== undefined ? ` (project=${projectSlug})` : "";
+
+  if (sub === "list") {
+    const effective = project
+      ? mergeGuardrails(config.guardrails, project.guardrails)
+      : config.guardrails;
+    if (flags.json !== undefined) {
+      printJson(io.stdout, {
+        project: projectSlug ?? null,
+        guardrails: effective,
+        override: project?.guardrails ?? null,
+      });
+      return 0;
+    }
+    io.stdout.write(`Permissions${scopeTag}:\n`);
+    io.stdout.write(`  mode: ${effective.mode}\n`);
+    io.stdout.write(`  autoAllowReadInsideWorkspace: ${String(effective.autoAllowReadInsideWorkspace)}\n`);
+    io.stdout.write(
+      `  autoAllowSafeTools: ${effective.autoAllowSafeTools.length > 0 ? effective.autoAllowSafeTools.join(", ") : "(none)"}\n`,
+    );
+    io.stdout.write(
+      `  allowedReadPaths: ${effective.allowedReadPaths.length > 0 ? effective.allowedReadPaths.join(", ") : "(none)"}\n`,
+    );
+    io.stdout.write(
+      `  allowCommandPatterns: ${effective.allowCommandPatterns.length > 0 ? effective.allowCommandPatterns.join(", ") : "(none)"}\n`,
+    );
+    const mcpEntries = Object.entries(effective.mcpPolicy);
+    io.stdout.write(
+      `  mcpPolicy: ${mcpEntries.length > 0 ? mcpEntries.map(([k, v]) => `${k}=${v}`).join(", ") : "(none)"}\n`,
+    );
+    io.stdout.write(
+      `  requireApprovalPatterns: ${effective.requireApprovalPatterns.length > 0 ? effective.requireApprovalPatterns.join(", ") : "(none)"}\n`,
+    );
+    io.stdout.write(
+      `  denyPatterns: ${effective.denyPatterns.length > 0 ? effective.denyPatterns.join(", ") : "(none)"}\n`,
+    );
+    return 0;
+  }
+
+  if (sub === "set-mode") {
+    const mode = positionals[2]?.trim() ?? "";
+    if (!(GUARDRAILS_MODES as readonly string[]).includes(mode)) {
+      io.stderr.write(
+        `error: invalid mode "${mode}" (expected ${GUARDRAILS_MODES.join("|")})\n`,
+      );
+      return 1;
+    }
+    mutateConfig(home, (root) => {
+      const container = rawGuardrailsContainer(root, projectSlug);
+      container.mode = mode as GuardrailsMode;
+    });
+    io.stdout.write(`set guardrails mode to "${mode}"${scopeTag}\n`);
+    return await notifyDaemonReload(io, home, config.wsPort, "/api/reload");
+  }
+
+  if (sub === "allow-path") {
+    const targetPath = positionals[2]?.trim() ?? "";
+    if (targetPath.length === 0) {
+      io.stderr.write("error: missing path (usage: herald permissions allow-path <path>)\n");
+      return 1;
+    }
+    mutateConfig(home, (root) => {
+      const container = rawGuardrailsContainer(root, projectSlug);
+      const current = getRawStringArray(container, "allowedReadPaths");
+      if (!current.includes(targetPath)) {
+        container.allowedReadPaths = [...current, targetPath];
+      }
+    });
+    io.stdout.write(`allowed read path "${targetPath}"${scopeTag}\n`);
+    return await notifyDaemonReload(io, home, config.wsPort, "/api/reload");
+  }
+
+  if (sub === "remove-path") {
+    const targetPath = positionals[2]?.trim() ?? "";
+    if (targetPath.length === 0) {
+      io.stderr.write("error: missing path (usage: herald permissions remove-path <path>)\n");
+      return 1;
+    }
+    mutateConfig(home, (root) => {
+      const container = rawGuardrailsContainer(root, projectSlug);
+      const current = getRawStringArray(container, "allowedReadPaths");
+      if (!current.includes(targetPath)) {
+        throw new ConfigError(`allowed read path "${targetPath}" not found${scopeTag}`);
+      }
+      container.allowedReadPaths = current.filter((item) => item !== targetPath);
+    });
+    io.stdout.write(`removed read path "${targetPath}"${scopeTag}\n`);
+    return await notifyDaemonReload(io, home, config.wsPort, "/api/reload");
+  }
+
+  if (sub === "allow-cmd") {
+    const regex = positionals[2] ?? "";
+    if (regex.trim().length === 0) {
+      io.stderr.write("error: missing regex (usage: herald permissions allow-cmd <regex>)\n");
+      return 1;
+    }
+    try {
+      new RegExp(regex);
+    } catch (err) {
+      io.stderr.write(`error: invalid regex "${regex}": ${errorMessage(err)}\n`);
+      return 1;
+    }
+    mutateConfig(home, (root) => {
+      const container = rawGuardrailsContainer(root, projectSlug);
+      const current = getRawStringArray(container, "allowCommandPatterns");
+      if (!current.includes(regex)) {
+        container.allowCommandPatterns = [...current, regex];
+      }
+    });
+    io.stdout.write(`allowed command pattern "${regex}"${scopeTag}\n`);
+    return await notifyDaemonReload(io, home, config.wsPort, "/api/reload");
+  }
+
+  if (sub === "remove-cmd") {
+    const regex = positionals[2] ?? "";
+    if (regex.trim().length === 0) {
+      io.stderr.write("error: missing regex (usage: herald permissions remove-cmd <regex>)\n");
+      return 1;
+    }
+    mutateConfig(home, (root) => {
+      const container = rawGuardrailsContainer(root, projectSlug);
+      const current = getRawStringArray(container, "allowCommandPatterns");
+      if (!current.includes(regex)) {
+        throw new ConfigError(`allowed command pattern "${regex}" not found${scopeTag}`);
+      }
+      container.allowCommandPatterns = current.filter((item) => item !== regex);
+    });
+    io.stdout.write(`removed command pattern "${regex}"${scopeTag}\n`);
+    return await notifyDaemonReload(io, home, config.wsPort, "/api/reload");
+  }
+
+  // sub === "mcp"
+  const key = positionals[2]?.trim() ?? "";
+  const decision = positionals[3]?.trim() ?? "";
+  if (key.length === 0 || (decision !== "allow" && decision !== "ask" && decision !== "deny")) {
+    io.stderr.write(
+      "error: usage: herald permissions mcp <key> <allow|ask|deny> [--project <slug>]\n",
+    );
+    return 1;
+  }
+  mutateConfig(home, (root) => {
+    const container = rawGuardrailsContainer(root, projectSlug);
+    const current =
+      container.mcpPolicy !== null &&
+      typeof container.mcpPolicy === "object" &&
+      !Array.isArray(container.mcpPolicy)
+        ? { ...(container.mcpPolicy as Record<string, unknown>) }
+        : {};
+    current[key] = decision as McpPermissionDecision;
+    container.mcpPolicy = current;
+  });
+  io.stdout.write(`set mcp policy "${key}" = "${decision}"${scopeTag}\n`);
+  return await notifyDaemonReload(io, home, config.wsPort, "/api/reload");
 }
 
 // ---------------------------------------------------------------------------
@@ -3285,6 +3611,7 @@ async function cmdMemoryConsolidate(
     io.memoryRunnerFactory !== undefined
       ? io.memoryRunnerFactory()
       : new AgyAcpRunner({
+          command: config.acp.command,
           guardrails: config.guardrails,
           secretValues: secrets,
           cwd: home,
@@ -4227,6 +4554,8 @@ export async function runCli(argv: string[], io: CliIO): Promise<number> {
         return await cmdInit(io, flags, home);
       case "doctor":
         return await cmdDoctor(io, flags, home);
+      case "reload":
+        return await cmdReload(io, home);
       case "logs":
         return await cmdLogs(io, flags, home);
       case "daemon":
@@ -4239,11 +4568,13 @@ export async function runCli(argv: string[], io: CliIO): Promise<number> {
       case "task":
         return await cmdTask(io, flags, parsed.positionals, home);
       case "project":
-        return cmdProject(io, flags, parsed.positionals, home);
+        return await cmdProject(io, flags, parsed.positionals, home);
       case "cron":
         return await cmdCron(io, parsed.flags, parsed.positionals, home);
       case "mcp":
         return await cmdMcp(io, parsed.flags, parsed.positionals, home);
+      case "permissions":
+        return await cmdPermissions(io, parsed.flags, parsed.positionals, home);
       case "send":
         return await cmdSend(io, flags, parsed.positionals, home);
       case "skill":

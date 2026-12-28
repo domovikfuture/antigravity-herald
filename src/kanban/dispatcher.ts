@@ -15,7 +15,8 @@ import {
   type StoredMessage,
   type TaskRecord,
 } from "./state";
-import { ApprovalBroker, type ApprovalPending, type PipelineOutcome } from "./worker";
+import type { ApprovalScope, PermissionRuleSpec } from "../acp/permissions";
+import { ApprovalBroker, type ApprovalPending, type ApprovalResolveResult, type PipelineOutcome, type TaskActivityEvent } from "./worker";
 import { errorMessage } from "../util";
 
 // ---------------------------------------------------------------------------
@@ -37,6 +38,7 @@ export type DispatcherEvent =
   | { type: "recovered"; tasks: TaskRecord[]; message?: StoredMessage }
   | { type: "task_started"; task: TaskRecord }
   | { type: "task_finished"; task: TaskRecord; outcome: PipelineOutcome | void }
+  | { type: "task_activity"; activity: TaskActivityEvent }
   | { type: "approval_needed"; approval: ApprovalPending };
 
 interface Inflight {
@@ -49,6 +51,8 @@ interface Inflight {
 // ---------------------------------------------------------------------------
 
 const STOP_SETTLE_TIMEOUT_MS = 10_000;
+const MAX_ACTIVITY_PER_TASK = 100;
+const MAX_TRACKED_ACTIVITY_TASKS = 20;
 
 export class KanbanDispatcher {
   readonly approvals: ApprovalBroker;
@@ -64,22 +68,40 @@ export class KanbanDispatcher {
   onError?: (err: unknown) => void;
 
   private readonly deps: DispatcherDeps;
-  private readonly maxInProgress: number;
+  private secrets: string[];
+  private readonly explicitMaxInProgress?: number;
+  private maxInProgress: number;
   private readonly pollIntervalMs: number;
   private running = false;
   private stopping = false;
   private loopPromise: Promise<void> | null = null;
   private readonly inflight = new Map<string, Inflight>();
+  private readonly activityByTask = new Map<string, TaskActivityEvent[]>();
   private readonly emittedApprovals = new Set<string>();
   private wakeRequested = false;
   private wakeDeferred: { promise: Promise<void>; resolve: () => void } | null = null;
 
   constructor(deps: DispatcherDeps, options?: { maxInProgress?: number }) {
     this.deps = deps;
+    this.secrets = [...deps.secrets];
+    this.explicitMaxInProgress = options?.maxInProgress;
     this.maxInProgress = Math.max(1, options?.maxInProgress ?? deps.config.runtime.maxInProgress);
     this.pollIntervalMs = deps.pollIntervalMs ?? 1000;
-    this.approvals = new ApprovalBroker(deps.db, deps.secrets, deps.now);
+    this.approvals = new ApprovalBroker(deps.db, this.secrets, deps.now);
     this.approvals.onPendingChange = (list) => this.handlePendingChange(list);
+  }
+
+  /** Updates the live secret values used by the dispatcher and its approval broker. */
+  updateSecrets(secrets: string[]): void {
+    this.secrets = [...secrets];
+    this.approvals.updateSecrets(this.secrets);
+  }
+
+  /** Updates the live config used by the dispatcher (maxInProgress when not overridden). */
+  updateConfig(nextConfig: AppConfig): void {
+    if (this.explicitMaxInProgress === undefined) {
+      this.maxInProgress = Math.max(1, nextConfig.runtime.maxInProgress);
+    }
   }
 
   /** Whether the poll/wake loop is running. */
@@ -102,7 +124,7 @@ export class KanbanDispatcher {
     if (recovered.length > 0) {
       const content = redactSecrets(
         `Recovered ${recovered.length} task(s) after daemon restart`,
-        this.deps.secrets,
+        this.secrets,
       );
       const message = appendMessage(this.deps.db, { taskId: null, role: "assistant", source: "system", content }, now);
       this.emit({ type: "recovered", tasks: recovered, message });
@@ -154,9 +176,75 @@ export class KanbanDispatcher {
     this.stopping = false;
   }
 
+  /** Aborts a single in-flight task without stopping the dispatcher. */
+  abortTask(taskId: string): boolean {
+    const entry = this.inflight.get(taskId);
+    if (entry === undefined) return false;
+    entry.controller.abort();
+    return true;
+  }
+
+  /** Stores one live activity event in the bounded per-task ring buffer and broadcasts it. */
+  recordActivity(activity: TaskActivityEvent): void {
+    let list = this.activityByTask.get(activity.taskId);
+    if (list === undefined) {
+      if (this.activityByTask.size >= MAX_TRACKED_ACTIVITY_TASKS) {
+        const oldestKey = this.activityByTask.keys().next().value;
+        if (oldestKey !== undefined) this.activityByTask.delete(oldestKey);
+      }
+      list = [];
+      this.activityByTask.set(activity.taskId, list);
+    }
+    list.push(activity);
+    if (list.length > MAX_ACTIVITY_PER_TASK) {
+      list.splice(0, list.length - MAX_ACTIVITY_PER_TASK);
+    }
+    this.emit({ type: "task_activity", activity });
+  }
+
+  /** Returns a shallow copy of buffered live activity events for a task. */
+  getTaskActivity(taskId: string): TaskActivityEvent[] {
+    const list = this.activityByTask.get(taskId);
+    return list === undefined ? [] : [...list];
+  }
+
+  /** Returns the latest phase, most recent tool call summary, and last activity timestamp for a task. */
+  getActiveTaskSummary(
+    taskId: string,
+  ): { phase: string; lastTool: string | null; lastActivityAt: number } | null {
+    const list = this.activityByTask.get(taskId);
+    if (list === undefined || list.length === 0) return null;
+    const latest = list[list.length - 1]!;
+    let lastTool: string | null = null;
+    for (let i = list.length - 1; i >= 0; i -= 1) {
+      const event = list[i]!;
+      if (event.kind === "tool_call") {
+        lastTool = event.summary;
+        break;
+      }
+    }
+    return {
+      phase: latest.phase,
+      lastTool,
+      lastActivityAt: latest.timestamp,
+    };
+  }
+
   /** Delegates to the shared broker (first resolution wins). */
-  resolveApproval(approvalId: string, allow: boolean, source?: string): { ok: boolean; reason?: "not_found" | "already_resolved" } {
-    return this.approvals.resolve(approvalId, allow, source);
+  resolveApproval(
+    approvalId: string,
+    allow: boolean,
+    source?: string,
+    scope: ApprovalScope = "once",
+  ): ApprovalResolveResult {
+    return this.approvals.resolve(approvalId, allow, source, scope);
+  }
+
+  /** Returns in-memory approval metadata (`reason`, `suggestedRule`) if still pending. */
+  getPendingApprovalMeta(
+    approvalId: string,
+  ): { reason?: string; suggestedRule?: PermissionRuleSpec | null; title?: string; kind?: "tool" | "question" } | null {
+    return this.approvals.getPendingMeta(approvalId);
   }
 
   // ------------------------------------------------------------------ events
@@ -234,18 +322,37 @@ export class KanbanDispatcher {
       const fresh = getTask(this.deps.db, started.id) ?? started;
       this.emit({ type: "task_finished", task: fresh, outcome });
     } catch (err) {
+      let currentBeforeFail: TaskRecord | null = null;
       if (!this.stopping) {
         try {
-          failTask(this.deps.db, started.id, redactSecrets(errorMessage(err), this.deps.secrets), this.nowSec());
+          currentBeforeFail = getTask(this.deps.db, started.id);
+        } catch {
+          // Closed database during teardown.
+        }
+      }
+      if (!this.stopping && !controller.signal.aborted && currentBeforeFail?.status !== "cancelled") {
+        try {
+          failTask(this.deps.db, started.id, redactSecrets(errorMessage(err), this.secrets), this.nowSec());
         } catch {
           // Terminal states reject failTask; the event below still fires.
         }
       }
-      const fresh = getTask(this.deps.db, started.id) ?? started;
+      let fresh: TaskRecord = started;
+      if (!this.stopping) {
+        try {
+          fresh = getTask(this.deps.db, started.id) ?? started;
+        } catch {
+          // Closed database during teardown.
+        }
+      }
+      const stoppedOutcome: PipelineOutcome =
+        controller.signal.aborted || fresh.status === "cancelled"
+          ? { kind: "stopped", reason: "aborted" }
+          : { kind: "failed", reason: errorMessage(err) };
       this.emit({
         type: "task_finished",
         task: fresh,
-        outcome: { kind: "failed", reason: errorMessage(err) },
+        outcome: stoppedOutcome,
       });
     } finally {
       this.inflight.delete(started.id);

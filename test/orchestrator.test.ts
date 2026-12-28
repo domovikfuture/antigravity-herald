@@ -526,7 +526,7 @@ describe("hub orchestrator", () => {
 
     const first = h.orch.resolveApproval(approvalId, true, "telegram");
     const second = h.orch.resolveApproval(approvalId, false, "cli");
-    expect(first).toEqual({ ok: true });
+    expect(first).toEqual({ ok: true, scope: "once", suggestedRule: null, taskId: null });
     expect(second).toEqual({ ok: false, reason: "already_resolved" });
 
     await h.orch.idle();
@@ -693,7 +693,7 @@ describe("hub orchestrator", () => {
     expect(unknown).toEqual({ ok: false, reason: "unknown_command" });
     // The hint lists every implemented command, so it can never go stale.
     expect(
-      messageEvents(h.events).some((message) => message.content === "Unknown command: frobnicate. Known: /new, /stop, /usage, /tasks, /skills, /loop, /search"),
+      messageEvents(h.events).some((message) => message.content === "Unknown command: frobnicate. Known: /new, /stop, /usage, /tasks, /skills, /loop, /search, /model"),
     ).toBe(true);
 
     // runUsage failures become a redacted system message, never a throw.
@@ -972,8 +972,8 @@ describe("hub orchestrator", () => {
 // ---------------------------------------------------------------------------
 
 describe("hub skills injection", () => {
-  test("CHAT_COMMANDS pins the seven implemented slash commands", () => {
-    expect([...HubOrchestrator.CHAT_COMMANDS]).toEqual(["new", "stop", "usage", "tasks", "skills", "loop", "search"]);
+  test("CHAT_COMMANDS pins the eight implemented slash commands", () => {
+    expect([...HubOrchestrator.CHAT_COMMANDS]).toEqual(["new", "stop", "usage", "tasks", "skills", "loop", "search", "model"]);
   });
 
   test("the skillsIndex provider is evaluated on every ensureSession and reaches start and load", async () => {
@@ -1136,7 +1136,7 @@ describe("ws server", () => {
       body: JSON.stringify({ allow: true, source: "cli" }),
     });
     expect(approve.status).toBe(200);
-    expect(await approve.json()).toEqual({ ok: true });
+    expect(await approve.json()).toEqual({ ok: true, scope: "once", suggestedRule: null, taskId: null });
     const again = await fetch(approvalUrl, {
       method: "POST",
       headers: { ...authHeaders(token) },
@@ -2300,5 +2300,212 @@ describe("HubOrchestrator MCP server wiring", () => {
     await plain.orch.idle();
     expect(plain.runner.startCalls).toHaveLength(1);
     expect("mcpServers" in plain.runner.startCalls[0]!).toBe(false);
+  });
+});
+
+describe("HubOrchestrator /model and updateConfig", () => {
+  test("/model lists configured roles and cached available models after session start", async () => {
+    const h = makeHarness([{ text: "hi" }]);
+    const before = await h.orch.handleCommand("cli", "/model");
+    expect(before.ok).toBe(true);
+    expect(before.command).toBe("model");
+    expect(before.text).toContain("hub:");
+    expect(before.text).toContain("worker:");
+    expect(before.text).toContain("complexWorker:");
+    expect(before.text).toContain("judge:");
+    expect(before.text).toContain("reflector:");
+    expect(before.text).toContain("curator:");
+    expect(before.text).toContain("shown after a session starts");
+
+    const origStart = h.runner.startSession.bind(h.runner);
+    h.runner.startSession = async (opts) => ({
+      ...(await origStart(opts)),
+      models: {
+        availableModels: [
+          { modelId: "gemini-4-hydrogen-low" },
+          { modelId: "gemini-4-hydrogen-medium" },
+          { modelId: "gemini-4-hydrogen-high" },
+        ],
+      },
+    });
+    await h.orch.handleUserMessage("cli", "wake");
+    await h.orch.idle();
+
+    const after = await h.orch.handleCommand("cli", "/model");
+    expect(after.ok).toBe(true);
+    expect(after.text).toContain("available: gemini-4-hydrogen-low, gemini-4-hydrogen-medium, gemini-4-hydrogen-high");
+  });
+
+  test("/model <id> calls ACP setModel BEFORE setHubModel and leaves config untouched on rejection", async () => {
+    const order: string[] = [];
+    let acpError: Error | null = null;
+    let persistResult: { ok: boolean; error?: string } = { ok: true };
+    const setModelCalls: Array<{ sessionId: string; model: string }> = [];
+    const persistCalls: string[] = [];
+    const secrets = ["SUPER_SECRET_MODEL_TOKEN_99"];
+
+    const h = makeHarness([{ text: "ready" }], {
+      secrets,
+      setHubModel: async (modelId) => {
+        order.push(`persist:${modelId}`);
+        persistCalls.push(modelId);
+        return persistResult;
+      },
+    });
+    (h.runner as unknown as { setModel: (sessionId: string, model: string) => Promise<void> }).setModel = async (
+      sessionId,
+      model,
+    ) => {
+      order.push(`acp:${model}`);
+      setModelCalls.push({ sessionId, model });
+      if (acpError !== null) throw acpError;
+    };
+
+    // Start a warm session.
+    await h.orch.handleUserMessage("cli", "boot");
+    await h.orch.idle();
+
+    // Multi-token arg rejected with usage.
+    const badArgs = await h.orch.handleCommand("cli", "/model a b");
+    expect(badArgs.ok).toBe(false);
+    expect(badArgs.reason).toBe("invalid");
+    expect(badArgs.text).toContain("Usage: /model");
+    expect(order).toEqual([]);
+
+    // ACP rejects -> setHubModel NOT called, config untouched, secret redacted.
+    acpError = new Error(`Unknown model ${secrets[0]}`);
+    const rejected = await h.orch.handleCommand("cli", "/model bogus-id");
+    expect(rejected.ok).toBe(false);
+    expect(rejected.text).not.toContain(secrets[0]!);
+    expect(rejected.text).toContain("[REDACTED]");
+    expect(order).toEqual(["acp:bogus-id"]);
+    expect(persistCalls).toEqual([]);
+
+    // ACP succeeds -> setHubModel called AFTER ACP, then in-memory config updated.
+    acpError = null;
+    order.length = 0;
+    const switched = await h.orch.handleCommand("cli", "/model gemini-4-hydrogen-high");
+    expect(switched.ok).toBe(true);
+    expect(switched.text).toBe("✓ Hub model switched to gemini-4-hydrogen-high");
+    expect(order).toEqual(["acp:gemini-4-hydrogen-high", "persist:gemini-4-hydrogen-high"]);
+    expect(setModelCalls[1]!.model).toBe("gemini-4-hydrogen-high");
+    const listed = await h.orch.handleCommand("cli", "/model");
+    expect(listed.text).toContain("hub: gemini-4-hydrogen-high");
+
+    // Persistence fails -> in-memory hub model stays previous value.
+    persistResult = { ok: false, error: "disk read-only" };
+    const persistFailed = await h.orch.handleCommand("cli", "/model gemini-4-hydrogen-low");
+    expect(persistFailed.ok).toBe(false);
+    expect(persistFailed.text).toContain("disk read-only");
+    const stillHigh = await h.orch.handleCommand("cli", "/model");
+    expect(stillHigh.text).toContain("hub: gemini-4-hydrogen-high");
+  });
+
+  test("updateConfig replaces active config and mcpServers for subsequent sessions", async () => {
+    const h = makeHarness([{ text: "one" }, { text: "two" }]);
+    const nextConfig = appConfigSchema.parse({
+      models: { hub: "gemini-4-hydrogen-high" },
+      projects: [{ slug: "next-proj", paths: ["/tmp/next-proj"] }],
+    });
+    const nextMcp: acp.McpServer[] = [
+      { name: "reloaded-mcp", command: "/bin/echo", args: [], env: [] },
+    ];
+    h.orch.updateConfig(nextConfig, nextMcp);
+
+    const listed = await h.orch.handleCommand("cli", "/model");
+    expect(listed.text).toContain("hub: gemini-4-hydrogen-high");
+
+    await h.orch.handleUserMessage("cli", "hello");
+    await h.orch.idle();
+    expect(h.runner.startCalls[0]!.mcpServers).toEqual(nextMcp);
+  });
+
+  test("/model handles cold session note, busy rejection, applied:false, rollback, and updateSecrets", async () => {
+    const persistCalls: string[] = [];
+    let persistResult: { ok: boolean; error?: string } = { ok: true };
+    const h = makeHarness([{ text: "ready" }, { hang: true }], {
+      secrets: ["OLD_SECRET_1"],
+      setHubModel: async (modelId) => {
+        persistCalls.push(modelId);
+        return persistResult;
+      },
+    });
+
+    // 1. Cold session persists with explicit next-turn validation note.
+    const cold = await h.orch.handleCommand("cli", "/model gemini-4-hydrogen-medium");
+    expect(cold.ok).toBe(true);
+    expect(cold.text).toContain("no active session — model ID will be validated on next turn");
+    expect(persistCalls).toEqual(["gemini-4-hydrogen-medium"]);
+
+    // 2. Boot warm session and install controllable setModel.
+    const setModelCalls: string[] = [];
+    let setModelBehavior: (model: string) => Promise<{ applied: boolean; reason?: string }> = async () => ({
+      applied: true,
+    });
+    (
+      h.runner as unknown as {
+        setModel: (sessionId: string, model: string) => Promise<{ applied: boolean; reason?: string }>;
+      }
+    ).setModel = async (_sessionId, model) => {
+      setModelCalls.push(model);
+      return setModelBehavior(model);
+    };
+    await h.orch.handleUserMessage("cli", "boot");
+    await h.orch.idle();
+
+    // 3. Backend returns { applied: false } -> no success claim, no persistence.
+    persistCalls.length = 0;
+    setModelBehavior = async () => ({ applied: false, reason: "unsupported option" });
+    const notApplied = await h.orch.handleCommand("cli", "/model other-model");
+    expect(notApplied.ok).toBe(false);
+    expect(notApplied.text).not.toContain("✓ Hub model switched");
+    expect(notApplied.text).toContain("unsupported option");
+    expect(persistCalls).toEqual([]);
+
+    // 4. Persistence fails after live switch -> rolls back to prevModel and reports it.
+    setModelCalls.length = 0;
+    persistResult = { ok: false, error: "readonly" };
+    setModelBehavior = async () => ({ applied: true });
+    const rbOk = await h.orch.handleCommand("cli", "/model gemini-4-hydrogen-high");
+    expect(rbOk.ok).toBe(false);
+    expect(setModelCalls).toEqual(["gemini-4-hydrogen-high", "gemini-4-hydrogen-medium"]);
+    expect(rbOk.text).toContain("rolled back to gemini-4-hydrogen-medium");
+
+    // 5. Persistence fails and rollback throws -> reports temporary divergence.
+    setModelCalls.length = 0;
+    let callNum = 0;
+    setModelBehavior = async () => {
+      callNum += 1;
+      if (callNum === 2) throw new Error("rollback boom");
+      return { applied: true };
+    };
+    const rbFail = await h.orch.handleCommand("cli", "/model gemini-4-hydrogen-high");
+    expect(rbFail.ok).toBe(false);
+    expect(rbFail.text).toContain("temporarily diverges");
+
+    // 6. Rejects /model while a turn is pumping (busy).
+    const turnPromise = h.orch.handleUserMessage("cli", "slow turn");
+    await turnPromise;
+    await pollUntil(() => h.runner.prompts.length >= 2);
+    const busy = await h.orch.handleCommand("cli", "/model gemini-4-hydrogen-low");
+    expect(busy.ok).toBe(false);
+    expect(busy.reason).toBe("busy");
+    await h.orch.handleCommand("cli", "/stop");
+    await h.orch.idle();
+
+    // 7. updateSecrets masks newly rotated secrets in both chat messages and approvals.
+    h.orch.updateSecrets(["ROTATED_HUB_SECRET_77"]);
+    h.orch.postSystemMessage("leak ROTATED_HUB_SECRET_77");
+    const lastMsg = h.events.filter((e) => e.type === "message").at(-1) as Extract<HubEvent, { type: "message" }>;
+    expect(lastMsg.message.content).not.toContain("ROTATED_HUB_SECRET_77");
+    expect(lastMsg.message.content).toContain("[REDACTED]");
+    const pending = h.orch.approvalBroker.register({
+      taskId: null,
+      title: "cmd ROTATED_HUB_SECRET_77",
+      kind: "tool",
+      preview: "preview ROTATED_HUB_SECRET_77",
+    });
+    expect(pending.title).not.toContain("ROTATED_HUB_SECRET_77");
+    expect(pending.preview).not.toContain("ROTATED_HUB_SECRET_77");
   });
 });

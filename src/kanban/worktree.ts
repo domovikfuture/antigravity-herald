@@ -6,9 +6,10 @@
 // inherited by git or its credential helpers. Pushes never use --force and are
 // refused outright for default-looking branch names.
 
-import { mkdirSync, realpathSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, realpathSync, statSync } from "node:fs";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { buildSafeAcpEnv } from "../acp/env";
+import { redactSecrets } from "../redact";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -41,6 +42,7 @@ export interface GitRunResult {
   exitCode: number;
   stdout: string;
   stderr: string;
+  stdoutTruncated?: boolean;
 }
 
 // ---------------------------------------------------------------------------
@@ -58,7 +60,11 @@ function gitEnv(): Record<string, string> {
 }
 
 /** Runs one `git` command in `cwd`, returning exit code and captured output. */
-export async function runGit(cwd: string, args: string[]): Promise<GitRunResult> {
+export async function runGit(
+  cwd: string,
+  args: string[],
+  opts?: { maxStdoutBytes?: number },
+): Promise<GitRunResult> {
   const proc = Bun.spawn(["git", ...args], {
     cwd,
     env: gitEnv(),
@@ -66,12 +72,61 @@ export async function runGit(cwd: string, args: string[]): Promise<GitRunResult>
     stderr: "pipe",
     stdin: "ignore",
   });
+  const maxStdoutBytes = opts?.maxStdoutBytes;
+  if (maxStdoutBytes === undefined) {
+    const [stdout, stderr] = await Promise.all([
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+    ]);
+    const exitCode = await proc.exited;
+    return { exitCode, stdout, stderr };
+  }
+
+  const limit = Math.max(0, maxStdoutBytes);
+  let stdoutTruncated = false;
+  const readStdoutBounded = async (): Promise<string> => {
+    const reader = proc.stdout.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value === undefined || value.byteLength === 0) continue;
+        const remaining = limit - total;
+        if (value.byteLength > remaining) {
+          if (remaining > 0) {
+            chunks.push(value.subarray(0, remaining));
+            total += remaining;
+          }
+          stdoutTruncated = true;
+          try {
+            proc.kill();
+          } catch {
+            // Process already exited.
+          }
+          void reader.cancel().catch(() => {});
+          break;
+        }
+        chunks.push(value);
+        total += value.byteLength;
+      }
+    } finally {
+      try {
+        reader.releaseLock();
+      } catch {
+        // Reader may already be released or cancelled.
+      }
+    }
+    return Buffer.concat(chunks, total).toString("utf8");
+  };
+
   const [stdout, stderr] = await Promise.all([
-    new Response(proc.stdout).text(),
-    new Response(proc.stderr).text(),
+    readStdoutBounded(),
+    new Response(proc.stderr).text().catch(() => ""),
   ]);
   const exitCode = await proc.exited;
-  return { exitCode, stdout, stderr };
+  return { exitCode, stdout, stderr, stdoutTruncated };
 }
 
 /** Like runGit but throws a descriptive error on non-zero exit. */
@@ -267,7 +322,8 @@ async function ensureLocalExclude(repoPath: string, pattern: string): Promise<vo
 export async function getDiffAndCommits(
   worktreePath: string,
   baseRef: string,
-): Promise<{ diff: string; commits: string[]; dirtyFiles: string[] }> {
+  opts?: { maxDiffBytes?: number },
+): Promise<{ diff: string; commits: string[]; dirtyFiles: string[]; diffTruncated?: boolean }> {
   const mergeBase = await runGit(worktreePath, ["merge-base", baseRef, "HEAD"]);
   const range =
     mergeBase.exitCode === 0 && mergeBase.stdout.trim().length > 0
@@ -283,8 +339,13 @@ export async function getDiffAndCommits(
           .filter((line) => line.length > 0)
       : [];
 
-  const diff = await runGit(worktreePath, ["diff", `${baseRef}...HEAD`]);
-  const diffText = diff.exitCode === 0 ? diff.stdout : "";
+  const diff = await runGit(
+    worktreePath,
+    ["diff", `${baseRef}...HEAD`],
+    opts?.maxDiffBytes !== undefined ? { maxStdoutBytes: opts.maxDiffBytes } : undefined,
+  );
+  const diffTruncated = diff.stdoutTruncated === true;
+  const diffText = diff.exitCode === 0 || diffTruncated ? diff.stdout : "";
 
   const status = await runGit(worktreePath, ["status", "--porcelain"]);
   const dirtyFiles =
@@ -295,7 +356,93 @@ export async function getDiffAndCommits(
           .filter((line) => line.length > 0)
       : [];
 
-  return { diff: diffText, commits, dirtyFiles };
+  return { diff: diffText, commits, dirtyFiles, ...(diffTruncated ? { diffTruncated: true } : {}) };
+}
+
+export interface TaskDiffSnapshot {
+  available: boolean;
+  reason?: string;
+  branch: string | null;
+  baseBranch: string;
+  diff: string;
+  truncated: boolean;
+  commits: string[];
+  dirtyFiles: string[];
+}
+
+const DIFF_REDACT_MARGIN_BYTES = 4096;
+
+/** Captures a bounded read-only diff snapshot for an existing task worktree. */
+export async function getTaskDiffSnapshot(
+  worktreePath: string,
+  defaultBranch: string,
+  maxDiffChars = 120_000,
+  secretValues: string[] = [],
+): Promise<TaskDiffSnapshot> {
+  const redact = (value: string): string => redactSecrets(value, secretValues);
+  const unavailable = (reason: string): TaskDiffSnapshot => ({
+    available: false,
+    reason: redact(reason).slice(0, 500),
+    branch: null,
+    baseBranch: defaultBranch,
+    diff: "",
+    truncated: false,
+    commits: [],
+    dirtyFiles: [],
+  });
+  try {
+    if (!existsSync(worktreePath) || !statSync(worktreePath).isDirectory()) {
+      return unavailable("worktree_missing");
+    }
+    const head = await runGit(worktreePath, ["rev-parse", "--abbrev-ref", "HEAD"]);
+    if (head.exitCode !== 0) {
+      const detail = head.stderr.trim() || head.stdout.trim() || "not_a_git_worktree";
+      return unavailable(detail);
+    }
+    const rawBranch = head.stdout.trim();
+    const branch = rawBranch.length > 0 ? redact(rawBranch) : null;
+    const baseCheck = await runGit(worktreePath, ["rev-parse", "--verify", "--quiet", defaultBranch]);
+    if (baseCheck.exitCode !== 0) {
+      return {
+        available: false,
+        reason: "base_branch_missing",
+        branch,
+        baseBranch: defaultBranch,
+        diff: "",
+        truncated: false,
+        commits: [],
+        dirtyFiles: [],
+      };
+    }
+    const limit = Math.max(0, maxDiffChars);
+    const maxSecretLen = secretValues.reduce((max, s) => Math.max(max, s.length), 0);
+    const margin = Math.max(DIFF_REDACT_MARGIN_BYTES, maxSecretLen);
+    const { diff: rawDiff, commits: rawCommits, dirtyFiles: rawDirtyFiles, diffTruncated } = await getDiffAndCommits(
+      worktreePath,
+      defaultBranch,
+      { maxDiffBytes: limit + margin },
+    );
+    let redactedDiff = redact(rawDiff);
+    if (diffTruncated === true && maxSecretLen > 0) {
+      // Guard against a secret straddling the pre-redaction byte boundary even if
+      // earlier redactions shrank the output below `limit`.
+      const safeEnd = Math.max(0, redactedDiff.length - maxSecretLen);
+      redactedDiff = redactedDiff.slice(0, safeEnd);
+    }
+    const truncated = diffTruncated === true || redactedDiff.length > limit;
+    const diff = redactedDiff.length > limit ? redactedDiff.slice(0, limit) : redactedDiff;
+    return {
+      available: true,
+      branch,
+      baseBranch: defaultBranch,
+      diff,
+      truncated,
+      commits: rawCommits.map(redact),
+      dirtyFiles: rawDirtyFiles.map(redact),
+    };
+  } catch (err) {
+    return unavailable(err instanceof Error ? err.message : String(err));
+  }
 }
 
 // ---------------------------------------------------------------------------

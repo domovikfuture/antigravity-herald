@@ -7,6 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] — 2026-12-29
+
+Worker live activity & worktree diff viewer, 4-mode permissions with read-only AI supervisor, live /model & hot-reload, and configurable ACP backend.
+
+### Added
+
+- **Worker live activity stream & instant cancel**: `runTaskPipeline` now emits redacted `TaskActivityEvent` updates (stage transitions, worker/judge tool calls, throttled `text_delta` excerpts, and judge verdicts) buffered in `KanbanDispatcher` (100 events/task, 20 recent tasks) and broadcast over WebSocket (`task_activity`). `GET /api/status` includes live `phase`/`lastTool`/`lastActivityAt`, `GET /api/tasks/:id` returns recent `activity`, and `POST /api/tasks/:id/cancel` immediately aborts the in-flight worker without overwriting `cancelled` with `failed`.
+- **Worktree diff viewer in Web UI & `/task watch` in TUI**: new bearer-authenticated `GET /api/tasks/:id/diff` endpoint (`getTaskDiffSnapshot`) with redacted, truncated unified diff, commits, and dirty files; Web UI task drawer renders live activity (updating in place) and syntax-highlighted XSS-safe worktree diffs; TUI footer displays live worker progress and adds `/task watch <id>` / `/task unwatch`.
+- **Model validation in `herald doctor` & live `/model` switch**: 17th doctor check `models` validates all 6 configured role models (`hub`, `worker`, `complexWorker`, `judge`, `reflector`, `curator`) against the agent's advertised `availableModels` with closest-match suggestions (e.g. `gemini-4-hydrogen` → `gemini-4-hydrogen-low`); new `/model` chat command (in orchestrator, TUI palette, and Web UI `/` popover) inspects roles/available models and switches the hub model via ACP `session/set_config_option` before persisting to `config.json`.
+- **Unified hot-reload (`POST /api/reload` & `herald reload`)**: atomically re-reads `config.json`, re-resolves MCP servers, and reloads `cronJobs` without dropping active chat sessions; updates live `models`, `projects`, `mcpCount`, and `GET /api/status` metadata; `herald mcp` mutations and `herald project add` now trigger best-effort `POST /api/reload`.
+- **Configurable ACP backend (`acp.command`)**: supports running any stdio ACP agent command (default `["agy", "acp", "--stdio"]`), strictly rejecting `--dangerously-skip-permissions` anywhere in any argument, gracefully warning when non-`agy` backends omit `configOptions`/`session/set_config_option`, and validating the configured binary + handshake in `herald doctor`.
+- **4-layer Permissions System & 4 Guardrail Modes (`auto`, `workspace`, `supervised-shell`, `strict`)**:
+  - Per-project `guardrails` overrides (`mergeGuardrails` unions arrays so global `denyPatterns` can never be weakened).
+  - External read allowlist (`allowedReadPaths`, symlink-safe and `~/`-expanded for read/search tools only), explicit command allowlist (`allowCommandPatterns`, never bypassing `denyPatterns` or `requireApprovalPatterns`), and `mcpPolicy` (`server:tool` > `server` > `*`).
+  - **`auto` mode + read-only fail-closed AI Supervisor** (`src/acp/supervisor.ts`): grey-zone requests outside the workspace are evaluated by a fresh read-only runner (with `mcpServers: []`, tool permissions denied, explicit anti-prompt-injection delimiters, and fail-closed `escalate` on timeout/error/malformed JSON) and logged to `task_events` + live activity. A built-in hard floor (`AUTO_REQUIRE_HUMAN_PATTERNS`: `git push --delete`, refspec deletion, `npm publish`, `kubectl delete`, `terraform destroy`, `sudo`, `chmod -R 777`, dangerous `rm -rf`) ALWAYS routes straight to a human.
+  - Scoped approvals (`Approve once` / `Allow for session` / `Always allow` / `Deny`) with exact `Reason:` and `Rule:` lines across TUI, Web UI, Telegram, and `/approve <id> [--session|--always]`.
+  - New `herald permissions` CLI (`list`, `set-mode`, `allow-path`, `remove-path`, `allow-cmd`, `remove-cmd`, `mcp`).
+
+### Changed
+
+- **Release workflow resilience** (`.github/workflows/release.yml`): `build darwin-arm64` now uses `macos-15` instead of congested `macos-latest`, and `release` runs on `ubuntu-latest` (with a Darwin guard inside the signing step when Apple signing secrets are configured).
+- `AgyAcpRunner` default `clientInfo.version` now uses `CLI_VERSION` instead of a hardcoded `"0.1.0"`.
+
+### Fixed
+
+- **macOS `launchd` reinstall race**: `herald service install` now polls `launchctl print` after `bootout` until the old job unloads, and `install` / `start` / `restart` share `bootstrapWithRetry` to retry transient `Bootstrap failed: 5: Input/output error` responses with backoff.
+- **v0.4.0 review hardenings**: bounded streaming `git diff` reader with secret redaction *before* truncation and `base_branch_missing` detection; live secret/config propagation across `orchestrator`, `dispatcher`, `ApprovalBroker`, and `CronScheduler` on `POST /api/reload`; `setModel()` returns `{ applied, reason }`, rejects mid-turn switches, rolls back on persistence failure, and clears `sessionModelMeta` on close; cancelled tasks skip `worktree`/`session`/`push`/`finalizer` and `defaultRunFinalizer` honors `AbortSignal`; Web UI merges live activity on drawer open, evicts old activity buffers past 20 tasks, resets activity on lock, and guards diff loads with a monotonic request ID.
+- **Final security review & Linux abort hardenings**: unconditional `permissionPolicy: "deny_all"` on `judgeRunner` and `supervisor` runners, dynamic `setWorkspaceRoot()` after worktree creation, expanded `SHELL_CHAIN_RE` (blocking standalone `&`, `>`, `<`, `<(`, `>(`) and unsafe command prefixes plus split-flag `rm` hard-floor patterns, monotonic `mcpPolicy` merge (`allow < ask < deny`), supervisor prompt delimiter neutralization & secret redaction before truncation, secret-safe diff tail trimming on truncation, live `updateSecrets()` propagation to `AgyAcpRunner` and `TelegramChannel` on reload, and process-group termination (`detached: true` + `process.kill(-pid, ...)` with `SIGKILL` escalation) in `defaultRunFinalizer` for Linux `dash` compatibility.
+
 ## [0.3.0] — 2026-12-28
 
 Inline scrollback Terminal TUI, embedded local Web UI, MCP server management, and Kanban lifecycle fixes.

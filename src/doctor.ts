@@ -12,10 +12,12 @@
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import * as path from "node:path";
 import { Database } from "bun:sqlite";
-import { appConfigSchema, ConfigError, loadConfig, loadSecrets, type AppConfig, type McpServerConfig } from "./config";
+import { appConfigSchema, ConfigError, DEFAULT_ACP_COMMAND, loadConfig, loadSecrets, type AppConfig, type McpServerConfig } from "./config";
 import { compareSemver, resolveNode24BinDir } from "./acp/env";
 import { formatMcpVarStatus, mergeMcpServers } from "./acp/mcp";
-import { AgyAcpRunner, type AgyAcpRunnerOptions } from "./acp/runner";
+import { AgyAcpRunner, extractAvailableModelIds, type AgyAcpRunnerOptions } from "./acp/runner";
+
+export { extractAvailableModelIds };
 import { createRedactingLaunchctlRunner, readLaunchdServiceState, type LaunchdServiceState } from "./service/launchd";
 import { createRedactingSystemctlRunner, readSystemdServiceState, type SystemdServiceState } from "./service/systemd";
 import { redactSecrets, secretValuesOf } from "./redact";
@@ -47,7 +49,7 @@ import { loadSkillCatalog, type SkillProblem, type SkillRecord, type SkillRoot }
 export type CheckStatus = "ok" | "warn" | "fail" | "skip";
 
 export interface DoctorCheck {
-  /** Stable machine id (bun, node24, agy-binary, agy-acp, config, projects, cron, env-perms, hooks, memory, skills, curator, telegram, sqlite, launchd|systemd, mcp). */
+  /** Stable machine id (bun, node24, agy-binary, agy-acp, config, projects, cron, env-perms, hooks, memory, skills, curator, telegram, sqlite, launchd|systemd, mcp, models). */
   id: string;
   /** Human label. */
   label: string;
@@ -285,35 +287,70 @@ function checkNode24(opts: DoctorOptions): DoctorCheck {
   return { id: "node24", label: "Node >= 24", status: "ok", summary: `Node >= 24 resolved to ${binDir}` };
 }
 
-function checkAgyBinary(opts: DoctorOptions): { check: DoctorCheck; agyPath: string | null } {
-  const agyPath = opts.locateAgy !== undefined ? opts.locateAgy(opts.env) : locateOnPath("agy", opts.env);
+function isDefaultAcpCommand(command: readonly string[]): boolean {
+  return (
+    command.length === DEFAULT_ACP_COMMAND.length &&
+    command.every((part, idx) => part === DEFAULT_ACP_COMMAND[idx])
+  );
+}
+
+function checkAgyBinary(
+  opts: DoctorOptions,
+  acpCommand: readonly string[] = DEFAULT_ACP_COMMAND,
+): { check: DoctorCheck; agyPath: string | null } {
+  const bin = acpCommand[0] ?? "agy";
+  const isCustom = bin !== "agy";
+  const label = isCustom ? `ACP binary (${bin})` : "agy CLI";
+  let agyPath: string | null = null;
+  if (path.isAbsolute(bin)) {
+    try {
+      const st = statSync(bin);
+      agyPath = st.isFile() ? bin : null;
+    } catch {
+      agyPath = null;
+    }
+  } else if (bin === "agy" && opts.locateAgy !== undefined) {
+    agyPath = opts.locateAgy(opts.env);
+  } else {
+    agyPath = locateOnPath(bin, opts.env);
+  }
   if (agyPath === null) {
     return {
       check: {
         id: "agy-binary",
-        label: "agy CLI",
+        label,
         status: "fail",
-        summary: "`agy` was not found on PATH",
-        fix: "Install the Antigravity CLI and make sure `agy` is on PATH (verify with `which agy`).",
+        summary: path.isAbsolute(bin)
+          ? `\`${bin}\` was not found or is not a file`
+          : `\`${bin}\` was not found on PATH`,
+        fix: isCustom
+          ? `Check \`acp.command\` in config.json and make sure \`${bin}\` exists and is executable.`
+          : "Install the Antigravity CLI and make sure `agy` is on PATH (verify with `which agy`).",
       },
       agyPath: null,
     };
   }
-  return { check: { id: "agy-binary", label: "agy CLI", status: "ok", summary: `agy found at ${agyPath}` }, agyPath };
+  return { check: { id: "agy-binary", label, status: "ok", summary: `${bin} found at ${agyPath}` }, agyPath };
 }
 
 async function checkAcpHandshake(
   opts: DoctorOptions,
   secretValues: string[],
   agyAvailable: boolean,
-): Promise<{ check: DoctorCheck; mcpCapabilities?: { http?: boolean; sse?: boolean } }> {
+  acpCommand: readonly string[] = DEFAULT_ACP_COMMAND,
+): Promise<{ check: DoctorCheck; mcpCapabilities?: { http?: boolean; sse?: boolean }; models?: unknown }> {
+  const effectiveCommand = opts.acpCommand ?? [...acpCommand];
+  const commandDisplay = effectiveCommand.join(" ");
+  const isDefault = isDefaultAcpCommand(effectiveCommand);
+  const label = isDefault ? "agy acp handshake" : `ACP handshake (${effectiveCommand[0] ?? "acp"})`;
   if (!agyAvailable) {
-    return { check: { id: "agy-acp", label: "agy acp handshake", status: "skip", summary: "skipped: agy CLI not found" } };
+    const missingLabel = isDefaultAcpCommand(acpCommand) ? "agy CLI" : `ACP binary (${acpCommand[0] ?? "acp"})`;
+    return { check: { id: "agy-acp", label, status: "skip", summary: `skipped: ${missingLabel} not found` } };
   }
   const run = opts.runAcpHandshake ?? ((inner) => defaultAcpHandshake(inner));
   let result: AcpHandshakeResult;
   try {
-    result = await run({ cwd: opts.homeDir, secretValues, ...(opts.acpCommand !== undefined ? { command: opts.acpCommand } : {}) });
+    result = await run({ cwd: opts.homeDir, secretValues, command: effectiveCommand });
   } catch (err) {
     result = { ok: false, error: errorMessage(err) };
   }
@@ -323,8 +360,9 @@ async function checkAcpHandshake(
       result.models !== undefined ? `models: ${JSON.stringify(result.models).slice(0, 400)}` : "models: (not reported)",
     ].join("\n");
     return {
-      check: { id: "agy-acp", label: "agy acp handshake", status: "ok", summary: "live `agy acp --stdio` initialize + session/new succeeded", detail },
+      check: { id: "agy-acp", label, status: "ok", summary: `live \`${commandDisplay}\` initialize + session/new succeeded`, detail },
       ...(result.mcpCapabilities !== undefined ? { mcpCapabilities: result.mcpCapabilities } : {}),
+      ...(result.models !== undefined ? { models: result.models } : {}),
     };
   }
   const detail = [result.error !== undefined ? `error: ${result.error}` : "", result.stderrTail !== undefined && result.stderrTail.trim().length > 0 ? `stderr tail: ${result.stderrTail.trim()}` : ""]
@@ -333,11 +371,13 @@ async function checkAcpHandshake(
   return {
     check: {
       id: "agy-acp",
-      label: "agy acp handshake",
+      label,
       status: "fail",
-      summary: "`agy acp --stdio` did not complete the initialize/session handshake",
+      summary: `\`${commandDisplay}\` did not complete the initialize/session handshake`,
       ...(detail.length > 0 ? { detail } : {}),
-      fix: "Run `agy` once in a terminal to finish first-run setup/login, then try `agy acp --stdio` by hand and re-run `herald doctor`.",
+      fix: isDefault
+        ? "Run `agy` once in a terminal to finish first-run setup/login, then try `agy acp --stdio` by hand and re-run `herald doctor`."
+        : `Verify \`${commandDisplay}\` starts over stdio and speaks ACP protocol version 1, then re-run \`herald doctor\`.`,
     },
   };
 }
@@ -1295,6 +1335,105 @@ function checkMcp(
   return check;
 }
 
+const MODEL_ROLES = ["hub", "worker", "complexWorker", "judge", "reflector", "curator"] as const;
+
+/** Picks the closest available model ID for an unknown configured model ID. */
+function suggestModelId(configured: string, available: readonly string[]): string | null {
+  const target = configured.trim();
+  if (target.length === 0 || available.length === 0) return null;
+  const lower = target.toLowerCase();
+
+  const exactVariant = available.find((id) => id.startsWith(`${target}-`));
+  if (exactVariant !== undefined) return exactVariant;
+
+  const lowerVariant = available.find((id) => id.toLowerCase().startsWith(`${lower}-`));
+  if (lowerVariant !== undefined) return lowerVariant;
+
+  const prefixMatch = available.find((id) => id.toLowerCase().startsWith(lower));
+  if (prefixMatch !== undefined) return prefixMatch;
+
+  const reversePrefix = available.find((id) => lower.startsWith(`${id.toLowerCase()}-`));
+  if (reversePrefix !== undefined) return reversePrefix;
+
+  const substringMatch = available.find((id) => {
+    const candidate = id.toLowerCase();
+    return candidate.includes(lower) || lower.includes(candidate);
+  });
+  if (substringMatch !== undefined) return substringMatch;
+
+  const targetParts = lower.split("-").filter((part) => part.length > 0);
+  let best: string | null = null;
+  let bestShared = 0;
+  for (const id of available) {
+    const parts = id.toLowerCase().split("-").filter((part) => part.length > 0);
+    let shared = 0;
+    while (shared < targetParts.length && shared < parts.length && targetParts[shared] === parts[shared]) {
+      shared += 1;
+    }
+    if (shared > bestShared) {
+      bestShared = shared;
+      best = id;
+    }
+  }
+  if (best !== null && (bestShared >= 2 || (bestShared === 1 && targetParts[0]!.length >= 3))) {
+    return best;
+  }
+  return null;
+}
+
+/**
+ * Check #17 (`models`): validates all 6 configured model roles against the
+ * model list reported by the ACP handshake.
+ */
+export function checkModels(config: AppConfig | null, acpModels: unknown): DoctorCheck {
+  if (config === null) {
+    return { id: "models", label: "configured models", status: "skip", summary: "skipped: config.json invalid" };
+  }
+  const available = extractAvailableModelIds(acpModels);
+  if (available.length === 0) {
+    return {
+      id: "models",
+      label: "configured models",
+      status: "skip",
+      summary: "skipped: ACP handshake did not report available models",
+    };
+  }
+  const availableSet = new Set(available);
+  const unknown: Array<{ role: (typeof MODEL_ROLES)[number]; configured: string; suggestion: string | null }> = [];
+  for (const role of MODEL_ROLES) {
+    const configured = config.models[role];
+    if (!availableSet.has(configured)) {
+      unknown.push({ role, configured, suggestion: suggestModelId(configured, available) });
+    }
+  }
+  if (unknown.length === 0) {
+    return {
+      id: "models",
+      label: "configured models",
+      status: "ok",
+      summary: `all ${MODEL_ROLES.length} model roles valid (${available.length} available)`,
+    };
+  }
+  const detailLines = unknown.map((entry) =>
+    entry.suggestion !== null
+      ? `models.${entry.role}: "${entry.configured}" is not available (did you mean "${entry.suggestion}"?)`
+      : `models.${entry.role}: "${entry.configured}" is not available`,
+  );
+  const fixes = unknown.map((entry) =>
+    entry.suggestion !== null
+      ? `set models.${entry.role} to "${entry.suggestion}" in config.json`
+      : `set models.${entry.role} in config.json to one of: ${available.slice(0, 8).join(", ")}`,
+  );
+  return {
+    id: "models",
+    label: "configured models",
+    status: "warn",
+    summary: `${unknown.length} of ${MODEL_ROLES.length} model role(s) not in ACP availableModels`,
+    detail: `${detailLines.join("\n")}\navailable: ${available.join(", ")}`,
+    fix: [...new Set(fixes)].join("; "),
+  };
+}
+
 /** Runs every check in order; never throws (a throwing check becomes a fail). */
 export async function runDoctor(opts: DoctorOptions): Promise<DoctorResult> {
   // Secrets come from .env + daemon.token independently of config.json, so
@@ -1331,13 +1470,21 @@ export async function runDoctor(opts: DoctorOptions): Promise<DoctorResult> {
 
   add(await guarded("bun", "Bun runtime", () => checkBun(opts)));
   add(await guarded("node24", "Node >= 24", () => checkNode24(opts)));
-  const agy = await guarded("agy-binary", "agy CLI", () => checkAgyBinary(opts).check);
+  const acpCommand = config?.config.acp.command ?? [...DEFAULT_ACP_COMMAND];
+  const agyLabel = acpCommand[0] !== undefined && acpCommand[0] !== "agy" ? `ACP binary (${acpCommand[0]})` : "agy CLI";
+  const agy = await guarded("agy-binary", agyLabel, () => checkAgyBinary(opts, acpCommand).check);
   add(agy);
   let acpMcpCapabilities: { http?: boolean; sse?: boolean } | undefined;
+  let acpModels: unknown;
+  const effectiveAcpCommand = opts.acpCommand ?? acpCommand;
+  const acpLabel = isDefaultAcpCommand(effectiveAcpCommand)
+    ? "agy acp handshake"
+    : `ACP handshake (${effectiveAcpCommand[0] ?? "acp"})`;
   add(
-    await guarded("agy-acp", "agy acp handshake", async () => {
-      const acpCheck = await checkAcpHandshake(opts, secretValues, agy.status === "ok");
+    await guarded("agy-acp", acpLabel, async () => {
+      const acpCheck = await checkAcpHandshake(opts, secretValues, agy.status === "ok", acpCommand);
       acpMcpCapabilities = acpCheck.mcpCapabilities;
+      acpModels = acpCheck.models;
       return acpCheck.check;
     }),
   );
@@ -1366,6 +1513,9 @@ export async function runDoctor(opts: DoctorOptions): Promise<DoctorResult> {
     await guarded("mcp", "MCP servers", () =>
       checkMcp(opts, config?.config ?? null, secretRecord, acpMcpCapabilities),
     ),
+  );
+  add(
+    await guarded("models", "configured models", () => checkModels(config?.config ?? null, acpModels)),
   );
 
   return { checks, ok: checks.every((check) => check.status !== "fail") };

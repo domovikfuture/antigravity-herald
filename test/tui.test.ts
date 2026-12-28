@@ -224,7 +224,7 @@ describe("slash command catalog and matching", () => {
       expect(entry).toBeDefined();
       expect(entry!.description.length).toBeGreaterThan(3);
     }
-    expect(matchSlashCommands("/ta")).toEqual(["/tasks"]);
+    expect(matchSlashCommands("/ta")).toEqual(["/tasks", "/task"]);
     expect(matchSlashCommands("/ap")).toEqual(["/approve"]);
     expect(matchSlashCommands("/a")).toEqual(["/approve", "/a", "/attach"]);
     expect(matchSlashCommands("/")).toEqual([...TUI_SLASH_COMMANDS]);
@@ -389,6 +389,26 @@ describe("renderApprovalCard", () => {
     );
     for (const line of narrow) {
       expect(visibleWidth(line)).toBeLessThanOrEqual(28);
+    }
+  });
+
+  test("renders 4-row scoped card with Reason and Rule when suggestedRule is present", () => {
+    const scoped = {
+      ...makeApproval({ id: "ap_99", taskId: "t_9", preview: "bun test" }),
+      reason: "Supervised-shell mode requires approval\x1b[31m!",
+      suggestedRule: { kind: "command_prefix" as const, pattern: "^bun\\s+test(?:\\s|$)", label: "bun test" },
+    };
+    const lines = renderApprovalCard([scoped], 64, plainTheme, 2);
+    const joined = lines.join("\n");
+    expect(joined).not.toContain("\x1b");
+    expect(joined).toContain("Reason: Supervised-shell mode requires approval!");
+    expect(joined).toContain("Rule: cmd bun test");
+    expect(lines.some((l) => l.includes("  1. Approve once      (Enter / y)"))).toBe(true);
+    expect(lines.some((l) => l.includes("  2. Allow for session (s)"))).toBe(true);
+    expect(lines.some((l) => l.includes("❯ 3. Always allow      (a)"))).toBe(true);
+    expect(lines.some((l) => l.includes("  4. Deny              (n / Esc)"))).toBe(true);
+    for (const line of lines) {
+      expect(visibleWidth(line)).toBeLessThanOrEqual(64);
     }
   });
 });
@@ -1220,6 +1240,139 @@ describe("runTuiChat inline scrollback lifecycle", () => {
       expect(tty.input.pauseCalls).toBeGreaterThan(0);
       expect(tty.input.isPaused()).toBe(true);
       expect(tty.input.unrefCalls).toBeGreaterThan(0);
+    } finally {
+      await handle.close();
+      db.close();
+    }
+  });
+
+  test("catalog includes /task and footer displays live worker phase/tool", () => {
+    const entry = TUI_COMMAND_CATALOG.find((c) => c.cmd === "/task");
+    expect(entry).toBeDefined();
+    expect(entry?.needsArgs).toBe(true);
+
+    const dock = buildDockRows(
+      makeState({
+        busy: false,
+        activeTasks: [
+          {
+            id: "ESM-17135",
+            title: "Fix checkout flow",
+            projectSlug: "demo",
+            startedAt: 1000,
+            phase: "worker",
+            lastTool: "bun test",
+            lastActivityAt: 1072,
+          },
+        ],
+      }),
+      new MultiLineEditor(),
+      100,
+      24,
+      plainTheme,
+      { nowMs: 1_072_000 },
+    );
+    const footer = stripAnsi(dock.lines[dock.lines.length - 1] ?? "");
+    expect(footer).toContain("ESM-17135");
+    expect(footer).toContain("worker");
+    expect(footer).toContain("bun test");
+  });
+
+  test("/task watch streams live task_activity, auto-clears on done, and /task unwatch clears watch", async () => {
+    const db = openDatabase(":memory:");
+    const config = appConfigSchema.parse({
+      profile: "watch-test",
+      projects: [{ slug: "demo", paths: ["/tmp/demo"] }],
+    });
+    const orch = new HubOrchestrator({
+      db,
+      config,
+      secrets: [],
+      runnerFactory: () => makeFakeRunner(),
+      cwd: "/tmp/herald-tui-tests",
+      timeouts: { acpIdleTimeoutMs: 60, approvalTimeoutMs: 5000 },
+    });
+    const task = createTask(db, {
+      title: "Watched task",
+      body: "",
+      projectSlug: "demo",
+      workflow: "gated",
+    });
+    const activity = [
+      { taskId: task.id, phase: "worker" as const, kind: "tool_call" as const, summary: "initial check", timestamp: 1000 },
+    ];
+    const token = "tui-watch-token";
+    const handle: WsServerHandle = await startWsServer({
+      port: 0,
+      token,
+      orchestrator: orch,
+      db,
+      getTaskActivity: (id) => (id === task.id ? [...activity] : []),
+    });
+    const tty = createFakeTty(100, 24);
+    const runPromise = runTuiChat({
+      port: handle.port,
+      token,
+      profile: "watch-test",
+      input: tty.input as unknown as NodeJS.ReadableStream,
+      output: tty.output as unknown as NodeJS.WritableStream,
+      maxReconnectAttempts: 0,
+    });
+
+    try {
+      await pollUntil(() => stripAnsi(tty.getOutput()).includes("● connected"), 3000);
+      tty.input.write(`/task watch ${task.id}\r`);
+      await pollUntil(() => stripAnsi(tty.getOutput()).includes("initial check"), 3000);
+      expect(stripAnsi(tty.getOutput())).toContain(`watching ${task.id}`);
+
+      // Emit a live task_activity event via orchestrator (forwarder).
+      (orch as unknown as { emit: (e: unknown) => void }).emit({
+        type: "task_activity",
+        activity: {
+          taskId: task.id,
+          phase: "worker",
+          kind: "tool_call",
+          summary: "running bun test",
+          timestamp: 1005,
+        },
+      });
+      await pollUntil(() => stripAnsi(tty.getOutput()).includes("running bun test"), 3000);
+
+      // Unwatch clears watch so subsequent events are not printed.
+      tty.input.write("/task unwatch\r");
+      await pollUntil(() => stripAnsi(tty.getOutput()).includes(`stopped watching ${task.id}`), 3000);
+      (orch as unknown as { emit: (e: unknown) => void }).emit({
+        type: "task_activity",
+        activity: {
+          taskId: task.id,
+          phase: "worker",
+          kind: "tool_call",
+          summary: "should not appear after unwatch",
+          timestamp: 1010,
+        },
+      });
+
+      // Re-watch and auto-clear on done.
+      tty.input.write(`/task watch ${task.id}\r`);
+      await pollUntil(
+        () => stripAnsi(tty.getOutput()).split(`watching ${task.id} (/task unwatch to stop)`).length >= 3,
+        3000,
+      );
+      (orch as unknown as { emit: (e: unknown) => void }).emit({
+        type: "task_activity",
+        activity: {
+          taskId: task.id,
+          phase: "done",
+          kind: "stage",
+          summary: "Task done",
+          timestamp: 1015,
+        },
+      });
+      await pollUntil(() => stripAnsi(tty.getOutput()).includes("Task done"), 3000);
+      expect(stripAnsi(tty.getOutput())).not.toContain("should not appear after unwatch");
+
+      tty.input.write("/exit\r");
+      expect(await runPromise).toBe(CHAT_EXIT_OK);
     } finally {
       await handle.close();
       db.close();

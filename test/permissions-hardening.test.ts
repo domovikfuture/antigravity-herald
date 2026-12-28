@@ -18,10 +18,15 @@ import {
 } from "../src/acp/permissions";
 
 const guardrails: GuardrailsConfig = {
+  mode: "workspace",
   autoAllowReadInsideWorkspace: true,
   autoAllowSafeTools: ["read_file", "grep_search", "find_by_name"],
+  allowedReadPaths: [],
+  allowCommandPatterns: [],
+  mcpPolicy: {},
   requireApprovalPatterns: ["git\\s+push.*\\b(main|master)\\b", "DROP\\s+(TABLE|DATABASE)"],
   denyPatterns: ["--no-verify", "git\\s+push\\s+.*--force"],
+  supervisor: { timeoutSec: 20 },
 };
 
 function shell(command: string, extra: Partial<PermissionEvalInput> = {}): PermissionEvalInput {

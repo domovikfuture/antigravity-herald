@@ -7,6 +7,7 @@
 import * as path from "node:path";
 import type { HandleResult, HubEvent } from "../hub/orchestrator";
 import type { ApprovalRecord, TaskRecord, TaskStatus } from "../kanban/state";
+import { formatPermissionRuleLabel, type ApprovalScope, type PermissionRuleSpec } from "../acp/permissions";
 import {
   DEFAULT_MAX_ATTACHMENT_BYTES,
   type Attachment,
@@ -76,7 +77,15 @@ export interface TuiActiveTask {
   title: string;
   projectSlug: string;
   startedAt: number | null;
+  phase?: string;
+  lastTool?: string | null;
+  lastActivityAt?: number;
 }
+
+export type TuiApprovalRecord = ApprovalRecord & {
+  reason?: string;
+  suggestedRule?: PermissionRuleSpec | null;
+};
 
 export interface TuiState {
   profile: string;
@@ -93,7 +102,7 @@ export interface TuiState {
   telegramEnabled: boolean;
   counts: Partial<Record<TaskStatus, number>>;
   items: TuiItem[];
-  pendingApprovals: ApprovalRecord[];
+  pendingApprovals: TuiApprovalRecord[];
   busy: boolean;
   activeTool: string | null;
   activeToolStartedAtMs?: number | null;
@@ -113,6 +122,7 @@ export interface TuiCommandEntry {
 
 export const TUI_COMMAND_CATALOG: ReadonlyArray<TuiCommandEntry> = [
   { cmd: "/tasks", description: "Show Kanban board summary" },
+  { cmd: "/task", description: "Watch live worker output (/task watch <id> | unwatch)", needsArgs: true },
   { cmd: "/ui", description: "Open Web UI in browser" },
   { cmd: "/status", description: "Show live daemon & board summary" },
   { cmd: "/copy", description: "Copy last reply to clipboard" },
@@ -122,6 +132,7 @@ export const TUI_COMMAND_CATALOG: ReadonlyArray<TuiCommandEntry> = [
   { cmd: "/skills", description: "List loaded skills" },
   { cmd: "/loop", description: "Manage scheduled cron jobs", needsArgs: true },
   { cmd: "/search", description: "Search chat & task history", needsArgs: true },
+  { cmd: "/model", description: "Show or switch hub model" },
   { cmd: "/approve", description: "Approve pending action", needsArgs: true },
   { cmd: "/a", description: "Approve pending action (alias)", needsArgs: true },
   { cmd: "/deny", description: "Deny pending action", needsArgs: true },
@@ -501,11 +512,12 @@ export function formatNoticeBlock(
 }
 
 /**
- * Renders an interactive rounded bordered approval card with a 2-row selector
- * (`Approve once` / `Deny`). Returns `[]` when no approvals are pending.
+ * Renders an interactive rounded bordered approval card with either a 2-row
+ * selector (`Approve once` / `Deny`) or a 4-row scoped selector when a safe
+ * `suggestedRule` is attached. Returns `[]` when no approvals are pending.
  */
 export function renderApprovalCard(
-  approvals: ApprovalRecord[],
+  approvals: TuiApprovalRecord[],
   cols: number,
   theme: TuiTheme = createTheme(),
   selectedIndex = 0,
@@ -522,6 +534,13 @@ export function renderApprovalCard(
 
   if (safeCols >= 4) {
     const innerWidth = safeCols - 4;
+    if (typeof newest.reason === "string" && newest.reason.trim().length > 0) {
+      const safeReason = stripTerminalEscapes(newest.reason).replace(/\s+/g, " ").trim();
+      const reasonLine = `${theme.muted("Reason:")} ${theme.warn(safeReason)}`;
+      for (const line of wrapAnsiLine(reasonLine, innerWidth).slice(0, 2)) {
+        out.push(roundedBoxLine(line, safeCols, theme));
+      }
+    }
     const preview = stripTerminalEscapes(newest.preview).replace(/\s+/g, " ").trim();
     const previewText = preview.length > 0 ? `${theme.muted(safeId)} ${theme.dim("·")} ${theme.text(preview)}` : theme.muted(safeId);
     const wrappedPreview = wrapAnsiLine(previewText, innerWidth).slice(0, 3);
@@ -529,17 +548,41 @@ export function renderApprovalCard(
       out.push(roundedBoxLine(line, safeCols, theme));
     }
 
-    const sel = selectedIndex === 1 ? 1 : 0;
-    const row0 =
-      sel === 0
-        ? `${theme.sky("❯")} ${theme.bold(theme.success("1. Approve once   (Enter / y)"))}`
-        : `  ${theme.muted("1. Approve once   (Enter / y)")}`;
-    const row1 =
-      sel === 1
-        ? `${theme.sky("❯")} ${theme.bold(theme.error("2. Deny           (n / Esc)"))}`
-        : `  ${theme.muted("2. Deny           (n / Esc)")}`;
-    out.push(roundedBoxLine(row0, safeCols, theme));
-    out.push(roundedBoxLine(row1, safeCols, theme));
+    const rule = newest.suggestedRule ?? null;
+    if (rule !== null) {
+      const safeRule = stripTerminalEscapes(formatPermissionRuleLabel(rule)).replace(/\s+/g, " ").trim();
+      const ruleLine = `${theme.muted("Rule:")} ${theme.sky(safeRule)}`;
+      for (const line of wrapAnsiLine(ruleLine, innerWidth).slice(0, 2)) {
+        out.push(roundedBoxLine(line, safeCols, theme));
+      }
+      const sel = Math.max(0, Math.min(3, selectedIndex));
+      const rows: Array<{ label: string; style: (s: string) => string }> = [
+        { label: "1. Approve once      (Enter / y)", style: (s) => theme.bold(theme.success(s)) },
+        { label: "2. Allow for session (s)", style: (s) => theme.bold(theme.sky(s)) },
+        { label: "3. Always allow      (a)", style: (s) => theme.bold(theme.warn(s)) },
+        { label: "4. Deny              (n / Esc)", style: (s) => theme.bold(theme.error(s)) },
+      ];
+      for (let i = 0; i < rows.length; i++) {
+        const row = rows[i]!;
+        const line =
+          sel === i
+            ? `${theme.sky("❯")} ${row.style(row.label)}`
+            : `  ${theme.muted(row.label)}`;
+        out.push(roundedBoxLine(line, safeCols, theme));
+      }
+    } else {
+      const sel = selectedIndex === 1 ? 1 : 0;
+      const row0 =
+        sel === 0
+          ? `${theme.sky("❯")} ${theme.bold(theme.success("1. Approve once   (Enter / y)"))}`
+          : `  ${theme.muted("1. Approve once   (Enter / y)")}`;
+      const row1 =
+        sel === 1
+          ? `${theme.sky("❯")} ${theme.bold(theme.error("2. Deny           (n / Esc)"))}`
+          : `  ${theme.muted("2. Deny           (n / Esc)")}`;
+      out.push(roundedBoxLine(row0, safeCols, theme));
+      out.push(roundedBoxLine(row1, safeCols, theme));
+    }
   }
 
   out.push(roundedBottomBorder(safeCols, theme));
@@ -608,15 +651,28 @@ function buildFooterLine(
       task.startedAt !== null
         ? ` ${formatDuration(Math.max(0, nowMs - task.startedAt * 1000))}`
         : "";
-    parts.push(`${theme.sky("▶")} ${theme.muted(truncateAnsi(`${sanitizeSingleLine(task.title)}${elapsed}`, 24))}`);
+    const labelParts: string[] = [];
+    if (task.phase || task.lastTool) {
+      labelParts.push(sanitizeSingleLine(task.id));
+      if (task.phase) labelParts.push(sanitizeSingleLine(task.phase));
+      if (task.lastTool) labelParts.push(truncateAnsi(sanitizeSingleLine(task.lastTool), 22));
+    } else {
+      labelParts.push(sanitizeSingleLine(task.title));
+    }
+    const maxLabelWidth = Math.max(24, Math.floor(cols / 2));
+    parts.push(`${theme.sky("▶")} ${theme.muted(truncateAnsi(`${labelParts.join(" · ")}${elapsed}`, maxLabelWidth))}`);
   }
 
   if (state.queuedCount > 0) parts.push(theme.warn(`q:${state.queuedCount}`));
   if (state.attachments.length > 0) parts.push(theme.sky(`📎${state.attachments.length}`));
 
   const left = parts.join(` ${theme.dim("·")} `);
+  const hasScopedApproval =
+    approvalActive && (state.pendingApprovals[0]?.suggestedRule ?? null) !== null;
   const hints = approvalActive
-    ? "↑/↓ select · Enter confirm · y/n"
+    ? hasScopedApproval
+      ? "↑/↓ select · Enter confirm · y/s/a/n"
+      : "↑/↓ select · Enter confirm · y/n"
     : "Shift+Enter newline · Ctrl+O tools · /help";
   const leftWidth = visibleWidth(left);
   if (cols >= leftWidth + hints.length + 3) {
@@ -804,7 +860,7 @@ interface HistoryMessage {
   content: string;
 }
 
-function sortApprovalsNewestFirst(records: ApprovalRecord[]): ApprovalRecord[] {
+function sortApprovalsNewestFirst(records: TuiApprovalRecord[]): TuiApprovalRecord[] {
   return [...records].sort((a, b) => b.createdAt - a.createdAt || b.id.localeCompare(a.id));
 }
 
@@ -814,7 +870,9 @@ function mapPendingToRecord(approval: {
   preview: string;
   title: string;
   createdAt: number;
-}): ApprovalRecord {
+  reason?: string;
+  suggestedRule?: PermissionRuleSpec | null;
+}): TuiApprovalRecord {
   return {
     id: approval.approvalId,
     taskId: approval.taskId ?? "",
@@ -825,6 +883,8 @@ function mapPendingToRecord(approval: {
     resolvedBy: null,
     createdAt: approval.createdAt,
     resolvedAt: null,
+    ...(approval.reason !== undefined ? { reason: approval.reason } : {}),
+    ...(approval.suggestedRule !== undefined ? { suggestedRule: approval.suggestedRule } : {}),
   };
 }
 
@@ -923,6 +983,7 @@ export async function runTuiChat(opts: CliChatOptions): Promise<number> {
 
   let lastAssistantReply: string | null = null;
   let lastTurnToolCalls: TuiToolCall[] | null = null;
+  let watchedTaskId: string | null = null;
 
   let ws: WebSocket | null = null;
   let lastMessageId = 0;
@@ -1222,7 +1283,7 @@ export async function runTuiChat(opts: CliChatOptions): Promise<number> {
         state.counts = body.counts as Partial<Record<TaskStatus, number>>;
       }
       if (versionAtStart === approvalVersion && Array.isArray(body.pendingApprovals)) {
-        state.pendingApprovals = sortApprovalsNewestFirst(body.pendingApprovals as ApprovalRecord[]);
+        state.pendingApprovals = sortApprovalsNewestFirst(body.pendingApprovals as TuiApprovalRecord[]);
         syncApprovalSelection();
       }
       if (bannerCommitted) scheduleRender();
@@ -1264,12 +1325,21 @@ export async function runTuiChat(opts: CliChatOptions): Promise<number> {
     }
   };
 
-  const resolveApproval = async (allow: boolean, id: string): Promise<void> => {
+  const resolveApproval = async (
+    allow: boolean,
+    id: string,
+    scope: ApprovalScope = "once",
+  ): Promise<void> => {
     try {
+      const payload: { allow: boolean; source: string; scope?: ApprovalScope } = {
+        allow,
+        source: "cli",
+        scope,
+      };
       const res = await fetch(`http://${host}:${opts.port}/api/approvals/${encodeURIComponent(id)}`, {
         method: "POST",
         headers: { ...authHeaders, "content-type": "application/json" },
-        body: JSON.stringify({ allow, source: "cli" }),
+        body: JSON.stringify(payload),
       });
       if (cleanedUp) return;
       const { cols } = getSize();
@@ -1281,8 +1351,9 @@ export async function runTuiChat(opts: CliChatOptions): Promise<number> {
           approvalVersion += 1;
           state.pendingApprovals = state.pendingApprovals.filter((a) => a.id !== id);
           syncApprovalSelection();
+          const scopeSuffix = allow && scope !== "once" ? ` (${scope})` : "";
           commitLines(
-            formatNoticeBlock(allow ? `✓ approved ${id}` : `✕ denied ${id}`, cols, theme, "system"),
+            formatNoticeBlock(allow ? `✓ approved ${id}${scopeSuffix}` : `✕ denied ${id}`, cols, theme, "system"),
           );
           void fetchStatus();
         } else if (body?.reason === "already_resolved") {
@@ -1341,6 +1412,96 @@ export async function runTuiChat(opts: CliChatOptions): Promise<number> {
       ),
       "",
     ]);
+  };
+
+  const formatTaskActivityLine = (activity: {
+    phase: string;
+    summary: string;
+  }): string[] => {
+    const phase = sanitizeSingleLine(activity.phase);
+    const summary = sanitizeSingleLine(activity.summary);
+    const line = `  ${theme.sky("⚙")} ${theme.dim(`[${phase}]`)} ${theme.muted(summary)}`;
+    return [truncateAnsi(line, getSize().cols)];
+  };
+
+  const handleLocalTaskCommand = async (rawArgs: string): Promise<void> => {
+    const tokens = rawArgs.trim().split(/\s+/).filter((t) => t.length > 0);
+    const sub = (tokens[0] ?? "").toLowerCase();
+    const { cols } = getSize();
+
+    if (sub === "unwatch") {
+      if (watchedTaskId === null) {
+        commitLines(formatNoticeBlock("not watching any task", cols, theme, "system"));
+      } else {
+        const prev = watchedTaskId;
+        watchedTaskId = null;
+        commitLines(formatNoticeBlock(`stopped watching ${prev}`, cols, theme, "system"));
+      }
+      return;
+    }
+
+    if (sub === "watch") {
+      let targetId = tokens[1] ?? "";
+      if (targetId.length === 0) {
+        if ((state.activeTasks?.length ?? 0) === 1) {
+          targetId = state.activeTasks![0]!.id;
+        } else {
+          await fetchStatus();
+          if (cleanedUp) return;
+          if ((state.activeTasks?.length ?? 0) === 1) {
+            targetId = state.activeTasks![0]!.id;
+          } else {
+            commitLines(
+              formatNoticeBlock(
+                "usage: /task watch <id> | /task unwatch (no single active task found)",
+                cols,
+                theme,
+                "system",
+              ),
+            );
+            return;
+          }
+        }
+      }
+      try {
+        const res = await fetch(`http://${host}:${opts.port}/api/tasks/${encodeURIComponent(targetId)}`, {
+          headers: authHeaders,
+          signal: shutdownAbort.signal,
+        });
+        if (cleanedUp) return;
+        if (!res.ok) {
+          commitLines(
+            formatNoticeBlock(`failed to load task ${targetId} (HTTP ${res.status})`, cols, theme, "error"),
+          );
+          return;
+        }
+        const body = (await res.json()) as {
+          activity?: Array<{ taskId: string; phase: string; summary: string }>;
+        };
+        const recent = Array.isArray(body.activity) ? body.activity : [];
+        liveItemsCommitted = true;
+        const lines: string[] = [
+          ...formatNoticeBlock(`watching ${targetId} (/task unwatch to stop)`, cols, theme, "system"),
+        ];
+        for (const ev of recent.slice(-20)) {
+          lines.push(...formatTaskActivityLine(ev));
+        }
+        const latest = recent.length > 0 ? recent[recent.length - 1]! : null;
+        if (latest && (latest.phase === "done" || latest.phase === "failed" || latest.phase === "blocked")) {
+          watchedTaskId = null;
+        } else {
+          watchedTaskId = targetId;
+        }
+        commitLines(lines);
+      } catch {
+        if (!cleanedUp) {
+          commitLines(formatNoticeBlock(`failed to load task ${targetId}`, cols, theme, "error"));
+        }
+      }
+      return;
+    }
+
+    commitLines(formatNoticeBlock("usage: /task watch <id> | /task unwatch", cols, theme, "system"));
   };
 
   const handleLocalTasks = async (): Promise<void> => {
@@ -1459,7 +1620,7 @@ export async function runTuiChat(opts: CliChatOptions): Promise<number> {
         break;
       }
       case "approval":
-        await resolveApproval(parsed.allow, parsed.id);
+        await resolveApproval(parsed.allow, parsed.id, parsed.scope ?? "once");
         break;
       case "attach_usage":
         commitLines(formatNoticeBlock("usage: /attach <path>", getSize().cols, theme, "system"));
@@ -1508,6 +1669,11 @@ export async function runTuiChat(opts: CliChatOptions): Promise<number> {
         }
         if (lower === "/tasks") {
           await handleLocalTasks();
+          break;
+        }
+        if (/^\/task(?:\s+|$)/i.test(parsed.command.trim())) {
+          const rest = parsed.command.trim().slice("/task".length);
+          await handleLocalTaskCommand(rest);
           break;
         }
         if (lower === "/ui") {
@@ -1721,6 +1887,50 @@ export async function runTuiChat(opts: CliChatOptions): Promise<number> {
         void fetchStatus();
         break;
       }
+      case "task_activity": {
+        const act = event.activity;
+        const list = state.activeTasks ?? (state.activeTasks = []);
+        const idx = list.findIndex((t) => t.id === act.taskId);
+        if (idx >= 0) {
+          const prev = list[idx]!;
+          list[idx] = {
+            ...prev,
+            phase: act.phase,
+            lastTool: act.kind === "tool_call" ? act.summary : (prev.lastTool ?? null),
+            lastActivityAt: act.timestamp,
+          };
+        } else if (
+          act.phase === "worktree" ||
+          act.phase === "worker" ||
+          act.phase === "judge" ||
+          act.phase === "finalizer"
+        ) {
+          list.push({
+            id: act.taskId,
+            title: act.taskId,
+            projectSlug: "",
+            startedAt: act.timestamp,
+            phase: act.phase,
+            lastTool: act.kind === "tool_call" ? act.summary : null,
+            lastActivityAt: act.timestamp,
+          });
+        }
+        const isTerminal =
+          act.phase === "done" || act.phase === "failed" || act.phase === "blocked";
+        if (isTerminal) {
+          if (idx >= 0) list.splice(idx, 1);
+          void fetchStatus();
+        }
+        if (watchedTaskId === act.taskId) {
+          liveItemsCommitted = true;
+          commitLines(formatTaskActivityLine(act));
+          if (isTerminal) {
+            watchedTaskId = null;
+          }
+          return;
+        }
+        break;
+      }
       case "stopped": {
         const nowMs = Date.now();
         if (activeTurnItem !== null) {
@@ -1800,27 +2010,55 @@ export async function runTuiChat(opts: CliChatOptions): Promise<number> {
 
     // 1. Interactive bordered approval card shortcuts when composer is empty.
     if (approvalCardInteractive) {
-      const targetId = state.pendingApprovals[0]!.id;
-      if (key.type === "up" || key.type === "down") {
-        approvalSelectedIndex = approvalSelectedIndex === 0 ? 1 : 0;
+      const activeApproval = state.pendingApprovals[0]!;
+      const targetId = activeApproval.id;
+      const hasRule = (activeApproval.suggestedRule ?? null) !== null;
+      const optionCount = hasRule ? 4 : 2;
+      if (key.type === "up") {
+        approvalSelectedIndex = (approvalSelectedIndex - 1 + optionCount) % optionCount;
+        scheduleRender();
+        return;
+      }
+      if (key.type === "down") {
+        approvalSelectedIndex = (approvalSelectedIndex + 1) % optionCount;
         scheduleRender();
         return;
       }
       if (key.type === "enter") {
-        void resolveApproval(approvalSelectedIndex === 0, targetId);
+        if (hasRule) {
+          if (approvalSelectedIndex === 0) void resolveApproval(true, targetId, "once");
+          else if (approvalSelectedIndex === 1) void resolveApproval(true, targetId, "session");
+          else if (approvalSelectedIndex === 2) void resolveApproval(true, targetId, "always");
+          else void resolveApproval(false, targetId, "once");
+        } else {
+          void resolveApproval(approvalSelectedIndex === 0, targetId, "once");
+        }
         return;
       }
       if (key.type === "escape") {
-        void resolveApproval(false, targetId);
+        void resolveApproval(false, targetId, "once");
         return;
       }
       if (key.type === "text" && key.text.length === 1) {
         if (key.text === "1" || key.text === "y" || key.text === "Y") {
-          void resolveApproval(true, targetId);
+          void resolveApproval(true, targetId, "once");
           return;
         }
-        if (key.text === "2" || key.text === "n" || key.text === "N") {
-          void resolveApproval(false, targetId);
+        if (hasRule && (key.text === "2" || key.text === "s" || key.text === "S")) {
+          void resolveApproval(true, targetId, "session");
+          return;
+        }
+        if (hasRule && (key.text === "3" || key.text === "a" || key.text === "A")) {
+          void resolveApproval(true, targetId, "always");
+          return;
+        }
+        if (
+          (!hasRule && key.text === "2") ||
+          (hasRule && key.text === "4") ||
+          key.text === "n" ||
+          key.text === "N"
+        ) {
+          void resolveApproval(false, targetId, "once");
           return;
         }
       }

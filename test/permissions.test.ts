@@ -1,17 +1,28 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
-import type { GuardrailsConfig } from "../src/config";
+import { appConfigSchema, mergeGuardrails, type GuardrailsConfig } from "../src/config";
+import { openDatabase } from "../src/db";
+import { ApprovalBroker } from "../src/kanban/worker";
+import { HubOrchestrator } from "../src/hub/orchestrator";
+import { persistGuardrailRuleToConfig } from "../src/daemon";
+import type { AgentRunner } from "../src/acp/runner";
 import {
+  AUTO_REQUIRE_HUMAN_PATTERNS,
   evaluatePermissionRequest,
+  extractMcpToolKey,
   extractPaths,
   formatPermissionPreview,
+  formatPermissionRuleLabel,
   isPathInsideWorkspace,
   isReadToolKind,
+  isSupervisorEligible,
   isWriteToolKind,
   pickPermissionOption,
+  suggestRuleForRequest,
   type PermissionEvalInput,
+  type PermissionRuleSpec,
 } from "../src/acp/permissions";
 
 // ---------------------------------------------------------------------------
@@ -20,14 +31,19 @@ import {
 
 /** Guardrails used by every test; clone/override per test as needed. */
 const baseGuardrails: GuardrailsConfig = {
+  mode: "workspace",
   autoAllowReadInsideWorkspace: true,
   autoAllowSafeTools: ["read_file", "grep_search", "find_by_name"],
+  allowedReadPaths: [],
+  allowCommandPatterns: [],
+  mcpPolicy: {},
   requireApprovalPatterns: [
     "git\\s+push.*\\b(main|master)\\b",
     "prisma\\s+migrate\\s+reset",
     "DROP\\s+(TABLE|DATABASE)",
   ],
   denyPatterns: ["--no-verify", "git\\s+push\\s+.*--force"],
+  supervisor: { timeoutSec: 20 },
 };
 
 const WORKSPACE = "/work/repo";
@@ -412,5 +428,774 @@ describe("skill CLI permission surface", () => {
 
     const write = evaluatePermissionRequest(shellInput(`cat > ${skillPath}`), baseGuardrails, { workspaceRoot: worktree });
     expect(write.decision).toBe("ask");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// v0.4.0 4-layer permissions system
+// ---------------------------------------------------------------------------
+
+describe("v0.4.0 guardrails schema & mergeGuardrails", () => {
+  test("schema defaults stay backwards-compatible", () => {
+    const cfg = appConfigSchema.parse({});
+    expect(cfg.guardrails.mode).toBe("workspace");
+    expect(cfg.guardrails.allowedReadPaths).toEqual([]);
+    expect(cfg.guardrails.allowCommandPatterns).toEqual([]);
+    expect(cfg.guardrails.mcpPolicy).toEqual({});
+  });
+
+  test("mergeGuardrails unions arrays and never removes global denyPatterns", () => {
+    const base: GuardrailsConfig = {
+      ...baseGuardrails,
+      mode: "workspace",
+      allowedReadPaths: ["/shared/docs"],
+      allowCommandPatterns: ["^bun\\s+test(?:\\s|$)"],
+      mcpPolicy: { "*": "ask", github: "ask" },
+    };
+    const merged = mergeGuardrails(base, {
+      mode: "strict",
+      autoAllowReadInsideWorkspace: false,
+      allowedReadPaths: ["/shared/docs", "/shared/specs"],
+      allowCommandPatterns: ["^cargo\\s+test(?:\\s|$)"],
+      mcpPolicy: { github: "allow", "github:delete_repo": "deny" },
+      denyPatterns: ["custom-deny"],
+    });
+    expect(merged.mode).toBe("strict");
+    expect(merged.autoAllowReadInsideWorkspace).toBe(false);
+    expect(merged.allowedReadPaths).toEqual(["/shared/docs", "/shared/specs"]);
+    expect(merged.allowCommandPatterns).toEqual(["^bun\\s+test(?:\\s|$)", "^cargo\\s+test(?:\\s|$)"]);
+    expect(merged.mcpPolicy).toEqual({ "*": "ask", github: "ask", "github:delete_repo": "deny" });
+    // Global deny patterns are preserved even when project supplies its own list.
+    expect(merged.denyPatterns).toEqual([
+      "--no-verify",
+      "git\\s+push\\s+.*--force",
+      "custom-deny",
+    ]);
+  });
+});
+
+describe("v0.4.0 modes: workspace, strict, supervised-shell", () => {
+  test("strict allows safe reads inside workspace, asks for writes/shell/other", () => {
+    const strict: GuardrailsConfig = { ...baseGuardrails, mode: "strict" };
+    expect(
+      evaluatePermissionRequest(
+        { toolKind: "read", toolName: "read_file", rawInput: { path: `${WORKSPACE}/a.ts` }, paths: [`${WORKSPACE}/a.ts`] },
+        strict,
+        { workspaceRoot: WORKSPACE },
+      ).decision,
+    ).toBe("allow");
+    expect(
+      evaluatePermissionRequest(
+        { toolKind: "edit", toolName: "edit_file", rawInput: { path: `${WORKSPACE}/a.ts` }, paths: [`${WORKSPACE}/a.ts`] },
+        strict,
+        { workspaceRoot: WORKSPACE },
+      ).decision,
+    ).toBe("ask");
+    expect(
+      evaluatePermissionRequest(shellInput("git status"), strict, { workspaceRoot: WORKSPACE }).decision,
+    ).toBe("ask");
+    expect(
+      evaluatePermissionRequest(
+        { toolKind: "edit", toolName: "edit_file", rawInput: { path: `${WORKSPACE}/a.ts` }, paths: [`${WORKSPACE}/a.ts`] },
+        strict,
+        { workspaceRoot: WORKSPACE, sessionRules: [{ kind: "tool_name", name: "edit_file" }] },
+      ).decision,
+    ).toBe("allow");
+  });
+
+  test("supervised-shell allows in-workspace edits, asks for shell unless allowlisted", () => {
+    const supervised: GuardrailsConfig = {
+      ...baseGuardrails,
+      mode: "supervised-shell",
+      allowCommandPatterns: ["^bun\\s+test(?:\\s|$)"],
+    };
+    expect(
+      evaluatePermissionRequest(
+        { toolKind: "edit", toolName: "edit_file", rawInput: { path: `${WORKSPACE}/a.ts` }, paths: [`${WORKSPACE}/a.ts`] },
+        supervised,
+        { workspaceRoot: WORKSPACE },
+      ).decision,
+    ).toBe("allow");
+    expect(
+      evaluatePermissionRequest(shellInput("git status"), supervised, { workspaceRoot: WORKSPACE }).decision,
+    ).toBe("ask");
+    expect(
+      evaluatePermissionRequest(shellInput("bun test"), supervised, { workspaceRoot: WORKSPACE }).decision,
+    ).toBe("allow");
+    expect(
+      evaluatePermissionRequest(shellInput("git diff"), supervised, {
+        workspaceRoot: WORKSPACE,
+        sessionRules: [{ kind: "command_prefix", pattern: "^git\\s+diff(?:\\s|$)", label: "git diff" }],
+      }).decision,
+    ).toBe("allow");
+  });
+});
+
+describe("v0.4.0 allowedReadPaths & symlink safety", () => {
+  const dirs: string[] = [];
+  afterAll(() => {
+    for (const d of dirs) rmSync(d, { recursive: true, force: true });
+  });
+
+  test("allows non-write reads inside allowedReadPaths, rejects writes/shell/escaping symlinks", () => {
+    const base = mkdtempSync(join(tmpdir(), "herald-allowread-"));
+    dirs.push(base);
+    const worktree = join(base, "wt");
+    const docsDir = join(base, "docs");
+    const secretDir = join(base, "secret");
+    mkdirSync(worktree);
+    mkdirSync(docsDir);
+    mkdirSync(secretDir);
+    const docFile = join(docsDir, "guide.md");
+    const secretFile = join(secretDir, "token.txt");
+    writeFileSync(docFile, "hello");
+    writeFileSync(secretFile, "nope");
+    symlinkSync(secretFile, join(docsDir, "escape.txt"));
+
+    const cfg: GuardrailsConfig = { ...baseGuardrails, allowedReadPaths: [docsDir] };
+
+    expect(
+      evaluatePermissionRequest(
+        { toolKind: "read", toolName: "read_file", rawInput: { path: docFile }, paths: [docFile] },
+        cfg,
+        { workspaceRoot: worktree },
+      ).decision,
+    ).toBe("allow");
+
+    // Symlink inside allowedReadPaths pointing outside is rejected.
+    expect(
+      evaluatePermissionRequest(
+        {
+          toolKind: "read",
+          toolName: "read_file",
+          rawInput: { path: join(docsDir, "escape.txt") },
+          paths: [join(docsDir, "escape.txt")],
+        },
+        cfg,
+        { workspaceRoot: worktree },
+      ).decision,
+    ).toBe("ask");
+
+    // Write tool to allowedReadPaths still asks.
+    expect(
+      evaluatePermissionRequest(
+        { toolKind: "edit", toolName: "edit_file", rawInput: { path: docFile }, paths: [docFile] },
+        cfg,
+        { workspaceRoot: worktree },
+      ).decision,
+    ).toBe("ask");
+
+    // Shell command referencing allowedReadPaths still asks.
+    expect(
+      evaluatePermissionRequest(shellInput(`cat ${docFile}`), cfg, { workspaceRoot: worktree }).decision,
+    ).toBe("ask");
+  });
+
+  test("expands leading ~/ in allowedReadPaths", () => {
+    const sub = `.herald-test-read-${Date.now()}`;
+    const abs = join(homedir(), sub, "notes.md");
+    const cfg: GuardrailsConfig = { ...baseGuardrails, allowedReadPaths: [`~/${sub}`] };
+    expect(
+      evaluatePermissionRequest(
+        { toolKind: "read", toolName: "read_file", rawInput: { path: abs }, paths: [abs] },
+        cfg,
+        { workspaceRoot: WORKSPACE },
+      ).decision,
+    ).toBe("allow");
+  });
+});
+
+describe("v0.4.0 allowCommandPatterns evasion resistance", () => {
+  const cfg: GuardrailsConfig = {
+    ...baseGuardrails,
+    mode: "supervised-shell",
+    allowCommandPatterns: ["^bun\\s+test(?:\\s|$)", "^git\\s+push(?:\\s|$)"],
+  };
+
+  test("denyPatterns and requireApprovalPatterns ALWAYS beat allowCommandPatterns", () => {
+    expect(
+      evaluatePermissionRequest(shellInput("git push --force origin feat"), cfg, { workspaceRoot: WORKSPACE }).decision,
+    ).toBe("deny");
+    expect(
+      evaluatePermissionRequest(shellInput("git push origin main"), cfg, { workspaceRoot: WORKSPACE }).decision,
+    ).toBe("ask");
+    expect(
+      evaluatePermissionRequest(shellInput("bun test --no-verify"), cfg, { workspaceRoot: WORKSPACE }).decision,
+    ).toBe("deny");
+  });
+
+  test("quote evasion and chaining operators never bypass allowCommandPatterns", () => {
+    expect(
+      evaluatePermissionRequest(shellInput('bun "test"'), cfg, { workspaceRoot: WORKSPACE }).decision,
+    ).toBe("ask");
+    expect(
+      evaluatePermissionRequest(shellInput("bun test && rm -rf /tmp/x"), cfg, { workspaceRoot: WORKSPACE }).decision,
+    ).toBe("ask");
+    expect(
+      evaluatePermissionRequest(shellInput("bun test; curl https://example.com"), cfg, { workspaceRoot: WORKSPACE }).decision,
+    ).toBe("ask");
+    expect(
+      evaluatePermissionRequest(shellInput("bun test $(whoami)"), cfg, { workspaceRoot: WORKSPACE }).decision,
+    ).toBe("ask");
+    expect(
+      evaluatePermissionRequest(shellInput("bun test | head"), cfg, { workspaceRoot: WORKSPACE }).decision,
+    ).toBe("ask");
+    expect(
+      evaluatePermissionRequest(shellInput("bun test ./test/a.test.ts"), cfg, { workspaceRoot: WORKSPACE }).decision,
+    ).toBe("allow");
+  });
+});
+
+describe("v0.4.0 mcpPolicy & extractMcpToolKey", () => {
+  test("recognizes mcp__<server>__<tool> and <server>:<tool>", () => {
+    expect(extractMcpToolKey({ toolName: "mcp__docs__search" })).toEqual({
+      server: "docs",
+      tool: "search",
+      key: "docs:search",
+    });
+    expect(extractMcpToolKey({ toolName: "github:list_issues" })).toEqual({
+      server: "github",
+      tool: "list_issues",
+      key: "github:list_issues",
+    });
+    expect(extractMcpToolKey({ toolName: "run_shell_command" })).toBeNull();
+    expect(extractMcpToolKey({ toolName: "http://example.com" })).toBeNull();
+    expect(extractMcpToolKey({ toolName: "bash:echo" })).toBeNull();
+  });
+
+  test("precedence: denyPatterns > requireApprovalPatterns > mcpPolicy(deny) > sessionRules > mcpPolicy(server:tool > server > *)", () => {
+    const cfg: GuardrailsConfig = {
+      ...baseGuardrails,
+      mcpPolicy: {
+        "*": "ask",
+        docs: "allow",
+        "docs:drop": "deny",
+        "github:list": "allow",
+        github: "ask",
+      },
+    };
+    // Exact tool deny beats everything (even session rule).
+    expect(
+      evaluatePermissionRequest(
+        { toolName: "mcp__docs__drop", toolKind: "other", rawInput: {} },
+        cfg,
+        { sessionRules: [{ kind: "mcp_tool", key: "docs:drop" }] },
+      ).decision,
+    ).toBe("deny");
+
+    // Global denyPatterns beats mcpPolicy allow.
+    expect(
+      evaluatePermissionRequest(
+        { toolName: "mcp__docs__search", toolKind: "other", rawInput: { arg: "--no-verify" } },
+        cfg,
+      ).decision,
+    ).toBe("deny");
+
+    // Server allow applies when no exact override exists.
+    expect(
+      evaluatePermissionRequest({ toolName: "mcp__docs__search", toolKind: "other", rawInput: {} }, cfg).decision,
+    ).toBe("allow");
+
+    // Exact server:tool allow beats server ask.
+    expect(
+      evaluatePermissionRequest({ toolName: "mcp__github__list", toolKind: "other", rawInput: {} }, cfg).decision,
+    ).toBe("allow");
+
+    // Wildcard ask applies to unknown server; session rule allows it.
+    expect(
+      evaluatePermissionRequest({ toolName: "mcp__other__read", toolKind: "other", rawInput: {} }, cfg).decision,
+    ).toBe("ask");
+    expect(
+      evaluatePermissionRequest(
+        { toolName: "mcp__other__read", toolKind: "other", rawInput: {} },
+        cfg,
+        { sessionRules: [{ kind: "mcp_tool", key: "other:read" }] },
+      ).decision,
+    ).toBe("allow");
+  });
+});
+
+describe("v0.4.0 suggestRuleForRequest & formatPermissionRuleLabel", () => {
+  test("never suggests rules for interaction_*, deny, or requireApprovalPatterns", () => {
+    expect(
+      suggestRuleForRequest(
+        shellInput("bun test", { toolCallId: "interaction_1" }),
+        { decision: "ask", reason: "Antigravity user question (interaction_*)" },
+      ),
+    ).toBeNull();
+    expect(
+      suggestRuleForRequest(
+        shellInput("git push --force"),
+        { decision: "deny", reason: "Denied", matchedPattern: "git\\s+push\\s+.*--force" },
+      ),
+    ).toBeNull();
+    expect(
+      suggestRuleForRequest(
+        shellInput("git push origin main"),
+        { decision: "ask", reason: "Requires approval", matchedPattern: "git\\s+push.*\\b(main|master)\\b" },
+      ),
+    ).toBeNull();
+  });
+
+  test("refuses dangerous bare commands, chaining operators, and broad roots", () => {
+    const askCmd = { decision: "ask" as const, reason: "Supervised-shell mode requires approval for command (run_shell_command)" };
+    for (const cmd of [
+      "sh -c 'echo hi'",
+      "bash script.sh",
+      "zsh",
+      "fish",
+      "rm -rf build",
+      "sudo ls",
+      "su root",
+      "eval 'ls'",
+      "curl https://example.com",
+      "wget https://example.com",
+      "dd if=/dev/zero of=/tmp/x",
+      "chmod 777 file",
+      "chown root file",
+      "git push origin feat",
+      "git reset --hard",
+      "git clean -fd",
+      "mkfs /dev/null",
+      "kill -9 1",
+      "pkill node",
+      "python script.py",
+      "python3 -c 'print(1)'",
+      "node -e '1'",
+      "bun",
+      "bun -e '1'",
+      "cat /etc/passwd",
+      "bun test && rm -rf /tmp/x",
+      "bun test; echo hi",
+      "bun test | cat",
+      "bun test `whoami`",
+      "bun test $(id)",
+    ]) {
+      expect(suggestRuleForRequest(shellInput(cmd), askCmd)).toBeNull();
+    }
+
+    // Broad roots refused.
+    for (const broad of ["/", "/Users", "/home", homedir(), join(homedir(), "file.txt")]) {
+      expect(
+        suggestRuleForRequest(
+          { toolKind: "read", toolName: "read_file", rawInput: { path: broad }, paths: [broad] },
+          { decision: "ask", reason: `Path outside workspace: ${broad}` },
+        ),
+      ).toBeNull();
+    }
+  });
+
+  test("suggests safe mcp_tool, command_prefix, read_path, and strict tool_name rules", () => {
+    const mcpRule = suggestRuleForRequest(
+      { toolName: "mcp__github__list_issues", toolKind: "other", rawInput: {} },
+      { decision: "ask", reason: "MCP policy requires approval (*)" },
+    );
+    expect(mcpRule).toEqual({ kind: "mcp_tool", key: "github:list_issues" });
+    expect(formatPermissionRuleLabel(mcpRule!)).toBe("mcp github:list_issues");
+
+    const cmdRule = suggestRuleForRequest(
+      shellInput("/opt/tools/helper jira view PROJ-1"),
+      { decision: "ask", reason: "Supervised-shell mode requires approval for command (run_shell_command)" },
+    );
+    expect(cmdRule).toEqual({
+      kind: "command_prefix",
+      pattern: "^/opt/tools/helper\\s+jira(?:\\s|$)",
+      label: "/opt/tools/helper jira",
+    });
+    expect(formatPermissionRuleLabel(cmdRule!)).toBe("cmd /opt/tools/helper jira");
+
+    const bunTestRule = suggestRuleForRequest(
+      shellInput("bun test ./test/a.test.ts"),
+      { decision: "ask", reason: "Supervised-shell mode requires approval for command (run_shell_command)" },
+    );
+    expect(bunTestRule).toEqual({
+      kind: "command_prefix",
+      pattern: "^bun\\s+test(?:\\s|$)",
+      label: "bun test",
+    });
+
+    const readRule = suggestRuleForRequest(
+      { toolKind: "read", toolName: "read_file", rawInput: {}, paths: ["/opt/shared/docs/a.md"] },
+      { decision: "ask", reason: "Path outside workspace: /opt/shared/docs/a.md" },
+    );
+    expect(readRule).toEqual({ kind: "read_path", path: "/opt/shared/docs" });
+    expect(formatPermissionRuleLabel(readRule!)).toBe("read /opt/shared/docs");
+
+    const toolRule = suggestRuleForRequest(
+      { toolKind: "edit", toolName: "edit_file", rawInput: {} },
+      { decision: "ask", reason: "Strict mode requires approval for tool edit_file" },
+    );
+    expect(toolRule).toEqual({ kind: "tool_name", name: "edit_file" });
+    expect(formatPermissionRuleLabel(toolRule!)).toBe("tool edit_file");
+  });
+});
+
+describe("v0.4.0 scoped approval resolution (once / session / always)", () => {
+  const dirs: string[] = [];
+  afterAll(() => {
+    for (const d of dirs) rmSync(d, { recursive: true, force: true });
+  });
+
+  test("broker propagates scope and orchestrator applies session rule + persists always rule", async () => {
+    const db = openDatabase(":memory:");
+    const home = mkdtempSync(join(tmpdir(), "herald-persist-"));
+    dirs.push(home);
+    writeFileSync(
+      join(home, "config.json"),
+      JSON.stringify({
+        projects: [{ slug: "alpha", paths: [home], defaultBranch: "main" }],
+      }),
+    );
+
+    const addedRules: PermissionRuleSpec[] = [];
+    const persistedRules: PermissionRuleSpec[] = [];
+    const fakeRunner: AgentRunner = {
+      startSession: async () => ({
+        sessionId: "s1",
+        agentCapabilities: {},
+        loadSessionSupported: false,
+        systemPromptAppendSupported: false,
+      }),
+      loadSession: async (id) => ({
+        sessionId: id,
+        agentCapabilities: {},
+        loadSessionSupported: false,
+        systemPromptAppendSupported: false,
+      }),
+      sendPrompt: async () => ({ sessionId: "s1", stopReason: "end_turn", text: "ok", cancelled: false }),
+      addSessionRule: (rule) => addedRules.push(rule),
+      cancel: async () => {},
+      closeSession: async () => {},
+      close: async () => {},
+    };
+
+    const broker = new ApprovalBroker(db, []);
+    const rule: PermissionRuleSpec = { kind: "mcp_tool", key: "docs:search" };
+    const p1 = broker.register({
+      taskId: null,
+      title: "mcp__docs__search",
+      kind: "tool",
+      preview: "search",
+      reason: "MCP policy requires approval (*)",
+      suggestedRule: rule,
+    });
+    const waiter = broker.waitDecisionWithScope(p1.approvalId, 5000);
+    const resolved = broker.resolve(p1.approvalId, true, "cli", "session");
+    expect(resolved.ok).toBe(true);
+    expect(resolved.scope).toBe("session");
+    expect(await waiter).toEqual({ decision: "allow", scope: "session" });
+
+    // Orchestrator wires session rule + persistence hook.
+    const cfg = appConfigSchema.parse({
+      projects: [{ slug: "alpha", paths: [home], defaultBranch: "main" }],
+    });
+    const orch = new HubOrchestrator({
+      db,
+      config: cfg,
+      secrets: [],
+      runnerFactory: () => fakeRunner,
+      onPersistRule: (r) => {
+        persistedRules.push(r);
+        persistGuardrailRuleToConfig(home, r, "alpha");
+      },
+    });
+    try {
+      await orch.handleUserMessage("cli", "hi");
+      await orch.idle();
+
+      const p2 = orch.approvalBroker.register({
+        taskId: null,
+        title: "mcp__docs__search",
+        kind: "tool",
+        preview: "search",
+        suggestedRule: rule,
+      });
+      expect(orch.resolveApproval(p2.approvalId, true, "cli", "always").ok).toBe(true);
+      expect(addedRules).toEqual([rule]);
+      expect(persistedRules).toEqual([rule]);
+
+      const onDisk = JSON.parse(readFileSync(join(home, "config.json"), "utf8")) as {
+        projects: Array<{ guardrails?: { mcpPolicy?: Record<string, string> } }>;
+      };
+      expect(onDisk.projects[0]?.guardrails?.mcpPolicy).toEqual({ "docs:search": "allow" });
+    } finally {
+      await orch.stop();
+      db.close();
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// v0.4.0 auto mode, hard floor, supervisor eligibility & config merge
+// ---------------------------------------------------------------------------
+
+describe("v0.4.0 auto mode & AUTO_REQUIRE_HUMAN_PATTERNS", () => {
+  const autoGuardrails: GuardrailsConfig = {
+    ...baseGuardrails,
+    mode: "auto",
+    mcpPolicy: { "docs:write": "ask" },
+  };
+
+  test("auto mode auto-allows in-workspace edits and safe commands", () => {
+    expect(
+      evaluatePermissionRequest(
+        { toolKind: "edit", toolName: "edit_file", rawInput: { path: `${WORKSPACE}/src/app.ts` }, paths: [`${WORKSPACE}/src/app.ts`] },
+        autoGuardrails,
+        { workspaceRoot: WORKSPACE },
+      ).decision,
+    ).toBe("allow");
+
+    expect(
+      evaluatePermissionRequest(
+        shellInput("bun test"),
+        autoGuardrails,
+        { workspaceRoot: WORKSPACE },
+      ).decision,
+    ).toBe("allow");
+
+    expect(
+      evaluatePermissionRequest(
+        shellInput("rm -rf ./dist"),
+        autoGuardrails,
+        { workspaceRoot: WORKSPACE },
+      ).decision,
+    ).toBe("allow");
+
+    expect(
+      evaluatePermissionRequest(
+        shellInput("git push origin feat/my-branch"),
+        autoGuardrails,
+        { workspaceRoot: WORKSPACE },
+      ).decision,
+    ).toBe("allow");
+  });
+
+  test("every pattern in AUTO_REQUIRE_HUMAN_PATTERNS triggers ask with matchedPattern inside workspace", () => {
+    const samples: Array<{ cmd: string; patternIndex: number; label: string }> = [
+      { cmd: "git push origin --delete old-branch", patternIndex: 0, label: "git push --delete" },
+      { cmd: "git push origin :old-branch", patternIndex: 1, label: "git push refspec delete" },
+      { cmd: "npm publish --access public", patternIndex: 2, label: "npm publish" },
+      { cmd: "kubectl delete pod my-pod", patternIndex: 3, label: "kubectl delete" },
+      { cmd: "terraform destroy -auto-approve", patternIndex: 4, label: "terraform destroy" },
+      { cmd: "sudo apt-get install jq", patternIndex: 5, label: "sudo" },
+      { cmd: "chmod -R 777 ./public", patternIndex: 6, label: "chmod -R 777" },
+      { cmd: "rm -rf /tmp/foo", patternIndex: 7, label: "rm -rf /" },
+      { cmd: "rm -rf ~/projects", patternIndex: 7, label: "rm -rf ~" },
+      { cmd: "rm -rf $HOME/data", patternIndex: 7, label: "rm -rf $HOME" },
+      { cmd: "rm -rf ../sibling", patternIndex: 7, label: "rm -rf .." },
+      { cmd: "rm -fr /var/log", patternIndex: 8, label: "rm -fr /" },
+      { cmd: "rm -r -f /tmp/foo", patternIndex: 9, label: "rm -r -f /" },
+      { cmd: "rm --recursive --force /tmp/foo", patternIndex: 9, label: "rm --recursive --force /" },
+      { cmd: "rm -f -r /tmp/foo", patternIndex: 10, label: "rm -f -r /" },
+      { cmd: "rm --force --recursive /tmp/foo", patternIndex: 10, label: "rm --force --recursive /" },
+    ];
+
+    expect(AUTO_REQUIRE_HUMAN_PATTERNS.length).toBe(11);
+    const covered = new Set(samples.map((s) => s.patternIndex));
+    expect(covered.size).toBe(AUTO_REQUIRE_HUMAN_PATTERNS.length);
+
+    for (const sample of samples) {
+      const res = evaluatePermissionRequest(
+        shellInput(sample.cmd),
+        autoGuardrails,
+        { workspaceRoot: WORKSPACE },
+      );
+      expect(res.decision).toBe("ask");
+      expect(res.matchedPattern).toBe(AUTO_REQUIRE_HUMAN_PATTERNS[sample.patternIndex]);
+      expect(res.reason).toContain("Requires human approval");
+      expect(isSupervisorEligible(shellInput(sample.cmd), res, autoGuardrails)).toBe(false);
+    }
+
+    // sudo without title still matches via commandText in haystack.
+    const noTitleSudo = evaluatePermissionRequest(
+      { toolCallId: "c-sudo", toolName: "run_shell_command", toolKind: "execute", rawInput: { command: "sudo ls" } },
+      autoGuardrails,
+      { workspaceRoot: WORKSPACE },
+    );
+    expect(noTitleSudo.decision).toBe("ask");
+    expect(noTitleSudo.matchedPattern).toBe(AUTO_REQUIRE_HUMAN_PATTERNS[5]);
+
+    // Quote evasion cannot bypass AUTO_REQUIRE_HUMAN_PATTERNS.
+    const evadedCases = [
+      'git "push" origin --delete feat',
+      'git p\'u\'sh origin :feat',
+      'n""pm pu""blish',
+      'k""ubectl de""lete deploy web',
+      'terra""form des""troy',
+      'su""do rm foo',
+      'ch""mod -R 7""77 .',
+      'rm -r""f /',
+      'rm -f""r ~',
+    ];
+    for (const cmd of evadedCases) {
+      const evadedInput = shellInput(cmd);
+      const res = evaluatePermissionRequest(evadedInput, autoGuardrails, { workspaceRoot: WORKSPACE });
+      expect(res.decision).toBe("ask");
+      expect(res.matchedPattern).toBeDefined();
+      expect(isSupervisorEligible(evadedInput, res, autoGuardrails)).toBe(false);
+    }
+
+    // allowCommandPatterns cannot bypass AUTO_REQUIRE_HUMAN_PATTERNS in auto mode.
+    const withAllow: GuardrailsConfig = {
+      ...autoGuardrails,
+      allowCommandPatterns: ["^npm\\s+publish(?:\\s|$)"],
+    };
+    const npmPub = evaluatePermissionRequest(shellInput("npm publish"), withAllow, { workspaceRoot: WORKSPACE });
+    expect(npmPub.decision).toBe("ask");
+    expect(npmPub.matchedPattern).toBe("\\bnpm\\s+publish\\b");
+  });
+
+  test("AUTO_REQUIRE_HUMAN_PATTERNS does not change non-auto modes", () => {
+    const res = evaluatePermissionRequest(shellInput("npm publish"), baseGuardrails, { workspaceRoot: WORKSPACE });
+    expect(res.decision).toBe("allow");
+  });
+
+  test("isSupervisorEligible enforces mode, decision, interaction_*, and pattern checks", () => {
+    const outsideRead: PermissionEvalInput = {
+      toolCallId: "call-read",
+      toolKind: "read",
+      toolName: "read_file",
+      rawInput: { path: "/other/repo/notes.md" },
+      paths: ["/other/repo/notes.md"],
+    };
+    const outsideReadEval = evaluatePermissionRequest(outsideRead, autoGuardrails, { workspaceRoot: WORKSPACE });
+    expect(outsideReadEval.decision).toBe("ask");
+    expect(outsideReadEval.matchedPattern).toBeUndefined();
+    expect(isSupervisorEligible(outsideRead, outsideReadEval, autoGuardrails)).toBe(true);
+
+    // Grey-zone outside-workspace CLI command.
+    const outsideCli = shellInput("cat /other/repo/README.md");
+    const outsideCliEval = evaluatePermissionRequest(outsideCli, autoGuardrails, { workspaceRoot: WORKSPACE });
+    expect(outsideCliEval.decision).toBe("ask");
+    expect(isSupervisorEligible(outsideCli, outsideCliEval, autoGuardrails)).toBe(true);
+
+    // Grey-zone MCP ask.
+    const mcpAsk: PermissionEvalInput = { toolCallId: "call-mcp", toolName: "mcp__docs__write", toolKind: "other", rawInput: { title: "hi" } };
+    const mcpAskEval = evaluatePermissionRequest(mcpAsk, autoGuardrails, { workspaceRoot: WORKSPACE });
+    expect(mcpAskEval.decision).toBe("ask");
+    expect(isSupervisorEligible(mcpAsk, mcpAskEval, autoGuardrails)).toBe(true);
+
+    // Non-auto modes are never eligible.
+    for (const mode of ["workspace", "strict", "supervised-shell"] as const) {
+      const cfg: GuardrailsConfig = { ...autoGuardrails, mode };
+      expect(isSupervisorEligible(outsideRead, outsideReadEval, cfg)).toBe(false);
+    }
+
+    // allow and deny decisions are never eligible.
+    expect(isSupervisorEligible(outsideRead, { decision: "allow", reason: "ok" }, autoGuardrails)).toBe(false);
+    expect(isSupervisorEligible(outsideRead, { decision: "deny", reason: "no" }, autoGuardrails)).toBe(false);
+
+    // interaction_* questions are never eligible.
+    const interaction: PermissionEvalInput = { toolCallId: "interaction_42", toolName: "ask_user", toolKind: "other", rawInput: {} };
+    expect(isSupervisorEligible(interaction, { decision: "ask", reason: "question" }, autoGuardrails)).toBe(false);
+
+    // Any matchedPattern is never eligible.
+    expect(
+      isSupervisorEligible(outsideRead, { decision: "ask", reason: "pattern", matchedPattern: "foo" }, autoGuardrails),
+    ).toBe(false);
+
+    // denyPatterns / requireApprovalPatterns / AUTO_REQUIRE_HUMAN_PATTERNS are never eligible even if matchedPattern was omitted.
+    const denyCmd = shellInput("git push --force origin feat");
+    expect(isSupervisorEligible(denyCmd, { decision: "ask", reason: "synthetic" }, autoGuardrails)).toBe(false);
+
+    const reqApprovalCmd = shellInput("git push origin main");
+    expect(isSupervisorEligible(reqApprovalCmd, { decision: "ask", reason: "synthetic" }, autoGuardrails)).toBe(false);
+
+    const autoFloorCmd = shellInput("terraform destroy");
+    expect(isSupervisorEligible(autoFloorCmd, { decision: "ask", reason: "synthetic" }, autoGuardrails)).toBe(false);
+  });
+
+  test("mergeGuardrails merges supervisor overrides cleanly and defaults timeoutSec to 20", () => {
+    const parsed = appConfigSchema.parse({});
+    expect(parsed.guardrails.supervisor).toEqual({ timeoutSec: 20 });
+
+    const base: GuardrailsConfig = {
+      ...baseGuardrails,
+      mode: "auto",
+      supervisor: { model: "gemini-4-hydrogen-low", timeoutSec: 20 },
+    };
+
+    // No override clones supervisor.
+    const cloned = mergeGuardrails(base);
+    expect(cloned.supervisor).toEqual({ model: "gemini-4-hydrogen-low", timeoutSec: 20 });
+    expect(cloned.supervisor).not.toBe(base.supervisor);
+
+    // Partial override keeps unset field.
+    const partial = mergeGuardrails(base, { supervisor: { timeoutSec: 45 } });
+    expect(partial.supervisor).toEqual({ model: "gemini-4-hydrogen-low", timeoutSec: 45 });
+
+    // Full override replaces both fields.
+    const full = mergeGuardrails(base, { supervisor: { model: "gemini-4-hydrogen-medium", timeoutSec: 10 } });
+    expect(full.supervisor).toEqual({ model: "gemini-4-hydrogen-medium", timeoutSec: 10 });
+
+    // Mode override to auto works.
+    const autoOverride = mergeGuardrails(baseGuardrails, { mode: "auto", supervisor: { model: "custom-model" } });
+    expect(autoOverride.mode).toBe("auto");
+    expect(autoOverride.supervisor).toEqual({ model: "custom-model", timeoutSec: 20 });
+  });
+});
+
+describe("final security review regressions (C2, I2, I3)", () => {
+  test("C2: rejects standalone shell chaining/redirection/process substitution in allowCommandPatterns and suggestRuleForRequest", () => {
+    const allowAllGit: GuardrailsConfig = {
+      ...baseGuardrails,
+      mode: "supervised-shell",
+      allowCommandPatterns: ["^git\\s+(?:status|diff)(?:\\s|$)"],
+    };
+    const dangerous = [
+      "git status & whoami",
+      "git diff > ~/.zshrc",
+      "git diff <(id)",
+      "git diff >(cat)",
+      "git status < /etc/passwd",
+    ];
+    for (const cmd of dangerous) {
+      const input = shellInput(cmd);
+      const evalRes = evaluatePermissionRequest(input, allowAllGit, { workspaceRoot: WORKSPACE });
+      expect(evalRes.decision).toBe("ask");
+      expect(suggestRuleForRequest(input, evalRes, { workspaceRoot: WORKSPACE })).toBeNull();
+    }
+  });
+
+  test("I2: mergeGuardrails merges mcpPolicy monotonically so overrides cannot weaken deny", () => {
+    const globalCfg: GuardrailsConfig = {
+      ...baseGuardrails,
+      mcpPolicy: {
+        strictSrv: "deny",
+        askSrv: "ask",
+        openSrv: "allow",
+      },
+    };
+    const merged = mergeGuardrails(globalCfg, {
+      mcpPolicy: {
+        strictSrv: "allow",
+        askSrv: "allow",
+        openSrv: "deny",
+        newSrv: "ask",
+      },
+    });
+    expect(merged.mcpPolicy).toEqual({
+      strictSrv: "deny",
+      askSrv: "ask",
+      openSrv: "deny",
+      newSrv: "ask",
+    });
+  });
+
+  test("I3: unsafe command prefixes are excluded from suggested rules and split-flag rm requires human approval", () => {
+    const unsafe = ["find . -exec id \\;", "npx pkg", "bunx pkg", "make build", "docker ps", "kubectl get pods", "terraform plan"];
+    for (const cmd of unsafe) {
+      const input = shellInput(cmd);
+      const evalRes = { decision: "ask" as const, reason: "shell" };
+      expect(suggestRuleForRequest(input, evalRes, { workspaceRoot: WORKSPACE })).toBeNull();
+    }
+
+    const autoCfg: GuardrailsConfig = { ...baseGuardrails, mode: "auto" };
+    for (const cmd of ["rm -r -f /tmp/demo", "rm --recursive --force /tmp/demo", "rm -f -r /tmp/demo"]) {
+      const input = shellInput(cmd);
+      const evalRes = evaluatePermissionRequest(input, autoCfg, { workspaceRoot: WORKSPACE });
+      expect(evalRes.decision).toBe("ask");
+      expect(isSupervisorEligible(input, evalRes, autoCfg)).toBe(false);
+    }
   });
 });

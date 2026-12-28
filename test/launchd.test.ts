@@ -198,22 +198,146 @@ describe("installLaunchdService", () => {
     expect(statSync(join(osHome, "Library", "LaunchAgents")).mode & 0o777).toBe(0o700);
   });
 
-  test("bootouts the old service first when a plist already exists", async () => {
+  test("bootouts the old service first when a plist already exists and polls print until unloaded", async () => {
     const osHome = makeTempDir("herald-launchd-reinstall-");
     const agentsDir = join(osHome, "Library", "LaunchAgents");
     mkdirSync(agentsDir, { recursive: true });
     const plistPath = join(agentsDir, "com.herald.work.plist");
     writeFileSync(plistPath, "<plist><old/></plist>", { mode: 0o600 });
 
-    const { calls, runner } = recordingRunner();
+    const sleeps: number[] = [];
+    const { calls, runner } = recordingRunner([
+      { code: 0, stdout: "", stderr: "" }, // bootout
+      { code: 0, stdout: "state = running", stderr: "" }, // print poll 1 (still loaded)
+      { code: 0, stdout: "state = running", stderr: "" }, // print poll 2 (still loaded)
+      { code: 113, stdout: "", stderr: "Could not find service" }, // print poll 3 (unloaded)
+      { code: 0, stdout: "", stderr: "" }, // bootstrap
+    ]);
     await installLaunchdService({
       ...plistOptions({ osHomeDir: osHome }),
       runLaunchctl: runner,
+      sleep: async (ms) => {
+        sleeps.push(ms);
+      },
+    });
+
+    const uid = process.getuid?.() ?? -1;
+    expect(calls).toEqual([
+      ["bootout", `gui/${uid}/com.herald.work`],
+      ["print", `gui/${uid}/com.herald.work`],
+      ["print", `gui/${uid}/com.herald.work`],
+      ["print", `gui/${uid}/com.herald.work`],
+      ["bootstrap", `gui/${uid}`, plistPath],
+    ]);
+    expect(sleeps).toEqual([100, 100]);
+  });
+
+  test("caps bootout print polling at 20 attempts when launchd keeps reporting loaded", async () => {
+    const osHome = makeTempDir("herald-launchd-poll-cap-");
+    const agentsDir = join(osHome, "Library", "LaunchAgents");
+    mkdirSync(agentsDir, { recursive: true });
+    const plistPath = join(agentsDir, "com.herald.work.plist");
+    writeFileSync(plistPath, "<plist><old/></plist>", { mode: 0o600 });
+
+    const sleeps: number[] = [];
+    const { calls, runner } = recordingRunner(); // always code 0
+    await installLaunchdService({
+      ...plistOptions({ osHomeDir: osHome }),
+      runLaunchctl: runner,
+      sleep: async (ms) => {
+        sleeps.push(ms);
+      },
     });
 
     const uid = process.getuid?.() ?? -1;
     expect(calls[0]).toEqual(["bootout", `gui/${uid}/com.herald.work`]);
+    expect(calls.filter((args) => args[0] === "print")).toHaveLength(20);
+    expect(sleeps).toHaveLength(19);
+    expect(sleeps.every((ms) => ms === 100)).toBe(true);
     expect(calls[calls.length - 1]).toEqual(["bootstrap", `gui/${uid}`, plistPath]);
+  });
+
+  test("retries transient bootstrap code 5 / Input/output error with backoff and succeeds", async () => {
+    const osHome = makeTempDir("herald-launchd-retry-ok-");
+    const sleeps: number[] = [];
+    const { calls, runner } = recordingRunner([
+      { code: 5, stdout: "", stderr: "Bootstrap failed: 5: Input/output error" },
+      { code: 1, stdout: "", stderr: "Bootstrap failed: 5: Input/output error" },
+      { code: 0, stdout: "", stderr: "" },
+    ]);
+    const result = await installLaunchdService({
+      ...plistOptions({ osHomeDir: osHome }),
+      runLaunchctl: runner,
+      sleep: async (ms) => {
+        sleeps.push(ms);
+      },
+    });
+
+    const plistPath = join(osHome, "Library", "LaunchAgents", "com.herald.work.plist");
+    const uid = process.getuid?.() ?? -1;
+    expect(result.bootstrap.code).toBe(0);
+    expect(calls).toEqual([
+      ["bootstrap", `gui/${uid}`, plistPath],
+      ["bootstrap", `gui/${uid}`, plistPath],
+      ["bootstrap", `gui/${uid}`, plistPath],
+    ]);
+    expect(sleeps).toEqual([200, 500]);
+  });
+
+  test("exhausts all retries on persistent transient bootstrap error and throws redacted detail", async () => {
+    const SECRET = "123456:TELEGRAM-TOKEN-retry";
+    const osHome = makeTempDir("herald-launchd-retry-fail-");
+    const sleeps: number[] = [];
+    const calls: string[][] = [];
+    const inner: LaunchctlRunner = async (args) => {
+      calls.push(args);
+      return { code: 5, stdout: "", stderr: `Bootstrap failed: 5: Input/output error (${SECRET})` };
+    };
+    const runner = createRedactingLaunchctlRunner([SECRET], inner);
+
+    let thrown: unknown = null;
+    try {
+      await installLaunchdService({
+        ...plistOptions({ osHomeDir: osHome }),
+        runLaunchctl: runner,
+        sleep: async (ms) => {
+          sleeps.push(ms);
+        },
+      });
+    } catch (err) {
+      thrown = err;
+    }
+
+    expect(calls).toHaveLength(4); // initial attempt + 3 retries
+    expect(sleeps).toEqual([200, 500, 1000]);
+    expect(thrown).toBeInstanceOf(Error);
+    expect((thrown as Error).message).toContain("Bootstrap failed: 5: Input/output error");
+    expect((thrown as Error).message).not.toContain(SECRET);
+    expect((thrown as Error).message).toContain("[REDACTED]");
+  });
+
+  test("does not retry non-transient bootstrap errors", async () => {
+    const osHome = makeTempDir("herald-launchd-no-retry-");
+    const sleeps: number[] = [];
+    const { calls, runner } = recordingRunner([
+      { code: 2, stdout: "", stderr: "Bootstrap failed: 2: No such file or directory" },
+    ]);
+    let thrown: unknown = null;
+    try {
+      await installLaunchdService({
+        ...plistOptions({ osHomeDir: osHome }),
+        runLaunchctl: runner,
+        sleep: async (ms) => {
+          sleeps.push(ms);
+        },
+      });
+    } catch (err) {
+      thrown = err;
+    }
+    expect(calls).toHaveLength(1);
+    expect(sleeps).toEqual([]);
+    expect(thrown).toBeInstanceOf(Error);
+    expect((thrown as Error).message).toContain("Bootstrap failed: 2");
   });
 
   test("throws with stderr when bootstrap fails", async () => {
@@ -417,6 +541,51 @@ describe("launchctlServiceAction", () => {
     expect(result.method).toBe("bootstrap");
   });
 
+  test("start and restart retry transient bootstrap code 5 / IO error and do not match Bootstrap failed: 50", async () => {
+    const osHome = makeTempDir("herald-launchd-retry-");
+    const plistPath = join(osHome, "Library", "LaunchAgents", "com.herald.work.plist");
+    const delays: number[] = [];
+    const sleep = async (ms: number) => {
+      delays.push(ms);
+    };
+
+    const startRec = recordingRunner([
+      NOT_LOADED_PRINT,
+      { code: 1, stdout: "", stderr: "Bootstrap failed: 5: unknown error" },
+      { code: 0, stdout: "", stderr: "" },
+    ]);
+    const startRes = await launchctlServiceAction("start", {
+      profile: "work",
+      osHomeDir: osHome,
+      runLaunchctl: startRec.runner,
+      sleep,
+    });
+    expect(startRes.code).toBe(0);
+    expect(startRes.loaded).toBe(true);
+    expect(startRec.calls).toEqual([
+      ["print", target],
+      ["bootstrap", `gui/${uid}`, plistPath],
+      ["bootstrap", `gui/${uid}`, plistPath],
+    ]);
+    expect(delays).toEqual([200]);
+
+    delays.length = 0;
+    const restartRec = recordingRunner([
+      NOT_LOADED_PRINT,
+      { code: 1, stdout: "", stderr: "Bootstrap failed: 50: not transient" },
+    ]);
+    const restartRes = await launchctlServiceAction("restart", {
+      profile: "work",
+      osHomeDir: osHome,
+      runLaunchctl: restartRec.runner,
+      sleep,
+    });
+    expect(restartRes.code).toBe(1);
+    expect(restartRes.loaded).toBe(false);
+    expect(restartRec.calls).toEqual([["print", target], ["bootstrap", `gui/${uid}`, plistPath]]);
+    expect(delays).toEqual([]);
+  });
+
   test("every launchctl call goes through the injected runner (redaction is not bypassed)", async () => {
     const SECRET = "123456:TELEGRAM-TOKEN-abcdef";
     const inner: LaunchctlRunner = async (args) =>
@@ -533,7 +702,11 @@ describe("defaultLaunchctlRunner", () => {
     const plistPath = join(agentsDir, "com.herald.work.plist");
     writeFileSync(plistPath, "<plist/>", { mode: 0o666 });
     chmodSync(plistPath, 0o666);
-    const { runner } = recordingRunner();
+    const { runner } = recordingRunner([
+      { code: 0, stdout: "", stderr: "" }, // bootout
+      { code: 113, stdout: "", stderr: "Could not find service" }, // print
+      { code: 0, stdout: "", stderr: "" }, // bootstrap
+    ]);
     await installLaunchdService({
       ...plistOptions({ osHomeDir: osHome }),
       runLaunchctl: runner,

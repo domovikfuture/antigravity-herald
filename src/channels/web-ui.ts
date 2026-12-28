@@ -1238,6 +1238,21 @@ const WEB_UI_HTML = String.raw`<!DOCTYPE html>
       display: flex;
       gap: 6px;
       justify-content: flex-end;
+      flex-wrap: wrap;
+    }
+
+    .approval-reason {
+      font-size: 11.5px;
+      color: var(--warn);
+      line-height: 1.35;
+      word-break: break-word;
+    }
+
+    .approval-rule {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--accent);
+      word-break: break-word;
     }
 
     /* Composer & Slash Popover */
@@ -1536,7 +1551,7 @@ const WEB_UI_HTML = String.raw`<!DOCTYPE html>
       top: 0;
       right: 0;
       bottom: 0;
-      width: min(520px, 100vw);
+      width: min(620px, 100vw);
       background: var(--card);
       border-left: 1px solid var(--border);
       box-shadow: var(--shadow);
@@ -1667,6 +1682,145 @@ const WEB_UI_HTML = String.raw`<!DOCTYPE html>
       color: var(--muted);
       white-space: pre-wrap;
       word-break: break-word;
+    }
+
+    .drawer-section-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .task-live-badge {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      margin-top: 6px;
+      padding: 4px 8px;
+      border-radius: 6px;
+      background: rgba(56, 189, 248, 0.08);
+      border: 1px solid rgba(56, 189, 248, 0.25);
+      color: #7dd3fc;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      min-width: 0;
+    }
+
+    .task-live-badge .live-text {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      color: var(--text);
+    }
+
+    .live-activity-list {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      max-height: 220px;
+      overflow-y: auto;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px;
+    }
+
+    .activity-row {
+      display: flex;
+      align-items: baseline;
+      gap: 6px;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      line-height: 1.4;
+      color: var(--text);
+    }
+
+    .activity-row.kind-text_delta {
+      color: var(--muted);
+    }
+
+    .activity-row.kind-judge_verdict {
+      color: #c7d2fe;
+    }
+
+    .activity-phase {
+      color: var(--sky);
+      font-weight: 600;
+      flex-shrink: 0;
+    }
+
+    .activity-summary {
+      flex: 1;
+      min-width: 0;
+      overflow-wrap: anywhere;
+    }
+
+    .activity-time {
+      color: var(--muted);
+      font-size: 10px;
+      flex-shrink: 0;
+    }
+
+    .diff-meta {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+      margin-bottom: 6px;
+    }
+
+    .diff-list {
+      margin: 0 0 6px;
+      padding: 6px 10px;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--muted);
+      list-style: none;
+    }
+
+    .diff-list li {
+      overflow-wrap: anywhere;
+    }
+
+    .diff-viewer {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 0;
+      max-height: 360px;
+      overflow: auto;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      line-height: 1.45;
+    }
+
+    .diff-line {
+      padding: 0 10px;
+      white-space: pre;
+    }
+
+    .diff-line.diff-add {
+      background: rgba(34, 197, 94, 0.14);
+      color: #86efac;
+    }
+
+    .diff-line.diff-del {
+      background: rgba(239, 68, 68, 0.14);
+      color: #fca5a5;
+    }
+
+    .diff-line.diff-hunk {
+      background: rgba(56, 189, 248, 0.12);
+      color: #7dd3fc;
+    }
+
+    .diff-line.diff-file {
+      background: rgba(129, 140, 248, 0.1);
+      color: #c7d2fe;
+      font-weight: 600;
     }
 
     /* Modal */
@@ -1977,6 +2131,7 @@ const WEB_UI_HTML = String.raw`<!DOCTYPE html>
         { cmd: "/skills", description: "List loaded skills", needsArgs: false },
         { cmd: "/loop", description: "Manage scheduled cron jobs", needsArgs: true },
         { cmd: "/search", description: "Search chat & task history", needsArgs: true },
+        { cmd: "/model", description: "Show or switch hub model", needsArgs: false },
         { cmd: "/help", description: "Show slash commands & shortcuts", needsArgs: false, clientOnly: true }
       ];
 
@@ -2006,8 +2161,11 @@ const WEB_UI_HTML = String.raw`<!DOCTYPE html>
         tickTimer: null,
         boardSyncTimer: null,
         manualLock: false,
+        taskActivity: Object.create(null),
         drawerTaskId: null,
         drawerDetail: null,
+        drawerDiff: null,
+        diffReqId: 0,
         drawerFocusUnblock: false
       };
 
@@ -2496,6 +2654,7 @@ const WEB_UI_HTML = String.raw`<!DOCTYPE html>
         state.expandedToolGroups = Object.create(null);
         state.pendingApprovals = [];
         state.tasks = [];
+        state.taskActivity = Object.create(null);
         state.projectFilter = "all";
         state.overviewOpen = false;
         state.slashIndex = 0;
@@ -2514,8 +2673,19 @@ const WEB_UI_HTML = String.raw`<!DOCTYPE html>
           preview: raw.preview || "",
           title: raw.title || "",
           kind: raw.kind || "",
+          reason: raw.reason || "",
+          suggestedRule: raw.suggestedRule || null,
           createdAt: raw.createdAt || 0
         };
+      }
+
+      function formatRuleLabel(rule) {
+        if (!rule || typeof rule !== "object") return "";
+        if (rule.kind === "read_path") return "read " + (rule.path || "");
+        if (rule.kind === "command_prefix") return "cmd " + (rule.label || rule.pattern || "");
+        if (rule.kind === "mcp_tool") return "mcp " + (rule.key || "");
+        if (rule.kind === "tool_name") return "tool " + (rule.name || "");
+        return "";
       }
 
       function mergeApprovals(list) {
@@ -2964,6 +3134,17 @@ const WEB_UI_HTML = String.raw`<!DOCTYPE html>
             ? '<button type="button" class="badge badge-mono badge-accent" data-open-task="' + escapeHtml(a.taskId) + '">' + escapeHtml(shortId(a.taskId)) + "</button>"
             : '<span class="badge">hub</span>';
           var kindBadge = a.kind ? '<span class="badge badge-warn">' + escapeHtml(a.kind) + "</span>" : "";
+          var reasonHtml = a.reason
+            ? '<div class="approval-reason">Reason: ' + escapeHtml(a.reason) + "</div>"
+            : "";
+          var ruleLabel = formatRuleLabel(a.suggestedRule);
+          var ruleHtml = ruleLabel
+            ? '<div class="approval-rule">Rule: ' + escapeHtml(ruleLabel) + "</div>"
+            : "";
+          var scopedButtons = ruleLabel
+            ? '<button type="button" class="btn btn-sm" data-approval-action="allow" data-approval-scope="session" data-approval-id="' + escapeHtml(a.id) + '">Allow for session</button>' +
+              '<button type="button" class="btn btn-sm" data-approval-action="allow" data-approval-scope="always" data-approval-id="' + escapeHtml(a.id) + '">Always allow</button>'
+            : "";
           html.push(
             '<div class="approval-card">' +
               '<div class="approval-top">' +
@@ -2973,10 +3154,13 @@ const WEB_UI_HTML = String.raw`<!DOCTYPE html>
                   kindBadge +
                 "</div>" +
                 '<div class="approval-actions">' +
-                  '<button type="button" class="btn btn-sm btn-success" data-approval-action="allow" data-approval-id="' + escapeHtml(a.id) + '">Approve once</button>' +
-                  '<button type="button" class="btn btn-sm btn-danger" data-approval-action="deny" data-approval-id="' + escapeHtml(a.id) + '">Deny</button>' +
+                  '<button type="button" class="btn btn-sm btn-success" data-approval-action="allow" data-approval-scope="once" data-approval-id="' + escapeHtml(a.id) + '">Approve once</button>' +
+                  scopedButtons +
+                  '<button type="button" class="btn btn-sm btn-danger" data-approval-action="deny" data-approval-scope="once" data-approval-id="' + escapeHtml(a.id) + '">Deny</button>' +
                 "</div>" +
               "</div>" +
+              reasonHtml +
+              ruleHtml +
               '<pre class="approval-preview">' + escapeHtml(a.preview || a.title || "Approval requested") + "</pre>" +
             "</div>"
           );
@@ -3035,6 +3219,256 @@ const WEB_UI_HTML = String.raw`<!DOCTYPE html>
         container.innerHTML = chips.join("");
       }
 
+      var MAX_TASK_ACTIVITY = 100;
+      var MAX_TRACKED_ACTIVITY_TASKS = 20;
+
+      function ensureTaskActivitySlot(tid) {
+        if (!state.taskActivity[tid]) {
+          var keys = Object.keys(state.taskActivity);
+          while (keys.length >= MAX_TRACKED_ACTIVITY_TASKS) {
+            delete state.taskActivity[keys.shift()];
+          }
+          state.taskActivity[tid] = [];
+        }
+        return state.taskActivity[tid];
+      }
+
+      function recordTaskActivity(activity) {
+        if (!activity || !activity.taskId) return;
+        var list = ensureTaskActivitySlot(activity.taskId);
+        list.push(activity);
+        if (list.length > MAX_TASK_ACTIVITY) {
+          list.splice(0, list.length - MAX_TASK_ACTIVITY);
+        }
+      }
+
+      function getTaskLiveSummary(taskId) {
+        var list = state.taskActivity[taskId];
+        if (list && list.length > 0) {
+          var latest = list[list.length - 1];
+          var lastTool = null;
+          for (var i = list.length - 1; i >= 0; i -= 1) {
+            if (list[i].kind === "tool_call") {
+              lastTool = list[i].summary;
+              break;
+            }
+          }
+          return {
+            phase: latest.phase || "",
+            lastTool: lastTool,
+            lastActivityAt: latest.timestamp || 0
+          };
+        }
+        if (state.status && state.status.activeTasks) {
+          for (var j = 0; j < state.status.activeTasks.length; j += 1) {
+            var active = state.status.activeTasks[j];
+            if (active && active.id === taskId && (active.phase || active.lastTool)) {
+              return {
+                phase: active.phase || "",
+                lastTool: active.lastTool || null,
+                lastActivityAt: active.lastActivityAt || 0
+              };
+            }
+          }
+        }
+        return null;
+      }
+
+      function liveBadgeInnerHtml(live) {
+        if (!live || (!live.phase && !live.lastTool)) return "";
+        var phasePart = live.phase ? '<span class="badge badge-accent">' + escapeHtml(live.phase) + "</span>" : "";
+        var toolPart = live.lastTool ? '<span class="live-text">' + escapeHtml(live.lastTool) + "</span>" : "";
+        return '<span class="worker-dot" aria-hidden="true"></span>' + phasePart + toolPart;
+      }
+
+      function updateTaskCardLiveDom(taskId) {
+        var cards = document.querySelectorAll(".task-card[data-open-task]");
+        var card = null;
+        for (var ci = 0; ci < cards.length; ci += 1) {
+          if (cards[ci].getAttribute("data-open-task") === taskId) {
+            card = cards[ci];
+            break;
+          }
+        }
+        if (!card) return;
+        var live = getTaskLiveSummary(taskId);
+        var existing = card.querySelector("[data-live-task-badge]");
+        if (!live || (!live.phase && !live.lastTool)) {
+          if (existing && existing.parentNode) existing.parentNode.removeChild(existing);
+          return;
+        }
+        if (!existing) {
+          existing = document.createElement("div");
+          existing.className = "task-live-badge";
+          existing.setAttribute("data-live-task-badge", taskId);
+          var footer = card.querySelector(".task-card-footer");
+          if (footer && footer.parentNode) {
+            footer.parentNode.insertBefore(existing, footer);
+          } else {
+            card.appendChild(existing);
+          }
+        }
+        existing.innerHTML = liveBadgeInnerHtml(live);
+      }
+
+      function renderActivitySectionInnerHtml(taskId) {
+        var list = state.taskActivity[taskId] || [];
+        var live = getTaskLiveSummary(taskId);
+        var phaseBadge = live && live.phase
+          ? '<span class="badge badge-accent">' + escapeHtml(live.phase) + "</span>"
+          : '<span class="badge">idle</span>';
+        var rowsHtml;
+        if (list.length === 0) {
+          rowsHtml = '<div class="group-empty">No live activity recorded yet</div>';
+        } else {
+          rowsHtml = '<div class="live-activity-list" id="drawer-activity-feed">' + list.map(function (ev) {
+            var kindCls = ev.kind ? " kind-" + String(ev.kind).replace(/[^a-z_]/gi, "") : "";
+            var glyph = ev.kind === "tool_call" ? "⚙" : ev.kind === "judge_verdict" ? "⚖" : ev.kind === "text_delta" ? "…" : "•";
+            var ts = ev.timestamp ? '<span class="activity-time">' + escapeHtml(formatTime(ev.timestamp)) + "</span>" : "";
+            return (
+              '<div class="activity-row' + kindCls + '">' +
+                '<span class="activity-phase">' + glyph + " [" + escapeHtml(ev.phase || "worker") + "]</span>" +
+                '<span class="activity-summary">' + escapeHtml(ev.summary || "") + "</span>" +
+                ts +
+              "</div>"
+            );
+          }).join("") + "</div>";
+        }
+        return (
+          '<div class="drawer-section-header">' +
+            '<div class="drawer-section-title">Live Activity (' + list.length + ")</div>" +
+            phaseBadge +
+          "</div>" +
+          rowsHtml
+        );
+      }
+
+      function updateDrawerActivityDom(taskId) {
+        var container = byId("drawer-activity-container");
+        if (!container) return;
+        var feed = byId("drawer-activity-feed");
+        var wasNearBottom = !feed || (feed.scrollHeight - feed.scrollTop - feed.clientHeight < 48);
+        container.innerHTML = renderActivitySectionInnerHtml(taskId);
+        var newFeed = byId("drawer-activity-feed");
+        if (newFeed && wasNearBottom) {
+          newFeed.scrollTop = newFeed.scrollHeight;
+        }
+      }
+
+      function renderDiffLinesHtml(diffText) {
+        var lines = String(diffText || "").split("\n");
+        var out = [];
+        for (var i = 0; i < lines.length; i += 1) {
+          var line = lines[i];
+          var cls = "diff-line";
+          if (line.indexOf("diff --git ") === 0 || line.indexOf("+++ ") === 0 || line.indexOf("--- ") === 0 || line.indexOf("index ") === 0) {
+            cls += " diff-file";
+          } else if (line.indexOf("@@") === 0) {
+            cls += " diff-hunk";
+          } else if (line.charAt(0) === "+") {
+            cls += " diff-add";
+          } else if (line.charAt(0) === "-") {
+            cls += " diff-del";
+          }
+          out.push('<div class="' + cls + '">' + escapeHtml(line) + "</div>");
+        }
+        return out.join("");
+      }
+
+      function renderDiffSectionInnerHtml(task) {
+        var diffState = state.drawerDiff;
+        var btnLabel = diffState && diffState.data ? "Refresh diff" : "Load diff";
+        var header =
+          '<div class="drawer-section-header">' +
+            '<div class="drawer-section-title">Worktree Diff</div>' +
+            '<button type="button" class="btn btn-sm" data-load-diff="' + escapeHtml(task.id) + '"' + (diffState && diffState.loading ? " disabled" : "") + ">" +
+              escapeHtml(diffState && diffState.loading ? "Loading…" : btnLabel) +
+            "</button>" +
+          "</div>";
+
+        if (!diffState) {
+          return header + '<div class="group-empty">Click "Load diff" to inspect branch changes.</div>';
+        }
+        if (diffState.loading && !diffState.data) {
+          return header + '<div class="group-empty">Loading worktree diff…</div>';
+        }
+        if (diffState.error) {
+          return header + '<div class="detail-box error">' + escapeHtml(diffState.error) + "</div>";
+        }
+        var data = diffState.data;
+        if (!data) {
+          return header + '<div class="group-empty">No diff loaded.</div>';
+        }
+        if (!data.available) {
+          return header + '<div class="detail-box">Diff unavailable: ' + escapeHtml(data.reason || "unavailable") + "</div>";
+        }
+        var parts = [header];
+        parts.push(
+          '<div class="diff-meta">' +
+            '<span class="badge badge-mono badge-indigo">' + escapeHtml(data.branch || "HEAD") + "</span>" +
+            '<span class="muted" style="font-size:11px">vs</span>' +
+            '<span class="badge badge-mono">' + escapeHtml(data.baseBranch || "main") + "</span>" +
+            (data.truncated ? '<span class="badge badge-warn">truncated</span>' : "") +
+          "</div>"
+        );
+        if (data.commits && data.commits.length > 0) {
+          parts.push(
+            '<ul class="diff-list">' +
+              data.commits.map(function (c) { return "<li>" + escapeHtml(c) + "</li>"; }).join("") +
+            "</ul>"
+          );
+        }
+        if (data.dirtyFiles && data.dirtyFiles.length > 0) {
+          parts.push(
+            '<div style="font-size:11px;color:var(--warn);margin-bottom:2px">Uncommitted files (' + data.dirtyFiles.length + "):</div>" +
+            '<ul class="diff-list">' +
+              data.dirtyFiles.map(function (f) { return "<li>" + escapeHtml(f) + "</li>"; }).join("") +
+            "</ul>"
+          );
+        }
+        if (data.diff && data.diff.length > 0) {
+          parts.push('<div class="diff-viewer">' + renderDiffLinesHtml(data.diff) + "</div>");
+        } else {
+          parts.push('<div class="group-empty">No diff against base branch.</div>');
+        }
+        return parts.join("");
+      }
+
+      function updateDrawerDiffDom() {
+        var container = byId("drawer-diff-container");
+        if (!container || !state.drawerDetail || !state.drawerDetail.task) return;
+        container.innerHTML = renderDiffSectionInnerHtml(state.drawerDetail.task);
+      }
+
+      function loadTaskDiff(taskId) {
+        if (!taskId) return;
+        var reqId = (state.diffReqId = (state.diffReqId || 0) + 1);
+        state.drawerDiff = { loading: true, data: state.drawerDiff ? state.drawerDiff.data : null, error: null };
+        updateDrawerDiffDom();
+        apiFetch("/api/tasks/" + encodeURIComponent(taskId) + "/diff")
+          .then(function (res) {
+            if (res.status === 401) {
+              lockSession("Session expired. Re-enter daemon.token.");
+              return null;
+            }
+            return res.json().then(function (body) { return { ok: res.ok, body: body }; });
+          })
+          .then(function (result) {
+            if (!result || state.drawerTaskId !== taskId || state.diffReqId !== reqId) return;
+            if (!result.ok) {
+              state.drawerDiff = { loading: false, data: null, error: (result.body && result.body.error) || "Failed to load diff" };
+            } else {
+              state.drawerDiff = { loading: false, data: result.body, error: null };
+            }
+            updateDrawerDiffDom();
+          })
+          .catch(function () {
+            if (state.drawerTaskId !== taskId || state.diffReqId !== reqId) return;
+            state.drawerDiff = { loading: false, data: null, error: "Network error loading diff" };
+            updateDrawerDiffDom();
+          });
+      }
+
       function renderKanban() {
         renderProjectFilters();
         var filtered = state.tasks.filter(function (t) {
@@ -3075,6 +3509,13 @@ const WEB_UI_HTML = String.raw`<!DOCTYPE html>
               if (t.status === "in_progress" && t.startedAt) {
                 timerBadge = '<span class="badge badge-mono badge-accent" data-started-at="' + escapeHtml(t.startedAt) + '">' + escapeHtml(formatElapsedSec(t.startedAt, nowMs)) + "</span>";
               }
+              var liveHtml = "";
+              if (t.status === "in_progress") {
+                var live = getTaskLiveSummary(t.id);
+                if (live && (live.phase || live.lastTool)) {
+                  liveHtml = '<div class="task-live-badge" data-live-task-badge="' + escapeHtml(t.id) + '">' + liveBadgeInnerHtml(live) + "</div>";
+                }
+              }
               var branch = t.branchName ? '<span class="badge badge-mono">' + escapeHtml(t.branchName) + "</span>" : "";
               var prio = t.priority ? '<span class="badge badge-mono">p' + escapeHtml(t.priority) + "</span>" : "";
               return (
@@ -3091,6 +3532,7 @@ const WEB_UI_HTML = String.raw`<!DOCTYPE html>
                   "</div>" +
                   '<div class="task-title">' + escapeHtml(t.title) + "</div>" +
                   snippet +
+                  liveHtml +
                   '<div class="task-card-footer">' +
                     "<div>" + branch + "</div>" +
                     '<div class="task-actions">' + actions.join("") + "</div>" +
@@ -3132,6 +3574,33 @@ const WEB_UI_HTML = String.raw`<!DOCTYPE html>
 
         var task = state.drawerDetail.task;
         var events = state.drawerDetail.events || [];
+        if (Array.isArray(state.drawerDetail.activity)) {
+          var existingAct = state.taskActivity[task.id] || [];
+          var mergedAct = [];
+          var seenAct = Object.create(null);
+          var actSources = [state.drawerDetail.activity, existingAct];
+          for (var si = 0; si < actSources.length; si += 1) {
+            var srcAct = actSources[si];
+            for (var ai = 0; ai < srcAct.length; ai += 1) {
+              var evAct = srcAct[ai];
+              if (!evAct) continue;
+              var actKey =
+                String(evAct.timestamp || 0) + "\0" +
+                String(evAct.kind || "") + "\0" +
+                String(evAct.phase || "") + "\0" +
+                String(evAct.summary || "");
+              if (seenAct[actKey]) continue;
+              seenAct[actKey] = true;
+              mergedAct.push(evAct);
+            }
+          }
+          mergedAct.sort(function (a, b) { return (a.timestamp || 0) - (b.timestamp || 0); });
+          if (mergedAct.length > MAX_TASK_ACTIVITY) {
+            mergedAct.splice(0, mergedAct.length - MAX_TASK_ACTIVITY);
+          }
+          ensureTaskActivitySlot(task.id);
+          state.taskActivity[task.id] = mergedAct;
+        }
         byId("drawer-title").textContent = task.title;
         byId("drawer-badges").innerHTML =
           '<span class="badge badge-mono">' + escapeHtml(task.id) + "</span>" +
@@ -3212,6 +3681,8 @@ const WEB_UI_HTML = String.raw`<!DOCTYPE html>
               );
             }).join("") + "</div>";
 
+        html.push('<div class="drawer-section" id="drawer-activity-container">' + renderActivitySectionInnerHtml(task.id) + "</div>");
+        html.push('<div class="drawer-section" id="drawer-diff-container">' + renderDiffSectionInnerHtml(task) + "</div>");
         html.push('<div class="drawer-section"><div class="drawer-section-title">Event Timeline (' + events.length + ")</div>" + timelineHtml + "</div>");
         byId("drawer-body").innerHTML = html.join("");
 
@@ -3239,6 +3710,7 @@ const WEB_UI_HTML = String.raw`<!DOCTYPE html>
       function openDrawer(taskId, focusUnblock) {
         state.drawerTaskId = taskId;
         state.drawerDetail = null;
+        state.drawerDiff = null;
         state.drawerFocusUnblock = !!focusUnblock;
         renderKanban();
         renderDrawer();
@@ -3259,6 +3731,9 @@ const WEB_UI_HTML = String.raw`<!DOCTYPE html>
             }
             state.drawerDetail = result.body;
             renderDrawer();
+            if (result.body.task && result.body.task.workspacePath) {
+              loadTaskDiff(taskId);
+            }
           })
           .catch(function () {
             if (state.drawerTaskId === taskId) {
@@ -3268,8 +3743,10 @@ const WEB_UI_HTML = String.raw`<!DOCTYPE html>
       }
 
       function closeDrawer() {
+        state.diffReqId = (state.diffReqId || 0) + 1;
         state.drawerTaskId = null;
         state.drawerDetail = null;
+        state.drawerDiff = null;
         state.drawerFocusUnblock = false;
         renderDrawer();
         renderKanban();
@@ -3623,6 +4100,20 @@ const WEB_UI_HTML = String.raw`<!DOCTYPE html>
             refreshStatus();
             break;
           }
+          case "task_activity": {
+            if (event.activity && event.activity.taskId) {
+              var act = event.activity;
+              recordTaskActivity(act);
+              updateTaskCardLiveDom(act.taskId);
+              if (state.drawerTaskId === act.taskId && state.drawerDetail) {
+                updateDrawerActivityDom(act.taskId);
+              }
+              if (act.kind === "stage" && (act.phase === "done" || act.phase === "failed" || act.phase === "blocked")) {
+                scheduleBoardSync();
+              }
+            }
+            break;
+          }
           case "approval_needed": {
             if (event.approval) {
               mergeApprovals(state.pendingApprovals.concat([event.approval]));
@@ -3758,11 +4249,12 @@ const WEB_UI_HTML = String.raw`<!DOCTYPE html>
           });
       }
 
-      function resolveApprovalAction(approvalId, allow) {
+      function resolveApprovalAction(approvalId, allow, scope) {
+        var effectiveScope = allow ? (scope || "once") : "once";
         apiFetch("/api/approvals/" + encodeURIComponent(approvalId), {
           method: "POST",
           headers: { "content-type": "application/json" },
-          body: JSON.stringify({ allow: allow, source: "cli" })
+          body: JSON.stringify({ allow: allow, source: "cli", scope: effectiveScope })
         })
           .then(function (res) {
             if (res.status === 401) {
@@ -3773,7 +4265,14 @@ const WEB_UI_HTML = String.raw`<!DOCTYPE html>
               state.pendingApprovals = state.pendingApprovals.filter(function (a) { return a.id !== approvalId; });
               renderApprovals();
               if (body && body.ok) {
-                toast(allow ? "Approved once" : "Denied", allow ? "success" : "warn");
+                var okLabel = !allow
+                  ? "Denied"
+                  : effectiveScope === "session"
+                    ? "Allowed for session"
+                    : effectiveScope === "always"
+                      ? "Always allowed"
+                      : "Approved once";
+                toast(okLabel, allow ? "success" : "warn");
               } else {
                 toast((body && body.reason) || "Approval already resolved", "warn");
               }
@@ -3953,9 +4452,10 @@ const WEB_UI_HTML = String.raw`<!DOCTYPE html>
         var actionBtn = e.target.closest("[data-approval-action]");
         if (actionBtn) {
           var allow = actionBtn.getAttribute("data-approval-action") === "allow";
+          var scope = actionBtn.getAttribute("data-approval-scope") || "once";
           var approvalId = actionBtn.getAttribute("data-approval-id");
           actionBtn.disabled = true;
-          resolveApprovalAction(approvalId, allow);
+          resolveApprovalAction(approvalId, allow, scope);
           return;
         }
         var taskBtn = e.target.closest("[data-open-task]");
@@ -4135,6 +4635,11 @@ const WEB_UI_HTML = String.raw`<!DOCTYPE html>
       byId("drawer-close").addEventListener("click", closeDrawer);
       byId("drawer-backdrop").addEventListener("click", closeDrawer);
       byId("task-drawer").addEventListener("click", function (e) {
+        var diffBtn = e.target.closest("[data-load-diff]");
+        if (diffBtn) {
+          loadTaskDiff(diffBtn.getAttribute("data-load-diff"));
+          return;
+        }
         var actionBtn = e.target.closest("[data-task-action]");
         if (actionBtn) {
           runTaskAction(actionBtn.getAttribute("data-task-id"), actionBtn.getAttribute("data-task-action"));

@@ -61,7 +61,7 @@ jobs:
           # it with its current equivalent from https://github.com/actions/runner-images
           # — it must still match the target's CPU (arm64 or x64), else the
           # smoke test below is skipped and an untested archive ships.
-          - runner: macos-latest
+          - runner: macos-15
             target: bun-darwin-arm64
             asset: darwin-arm64
           - runner: macos-15-intel
@@ -117,7 +117,7 @@ jobs:
 
   release:
     needs: [gates, build]
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v4
@@ -138,6 +138,7 @@ jobs:
         # workflow whose `if:` reads a secret is refused before any job starts.
         run: |
           [ -n "$APPLE_CERTIFICATE_BASE64" ] || { echo "Apple secrets not configured — the macOS archives are published as built"; exit 0; }
+          [ "$(uname -s)" = "Darwin" ] || { echo "error: Apple signing secrets are configured, so the release job requires a macOS runner (switch runs-on to macos-15)" >&2; exit 1; }
 
           # The certificate lives in a temporary keychain that exists for this
           # step only: created unlocked (nobody can answer a prompt on a

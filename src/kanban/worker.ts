@@ -19,14 +19,18 @@
 
 import type { Database } from "bun:sqlite";
 import type * as acp from "@agentclientprotocol/sdk";
+import { spawn } from "node:child_process";
 import { readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { buildSafeAcpEnv } from "../acp/env";
+import type { ApprovalScope, PermissionRuleSpec } from "../acp/permissions";
+import type { SupervisorVerdict } from "../acp/supervisor";
 import {
   isAuthRequiredError,
   isQuotaErrorValue,
   isQuotaTurnText,
   type AcpPermissionRequest,
+  type AcpTurnEvent,
   type AcpTurnResult,
   type AgentRunner,
   type SendPromptOptions,
@@ -46,6 +50,7 @@ import {
   failTask,
   getApprovalRecord,
   getTask,
+  insertTaskEvent,
   markWaitingApproval,
   resolveApprovalRecord,
   resumeTaskFromApproval,
@@ -234,6 +239,8 @@ export interface ApprovalPending {
   title: string;
   kind: "tool" | "question";
   createdAt: number;
+  reason?: string;
+  suggestedRule?: PermissionRuleSpec | null;
 }
 
 export interface ApprovalRequestInput {
@@ -244,8 +251,23 @@ export interface ApprovalRequestInput {
   kind: "tool" | "question";
   /** Already-redacted preview; redacted again defensively. */
   preview: string;
+  reason?: string;
+  suggestedRule?: PermissionRuleSpec | null;
   /** Aborts when the agent cancels; a fired signal denies the request. */
   signal?: AbortSignal;
+}
+
+export interface ApprovalResolveResult {
+  ok: boolean;
+  reason?: "not_found" | "already_resolved";
+  scope?: ApprovalScope;
+  suggestedRule?: PermissionRuleSpec | null;
+  taskId?: string | null;
+}
+
+export interface ApprovalDecisionWithScope {
+  decision: "allow" | "deny";
+  scope: ApprovalScope;
 }
 
 export interface ApprovalResolvedEvent {
@@ -253,6 +275,7 @@ export interface ApprovalResolvedEvent {
   /** Hub approvals have no Kanban task and are NULL here. */
   taskId: string | null;
   decision: "allow" | "deny";
+  scope?: ApprovalScope;
   /** Who settled it: the responder source (`cli`, `telegram`, `ws`, …), `timeout`, `system` or `external`. */
   source: string;
 }
@@ -264,8 +287,9 @@ interface BrokerEntry {
   pending: ApprovalPending;
   resolved: boolean;
   decision: "allow" | "deny" | null;
+  scope: ApprovalScope;
   waiters: Array<{
-    resolve: (decision: "allow" | "deny") => void;
+    resolve: (result: ApprovalDecisionWithScope) => void;
     timer: ReturnType<typeof setTimeout> | null;
     /** Polls the approvals row so an external `task cancel` releases the waiter. */
     poll: ReturnType<typeof setInterval> | null;
@@ -280,7 +304,7 @@ interface BrokerEntry {
 export class ApprovalBroker {
   private readonly entries = new Map<string, BrokerEntry>();
   private readonly db: Database;
-  private readonly secrets: string[];
+  private secrets: string[];
   private readonly now: () => number;
 
   /** Optional listener invoked with the pending list after every change. */
@@ -295,8 +319,13 @@ export class ApprovalBroker {
 
   constructor(db: Database, secrets: string[] = [], now?: () => number) {
     this.db = db;
-    this.secrets = secrets;
+    this.secrets = [...secrets];
     this.now = now ?? defaultNowSec;
+  }
+
+  /** Updates the live secret values used to redact approval titles and previews. */
+  updateSecrets(secrets: string[]): void {
+    this.secrets = [...secrets];
   }
 
   /** Persists a pending approval row and registers the in-memory entry. */
@@ -320,8 +349,10 @@ export class ApprovalBroker {
       title,
       kind: input.kind,
       createdAt: record.createdAt,
+      ...(input.reason !== undefined ? { reason: redactSecrets(input.reason, this.secrets) } : {}),
+      ...(input.suggestedRule !== undefined ? { suggestedRule: input.suggestedRule } : {}),
     };
-    const entry: BrokerEntry = { pending, resolved: false, decision: null, waiters: [] };
+    const entry: BrokerEntry = { pending, resolved: false, decision: null, scope: "once", waiters: [] };
     this.entries.set(record.id, entry);
 
     const signal = input.signal;
@@ -337,33 +368,49 @@ export class ApprovalBroker {
   }
 
   /** Human resolution; the first call wins, later calls report already_resolved. */
-  resolve(approvalId: string, allow: boolean, source: string = "cli"): { ok: boolean; reason?: "not_found" | "already_resolved" } {
+  resolve(
+    approvalId: string,
+    allow: boolean,
+    source: string = "cli",
+    scope: ApprovalScope = "once",
+  ): ApprovalResolveResult {
     const entry = this.entries.get(approvalId);
     if (entry === undefined) return { ok: false, reason: "not_found" };
     if (entry.resolved) return { ok: false, reason: "already_resolved" };
     const decision: "allow" | "deny" = allow ? "allow" : "deny";
+    const effectiveScope: ApprovalScope = allow ? scope : "once";
     const status = allow ? "approved" : "denied";
     const record = resolveApprovalRecord(this.db, approvalId, status, source, this.now());
     entry.resolved = true;
     if (record === null) {
       // Row missing or already resolved elsewhere; still release the waiter.
-      this.finishEntry(entry, decision, "external");
+      this.finishEntry(entry, decision, "external", "once");
       return { ok: false, reason: "already_resolved" };
     }
-    this.finishEntry(entry, decision, source);
-    return { ok: true };
+    this.finishEntry(entry, decision, source, effectiveScope);
+    return {
+      ok: true,
+      scope: effectiveScope,
+      suggestedRule: entry.pending.suggestedRule ?? null,
+      taskId: entry.pending.taskId,
+    };
   }
 
   /**
-   * Waits for a decision. Timeout persists status 'timeout' (resolved_by
-   * 'timeout') and denies; a fired abort signal also denies (persisted as
-   * 'denied' by 'system').
+   * Waits for a decision along with its scope (`once` | `session` | `always`).
+   * Timeout persists status 'timeout' and denies; abort also denies.
    */
-  waitDecision(approvalId: string, timeoutMs: number, onTimeout?: () => void): Promise<"allow" | "deny"> {
+  waitDecisionWithScope(
+    approvalId: string,
+    timeoutMs: number,
+    onTimeout?: () => void,
+  ): Promise<ApprovalDecisionWithScope> {
     const entry = this.entries.get(approvalId);
-    if (entry === undefined) return Promise.resolve("deny");
-    if (entry.resolved) return Promise.resolve(entry.decision ?? "deny");
-    return new Promise<"allow" | "deny">((resolve) => {
+    if (entry === undefined) return Promise.resolve({ decision: "deny", scope: "once" });
+    if (entry.resolved) {
+      return Promise.resolve({ decision: entry.decision ?? "deny", scope: entry.scope });
+    }
+    return new Promise<ApprovalDecisionWithScope>((resolve) => {
       const waiter = {
         resolve,
         timer: null as ReturnType<typeof setTimeout> | null,
@@ -373,7 +420,7 @@ export class ApprovalBroker {
         if (entry.resolved) return;
         resolveApprovalRecord(this.db, approvalId, "timeout", "timeout", this.now());
         entry.resolved = true;
-        this.finishEntry(entry, "deny", "timeout");
+        this.finishEntry(entry, "deny", "timeout", "once");
         onTimeout?.();
       }, timeoutMs);
       // The row can be settled outside this process (`herald task cancel`
@@ -387,17 +434,40 @@ export class ApprovalBroker {
             entry.resolved = true;
             // The row was settled outside this process (e.g. `herald task
             // cancel`); report who the row says settled it when known.
-            this.finishEntry(entry, "deny", record?.resolvedBy ?? "external");
+            this.finishEntry(entry, "deny", record?.resolvedBy ?? "external", "once");
           }
         } catch {
           // Database closed under us (shutdown): release the waiter and drop
           // every timer so the timeout path never touches a closed DB either.
           entry.resolved = true;
-          this.finishEntry(entry, "deny", "system");
+          this.finishEntry(entry, "deny", "system", "once");
         }
       }, APPROVAL_ROW_POLL_MS);
       entry.waiters.push(waiter);
     });
+  }
+
+  /**
+   * Waits for a decision. Timeout persists status 'timeout' (resolved_by
+   * 'timeout') and denies; a fired abort signal also denies (persisted as
+   * 'denied' by 'system').
+   */
+  waitDecision(approvalId: string, timeoutMs: number, onTimeout?: () => void): Promise<"allow" | "deny"> {
+    return this.waitDecisionWithScope(approvalId, timeoutMs, onTimeout).then((r) => r.decision);
+  }
+
+  /** Returns in-memory metadata (`reason`, `suggestedRule`) for a pending approval. */
+  getPendingMeta(
+    approvalId: string,
+  ): { reason?: string; suggestedRule?: PermissionRuleSpec | null; title?: string; kind?: "tool" | "question" } | null {
+    const entry = this.entries.get(approvalId);
+    if (entry === undefined || entry.resolved) return null;
+    return {
+      title: entry.pending.title,
+      kind: entry.pending.kind,
+      ...(entry.pending.reason !== undefined ? { reason: entry.pending.reason } : {}),
+      ...(entry.pending.suggestedRule !== undefined ? { suggestedRule: entry.pending.suggestedRule } : {}),
+    };
   }
 
   hasPending(): boolean {
@@ -439,15 +509,21 @@ export class ApprovalBroker {
     this.finishEntry(entry, "deny", "system");
   }
 
-  /** Releases the waiters with `decision`, then reports the settlement (`source`) to `onResolved`. */
-  private finishEntry(entry: BrokerEntry, decision: "allow" | "deny", source: string): void {
+  /** Releases the waiters with `decision` and `scope`, then reports the settlement to `onResolved`. */
+  private finishEntry(
+    entry: BrokerEntry,
+    decision: "allow" | "deny",
+    source: string,
+    scope: ApprovalScope = "once",
+  ): void {
     entry.decision = decision;
+    entry.scope = scope;
     const waiters = entry.waiters.splice(0);
     entry.waiters = [];
     for (const waiter of waiters) {
       if (waiter.timer !== null) clearTimeout(waiter.timer);
       if (waiter.poll !== null) clearInterval(waiter.poll);
-      waiter.resolve(decision);
+      waiter.resolve({ decision, scope });
     }
     this.emitChange();
     const listener = this.onResolved;
@@ -457,6 +533,7 @@ export class ApprovalBroker {
         approvalId: entry.pending.approvalId,
         taskId: entry.pending.taskId,
         decision,
+        scope,
         source,
       });
     } catch {
@@ -548,7 +625,11 @@ export interface FinalizerContext {
 export async function defaultRunFinalizer(
   command: string,
   ctx: FinalizerContext,
+  signal?: AbortSignal,
 ): Promise<{ exitCode: number; stdout: string; stderr: string }> {
+  if (signal?.aborted) {
+    return { exitCode: -1, stdout: "", stderr: "finalizer aborted" };
+  }
   const env: Record<string, string> = {
     ...buildSafeAcpEnv(),
     HERALD_TASK_ID: ctx.taskId,
@@ -559,19 +640,110 @@ export async function defaultRunFinalizer(
     HERALD_JUDGE_VERDICT: ctx.judgeVerdict,
     HERALD_JUDGE_TEXT: ctx.judgeText,
   };
-  const proc = Bun.spawn(["/bin/sh", "-c", command], {
-    cwd: ctx.worktreePath,
-    env,
-    stdout: "pipe",
-    stderr: "pipe",
-    stdin: "ignore",
+  return await new Promise<{ exitCode: number; stdout: string; stderr: string }>((resolve) => {
+    const child = spawn("/bin/sh", ["-c", command], {
+      cwd: ctx.worktreePath,
+      env,
+      detached: true,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const stdoutChunks: Buffer[] = [];
+    const stderrChunks: Buffer[] = [];
+    child.stdout?.on("data", (chunk: Buffer) => stdoutChunks.push(chunk));
+    child.stderr?.on("data", (chunk: Buffer) => stderrChunks.push(chunk));
+
+    let settled = false;
+    let sigkillSent = false;
+    let escalateTimer: ReturnType<typeof setTimeout> | null = null;
+    const pid = child.pid;
+    const killGroup = (sig: NodeJS.Signals): void => {
+      if (pid === undefined) return;
+      if (sig === "SIGKILL") {
+        if (sigkillSent) return;
+        sigkillSent = true;
+      }
+      try {
+        process.kill(-pid, sig);
+      } catch {
+        try {
+          child.kill(sig);
+        } catch {
+          // Process already exited.
+        }
+      }
+    };
+    const cleanup = (): void => {
+      if (escalateTimer) {
+        clearTimeout(escalateTimer);
+        escalateTimer = null;
+      }
+      signal?.removeEventListener("abort", onAbort);
+    };
+    const finish = (exitCode: number, stderrOverride?: string): void => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve({
+        exitCode,
+        stdout: Buffer.concat(stdoutChunks).toString("utf8"),
+        stderr: stderrOverride ?? Buffer.concat(stderrChunks).toString("utf8"),
+      });
+    };
+    const onAbort = (): void => {
+      killGroup("SIGTERM");
+      if (!escalateTimer) {
+        escalateTimer = setTimeout(() => killGroup("SIGKILL"), 1500);
+        escalateTimer.unref?.();
+      }
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+    if (signal?.aborted) onAbort();
+    child.once("error", (err: Error) => finish(-1, err.message));
+    child.once("close", (code: number | null) => finish(code ?? -1));
   });
-  const [stdout, stderr] = await Promise.all([
-    new Response(proc.stdout).text(),
-    new Response(proc.stderr).text(),
-  ]);
-  const exitCode = await proc.exited;
-  return { exitCode, stdout, stderr };
+}
+
+export type TaskActivityKind = "stage" | "tool_call" | "text_delta" | "judge_verdict";
+
+export interface TaskActivityEvent {
+  taskId: string;
+  phase: "worktree" | "worker" | "judge" | "finalizer" | "done" | "failed" | "blocked" | "quota_retry";
+  kind: TaskActivityKind;
+  summary: string;
+  toolCallId?: string;
+  toolStatus?: string;
+  timestamp: number;
+}
+
+const TOOL_ACTIVITY_MAX_CHARS = 120;
+const TEXT_DELTA_ACTIVITY_MAX_CHARS = 140;
+const TEXT_DELTA_THROTTLE_MS = 1500;
+
+function singleLineExcerpt(text: string, maxChars: number): string {
+  const oneLine = text.replace(/\s+/g, " ").trim();
+  if (oneLine.length <= maxChars) return oneLine;
+  return `${oneLine.slice(0, Math.max(1, maxChars - 1)).trimEnd()}…`;
+}
+
+function safeEmitActivity(
+  deps: WorkerDeps,
+  opts: RunTaskOptions,
+  event: TaskActivityEvent,
+): void {
+  const safeEvent: TaskActivityEvent = {
+    ...event,
+    summary: redactSecrets(event.summary, deps.secrets),
+    ...(event.toolCallId !== undefined ? { toolCallId: redactSecrets(event.toolCallId, deps.secrets) } : {}),
+    ...(event.toolStatus !== undefined ? { toolStatus: redactSecrets(event.toolStatus, deps.secrets) } : {}),
+  };
+  for (const listener of [deps.onActivity, opts.onActivity]) {
+    if (listener === undefined) continue;
+    try {
+      listener(safeEvent);
+    } catch {
+      // A broken activity listener must never fail a task.
+    }
+  }
 }
 
 export interface WorkerDeps {
@@ -594,6 +766,10 @@ export interface WorkerDeps {
   homeDir?: string;
   /** Broadcast hook; the worker persists the redacted chat message first and passes it here. */
   notify?: (text: string, taskId: string, message?: StoredMessage) => void;
+  /** Optional live activity callback invoked on stage transitions, tool calls, text excerpts, and judge verdicts. */
+  onActivity?: (event: TaskActivityEvent) => void;
+  /** Optional persistence hook invoked when a user approves a suggested rule with scope `"always"`. */
+  onPersistRule?: (rule: PermissionRuleSpec, projectSlug?: string) => void | Promise<void>;
   /** Unix seconds; default Date.now()/1000. */
   now?: () => number;
   /** Test overrides for config.runtime.*Sec. */
@@ -604,15 +780,23 @@ export interface WorkerDeps {
   pushBranch?: typeof pushBranchDefault;
   /** Injectable finalizer (tests use a spy); default: defaultRunFinalizer. */
   runFinalizer?: typeof defaultRunFinalizer;
+  /** Optional AI supervisor used in `auto` mode for grey-zone permission requests. */
+  supervisor?: (
+    task: TaskRecord,
+    request: AcpPermissionRequest,
+    signal: AbortSignal,
+  ) => Promise<SupervisorVerdict>;
 }
 
 export interface RunTaskOptions {
-  /** External stop (dispatcher.stop()); leaves the task in_progress. */
+  /** External stop (dispatcher.stop() or dispatcher.abortTask()); leaves the task in_progress (or cancelled if cancelTask ran). */
   signal?: AbortSignal;
   onStage?: (
     stage: "worktree" | "worker" | "judge" | "finalizer" | "done" | "failed" | "blocked" | "quota_retry",
     info?: Record<string, unknown>,
   ) => void;
+  /** Optional live activity callback invoked on stage transitions, tool calls, text excerpts, and judge verdicts. */
+  onActivity?: (event: TaskActivityEvent) => void;
 }
 
 // `judgeText` (Task 16) carries the FINAL judge text — the PASS text with its
@@ -682,12 +866,26 @@ export async function runTaskPipeline(
     return await runPipelineInner(deps, taskInput, opts);
   } catch (err) {
     if (opts.signal?.aborted) return { kind: "stopped", reason: "external stop" };
+    try {
+      if (getTask(deps.db, taskInput.id)?.status === "cancelled") {
+        return { kind: "stopped", reason: "cancelled" };
+      }
+    } catch {
+      // Closed database: continue to best-effort failure reporting.
+    }
     const message = describeError(err);
     try {
       failTask(deps.db, taskInput.id, redactSecrets(message, deps.secrets), nowSecOf(deps));
     } catch {
       // Terminal states reject failTask; the outer outcome is what matters.
     }
+    safeEmitActivity(deps, opts, {
+      taskId: taskInput.id,
+      phase: "failed",
+      kind: "stage",
+      summary: singleLineExcerpt(message, TOOL_ACTIVITY_MAX_CHARS) || "Task failed",
+      timestamp: nowSecOf(deps),
+    });
     const content = redactSecrets(`Task ${taskInput.id} failed: ${message}`, deps.secrets);
     let stored: StoredMessage | undefined;
     try {
@@ -775,6 +973,51 @@ async function runPipelineInner(deps: WorkerDeps, taskInput: TaskRecord, opts: R
   const db = deps.db;
   const now = () => nowSecOf(deps);
   const redact = (text: string) => redactSecrets(text, deps.secrets);
+  const emitActivity = (
+    phase: TaskActivityEvent["phase"],
+    kind: TaskActivityKind,
+    summary: string,
+    extra?: { toolCallId?: string; toolStatus?: string },
+  ): void => {
+    safeEmitActivity(deps, opts, {
+      taskId: taskInput.id,
+      phase,
+      kind,
+      summary,
+      ...(extra?.toolCallId !== undefined ? { toolCallId: extra.toolCallId } : {}),
+      ...(extra?.toolStatus !== undefined ? { toolStatus: extra.toolStatus } : {}),
+      timestamp: now(),
+    });
+  };
+  const makeTurnEventHandler = (phase: "worker" | "judge") => {
+    let lastDeltaAtMs = 0;
+    let pendingDelta = "";
+    return (event: AcpTurnEvent): void => {
+      if (event.type === "tool_call") {
+        const tc = event.toolCall;
+        const raw = tc.title ?? tc.name ?? tc.toolCallId;
+        const summary = singleLineExcerpt(redact(raw), TOOL_ACTIVITY_MAX_CHARS);
+        if (summary.length === 0) return;
+        emitActivity(phase, "tool_call", summary, {
+          ...(tc.toolCallId ? { toolCallId: tc.toolCallId } : {}),
+          ...(typeof tc.status === "string" && tc.status.length > 0 ? { toolStatus: tc.status } : {}),
+        });
+        return;
+      }
+      if (event.type === "text_delta") {
+        pendingDelta += event.text;
+        const nowMs = Date.now();
+        if (lastDeltaAtMs !== 0 && nowMs - lastDeltaAtMs < TEXT_DELTA_THROTTLE_MS) {
+          return;
+        }
+        const excerpt = singleLineExcerpt(redact(pendingDelta), TEXT_DELTA_ACTIVITY_MAX_CHARS);
+        pendingDelta = "";
+        if (excerpt.length === 0) return;
+        lastDeltaAtMs = nowMs;
+        emitActivity(phase, "text_delta", excerpt);
+      }
+    };
+  };
   const notify = (taskId: string, text: string): void => {
     const content = redact(text);
     const message = appendMessage(db, { taskId, role: "assistant", source: "system", content }, now());
@@ -833,8 +1076,20 @@ async function runPipelineInner(deps: WorkerDeps, taskInput: TaskRecord, opts: R
     await closeSessionBestEffort(deps.runner, sessionId);
   };
 
+  const isTaskCancelled = (): boolean => {
+    try {
+      return getTask(db, task.id)?.status === "cancelled";
+    } catch {
+      return false;
+    }
+  };
+
   try {
     // ------------------------------------------------------------- worktree
+    if (opts.signal?.aborted || isTaskCancelled()) {
+      return { kind: "stopped", reason: "cancelled" };
+    }
+    emitActivity("worktree", "stage", "Preparing worktree");
     const repoPath = deps.project.paths[0]!;
     const kind = resolveWorkspaceKind(task, repoPath);
     const wt = await ensureTaskWorktree({
@@ -844,6 +1099,8 @@ async function runPipelineInner(deps: WorkerDeps, taskInput: TaskRecord, opts: R
       workspacePath: kind === "dir" ? task.workspacePath : null,
       branchName: task.branchName,
     });
+    deps.runner.setWorkspaceRoot?.(wt.worktreePath);
+    deps.judgeRunner?.setWorkspaceRoot?.(wt.worktreePath);
     const current = getTask(db, task.id) ?? task;
     if (
       current.workspacePath !== wt.worktreePath ||
@@ -859,6 +1116,9 @@ async function runPipelineInner(deps: WorkerDeps, taskInput: TaskRecord, opts: R
     }
 
     // -------------------------------------------------------------- session
+    if (opts.signal?.aborted || isTaskCancelled()) {
+      return { kind: "stopped", reason: "cancelled" };
+    }
     const workflowText = loadWorkflowText(deps.project) ?? defaultWorkflowInstructions(task.workflow);
     const projectFactsAppendix = renderTaskProjectFactsAppendix(deps, task, wt.worktreePath);
     const skillsAppendix = renderTaskSkillsAppendix(deps, wt.worktreePath);
@@ -872,6 +1132,61 @@ async function runPipelineInner(deps: WorkerDeps, taskInput: TaskRecord, opts: R
     // --------------------------------------------------- permission handler
     const handlePermissionRequest = async (request: AcpPermissionRequest): Promise<"allow" | "deny"> => {
       if (request.signal.aborted) return "deny";
+      let safeReason = redact(request.reason);
+
+      if (request.supervisorEligible === true && deps.supervisor !== undefined) {
+        const supervisorAbort = new AbortController();
+        const abortSupervisor = (): void => supervisorAbort.abort();
+        if (turnAbort.signal.aborted || request.signal.aborted) {
+          supervisorAbort.abort();
+        } else {
+          turnAbort.signal.addEventListener("abort", abortSupervisor, { once: true });
+          request.signal.addEventListener("abort", abortSupervisor, { once: true });
+        }
+        timeoutController.freeze();
+        let verdict: SupervisorVerdict;
+        try {
+          verdict = await deps.supervisor(task, request, supervisorAbort.signal);
+        } catch (err) {
+          verdict = {
+            decision: "escalate",
+            reason: `Supervisor error (${describeError(err)})`,
+          };
+        } finally {
+          turnAbort.signal.removeEventListener("abort", abortSupervisor);
+          request.signal.removeEventListener("abort", abortSupervisor);
+          timeoutController.resume();
+        }
+        const safeVerdictReason = redact(verdict.reason);
+        const safeTitle = redact(request.title);
+        try {
+          insertTaskEvent(
+            db,
+            task.id,
+            `supervisor_${verdict.decision}`,
+            {
+              toolCallId: request.toolCallId,
+              title: safeTitle,
+              decision: verdict.decision,
+              reason: safeVerdictReason,
+            },
+            now(),
+          );
+        } catch {
+          // Audit event failure must not break permission handling.
+        }
+        if (verdict.decision === "allow") {
+          emitActivity("worker", "stage", `✓ auto-approved by hub: ${safeTitle} (${safeVerdictReason})`);
+          return "allow";
+        }
+        if (verdict.decision === "deny") {
+          emitActivity("worker", "stage", `✕ denied by hub: ${safeTitle} (${safeVerdictReason})`);
+          return "deny";
+        }
+        emitActivity("worker", "stage", `⚠ escalated to human: ${safeTitle} (${safeVerdictReason})`);
+        safeReason = `Escalated by hub (${safeVerdictReason})${safeReason ? ` · ${safeReason}` : ""}`;
+      }
+
       const pending = deps.approvals.register({
         taskId: task.id,
         acpSessionId: sessionId,
@@ -879,6 +1194,8 @@ async function runPipelineInner(deps: WorkerDeps, taskInput: TaskRecord, opts: R
         title: redact(request.title),
         kind: request.kind,
         preview: request.preview,
+        reason: safeReason,
+        suggestedRule: request.suggestedRule ?? null,
         signal: request.signal,
       });
       // A second concurrent permission request may arrive while the task is
@@ -894,7 +1211,20 @@ async function runPipelineInner(deps: WorkerDeps, taskInput: TaskRecord, opts: R
       );
       timeoutController.freeze();
       try {
-        const decision = await deps.approvals.waitDecision(pending.approvalId, approvalTimeoutMs);
+        const { decision, scope } = await deps.approvals.waitDecisionWithScope(
+          pending.approvalId,
+          approvalTimeoutMs,
+        );
+        if (decision === "allow" && (scope === "session" || scope === "always") && pending.suggestedRule) {
+          deps.runner.addSessionRule?.(pending.suggestedRule);
+          if (scope === "always") {
+            try {
+              await deps.onPersistRule?.(pending.suggestedRule, deps.project.slug);
+            } catch {
+              // Persistence failure must not break the already-approved decision.
+            }
+          }
+        }
         // `herald task cancel` settles the row out-of-process: the waiter is
         // released as "deny"; do not resume a task that is no longer waiting.
         if (getTask(db, task.id)?.status === "waiting_approval") {
@@ -910,15 +1240,16 @@ async function runPipelineInner(deps: WorkerDeps, taskInput: TaskRecord, opts: R
       signal: turnAbort.signal,
       onPermissionRequest: handlePermissionRequest,
       permissionTimeoutMs: 86_400_000, // the worker manages the approval timeout itself
-      onEvent: () => {},
+      onEvent: makeTurnEventHandler("worker"),
     });
 
     // --------------------------------------------------------- turn helpers
     const mapTurnError = (err: unknown): TurnFailure => {
+      if (isTaskCancelled()) return { type: "stopped", reason: "cancelled" };
+      if (opts.signal?.aborted) return { type: "stopped", reason: "external stop" };
       if (timedOut) return { type: "timeout" };
       if (isQuotaErrorValue(err)) return { type: "quota" };
       if (isAuthRequiredError(err)) return { type: "auth", message: describeError(err) };
-      if (opts.signal?.aborted) return { type: "stopped", reason: "external stop" };
       return { type: "failed", message: describeError(err) };
     };
 
@@ -930,6 +1261,7 @@ async function runPipelineInner(deps: WorkerDeps, taskInput: TaskRecord, opts: R
         return mapTurnError(err);
       }
       const fresh = getTask(db, task.id);
+      if (fresh?.status === "cancelled") return { type: "stopped", reason: "cancelled" };
       if (fresh?.status === "blocked") return { type: "agent_blocked" };
       if (opts.signal?.aborted) return { type: "stopped", reason: "external stop" };
       if (timedOut) return { type: "timeout" };
@@ -943,6 +1275,7 @@ async function runPipelineInner(deps: WorkerDeps, taskInput: TaskRecord, opts: R
       switch (outcome.type) {
         case "agent_blocked": {
           // Blocked tasks keep their ACP session for later resume.
+          emitActivity("blocked", "stage", "Blocked awaiting input");
           return { kind: "stopped", reason: "blocked" };
         }
         case "stopped": {
@@ -959,6 +1292,7 @@ async function runPipelineInner(deps: WorkerDeps, taskInput: TaskRecord, opts: R
           scheduleQuotaRetry(db, task.id, deps.config.runtime.quotaBackoffSec, now());
           notify(task.id, "Quota exhausted; retry scheduled");
           opts.onStage?.("quota_retry");
+          emitActivity("quota_retry", "stage", "Quota exhausted; retry scheduled");
           await closeWorkerSession();
           return { kind: "quota_retry" };
         }
@@ -973,6 +1307,7 @@ async function runPipelineInner(deps: WorkerDeps, taskInput: TaskRecord, opts: R
             now(),
           );
           opts.onStage?.("blocked", { reason: "auth_required" });
+          emitActivity("blocked", "stage", "Authentication required");
           return { kind: "blocked", reason: "auth_required" };
         }
         case "timeout": {
@@ -980,13 +1315,16 @@ async function runPipelineInner(deps: WorkerDeps, taskInput: TaskRecord, opts: R
           failTask(db, task.id, redact(`Task timed out after ${timeoutSec} s`), now());
           notify(task.id, `Task ${task.id} timed out after ${timeoutSec} s`);
           opts.onStage?.("failed", { reason: "timeout" });
+          emitActivity("failed", "stage", `Timed out after ${timeoutSec} s`);
           await closeWorkerSession();
           return { kind: "failed", reason: "timeout" };
         }
         case "failed": {
+          if (isTaskCancelled()) return { kind: "stopped", reason: "cancelled" };
           failTask(db, task.id, redact(outcome.message), now());
           notify(task.id, `Task ${task.id} failed: ${outcome.message}`);
           opts.onStage?.("failed");
+          emitActivity("failed", "stage", singleLineExcerpt(outcome.message, TOOL_ACTIVITY_MAX_CHARS) || "Task failed");
           await closeWorkerSession();
           return { kind: "failed", reason: outcome.message };
         }
@@ -1011,6 +1349,7 @@ async function runPipelineInner(deps: WorkerDeps, taskInput: TaskRecord, opts: R
       completeTask(db, task.id, summary, now());
       notify(task.id, `Task ${task.id} done`);
       opts.onStage?.("done");
+      emitActivity("done", "stage", "Task done");
       await closeWorkerSession();
       // The judge text on the outcome is masked too (it reaches the reflector
       // prompt and the daemon log); the key stays absent without a judge.
@@ -1023,6 +1362,7 @@ async function runPipelineInner(deps: WorkerDeps, taskInput: TaskRecord, opts: R
     // ------------------------------------------------------------- pipeline
     if (task.workflow === "single-pass") {
       opts.onStage?.("worker");
+      emitActivity("worker", "stage", "Running worker (single-pass)");
       const turn = await runWorkerTurn(buildTaskPrompt(task, deps.project, "single-pass", workflowText));
       if (turn.type !== "ok") return await handleTurnFailure(turn);
       return await completeAsDone(turn.text, "");
@@ -1034,6 +1374,7 @@ async function runPipelineInner(deps: WorkerDeps, taskInput: TaskRecord, opts: R
     const finalizerCommand = deps.config.execution.finalizerCommand;
 
     opts.onStage?.("worker");
+    emitActivity("worker", "stage", "Running worker");
     let workerText: string;
     {
       const turn = await runWorkerTurn(buildTaskPrompt(task, deps.project, "gated", workflowText));
@@ -1043,7 +1384,11 @@ async function runPipelineInner(deps: WorkerDeps, taskInput: TaskRecord, opts: R
 
     let judgeTextFinal = "";
     for (let round = 1; round <= maxJudgeRounds; round++) {
+      if (opts.signal?.aborted || isTaskCancelled()) {
+        return { kind: "stopped", reason: "cancelled" };
+      }
       opts.onStage?.("judge", { round });
+      emitActivity("judge", "stage", `Running judge (round ${round}/${maxJudgeRounds})`);
       const repoChecks = deps.runRepoChecks
         ? await deps.runRepoChecks(wt.worktreePath)
         : [];
@@ -1068,7 +1413,7 @@ async function runPipelineInner(deps: WorkerDeps, taskInput: TaskRecord, opts: R
             signal: turnAbort.signal,
             onPermissionRequest: () => "deny", // judge turns are strictly read-only
             permissionTimeoutMs: 86_400_000,
-            onEvent: () => {},
+            onEvent: makeTurnEventHandler("judge"),
           });
         } finally {
           await closeSessionBestEffort(judgeRunner, judgeSessionId);
@@ -1077,6 +1422,7 @@ async function runPipelineInner(deps: WorkerDeps, taskInput: TaskRecord, opts: R
         // exhaustion as plain turn-completion text, an external stop, or a
         // timeout must not be mistaken for a missing verdict
         // (CHANGES_REQUESTED) and burn a judge round.
+        if (isTaskCancelled()) return await handleTurnFailure({ type: "stopped", reason: "cancelled" });
         if (timedOut) return await handleTurnFailure({ type: "timeout" });
         if (opts.signal?.aborted || judgeResult.cancelled) {
           return await handleTurnFailure({ type: "stopped", reason: "external stop" });
@@ -1089,11 +1435,19 @@ async function runPipelineInner(deps: WorkerDeps, taskInput: TaskRecord, opts: R
 
       const { verdict, issues } = parseJudgeVerdict(judgeText);
       if (verdict === "PASS") {
+        emitActivity("judge", "judge_verdict", "Verdict: PASS");
         judgeTextFinal = judgeText;
         break;
       }
+      const firstIssueLine = singleLineExcerpt(issues.split(/\r?\n/)[0] ?? "", TOOL_ACTIVITY_MAX_CHARS);
+      emitActivity(
+        "judge",
+        "judge_verdict",
+        firstIssueLine.length > 0 ? `Verdict: CHANGES_REQUESTED — ${firstIssueLine}` : "Verdict: CHANGES_REQUESTED",
+      );
       if (round < maxJudgeRounds) {
         opts.onStage?.("worker", { round: round + 1, reason: "judge_changes_requested" });
+        emitActivity("worker", "stage", `Addressing judge feedback (round ${round + 1})`);
         const turn = await runWorkerTurn(buildFollowUpPrompt(issues));
         if (turn.type !== "ok") return await handleTurnFailure(turn);
         workerText = turn.text;
@@ -1108,6 +1462,7 @@ async function runPipelineInner(deps: WorkerDeps, taskInput: TaskRecord, opts: R
         now(),
       );
       opts.onStage?.("blocked", { reason: "judge_did_not_pass", rounds: maxJudgeRounds });
+      emitActivity("blocked", "stage", `Judge did not pass after ${maxJudgeRounds} round(s)`);
       return { kind: "blocked", reason: "judge_did_not_pass", judgeText: redact(judgeText) };
     }
 
@@ -1118,15 +1473,25 @@ async function runPipelineInner(deps: WorkerDeps, taskInput: TaskRecord, opts: R
 
     // ------------------------------------------------------ stage 3: push +
     // finalizer
+    if (opts.signal?.aborted || isTaskCancelled()) {
+      await closeWorkerSession();
+      return { kind: "stopped", reason: "cancelled" };
+    }
     opts.onStage?.("finalizer");
+    emitActivity("finalizer", "stage", "Running finalizer");
     const pushBranchFn = deps.pushBranch ?? pushBranchDefault;
     try {
       await pushBranchFn(wt.worktreePath, wt.branchName);
     } catch (err) {
+      if (opts.signal?.aborted || isTaskCancelled()) {
+        await closeWorkerSession();
+        return { kind: "stopped", reason: "cancelled" };
+      }
       const message = describeError(err);
       failTask(db, task.id, redact(message), now());
       notify(task.id, `Task ${task.id} failed: ${message}`);
       opts.onStage?.("failed", { reason: "push_failed" });
+      emitActivity("failed", "stage", `Push failed: ${singleLineExcerpt(message, 90)}`);
       await closeWorkerSession();
       return { kind: "failed", reason: "push_failed" };
     }
@@ -1135,16 +1500,28 @@ async function runPipelineInner(deps: WorkerDeps, taskInput: TaskRecord, opts: R
     const summary = buildSummary(deps.secrets, workerText, commits);
 
     if (finalizerCommand.trim().length > 0) {
+      if (opts.signal?.aborted || isTaskCancelled()) {
+        await closeWorkerSession();
+        return { kind: "stopped", reason: "cancelled" };
+      }
       const runFinalizerFn = deps.runFinalizer ?? defaultRunFinalizer;
-      const finalized = await runFinalizerFn(finalizerCommand, {
-        taskId: task.id,
-        branchName: wt.branchName,
-        repoPath,
-        worktreePath: wt.worktreePath,
-        summary,
-        judgeVerdict: "PASS",
-        judgeText: judgeTextFinal,
-      });
+      const finalized = await runFinalizerFn(
+        finalizerCommand,
+        {
+          taskId: task.id,
+          branchName: wt.branchName,
+          repoPath,
+          worktreePath: wt.worktreePath,
+          summary,
+          judgeVerdict: "PASS",
+          judgeText: judgeTextFinal,
+        },
+        turnAbort.signal,
+      );
+      if (opts.signal?.aborted || isTaskCancelled()) {
+        await closeWorkerSession();
+        return { kind: "stopped", reason: "cancelled" };
+      }
       if (finalized.exitCode !== 0) {
         blockTask(
           db,
@@ -1154,6 +1531,7 @@ async function runPipelineInner(deps: WorkerDeps, taskInput: TaskRecord, opts: R
           now(),
         );
         opts.onStage?.("blocked", { reason: "finalizer_failed" });
+        emitActivity("blocked", "stage", `Finalizer command failed (exit ${finalized.exitCode})`);
         return { kind: "blocked", reason: "finalizer_failed", judgeText: redact(judgeTextFinal) };
       }
       return await completeAsDone(workerText, `\nJudge: PASS\nFinalizer output:\n${tail(finalized.stdout, 4000)}`, judgeTextFinal);

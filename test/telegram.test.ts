@@ -836,4 +836,38 @@ describe("telegram channel", () => {
     expect(getApprovalRecord(h.db, id)?.status).toBe("approved");
     await h.orch.idle();
   });
+
+  test("renders escaped reason + 4 scoped inline buttons when suggestedRule is present and handles approve_session/approve_always", async () => {
+    const h = makeHarness([{ text: "done" }], { chatId: CHAT_ID, approvalTimeoutMs: 60_000 });
+    const pending = h.orch.approvalBroker.register({
+      taskId: null,
+      title: "mcp__docs__search",
+      kind: "tool",
+      preview: "query",
+      reason: "Policy <ask>",
+      suggestedRule: { kind: "mcp_tool", key: "docs:search" },
+    });
+    const sent = await h.channel.sendApprovalPrompt(pending);
+    expect(sent).toBe(true);
+    const call = h.mock.byMethod("sendMessage").at(-1)!;
+    const text = String(call.payload.text);
+    expect(text).toContain("Reason: Policy &lt;ask&gt;");
+    expect(text).toContain("Rule: mcp docs:search");
+    const keyboard = (call.payload.reply_markup as { inline_keyboard: Array<Array<{ callback_data: string }>> }).inline_keyboard;
+    expect(keyboard).toHaveLength(2);
+    expect(keyboard[0]!.map((b) => b.callback_data)).toEqual([
+      `approve_once:${pending.approvalId}`,
+      `approve_session:${pending.approvalId}`,
+    ]);
+    expect(keyboard[1]!.map((b) => b.callback_data)).toEqual([
+      `approve_always:${pending.approvalId}`,
+      `deny:${pending.approvalId}`,
+    ]);
+
+    const waiter = h.orch.approvalBroker.waitDecisionWithScope(pending.approvalId, 5000);
+    await h.channel.handleIncomingUpdate(
+      callbackUpdate(OWNER_ID, `approve_session:${pending.approvalId}`, 1),
+    );
+    expect(await waiter).toEqual({ decision: "allow", scope: "session" });
+  });
 });

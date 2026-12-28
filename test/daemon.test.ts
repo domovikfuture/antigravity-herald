@@ -32,7 +32,7 @@ import { CronScheduler, type CronSchedulerDeps } from "../src/cron/scheduler";
 import { loadConfig } from "../src/config";
 import { mutateConfig } from "../src/config-store";
 import type { CronControl } from "../src/cron/manager";
-import type { CronReloadResult, WsServerMeta } from "../src/channels/ws-server";
+import type { ConfigReloadResult, CronReloadResult, WsServerMeta } from "../src/channels/ws-server";
 import { blockTask, createTask, completeTask, failTask, getTask, listMessagesSince, listTaskEvents, appendMessage } from "../src/kanban/state";
 import { CuratorScheduler, type CuratorSchedulerDeps } from "../src/skills/curator";
 import { recordUsage } from "../src/skills/usage";
@@ -2240,6 +2240,172 @@ describe("MCP role-scoped server wiring", () => {
       const judge2 = batch.find((r) => r.options.name === "judge")!;
       expect(worker2.closeCalls).toBe(1);
       expect(judge2.closeCalls).toBe(1);
+    } finally {
+      process.emit("SIGTERM", "SIGTERM");
+      await promise;
+    }
+  }, 15_000);
+});
+
+describe("daemon unified reloadConfig and setHubModel", () => {
+  test("reloadConfig updates live config/meta/orchestrator atomically and rejects bad configs without mutation", async () => {
+    const repo1 = mkdtempSync(join(tmpdir(), "herald-daemon-reload-r1-"));
+    const repo2 = mkdtempSync(join(tmpdir(), "herald-daemon-reload-r2-"));
+    tempDirs.push(repo1, repo2);
+    const home = makeHome({
+      wsPort: 47408,
+      projects: [{ slug: "alpha", paths: [repo1] }],
+      models: { hub: "gemini-4-hydrogen-low" },
+    });
+
+    const updatedConfigs: Array<{ config: { models: { hub: string }; projects: Array<{ slug: string }> }; mcpCount: number }> = [];
+    const updatedOrchSecrets: string[][] = [];
+    class ReloadAwareOrchestrator {
+      approvalBroker = { onResolved: undefined as unknown };
+      constructor(deps: Record<string, unknown>) {
+        capturedOrchestratorDeps = deps;
+      }
+      updateConfig(nextConfig: { models: { hub: string }; projects: Array<{ slug: string }> }, nextMcp?: unknown[]) {
+        updatedConfigs.push({ config: nextConfig, mcpCount: nextMcp?.length ?? 0 });
+      }
+      updateSecrets(secrets: string[]) {
+        updatedOrchSecrets.push([...secrets]);
+      }
+      subscribe() {
+        return () => {};
+      }
+      async stop() {}
+    }
+
+    const createdSchedulers: Array<{
+      secrets: string[];
+      projectSlugs: string[];
+      updatedSecrets: string[][];
+      updatedProjectSlugs: string[][];
+    }> = [];
+    class ReloadAwareCronScheduler {
+      private record: (typeof createdSchedulers)[number];
+      constructor(deps: { secrets?: string[]; config?: { projects: Array<{ slug: string }> } }) {
+        this.record = {
+          secrets: [...(deps.secrets ?? [])],
+          projectSlugs: (deps.config?.projects ?? []).map((p) => p.slug),
+          updatedSecrets: [],
+          updatedProjectSlugs: [],
+        };
+        createdSchedulers.push(this.record);
+      }
+      start() {}
+      async stop() {}
+      listJobs() {
+        return [];
+      }
+      updateJobs(jobs: Array<{ id: string }>) {
+        return { added: jobs.map((j) => j.id), removed: [], updated: [], unchanged: [] };
+      }
+      updateSecrets(secrets: string[]) {
+        this.record.updatedSecrets.push([...secrets]);
+      }
+      updateConfig(nextConfig: { projects: Array<{ slug: string }> }) {
+        this.record.updatedProjectSlugs.push(nextConfig.projects.map((p) => p.slug));
+      }
+    }
+
+    const updatedDispatcherSecrets: string[][] = [];
+    const updatedDispatcherConfigs: string[][] = [];
+    class ReloadAwareDispatcher extends FakeDispatcher {
+      updateSecrets(secrets: string[]) {
+        updatedDispatcherSecrets.push([...secrets]);
+      }
+      updateConfig(nextConfig: { projects: Array<{ slug: string }> }) {
+        updatedDispatcherConfigs.push(nextConfig.projects.map((p) => p.slug));
+      }
+    }
+
+    let wsOptions: { reloadConfig: () => ConfigReloadResult; getMeta: () => WsServerMeta } | null = null;
+    const log: string[] = [];
+    const promise = runDaemon({
+      homeDir: home,
+      deps: {
+        log: (message) => log.push(message),
+        KanbanDispatcher: ReloadAwareDispatcher as unknown as typeof KanbanDispatcher,
+        HubOrchestrator: ReloadAwareOrchestrator as unknown as typeof HubOrchestrator,
+        CronScheduler: ReloadAwareCronScheduler as unknown as typeof CronScheduler,
+        CuratorScheduler: TracingCuratorScheduler as unknown as typeof CuratorScheduler,
+        startWsServer: async (opts) => {
+          wsOptions = opts as unknown as { reloadConfig: () => ConfigReloadResult; getMeta: () => WsServerMeta };
+          return { port: 47408, url: "http://127.0.0.1:47408", close: async () => {} };
+        },
+      },
+    });
+
+    try {
+      await pollUntil(() => log.some((line) => line.includes("daemon ready")));
+      expect(wsOptions).not.toBeNull();
+      expect(wsOptions!.getMeta().models.hub).toBe("gemini-4-hydrogen-low");
+      expect(wsOptions!.getMeta().projects.map((p) => p.slug)).toEqual(["alpha"]);
+      expect(wsOptions!.getMeta().mcpCount).toBe(0);
+
+      // 1. Corrupt config -> rejected, zero live mutation.
+      writeFileSync(join(home, "config.json"), "{ not json");
+      const badJson = wsOptions!.reloadConfig();
+      expect(badJson.ok).toBe(false);
+      expect(wsOptions!.getMeta().models.hub).toBe("gemini-4-hydrogen-low");
+      expect(updatedConfigs).toHaveLength(0);
+
+      // 2. Zero projects -> rejected, zero live mutation.
+      writeFileSync(join(home, "config.json"), JSON.stringify({ profile: "test", wsPort: 47408, projects: [] }));
+      const noProjects = wsOptions!.reloadConfig();
+      expect(noProjects.ok).toBe(false);
+      expect(wsOptions!.getMeta().projects.map((p) => p.slug)).toEqual(["alpha"]);
+      expect(updatedConfigs).toHaveLength(0);
+
+      // 3. Valid reload adding a rotated .env secret, new project, MCP server, and first cron job.
+      const rotatedSecret = "ROTATED_ENV_SECRET_42";
+      writeFileSync(join(home, ".env"), `API_KEY=${rotatedSecret}\n`);
+      writeFileSync(
+        join(home, "config.json"),
+        JSON.stringify({
+          profile: "test",
+          wsPort: 47408,
+          projects: [
+            { slug: "alpha", paths: [repo1] },
+            { slug: "beta", paths: [repo2] },
+          ],
+          models: { hub: "gemini-4-hydrogen-high" },
+          mcpServers: [{ name: "docs", type: "http", url: "https://example.com/mcp", roles: ["hub"] }],
+          cronJobs: [{ id: "heartbeat", intervalSec: 60, prompt: "ping", project: "beta" }],
+        }),
+      );
+      const ok = wsOptions!.reloadConfig();
+      expect(ok).toEqual({
+        ok: true,
+        reloaded: ["models", "projects", "mcp", "cron", "secrets"],
+        mcpCount: 1,
+        projectCount: 2,
+        cron: { ok: true, count: 1, added: ["heartbeat"], removed: [], updated: [] },
+      });
+      expect(wsOptions!.getMeta().models.hub).toBe("gemini-4-hydrogen-high");
+      expect(wsOptions!.getMeta().mcpCount).toBe(1);
+      expect(wsOptions!.getMeta().projects.map((p) => p.slug)).toEqual(["alpha", "beta"]);
+      expect(updatedConfigs).toHaveLength(1);
+      expect(updatedConfigs[0]!.config.models.hub).toBe("gemini-4-hydrogen-high");
+      expect(updatedConfigs[0]!.mcpCount).toBe(1);
+      // Rotated .env secret propagated to orchestrator, dispatcher, and newly created CronScheduler.
+      expect(updatedOrchSecrets[0]).toContain(rotatedSecret);
+      expect(updatedDispatcherSecrets[0]).toContain(rotatedSecret);
+      expect(updatedDispatcherConfigs[0]).toEqual(["alpha", "beta"]);
+      expect(createdSchedulers).toHaveLength(1);
+      expect(createdSchedulers[0]!.secrets).toContain(rotatedSecret);
+      expect(createdSchedulers[0]!.projectSlugs).toEqual(["alpha", "beta"]);
+      expect(createdSchedulers[0]!.updatedSecrets[0]).toContain(rotatedSecret);
+      expect(createdSchedulers[0]!.updatedProjectSlugs[0]).toEqual(["alpha", "beta"]);
+
+      // 4. setHubModel persists models.hub atomically and updates live meta + orchestrator.
+      const setHubModel = capturedOrchestratorDeps!.setHubModel as (modelId: string) => { ok: boolean; error?: string };
+      expect(setHubModel("gemini-4-hydrogen-medium")).toEqual({ ok: true });
+      expect(loadConfig(home).config.models.hub).toBe("gemini-4-hydrogen-medium");
+      expect(wsOptions!.getMeta().models.hub).toBe("gemini-4-hydrogen-medium");
+      expect(updatedConfigs).toHaveLength(2);
     } finally {
       process.emit("SIGTERM", "SIGTERM");
       await promise;

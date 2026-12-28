@@ -63,6 +63,21 @@ const telegramSchema = z
   })
   .prefault({});
 
+export const DEFAULT_ACP_COMMAND = ["agy", "acp", "--stdio"] as const;
+
+const acpSchema = z
+  .object({
+    command: z
+      .array(z.string().min(1))
+      .min(1)
+      .refine(
+        (cmd) => !cmd.some((arg) => arg.includes("--dangerously-skip-permissions")),
+        { message: "acp.command must never include --dangerously-skip-permissions" },
+      )
+      .default([...DEFAULT_ACP_COMMAND]),
+  })
+  .prefault({});
+
 const modelsSchema = z
   .object({
     hub: z.string().default("gemini-4-hydrogen-low"),
@@ -94,10 +109,27 @@ const executionSchema = z
   })
   .prefault({});
 
+export const GUARDRAILS_MODES = ["auto", "workspace", "strict", "supervised-shell"] as const;
+export type GuardrailsMode = (typeof GUARDRAILS_MODES)[number];
+export type McpPermissionDecision = "allow" | "ask" | "deny";
+
+const mcpPermissionDecisionSchema = z.enum(["allow", "ask", "deny"]);
+
+const supervisorSchema = z
+  .object({
+    model: z.string().min(1).optional(),
+    timeoutSec: positiveIntSchema.default(20),
+  })
+  .prefault({});
+
 const guardrailsSchema = z
   .object({
+    mode: z.enum(GUARDRAILS_MODES).default("workspace"),
     autoAllowReadInsideWorkspace: z.boolean().default(true),
     autoAllowSafeTools: z.array(z.string()).default(["read_file", "grep_search", "find_by_name"]),
+    allowedReadPaths: z.array(z.string().min(1)).default([]),
+    allowCommandPatterns: z.array(patternSchema).default([]),
+    mcpPolicy: z.record(z.string().min(1), mcpPermissionDecisionSchema).default({}),
     requireApprovalPatterns: z
       .array(patternSchema)
       .default([
@@ -108,8 +140,28 @@ const guardrailsSchema = z
     denyPatterns: z
       .array(patternSchema)
       .default(["--no-verify", "git\\s+push\\s+.*--force"]),
+    supervisor: supervisorSchema,
   })
   .prefault({});
+
+const projectGuardrailsOverrideSchema = z.object({
+  mode: z.enum(GUARDRAILS_MODES).optional(),
+  autoAllowReadInsideWorkspace: z.boolean().optional(),
+  autoAllowSafeTools: z.array(z.string()).optional(),
+  allowedReadPaths: z.array(z.string().min(1)).optional(),
+  allowCommandPatterns: z.array(patternSchema).optional(),
+  mcpPolicy: z.record(z.string().min(1), mcpPermissionDecisionSchema).optional(),
+  requireApprovalPatterns: z.array(patternSchema).optional(),
+  denyPatterns: z.array(patternSchema).optional(),
+  supervisor: z
+    .object({
+      model: z.string().min(1).optional(),
+      timeoutSec: positiveIntSchema.optional(),
+    })
+    .optional(),
+});
+
+export type ProjectGuardrailsOverride = z.infer<typeof projectGuardrailsOverrideSchema>;
 
 export type SkillsRepoMode = "off" | "read" | "write";
 const skillsRepoModeSchema = z.enum(["off", "read", "write"]);
@@ -203,6 +255,7 @@ const projectSchema = z
     workflowFile: z.string().optional(),
     skillsRepo: skillsRepoModeSchema.default("read"),
     mcpServers: mcpServerListSchema.optional(),
+    guardrails: projectGuardrailsOverrideSchema.optional(),
   })
   .transform((project) => ({ ...project, name: project.name ?? project.slug }));
 
@@ -280,6 +333,7 @@ const memorySchema = z
 export const appConfigSchema = z.object({
   profile: z.string().default("default"),
   wsPort: z.number().int().min(1).max(65535).default(47310),
+  acp: acpSchema,
   telegram: telegramSchema,
   models: modelsSchema,
   runtime: runtimeSchema,
@@ -295,6 +349,79 @@ export const appConfigSchema = z.object({
 
 export type AppConfig = z.infer<typeof appConfigSchema>;
 export type GuardrailsConfig = AppConfig["guardrails"];
+
+function unionStrings(base: ReadonlyArray<string>, extra?: ReadonlyArray<string>): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of base) {
+    if (!seen.has(item)) {
+      seen.add(item);
+      out.push(item);
+    }
+  }
+  if (extra !== undefined) {
+    for (const item of extra) {
+      if (!seen.has(item)) {
+        seen.add(item);
+        out.push(item);
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * Merges a profile-level GuardrailsConfig with an optional per-project override.
+ * - `mode` and `autoAllowReadInsideWorkspace` override when defined.
+ * - All array fields are unioned & deduplicated preserving order so a project
+ *   override can never remove a global `denyPatterns` (or approval) entry.
+ * - `mcpPolicy` is shallow-merged with project entries taking precedence.
+ */
+export function mergeGuardrails(
+  base: GuardrailsConfig,
+  override?: ProjectGuardrailsOverride,
+): GuardrailsConfig {
+  if (override === undefined) {
+    return {
+      ...base,
+      autoAllowSafeTools: [...base.autoAllowSafeTools],
+      allowedReadPaths: [...base.allowedReadPaths],
+      allowCommandPatterns: [...base.allowCommandPatterns],
+      mcpPolicy: { ...base.mcpPolicy },
+      requireApprovalPatterns: [...base.requireApprovalPatterns],
+      denyPatterns: [...base.denyPatterns],
+      supervisor: { ...base.supervisor },
+    };
+  }
+  const mcpRank: Record<McpPermissionDecision, number> = { allow: 0, ask: 1, deny: 2 };
+  const mergedMcpPolicy: Record<string, McpPermissionDecision> = { ...base.mcpPolicy };
+  for (const [key, decision] of Object.entries(override.mcpPolicy ?? {})) {
+    const existing = mergedMcpPolicy[key];
+    // Monotonic merge: project overrides may tighten a global rule, never weaken deny -> ask/allow.
+    if (existing === undefined || mcpRank[decision] >= mcpRank[existing]) {
+      mergedMcpPolicy[key] = decision;
+    }
+  }
+  return {
+    mode: override.mode ?? base.mode,
+    autoAllowReadInsideWorkspace:
+      override.autoAllowReadInsideWorkspace ?? base.autoAllowReadInsideWorkspace,
+    autoAllowSafeTools: unionStrings(base.autoAllowSafeTools, override.autoAllowSafeTools),
+    allowedReadPaths: unionStrings(base.allowedReadPaths, override.allowedReadPaths),
+    allowCommandPatterns: unionStrings(base.allowCommandPatterns, override.allowCommandPatterns),
+    mcpPolicy: mergedMcpPolicy,
+    requireApprovalPatterns: unionStrings(
+      base.requireApprovalPatterns,
+      override.requireApprovalPatterns,
+    ),
+    denyPatterns: unionStrings(base.denyPatterns, override.denyPatterns),
+    supervisor: {
+      ...base.supervisor,
+      ...(override.supervisor?.model !== undefined ? { model: override.supervisor.model } : {}),
+      ...(override.supervisor?.timeoutSec !== undefined ? { timeoutSec: override.supervisor.timeoutSec } : {}),
+    },
+  };
+}
 export type SkillsConfig = AppConfig["skills"];
 export type HooksConfig = AppConfig["hooks"];
 export type MemoryConfig = AppConfig["memory"];

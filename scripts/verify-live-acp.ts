@@ -80,10 +80,15 @@ function assert(condition: unknown, message: string): asserts condition {
 }
 
 const GUARDRAILS: GuardrailsConfig = {
+  mode: "workspace",
   autoAllowReadInsideWorkspace: true,
   autoAllowSafeTools: ["read_file", "grep_search", "find_by_name"],
+  allowedReadPaths: [],
+  allowCommandPatterns: [],
+  mcpPolicy: {},
   requireApprovalPatterns: ["git\\s+push.*\\b(main|master)\\b"],
   denyPatterns: ["--no-verify", "git\\s+push\\s+.*--force"],
+  supervisor: { timeoutSec: 20 },
 };
 
 /** Smallest valid PNG: 1×1 RGBA pixel, used for the image-block probe (spec §3.6). */

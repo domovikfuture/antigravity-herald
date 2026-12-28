@@ -116,7 +116,7 @@ function matrixEntries(job: string): MatrixEntry[] {
 
 /** The four targets of spec §4.2: one native GitHub runner per Bun target. */
 const MATRIX: MatrixEntry[] = [
-  { runner: "macos-latest", target: "bun-darwin-arm64", asset: "darwin-arm64" },
+  { runner: "macos-15", target: "bun-darwin-arm64", asset: "darwin-arm64" },
   { runner: "macos-15-intel", target: "bun-darwin-x64", asset: "darwin-x64" },
   { runner: "ubuntu-latest", target: "bun-linux-x64", asset: "linux-x64" },
   { runner: "ubuntu-24.04-arm", target: "bun-linux-arm64", asset: "linux-arm64" },
@@ -156,6 +156,8 @@ const SIGNING_STEP_NAME = "Sign and notarize the macOS archives (only when the A
 const SIGNING_GUARD =
   '[ -n "$APPLE_CERTIFICATE_BASE64" ] || { echo "Apple secrets not configured — the macOS archives are published as built"; exit 0; }';
 const SIGNING_GUARD_NOTE = "Apple secrets not configured — the macOS archives are published as built";
+const DARWIN_SIGNING_GUARD =
+  '[ "$(uname -s)" = "Darwin" ] || { echo "error: Apple signing secrets are configured, so the release job requires a macOS runner (switch runs-on to macos-15)" >&2; exit 1; }';
 
 /** A job or step condition: the `if:` key, at any indentation, alone on its line or first in a `- ` item. */
 const IF_LINE = /^\s*(?:-\s*)?if:/;
@@ -336,10 +338,10 @@ describe("release.yml — jobs", () => {
     );
   });
 
-  test("release: needs gates and build, runs on macos-latest, downloads the archives with download-artifact@v4", () => {
+  test("release: needs gates and build, runs on ubuntu-latest, downloads the archives with download-artifact@v4", () => {
     const release = jobBlock("release");
     expect(release).toContain("    needs: [gates, build]\n");
-    expect(release).toContain("    runs-on: macos-latest\n");
+    expect(release).toContain("    runs-on: ubuntu-latest\n");
     expect(release).toContain("      - uses: actions/download-artifact@v4\n        with:\n          pattern: herald-*\n          path: dist\n          merge-multiple: true\n");
   });
 
@@ -561,6 +563,7 @@ describe("release.yml — signing and secrets", () => {
     const script = signing.slice(signing.indexOf("        run: |\n") + "        run: |\n".length);
     const code = script.split("\n").filter((line) => !/^\s*(#|$)/.test(line));
     expect(code[0]).toBe(`          ${SIGNING_GUARD}`);
+    expect(code[1]).toBe(`          ${DARWIN_SIGNING_GUARD}`);
 
     // The guard as the workflow runs it (`defaults.run.shell: bash` is
     // `bash --noprofile --norc -eo pipefail`): without the certificate it

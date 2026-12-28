@@ -2640,7 +2640,7 @@ describe("README CLI reference", () => {
     // pin the exact alias phrases so an undocumented alias cannot slip through.
     expect(readme).toContain("(aliases `/a`, `/d`)");
     expect(readme).toContain("(`/quit`, `/q`)");
-    expect([...HubOrchestrator.CHAT_COMMANDS]).toEqual(["new", "stop", "usage", "tasks", "skills", "loop", "search"]);
+    expect([...HubOrchestrator.CHAT_COMMANDS]).toEqual(["new", "stop", "usage", "tasks", "skills", "loop", "search", "model"]);
     for (const name of HubOrchestrator.CHAT_COMMANDS) {
       expect(readme).toContain(`/${name}`);
     }
@@ -2814,7 +2814,7 @@ describe("runCli service", () => {
     const plistPath = join(osHome, "Library", "LaunchAgents", "com.herald.work.plist");
     const failing = fakeLaunchctl([
       { code: 113, stdout: "", stderr: "Could not find service" },
-      { code: 5, stdout: "", stderr: "boom" },
+      { code: 2, stdout: "", stderr: "boom" },
     ]);
     const failingIo = makeIO({ env: { HOME: osHome }, runLaunchctl: failing.runner });
     expect(await runCli(["--home", hubHome, "service", "start", "--init", "launchd"], failingIo)).toBe(1);
@@ -3509,7 +3509,7 @@ describe("doctor command", () => {
     expect(await runCli(["--home", home, "doctor"], io)).toBe(0);
     expect(io.out()).toContain("[ok  ] Bun runtime: Bun 1.4.0");
     expect(io.out()).toContain("launchd service: running (pid 1)");
-    expect(io.out()).toContain("16 check(s):");
+    expect(io.out()).toContain("17 check(s):");
   });
 
   test("--json prints the structured report; a failing check exits 1", async () => {
@@ -4168,5 +4168,178 @@ describe("runCli ui", () => {
       await handle.close();
       db.close();
     }
+  });
+});
+
+describe("runCli reload", () => {
+  test("herald reload posts to /api/reload and prints JSON response on success", async () => {
+    const home = makeTempDir("herald-reload-cli-");
+    writeConfig(home, { wsPort: 47888 });
+    writeToken(home);
+    const seen: Array<{ url: string; method?: string; auth?: string | null }> = [];
+    const io = makeIO({
+      fetch: (async (input: string | URL | Request, init?: RequestInit) => {
+        const headers = new Headers(init?.headers);
+        seen.push({ url: String(input), method: init?.method, auth: headers.get("authorization") });
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            reloaded: ["config", "models", "projects", "mcp", "cron"],
+            mcpCount: 2,
+            projectCount: 1,
+            cron: { ok: true, count: 0, added: [], removed: [], updated: [] },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }) as typeof fetch,
+    });
+    expect(await runCli(["--home", home, "reload"], io)).toBe(0);
+    expect(seen).toHaveLength(1);
+    expect(seen[0]!.url).toBe("http://127.0.0.1:47888/api/reload");
+    expect(seen[0]!.method).toBe("POST");
+    expect(seen[0]!.auth).toMatch(/^Bearer /);
+    expect(JSON.parse(io.out())).toMatchObject({ ok: true, mcpCount: 2, projectCount: 1 });
+  });
+
+  test("herald reload exits 1 when daemon rejects reload, is unreachable, or token is missing", async () => {
+    const home = makeTempDir("herald-reload-fail-");
+    writeConfig(home, { wsPort: 47889 });
+
+    const noTokenIO = makeIO();
+    expect(await runCli(["--home", home, "reload"], noTokenIO)).toBe(1);
+    expect(noTokenIO.err()).toContain("daemon token not found");
+
+    writeToken(home);
+    const downIO = makeIO({
+      fetch: (async () => {
+        throw new Error("ECONNREFUSED");
+      }) as unknown as typeof fetch,
+    });
+    expect(await runCli(["--home", home, "reload"], downIO)).toBe(1);
+    expect(downIO.err()).toContain("daemon not reachable");
+
+    const rejectIO = makeIO({
+      fetch: (async () =>
+        new Response(JSON.stringify({ ok: false, error: "bad config" }), {
+          status: 400,
+          headers: { "content-type": "application/json" },
+        })) as unknown as typeof fetch,
+    });
+    expect(await runCli(["--home", home, "reload"], rejectIO)).toBe(1);
+    expect(JSON.parse(rejectIO.out())).toEqual({ ok: false, error: "bad config" });
+  });
+
+  test("herald project add triggers best-effort POST /api/reload", async () => {
+    const home = makeTempDir("herald-proj-reload-");
+    const repo = makeTempDir("herald-proj-reload-repo-");
+    writeConfig(home, { wsPort: 47890, projects: [] });
+    writeToken(home);
+    const urls: string[] = [];
+    const io = makeIO({
+      fetch: (async (input: string | URL | Request) => {
+        urls.push(String(input));
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            reloaded: ["config", "models", "projects", "mcp", "cron"],
+            mcpCount: 0,
+            projectCount: 1,
+            cron: { ok: true, count: 0, added: [], removed: [], updated: [] },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }) as typeof fetch,
+    });
+    expect(await runCli(["--home", home, "project", "add", "demo", "--path", repo], io)).toBe(0);
+    expect(urls).toEqual(["http://127.0.0.1:47890/api/reload"]);
+    expect(io.err()).toContain("daemon reloaded");
+    expect(lastJsonLine(io.out())).toMatchObject({ slug: "demo" });
+  });
+});
+
+describe("herald permissions", () => {
+  test("list, set-mode, allow-path/remove-path, allow-cmd/remove-cmd, mcp, --project, and role guard", async () => {
+    const home = makeTempDir("herald-perms-cli-");
+    const repo = makeTempDir("herald-perms-repo-");
+    writeConfig(home, {
+      wsPort: 47891,
+      projects: [{ slug: "alpha", paths: [repo], defaultBranch: "main" }],
+    });
+    writeToken(home);
+    const urls: string[] = [];
+    const makeOkIO = (env?: NodeJS.ProcessEnv) =>
+      makeIO({
+        env: { HOME: home, ...(env ?? {}) },
+        fetch: (async (input: string | URL | Request) => {
+          urls.push(String(input));
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              reloaded: ["config", "models", "projects", "mcp", "cron"],
+              mcpCount: 0,
+              projectCount: 1,
+              cron: { ok: true, count: 0, added: [], removed: [], updated: [] },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }) as unknown as typeof fetch,
+      });
+
+    // Role guard blocks mutations under HERALD_ROLE=worker.
+    const workerIO = makeOkIO({ HERALD_ROLE: "worker" });
+    expect(await runCli(["--home", home, "permissions", "set-mode", "strict"], workerIO)).toBe(1);
+    expect(workerIO.err()).toContain("reserved for the hub session");
+    // Read-only list still works for worker.
+    const workerListIO = makeOkIO({ HERALD_ROLE: "worker" });
+    expect(await runCli(["--home", home, "permissions", "list", "--json"], workerListIO)).toBe(0);
+    expect(JSON.parse(workerListIO.out()).guardrails.mode).toBe("workspace");
+
+    // Profile-level set-mode supports auto and supervised-shell.
+    expect(await runCli(["--home", home, "permissions", "set-mode", "auto"], makeOkIO())).toBe(0);
+    const autoListIO = makeOkIO();
+    expect(await runCli(["--home", home, "permissions", "list", "--json"], autoListIO)).toBe(0);
+    expect(JSON.parse(autoListIO.out()).guardrails.mode).toBe("auto");
+
+    expect(await runCli(["--home", home, "permissions", "set-mode", "supervised-shell"], makeOkIO())).toBe(0);
+
+    // Invalid regex rejected before writing config.
+    const badRegexIO = makeOkIO();
+    expect(await runCli(["--home", home, "permissions", "allow-cmd", "[unclosed"], badRegexIO)).toBe(1);
+    expect(badRegexIO.err()).toContain("invalid regex");
+
+    // Project-scoped allow/remove path, allow/remove cmd, and mcp policy.
+    expect(await runCli(["--home", home, "permissions", "allow-path", "/shared/docs", "--project", "alpha"], makeOkIO())).toBe(0);
+    expect(await runCli(["--home", home, "permissions", "allow-cmd", "^bun\\s+test(?:\\s|$)", "--project", "alpha"], makeOkIO())).toBe(0);
+    expect(await runCli(["--home", home, "permissions", "mcp", "docs:search", "allow", "--project", "alpha"], makeOkIO())).toBe(0);
+
+    const listProjIO = makeOkIO();
+    expect(await runCli(["--home", home, "permissions", "list", "--project", "alpha", "--json"], listProjIO)).toBe(0);
+    const listed = JSON.parse(listProjIO.out()) as {
+      project: string;
+      guardrails: {
+        mode: string;
+        allowedReadPaths: string[];
+        allowCommandPatterns: string[];
+        mcpPolicy: Record<string, string>;
+      };
+    };
+    expect(listed.project).toBe("alpha");
+    expect(listed.guardrails.mode).toBe("supervised-shell");
+    expect(listed.guardrails.allowedReadPaths).toEqual(["/shared/docs"]);
+    expect(listed.guardrails.allowCommandPatterns).toEqual(["^bun\\s+test(?:\\s|$)"]);
+    expect(listed.guardrails.mcpPolicy).toEqual({ "docs:search": "allow" });
+
+    // Remove path & cmd cleanly.
+    expect(await runCli(["--home", home, "permissions", "remove-path", "/shared/docs", "--project", "alpha"], makeOkIO())).toBe(0);
+    expect(await runCli(["--home", home, "permissions", "remove-cmd", "^bun\\s+test(?:\\s|$)", "--project", "alpha"], makeOkIO())).toBe(0);
+
+    // Removing missing entry exits 1.
+    const missIO = makeOkIO();
+    expect(await runCli(["--home", home, "permissions", "remove-path", "/shared/docs", "--project", "alpha"], missIO)).toBe(1);
+    expect(missIO.err()).toContain("not found");
+
+    // Reload endpoint was called for every successful mutation (7 total).
+    expect(urls.length).toBe(7);
+    expect(urls.every((u) => u === "http://127.0.0.1:47891/api/reload")).toBe(true);
   });
 });

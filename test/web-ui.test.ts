@@ -806,6 +806,7 @@ describe("Embedded Local Web UI", () => {
       "/skills",
       "/loop",
       "/search",
+      "/model",
       "/help",
       "~/.herald/daemon.token",
     ]) {
@@ -1468,6 +1469,7 @@ describe("Embedded Local Web UI", () => {
       getAttribute(name: string): string | null;
       focus(): void;
       reset(): void;
+      addEventListener(): void;
     }
 
     const elements = new Map<string, MockEl>();
@@ -1509,6 +1511,7 @@ describe("Embedded Local Web UI", () => {
         },
         focus() {},
         reset() {},
+        addEventListener() {},
       };
       if (id) elements.set(id, el);
       return el;
@@ -1577,8 +1580,12 @@ describe("Embedded Local Web UI", () => {
           }),
         };
       }
+      if (url.includes("/diff") && typeof diffFetchOverride === "function") {
+        return diffFetchOverride(url);
+      }
       return { status: 200, ok: true, json: async () => ({ messages: [] }) };
     };
+    let diffFetchOverride: ((url: string) => Promise<{ status: number; ok: boolean; json: () => Promise<unknown> }>) | null = null;
 
     try {
       const api = new Function(
@@ -1591,7 +1598,7 @@ describe("Embedded Local Web UI", () => {
         "clearInterval",
         "setTimeout",
         "clearTimeout",
-        `${runtimeSlice}\nreturn { state, GROUPS, SLASH_COMMANDS, isSystemNotice, filterSlashCommands, formatDurationMs, formatElapsedSec, renderTranscript, renderKanban, renderHeader, renderOverview, handleHubEvent, sendMessageText, updateLiveTimers, lockSession };`,
+        `${runtimeSlice}\nreturn { state, GROUPS, SLASH_COMMANDS, isSystemNotice, filterSlashCommands, formatDurationMs, formatElapsedSec, renderTranscript, renderKanban, renderHeader, renderOverview, renderApprovals, handleHubEvent, sendMessageText, updateLiveTimers, lockSession, renderDiffLinesHtml, renderDiffSectionInnerHtml, renderActivitySectionInnerHtml, renderDrawer, updateDrawerActivityDom, recordTaskActivity, loadTaskDiff, closeDrawer };`,
       )(
         mockDocument,
         mockWindow,
@@ -1621,12 +1628,17 @@ describe("Embedded Local Web UI", () => {
           token: string;
           status: Record<string, unknown> | null;
           tasks: Array<Record<string, unknown>>;
+          pendingApprovals: Array<Record<string, unknown>>;
           messages: Array<Record<string, unknown>>;
           messageTools: Record<string, Array<{ toolCallId: string; status?: string; startedAt?: number; endedAt?: number }>>;
           expandedToolGroups: Record<string, boolean>;
           expandedTools: Record<string, boolean>;
           tickTimer: number | null;
           boardSyncTimer: number | null;
+          taskActivity: Record<string, Array<{ taskId: string; phase: string; kind: string; summary: string; timestamp: number }>>;
+          drawerTaskId: string | null;
+          drawerDetail: { task: Record<string, unknown>; events: unknown[]; activity: unknown[] } | null;
+          drawerDiff: { loading: boolean; error: string | null; data: Record<string, unknown> | null } | null;
         };
         GROUPS: Array<{ key: string; label: string; statuses: string[] }>;
         SLASH_COMMANDS: Array<{ cmd: string; description: string; clientOnly?: boolean }>;
@@ -1638,10 +1650,19 @@ describe("Embedded Local Web UI", () => {
         renderKanban: () => void;
         renderHeader: () => void;
         renderOverview: () => void;
+        renderApprovals: () => void;
         handleHubEvent: (event: Record<string, unknown>) => void;
         sendMessageText: (text: string) => Promise<void>;
         updateLiveTimers: () => void;
         lockSession: (msg?: string) => void;
+        renderDiffLinesHtml: (diffText: string) => string;
+        renderDiffSectionInnerHtml: (task: Record<string, unknown>) => string;
+        renderActivitySectionInnerHtml: (taskId: string) => string;
+        renderDrawer: () => void;
+        updateDrawerActivityDom: (taskId: string) => void;
+        recordTaskActivity: (activity: Record<string, unknown>) => void;
+        loadTaskDiff: (taskId: string) => void;
+        closeDrawer: () => void;
       };
 
       // 1. GROUPS puts waiting_approval in Needs Attention
@@ -1669,6 +1690,7 @@ describe("Embedded Local Web UI", () => {
         "/skills",
         "/loop",
         "/search",
+        "/model",
         "/help",
       ]);
       expect(api.filterSlashCommands("/s").map((c) => c.cmd)).toEqual(["/stop", "/skills", "/search"]);
@@ -1855,6 +1877,195 @@ describe("Embedded Local Web UI", () => {
       expect(api.state.tickTimer).toBeNull();
       expect(api.state.boardSyncTimer).toBeNull();
       expect(Object.getPrototypeOf(api.state.expandedToolGroups)).toBeNull();
+
+      // 9. Live task activity ring cap (100), drawer activity update without touching unblock input, XSS-safe diff viewer, cancel button on active tasks
+      api.state.taskActivity = Object.create(null);
+      for (let i = 0; i < 110; i += 1) {
+        api.handleHubEvent({
+          type: "task_activity",
+          activity: {
+            taskId: "t_run1",
+            phase: "worker",
+            kind: "tool_call",
+            summary: `tool_${i} <script>alert(1)</script>`,
+            timestamp: 1000 + i,
+          },
+        });
+      }
+      expect(api.state.taskActivity.t_run1?.length).toBe(100);
+      expect(api.state.taskActivity.t_run1?.[0]?.summary).toContain("tool_10");
+      const activityHtml = api.renderActivitySectionInnerHtml("t_run1");
+      expect(activityHtml).toContain("worker");
+      expect(activityHtml).not.toContain("<script>");
+      expect(activityHtml).toContain("&lt;script&gt;");
+
+      api.state.drawerTaskId = "t_run1";
+      api.state.drawerDetail = {
+        task: {
+          id: "t_run1",
+          title: "Build UI",
+          projectSlug: "alpha",
+          workflow: "gated",
+          status: "in_progress",
+          priority: 0,
+          failCount: 0,
+          createdAt: 1,
+          updatedAt: 2,
+          workspacePath: "/tmp/wt",
+          branchName: "herald/t_run1",
+        },
+        events: [],
+        activity: [],
+      };
+      api.state.drawerDiff = {
+        loading: false,
+        error: null,
+        data: {
+          available: true,
+          branch: "herald/t_run1",
+          baseBranch: "main",
+          diff: "@@ -1,2 +1,2 @@\n-old <img src=x onerror=alert(1)>\n+new <script>x()</script>",
+          truncated: true,
+          commits: ["abc123 feat: <b>escape</b>"],
+          dirtyFiles: ["M dirty.ts"],
+        },
+      };
+      const diffHtml = api.renderDiffSectionInnerHtml(api.state.drawerDetail.task);
+      expect(diffHtml).toContain("diff-hunk");
+      expect(diffHtml).toContain("diff-del");
+      expect(diffHtml).toContain("diff-add");
+      expect(diffHtml).toContain("truncated");
+      expect(diffHtml).not.toContain("<script>");
+      expect(diffHtml).not.toContain("<img src=x");
+      expect(diffHtml).toContain("&lt;script&gt;");
+      expect(diffHtml).toContain("&lt;b&gt;escape&lt;/b&gt;");
+
+      api.renderDrawer();
+      const drawerHtml = getEl("drawer-body").innerHTML;
+      expect(drawerHtml).toContain('data-task-action="cancel"');
+      expect(drawerHtml).toContain("drawer-activity-container");
+      expect(drawerHtml).toContain("drawer-diff-container");
+      // Updating activity DOM updates only #drawer-activity-container without re-rendering #drawer-body.
+      const beforeBody = getEl("drawer-body").innerHTML;
+      api.updateDrawerActivityDom("t_run1");
+      expect(getEl("drawer-body").innerHTML).toBe(beforeBody);
+
+      // Cancel button present for waiting_approval on Kanban board
+      api.state.tasks = [
+        { id: "t_run1", title: "Run", projectSlug: "alpha", workflow: "gated", status: "in_progress", startedAt: 100, priority: 0, failCount: 0, createdAt: 1, updatedAt: 2 },
+        { id: "t_wait1", title: "Wait", projectSlug: "alpha", workflow: "gated", status: "waiting_approval", startedAt: 100, priority: 0, failCount: 0, createdAt: 1, updatedAt: 2 },
+      ];
+      api.renderKanban();
+      const cancelBoardHtml = getEl("kanban-board").innerHTML;
+      expect(cancelBoardHtml).toContain('data-task-action="cancel" data-task-id="t_run1"');
+      expect(cancelBoardHtml).toContain('data-task-action="cancel" data-task-id="t_wait1"');
+
+      // 10. renderDrawer merges detail.activity with fresher live WS events (dedup by ts+kind+phase+summary)
+      api.state.taskActivity = Object.create(null);
+      api.recordTaskActivity({ taskId: "t_merge", phase: "worker", kind: "tool_call", summary: "shared", timestamp: 100 });
+      api.recordTaskActivity({ taskId: "t_merge", phase: "worker", kind: "tool_call", summary: "live_only", timestamp: 102 });
+      api.state.drawerTaskId = "t_merge";
+      api.state.drawerDetail = {
+        task: {
+          id: "t_merge",
+          title: "Merge test",
+          projectSlug: "alpha",
+          workflow: "gated",
+          status: "in_progress",
+          priority: 0,
+          failCount: 0,
+          createdAt: 1,
+          updatedAt: 2,
+        },
+        events: [],
+        activity: [
+          { taskId: "t_merge", phase: "worker", kind: "tool_call", summary: "shared", timestamp: 100 },
+          { taskId: "t_merge", phase: "worktree", kind: "stage", summary: "db_only", timestamp: 99 },
+        ],
+      };
+      api.renderDrawer();
+      expect(api.state.taskActivity.t_merge?.map((e) => e.summary)).toEqual(["db_only", "shared", "live_only"]);
+
+      // 11. recordTaskActivity evicts oldest task keys past 20 tasks
+      api.state.taskActivity = Object.create(null);
+      for (let t = 0; t < 25; t += 1) {
+        api.recordTaskActivity({ taskId: `evict_${t}`, phase: "worker", kind: "stage", summary: `s_${t}`, timestamp: t });
+      }
+      expect(Object.keys(api.state.taskActivity).length).toBe(20);
+      expect(api.state.taskActivity.evict_0).toBeUndefined();
+      expect(api.state.taskActivity.evict_4).toBeUndefined();
+      expect(api.state.taskActivity.evict_5).toBeDefined();
+      expect(api.state.taskActivity.evict_24).toBeDefined();
+
+      // 12. lockSession resets state.taskActivity
+      api.lockSession("locked");
+      expect(Object.keys(api.state.taskActivity).length).toBe(0);
+
+      // 13. loadTaskDiff monotonic diffReqId guard drops stale out-of-order responses
+      const deferreds: Array<(val: { status: number; ok: boolean; json: () => Promise<unknown> }) => void> = [];
+      diffFetchOverride = () =>
+        new Promise((resolve) => {
+          deferreds.push(resolve);
+        });
+      api.state.token = "tok-diff";
+      api.state.drawerTaskId = "t_diff";
+      api.state.drawerDetail = {
+        task: { id: "t_diff", title: "Diff", projectSlug: "alpha", workflow: "gated", status: "in_progress", workspacePath: "/tmp/wt" },
+        events: [],
+        activity: [],
+      };
+      api.loadTaskDiff("t_diff"); // req 1 (stale)
+      api.loadTaskDiff("t_diff"); // req 2 (newer)
+      expect(deferreds.length).toBe(2);
+      deferreds[1]!({
+        status: 200,
+        ok: true,
+        json: async () => ({ available: true, branch: "b", baseBranch: "main", diff: "+newer", truncated: false, commits: [], dirtyFiles: [] }),
+      });
+      await new Promise((r) => setTimeout(r, 0));
+      deferreds[0]!({
+        status: 200,
+        ok: true,
+        json: async () => ({ available: true, branch: "b", baseBranch: "main", diff: "+stale", truncated: false, commits: [], dirtyFiles: [] }),
+      });
+      await new Promise((r) => setTimeout(r, 0));
+      expect((api.state.drawerDiff?.data as { diff?: string } | null)?.diff).toBe("+newer");
+      // closeDrawer bumps diffReqId so late responses cannot mutate state
+      api.loadTaskDiff("t_diff"); // req 3
+      api.closeDrawer();
+      api.state.drawerTaskId = "t_diff";
+      deferreds[2]!({
+        status: 200,
+        ok: true,
+        json: async () => ({ available: true, branch: "b", baseBranch: "main", diff: "+after-close", truncated: false, commits: [], dirtyFiles: [] }),
+      });
+      await new Promise((r) => setTimeout(r, 0));
+      expect(api.state.drawerDiff).toBeNull();
+      diffFetchOverride = null;
+
+      // 14. Scoped approval buttons + escaped reason/rule preview
+      api.state.pendingApprovals = [
+        {
+          id: "ap_scoped",
+          taskId: "t_wait1",
+          title: "mcp__docs__search",
+          preview: "search",
+          kind: "tool",
+          reason: "MCP policy <script>alert(1)</script>",
+          suggestedRule: { kind: "mcp_tool", key: "docs:<b>search</b>" },
+          createdAt: 1,
+        },
+      ];
+      api.renderApprovals();
+      const approvalsHtml = getEl("approvals-bar").innerHTML;
+      expect(approvalsHtml).toContain("Approve once");
+      expect(approvalsHtml).toContain("Allow for session");
+      expect(approvalsHtml).toContain("Always allow");
+      expect(approvalsHtml).toContain('data-approval-scope="session"');
+      expect(approvalsHtml).toContain('data-approval-scope="always"');
+      expect(approvalsHtml).not.toContain("<script>");
+      expect(approvalsHtml).toContain("&lt;script&gt;");
+      expect(approvalsHtml).not.toContain("<b>search</b>");
     } finally {
       Date.now = realDateNow;
     }

@@ -8,9 +8,11 @@ import type { AppConfig } from "../config";
 import { getHubState, setHubState } from "../db";
 import { redactSecrets, redactSecretsDeep } from "../redact";
 import { appendMessage, listTasks, type StoredMessage } from "../kanban/state";
-import { ApprovalBroker, type ApprovalPending } from "../kanban/worker";
+import { ApprovalBroker, type ApprovalPending, type ApprovalResolveResult, type TaskActivityEvent } from "../kanban/worker";
 import type { DispatcherEvent } from "../kanban/dispatcher";
+import type { ApprovalScope, PermissionRuleSpec } from "../acp/permissions";
 import {
+  extractAvailableModelIds,
   isAuthRequiredError,
   isQuotaErrorValue,
   isQuotaTurnText,
@@ -39,7 +41,7 @@ import {
 
 export type HubSource = "cli" | "telegram";
 export type HubApprovalPending = ApprovalPending;
-export type HubCommand = "new" | "stop" | "usage" | "tasks" | "skills" | "loop" | "search";
+export type HubCommand = "new" | "stop" | "usage" | "tasks" | "skills" | "loop" | "search" | "model";
 
 export type HubEvent =
   | { type: "message"; message: StoredMessage; files?: string[] }
@@ -57,6 +59,7 @@ export type HubEvent =
     }
   | { type: "turn_error"; turnId: number; message: string; isQuotaError: boolean }
   | { type: "approval_needed"; approval: HubApprovalPending }
+  | { type: "task_activity"; activity: TaskActivityEvent }
   | { type: "session_reset" }
   | { type: "session_reaped" }
   | { type: "stopped"; droppedQueued: number }
@@ -71,7 +74,11 @@ export interface HubDispatcher {
     id: string,
     allow: boolean,
     source?: string,
-  ): { ok: boolean; reason?: "not_found" | "already_resolved" };
+    scope?: ApprovalScope,
+  ): ApprovalResolveResult;
+  getPendingApprovalMeta?(
+    id: string,
+  ): { reason?: string; suggestedRule?: PermissionRuleSpec | null; title?: string; kind?: "tool" | "question" } | null;
 }
 
 export interface HubDeps {
@@ -117,6 +124,10 @@ export interface HubDeps {
   search?: (query: string, options?: { limit?: number; kinds?: SearchKind[] }) => SearchHit[];
   /** Optional Kanban dispatcher; its approval_needed events are re-emitted. */
   dispatcher?: HubDispatcher;
+  /** Optional persistence hook invoked when a user approves a suggested rule with scope `"always"`. */
+  onPersistRule?: (rule: PermissionRuleSpec) => void | Promise<void>;
+  /** Optional persistence hook for `/model <id>` (called after live ACP switch succeeds). */
+  setHubModel?: (modelId: string) => Promise<{ ok: boolean; error?: string }> | { ok: boolean; error?: string };
   /** Default: spawns `agy usage` with a sanitized environment. */
   runUsage?: () => Promise<string>;
   /** Unix seconds; default Date.now()/1000. */
@@ -245,11 +256,14 @@ function isCancelledTurnError(err: unknown): boolean {
 
 export class HubOrchestrator {
   private readonly db: Database;
-  private readonly secrets: string[];
+  private secrets: string[];
   private readonly now: () => number;
   private readonly cwd: string;
-  private readonly acpIdleTimeoutMs: number;
-  private readonly approvalTimeoutMs: number;
+  private config: AppConfig;
+  private mcpServers: acp.McpServer[] | undefined;
+  private acpIdleTimeoutMs: number;
+  private approvalTimeoutMs: number;
+  private lastAvailableModels: string[] = [];
 
   private readonly listeners = new Set<ListenerEntry>();
   private readonly queue: QueuedTurn[] = [];
@@ -280,6 +294,8 @@ export class HubOrchestrator {
     this.secrets = deps.secrets;
     this.now = deps.now ?? (() => Math.floor(Date.now() / 1000));
     this.cwd = deps.cwd ?? process.cwd();
+    this.config = deps.config;
+    this.mcpServers = deps.mcpServers;
     this.acpIdleTimeoutMs =
       deps.timeouts?.acpIdleTimeoutMs ?? deps.config.runtime.acpIdleTimeoutSec * 1000;
     this.approvalTimeoutMs =
@@ -301,6 +317,8 @@ export class HubOrchestrator {
         }
         if (event.type === "approval_needed") {
           this.emit({ type: "approval_needed", approval: event.approval });
+        } else if (event.type === "task_activity") {
+          this.emit({ type: "task_activity", activity: event.activity });
         }
       };
     }
@@ -344,6 +362,29 @@ export class HubOrchestrator {
         // A broken listener must never break the orchestrator.
       }
     }
+  }
+
+  /**
+   * Swaps the orchestrator's active config (and optionally role-scoped MCP
+   * servers) without disrupting any in-flight turn.
+   */
+  updateConfig(nextConfig: AppConfig, nextMcpServers?: acp.McpServer[]): void {
+    this.config = nextConfig;
+    if (nextMcpServers !== undefined) {
+      this.mcpServers = nextMcpServers;
+    }
+    this.acpIdleTimeoutMs =
+      this.deps.timeouts?.acpIdleTimeoutMs ?? nextConfig.runtime.acpIdleTimeoutSec * 1000;
+    this.approvalTimeoutMs =
+      this.deps.timeouts?.approvalTimeoutMs ?? nextConfig.runtime.approvalTimeoutSec * 1000;
+    this.runner?.updateGuardrails?.(nextConfig.guardrails);
+  }
+
+  /** Updates the live secret values used for redaction across the hub and its broker. */
+  updateSecrets(secrets: string[]): void {
+    this.secrets = [...secrets];
+    this.approvals.updateSecrets(this.secrets);
+    this.runner?.updateSecrets?.(this.secrets);
   }
 
   // ------------------------------------------------------------ user messages
@@ -394,7 +435,7 @@ export class HubOrchestrator {
     const safe = redactSecrets(text, this.secrets);
     const { text: body, files } =
       options?.media === true
-        ? parseMediaDirectives(safe, { maxBytes: this.deps.config.telegram.maxAttachmentBytes })
+        ? parseMediaDirectives(safe, { maxBytes: this.config.telegram.maxAttachmentBytes })
         : { text: safe, files: [] };
     const message = appendMessage(
       this.db,
@@ -415,12 +456,39 @@ export class HubOrchestrator {
     approvalId: string,
     allow: boolean,
     responderSource: string = "cli",
-  ): { ok: boolean; reason?: "not_found" | "already_resolved" } {
-    const own = this.approvals.resolve(approvalId, allow, responderSource);
+    scope: ApprovalScope = "once",
+  ): ApprovalResolveResult {
+    const own = this.approvals.resolve(approvalId, allow, responderSource, scope);
+    if (own.ok && allow && (scope === "session" || scope === "always") && own.suggestedRule) {
+      this.runner?.addSessionRule?.(own.suggestedRule);
+      if (scope === "always" && this.deps.onPersistRule !== undefined) {
+        try {
+          const maybePromise = this.deps.onPersistRule(own.suggestedRule);
+          if (maybePromise !== undefined && typeof (maybePromise as Promise<void>).catch === "function") {
+            void (maybePromise as Promise<void>).catch(() => {
+              // Persistence failure must not break the already-approved decision.
+            });
+          }
+        } catch {
+          // Persistence failure must not break the already-approved decision.
+        }
+      }
+    }
     if (own.reason === "not_found" && this.deps.dispatcher !== undefined) {
-      return this.deps.dispatcher.resolveApproval(approvalId, allow, responderSource);
+      return this.deps.dispatcher.resolveApproval(approvalId, allow, responderSource, scope);
     }
     return own;
+  }
+
+  /** Returns in-memory approval metadata (`reason`, `suggestedRule`) from own broker or dispatcher. */
+  getPendingApprovalMeta(
+    approvalId: string,
+  ): { reason?: string; suggestedRule?: PermissionRuleSpec | null; title?: string; kind?: "tool" | "question" } | null {
+    return (
+      this.approvals.getPendingMeta(approvalId) ??
+      this.deps.dispatcher?.getPendingApprovalMeta?.(approvalId) ??
+      null
+    );
   }
 
   private handlePendingChange(list: ApprovalPending[]): void {
@@ -444,6 +512,8 @@ export class HubOrchestrator {
       title: request.title,
       kind: request.kind,
       preview: redactSecrets(request.preview, this.secrets),
+      reason: redactSecrets(request.reason, this.secrets),
+      suggestedRule: request.suggestedRule ?? null,
       signal: request.signal,
     });
     return this.approvals.waitDecision(pending.approvalId, this.approvalTimeoutMs);
@@ -595,7 +665,7 @@ export class HubOrchestrator {
     }
     // MEDIA: directives are honoured ONLY for the model-authored assistant
     // final (spec §3.2). The persisted content keeps `📎 /abs/path` lines.
-    const maxAttachmentBytes = this.deps.config.telegram.maxAttachmentBytes ?? DEFAULT_MAX_ATTACHMENT_BYTES;
+    const maxAttachmentBytes = this.config.telegram.maxAttachmentBytes ?? DEFAULT_MAX_ATTACHMENT_BYTES;
     const { text: body, files } = parseMediaDirectives(safeText, { maxBytes: maxAttachmentBytes });
     const content = renderStoredContent(body, files);
     const message = appendMessage(
@@ -683,16 +753,17 @@ export class HubOrchestrator {
     // index and the memory files are read from disk here, so each new hub
     // session sees their current state and a warm turn costs no file reads.
     const memory = this.loadMemoryFilesForPrompt();
-    const systemPromptAppend = buildHubSystemPrompt(this.deps.config, this.deps.cliBinPath ?? "herald", {
+    const systemPromptAppend = buildHubSystemPrompt(this.config, this.deps.cliBinPath ?? "herald", {
       workflowTexts: this.deps.workflowTexts,
       skillsIndex: this.deps.skillsIndex?.(),
       memory,
     });
-    const mcpOpt = this.deps.mcpServers !== undefined ? { mcpServers: this.deps.mcpServers } : {};
+    const mcpOpt = this.mcpServers !== undefined ? { mcpServers: this.mcpServers } : {};
     if (saved !== null) {
       try {
         const loaded = await runner.loadSession(saved, this.cwd, { systemPromptAppend, ...mcpOpt });
         this.sessionSupportsImages = loaded.agentCapabilities.promptCapabilities?.image === true;
+        this.cacheAvailableModels(loaded.models);
         this.currentSessionId = saved;
         return { runner, sessionId: saved };
       } catch {
@@ -702,13 +773,21 @@ export class HubOrchestrator {
     const started = await runner.startSession({
       cwd: this.cwd,
       systemPromptAppend,
-      additionalDirectories: this.deps.config.projects.flatMap((project) => project.paths),
+      additionalDirectories: this.config.projects.flatMap((project) => project.paths),
       ...mcpOpt,
     });
     this.sessionSupportsImages = started.agentCapabilities.promptCapabilities?.image === true;
+    this.cacheAvailableModels(started.models);
     setHubState(this.db, SESSION_STATE_KEY, redactSecrets(started.sessionId, this.secrets));
     this.currentSessionId = started.sessionId;
     return { runner, sessionId: started.sessionId };
+  }
+
+  private cacheAvailableModels(models: unknown): void {
+    const ids = extractAvailableModelIds(models);
+    if (ids.length > 0) {
+      this.lastAvailableModels = ids;
+    }
   }
 
   // --------------------------------------------------------------- idle reap
@@ -756,7 +835,7 @@ export class HubOrchestrator {
    * the switch in handleCommand; exported so the README test derives the
    * documented list from the implementation.
    */
-  static readonly CHAT_COMMANDS: readonly string[] = ["new", "stop", "usage", "tasks", "skills", "loop", "search"];
+  static readonly CHAT_COMMANDS: readonly string[] = ["new", "stop", "usage", "tasks", "skills", "loop", "search", "model"];
 
   async handleCommand(source: HubSource, cmd: string): Promise<HandleResult> {
     void source;
@@ -776,6 +855,8 @@ export class HubOrchestrator {
         return this.commandLoop(cmd);
       case "search":
         return this.commandSearch(cmd);
+      case "model":
+        return this.commandModel(cmd);
       default: {
         this.postSystemMessage(
           `Unknown command: ${name}. Known: ${HubOrchestrator.CHAT_COMMANDS.map((c) => `/${c}`).join(", ")}`,
@@ -990,6 +1071,124 @@ export class HubOrchestrator {
     if (hits.length === 0) return reply(`No hits for "${query}".`, true);
     // The daemon's dep already applies the limit; a custom dep cannot overflow the chat either.
     return reply(hits.slice(0, SEARCH_CHAT_LIMIT).map((hit) => formatSearchHit(hit)).join("\n"), true);
+  }
+
+  /**
+   * `/model` shows current configured models (and cached available models),
+   * while `/model <modelId>` switches the active hub session FIRST (when warm
+   * and supported) and only then persists via `deps.setHubModel` and updates
+   * in-memory config.
+   */
+  private async commandModel(cmd: string): Promise<HandleResult> {
+    const reply = (text: string, ok: boolean, reason?: HandleResult["reason"]): HandleResult => {
+      const safe = redactSecrets(text, this.secrets);
+      this.postSystemMessage(safe);
+      return reason === undefined ? { ok, command: "model", text: safe } : { ok, command: "model", text: safe, reason };
+    };
+
+    const rest = stripCommandWord(cmd).trim();
+    if (rest.length === 0) {
+      const m = this.config.models;
+      const lines = [
+        `hub: ${m.hub}`,
+        `worker: ${m.worker}`,
+        `complexWorker: ${m.complexWorker}`,
+        `judge: ${m.judge}`,
+        `reflector: ${m.reflector}`,
+        `curator: ${m.curator}`,
+        this.lastAvailableModels.length > 0
+          ? `available: ${this.lastAvailableModels.join(", ")}`
+          : "available: (shown after a session starts)",
+      ];
+      return reply(lines.join("\n"), true);
+    }
+
+    if (/\s/.test(rest)) {
+      return reply("Usage: /model [modelId]", false, "invalid");
+    }
+
+    if (this.pumping) {
+      return reply(
+        "⚠️ Cannot switch hub model while a turn is in progress. Wait for it to finish or send /stop first.",
+        false,
+        "busy",
+      );
+    }
+
+    const modelId = rest;
+    const prevModel = this.config.models.hub;
+    const hasWarmSession =
+      this.currentSessionId !== null && this.runner !== null && typeof this.runner.setModel === "function";
+    let switchedLive = false;
+
+    if (hasWarmSession) {
+      let setResult: { applied: boolean; reason?: string } | void;
+      try {
+        setResult = await this.runner!.setModel!(this.currentSessionId!, modelId);
+      } catch (err) {
+        return reply(`⚠️ Failed to switch hub model to ${modelId}: ${describeError(err)}`, false, "invalid");
+      }
+      if (setResult !== undefined && !setResult.applied) {
+        const detail = setResult.reason ? `: ${setResult.reason}` : "";
+        return reply(
+          `⚠️ ACP backend did not apply live model switch to ${modelId}${detail}. Configuration was not changed.`,
+          false,
+          "invalid",
+        );
+      }
+      switchedLive = true;
+    }
+
+    if (this.deps.setHubModel !== undefined) {
+      let persisted: { ok: boolean; error?: string };
+      try {
+        persisted = await this.deps.setHubModel(modelId);
+      } catch (err) {
+        persisted = { ok: false, error: describeError(err) };
+      }
+      if (!persisted.ok) {
+        let rollbackNote = "";
+        if (
+          switchedLive &&
+          prevModel.trim().length > 0 &&
+          this.currentSessionId !== null &&
+          typeof this.runner?.setModel === "function"
+        ) {
+          try {
+            const rb = await this.runner.setModel(this.currentSessionId, prevModel);
+            if (rb === undefined || rb.applied) {
+              rollbackNote = ` Active session rolled back to ${prevModel}.`;
+            } else {
+              rollbackNote = ` Rollback to ${prevModel} was not applied (${rb.reason ?? "unsupported"}); active session temporarily diverges on ${modelId}.`;
+            }
+          } catch (err) {
+            rollbackNote = ` Rollback to ${prevModel} failed (${describeError(err)}); active session temporarily diverges on ${modelId}.`;
+          }
+        } else if (switchedLive) {
+          rollbackNote = ` Active session temporarily diverges on ${modelId}.`;
+        }
+        return reply(
+          `⚠️ Failed to save hub model ${modelId}: ${persisted.error ?? "unknown error"}.${rollbackNote}`,
+          false,
+          "invalid",
+        );
+      }
+    }
+
+    this.config = {
+      ...this.config,
+      models: {
+        ...this.config.models,
+        hub: modelId,
+      },
+    };
+    if (!hasWarmSession) {
+      return reply(
+        `✓ Hub model switched to ${modelId} (no active session — model ID will be validated on next turn)`,
+        true,
+      );
+    }
+    return reply(`✓ Hub model switched to ${modelId}`, true);
   }
 
   // --------------------------------------------------------------------- stop

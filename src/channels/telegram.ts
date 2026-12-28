@@ -30,6 +30,7 @@ import {
   isImagePath,
 } from "../media";
 import { getTask, insertTaskEvent, unblockTask } from "../kanban/state";
+import { formatPermissionRuleLabel, type ApprovalScope } from "../acp/permissions";
 import type { HubApprovalPending, HubEvent, HubOrchestrator } from "../hub/orchestrator";
 
 // ---------------------------------------------------------------------------
@@ -272,7 +273,7 @@ export class TelegramChannel {
   private readonly bot: Bot;
   private readonly deps: TelegramChannelDeps;
   private readonly db: Database;
-  private readonly secrets: string[];
+  private secrets: string[];
   private readonly log: (message: string) => void;
   private readonly now: () => number;
   private readonly editThrottleMs: number;
@@ -319,6 +320,11 @@ export class TelegramChannel {
   isAllowed(userId: number | undefined): boolean {
     if (userId === undefined) return false;
     return this.deps.allowedUserIds.includes(userId);
+  }
+
+  /** Updates the live secret list used to redact outbound/logged messages. */
+  updateSecrets(secrets: string[]): void {
+    this.secrets = [...secrets, this.bot.token];
   }
 
   // ------------------------------------------------------------- lifecycle
@@ -615,16 +621,30 @@ export class TelegramChannel {
     const preview = escapedPreview.length > APPROVAL_PREVIEW_CHARS
       ? `${escapedPreview.slice(0, APPROVAL_PREVIEW_CHARS - 1)}…`
       : escapedPreview;
-    const text = [
+    const lines = [
       "🔐 Approval required",
       scopeLine,
       `Tool: ${escapeHtml(safeTitle)}`,
-      `<pre><code>${preview}</code></pre>`,
-      `ID: ${escapeHtml(id)} · Terminal: /approve ${escapeHtml(id)} | /deny ${escapeHtml(id)}`,
-    ].join("\n");
-    const keyboard = new InlineKeyboard()
-      .text("✅ Approve once", `approve:${id}`)
-      .text("❌ Deny", `deny:${id}`);
+    ];
+    if (approval.reason) {
+      lines.push(`Reason: ${escapeHtml(redactSecrets(approval.reason, this.secrets))}`);
+    }
+    if (approval.suggestedRule) {
+      lines.push(`Rule: ${escapeHtml(redactSecrets(formatPermissionRuleLabel(approval.suggestedRule), this.secrets))}`);
+    }
+    lines.push(`<pre><code>${preview}</code></pre>`);
+    lines.push(`ID: ${escapeHtml(id)} · Terminal: /approve ${escapeHtml(id)} | /deny ${escapeHtml(id)}`);
+    const text = lines.join("\n");
+    const keyboard = approval.suggestedRule
+      ? new InlineKeyboard()
+          .text("✅ Once", `approve_once:${id}`)
+          .text("🔁 Session", `approve_session:${id}`)
+          .row()
+          .text("💾 Always", `approve_always:${id}`)
+          .text("❌ Deny", `deny:${id}`)
+      : new InlineKeyboard()
+          .text("✅ Approve once", `approve:${id}`)
+          .text("❌ Deny", `deny:${id}`);
     const chunks = splitMessage(text);
     let lastMessageId: number | null = null;
     for (let i = 0; i < chunks.length; i++) {
@@ -838,21 +858,41 @@ export class TelegramChannel {
       const query = ctx.callbackQuery;
       if (query === undefined || !this.isAllowed(query.from.id)) return; // silent drop for strangers
       const data = query.data ?? "";
-      const match = /^(approve|deny):([A-Za-z0-9_]+)$/.exec(data);
+      const match = /^(approve_once|approve_session|approve_always|approve|deny):([A-Za-z0-9_]+)$/.exec(data);
       if (match === null) {
         await ctx.answerCallbackQuery({ text: "Unknown action" });
         return;
       }
-      const allow = match[1] === "approve";
+      const action = match[1]!;
+      const allow = action !== "deny";
+      const scope: ApprovalScope =
+        action === "approve_session"
+          ? "session"
+          : action === "approve_always"
+            ? "always"
+            : "once";
       const approvalId = match[2] as string;
-      const outcome = this.deps.orchestrator.resolveApproval(approvalId, allow, "telegram");
+      const outcome = this.deps.orchestrator.resolveApproval(approvalId, allow, "telegram", scope);
       if (outcome.ok) {
-        await this.callWithRetry(() => ctx.answerCallbackQuery({ text: allow ? "✅ Approved" : "❌ Denied" }));
+        const answerText = !allow
+          ? "❌ Denied"
+          : scope === "session"
+            ? "🔁 Allowed for session"
+            : scope === "always"
+              ? "💾 Always allowed"
+              : "✅ Approved";
+        await this.callWithRetry(() => ctx.answerCallbackQuery({ text: answerText }));
         // Mark resolved synchronously so a rapid second click cannot edit the
         // prompt again before the queued edit below has even run.
         const stored = this.promptMessages.get(approvalId);
         if (stored !== undefined) stored.resolved = true;
-        const suffix = allow ? "\n\n✅ Approved via Telegram" : "\n\n❌ Denied via Telegram";
+        const suffix = !allow
+          ? "\n\n❌ Denied via Telegram"
+          : scope === "session"
+            ? "\n\n🔁 Allowed for session via Telegram"
+            : scope === "always"
+              ? "\n\n💾 Always allowed via Telegram"
+              : "\n\n✅ Approved via Telegram";
         void this.enqueue(() => this.editPromptMessage(approvalId, suffix));
       } else if (outcome.reason === "already_resolved") {
         await this.callWithRetry(() => ctx.answerCallbackQuery({ text: "Already resolved elsewhere" }));

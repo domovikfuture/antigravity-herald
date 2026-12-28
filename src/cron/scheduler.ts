@@ -575,10 +575,11 @@ export class CronScheduler {
   private readonly inFlightPromises = new Map<string, Promise<CronTickResult>>();
   private readonly runControllers = new Map<string, AbortController>();
 
-  private readonly secrets: string[];
+  private secrets: string[];
+  private config: AppConfig | undefined;
   private readonly cwd: string;
   private readonly commandTimeoutMs: number;
-  private readonly scriptTimeoutMs: number;
+  private scriptTimeoutMs: number;
   private readonly runTimeoutMs: number;
   private readonly summaryMaxChars: number;
   private readonly diffContextMaxChars: number;
@@ -592,7 +593,8 @@ export class CronScheduler {
     this.deps = deps;
     this.db = deps.db;
     this.jobs = deps.jobs;
-    this.secrets = deps.secrets ?? [];
+    this.secrets = [...(deps.secrets ?? [])];
+    this.config = deps.config;
     this.cwd = deps.cwd ?? process.cwd();
     this.commandTimeoutMs = deps.commandTimeoutMs ?? DEFAULT_COMMAND_TIMEOUT_MS;
     this.scriptTimeoutMs = deps.scriptTimeoutMs ?? DEFAULT_SCRIPT_TIMEOUT_MS;
@@ -613,6 +615,19 @@ export class CronScheduler {
   /** True between start() and the beginning of stop(). */
   get running(): boolean {
     return this.isRunning;
+  }
+
+  /** Updates the live secret values used to redact cron outputs, prompts, and errors. */
+  updateSecrets(secrets: string[]): void {
+    this.secrets = [...secrets];
+  }
+
+  /** Updates the live config used for project facts and script timeouts. */
+  updateConfig(nextConfig: AppConfig): void {
+    this.config = nextConfig;
+    if (this.deps.scriptTimeoutMs === undefined) {
+      this.scriptTimeoutMs = nextConfig.runtime.scriptTimeoutSec * 1000;
+    }
   }
 
   /** Registers croner jobs / interval timers and persists next_run_at for every job. Idempotent. */
@@ -1061,7 +1076,8 @@ export class CronScheduler {
    * Never throws.
    */
   private projectFactsAppendix(job: CronJobDefinition): string {
-    const { homeDir, config } = this.deps;
+    const homeDir = this.deps.homeDir;
+    const config = this.config;
     const slug = job.project;
     if (slug === undefined || homeDir === undefined || config === undefined) return "";
     if (!config.projects.some((project) => project.slug === slug)) return "";

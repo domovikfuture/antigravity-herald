@@ -11,7 +11,10 @@ import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { Bot } from "grammy";
 import type { Database } from "bun:sqlite";
-import { ConfigError, loadConfig, type AppConfig } from "./config";
+import { ConfigError, loadConfig, mergeGuardrails, type AppConfig } from "./config";
+import type { PermissionRuleSpec } from "./acp/permissions";
+import { evaluateWithSupervisor } from "./acp/supervisor";
+import { mutateConfig } from "./config-store";
 import { openDatabase } from "./db";
 import { buildSafeAcpEnv } from "./acp/env";
 import { countEnabledMcpServers, resolveMcpServersForRole } from "./acp/mcp";
@@ -19,7 +22,7 @@ import { AgyAcpRunner, type AgentRunner } from "./acp/runner";
 import { HubOrchestrator, type HubSource } from "./hub/orchestrator";
 import type { HubWorkflowText } from "./hub/prompt";
 import { TelegramChannel } from "./channels/telegram";
-import { startWsServer, type CronReloadResult, type WsServerHandle } from "./channels/ws-server";
+import { startWsServer, type ConfigReloadResult, type CronReloadResult, type WsServerHandle } from "./channels/ws-server";
 import {
   CronConfigError,
   CronScheduler,
@@ -32,6 +35,7 @@ import { KanbanDispatcher } from "./kanban/dispatcher";
 import type { DispatcherEvent } from "./kanban/dispatcher";
 import { getLatestTaskSystemMessage, listTaskEvents, type StoredMessage, type TaskRecord } from "./kanban/state";
 import { runTaskPipeline, type ApprovalResolvedEvent } from "./kanban/worker";
+import { getTaskDiffSnapshot, type TaskDiffSnapshot } from "./kanban/worktree";
 import { redactSecrets, secretValuesOf } from "./redact";
 import { renderProfileSkillsIndex } from "./skills/render";
 import { activeSkills, loadSkillCatalog } from "./skills/store";
@@ -299,10 +303,14 @@ export function buildSkillEventPayload(
 
 export interface ReflectionHookArgs {
   config: AppConfig;
+  /** Optional dynamic config getter (used after hot reload). */
+  getConfig?: () => AppConfig;
   db: Database;
   homeDir: string;
   /** Secret values for the prompt inputs, the notice and the apply pipeline. */
   secrets: string[];
+  /** Optional dynamic secret values getter (used after hot reload). */
+  getSecrets?: () => string[];
   /** One fresh read-only reflector runner per reflection (AgyAcpRunner with HERALD_ROLE=reflector). */
   runnerFactory: () => AgentRunner;
   /** Telegram / broadcast hook for the per-task notice; persisted message is passed when available; exceptions are swallowed. */
@@ -361,7 +369,9 @@ export function createReflectionHook(args: ReflectionHookArgs): ReflectionHook {
     },
     onTaskFinished(task: TaskRecord, outcome: unknown): boolean {
       try {
-        const skills = args.config.skills;
+        const config = args.getConfig?.() ?? args.config;
+        const secrets = args.getSecrets?.() ?? args.secrets;
+        const skills = config.skills;
         if (!skills.enabled || skills.autoLearn === "off") return false;
         const settled = outcomeKindOf(outcome);
         if (settled === null || !(skills.reflectOn as readonly string[]).includes(settled.kind)) return false;
@@ -399,9 +409,9 @@ export function createReflectionHook(args: ReflectionHookArgs): ReflectionHook {
         const promise: Promise<void> = reflectOnTask(
           {
             homeDir: args.homeDir,
-            config: args.config,
+            config,
             db: args.db,
-            secrets: args.secrets,
+            secrets,
             runner,
             signal: controller.signal,
             notify: args.notify,
@@ -460,6 +470,94 @@ function loadWorkflowTexts(workflowsDir: string): HubWorkflowText[] {
   return texts;
 }
 
+/**
+ * Atomically persists a permission rule into `<homeDir>/config.json` at
+ * project level (when `projectSlug` matches a configured project) or at
+ * profile level (`guardrails`). Deduplicates array entries.
+ */
+export function persistGuardrailRuleToConfig(
+  homeDir: string,
+  rule: PermissionRuleSpec,
+  projectSlug?: string,
+): AppConfig {
+  return mutateConfig(homeDir, (root) => {
+    let container: Record<string, unknown>;
+    if (projectSlug !== undefined && projectSlug.length > 0 && Array.isArray(root.projects)) {
+      const targetProject = root.projects.find(
+        (entry): entry is Record<string, unknown> =>
+          entry !== null &&
+          typeof entry === "object" &&
+          !Array.isArray(entry) &&
+          (entry as { slug?: unknown }).slug === projectSlug,
+      );
+      if (targetProject !== undefined) {
+        if (
+          targetProject.guardrails === undefined ||
+          targetProject.guardrails === null ||
+          typeof targetProject.guardrails !== "object" ||
+          Array.isArray(targetProject.guardrails)
+        ) {
+          targetProject.guardrails = {};
+        }
+        container = targetProject.guardrails as Record<string, unknown>;
+      } else {
+        if (
+          root.guardrails === undefined ||
+          root.guardrails === null ||
+          typeof root.guardrails !== "object" ||
+          Array.isArray(root.guardrails)
+        ) {
+          root.guardrails = {};
+        }
+        container = root.guardrails as Record<string, unknown>;
+      }
+    } else {
+      if (
+        root.guardrails === undefined ||
+        root.guardrails === null ||
+        typeof root.guardrails !== "object" ||
+        Array.isArray(root.guardrails)
+      ) {
+        root.guardrails = {};
+      }
+      container = root.guardrails as Record<string, unknown>;
+    }
+
+    const pushUnique = (field: string, value: string): void => {
+      const current = Array.isArray(container[field])
+        ? [...(container[field] as unknown[])].filter((item): item is string => typeof item === "string")
+        : [];
+      if (!current.includes(value)) {
+        current.push(value);
+      }
+      container[field] = current;
+    };
+
+    switch (rule.kind) {
+      case "read_path":
+        pushUnique("allowedReadPaths", rule.path);
+        break;
+      case "command_prefix":
+        pushUnique("allowCommandPatterns", rule.pattern);
+        break;
+      case "mcp_tool": {
+        const policy =
+          container.mcpPolicy !== null &&
+          typeof container.mcpPolicy === "object" &&
+          !Array.isArray(container.mcpPolicy)
+            ? { ...(container.mcpPolicy as Record<string, unknown>) }
+            : {};
+        policy[rule.key] = "allow";
+        container.mcpPolicy = policy;
+        break;
+      }
+      case "tool_name":
+        pushUnique("autoAllowSafeTools", rule.name);
+        break;
+    }
+  });
+}
+
 // ---------------------------------------------------------------------------
 // runDaemon
 // ---------------------------------------------------------------------------
@@ -476,16 +574,18 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
   // a. config + secrets. At least one project is required: task workers need a
   // project config, and silently falling back to `projects[0]` (undefined on
   // an empty list) would start a daemon that cannot run any task.
-  const { config, secrets } = loadConfig(homeDir);
-  if (config.projects.length === 0) {
+  const loaded = loadConfig(homeDir);
+  if (loaded.config.projects.length === 0) {
     throw new ConfigError(
       `at least one project is required — run "herald project add <slug> --path <dir>" (or pass --project <slug>=<path> to "herald init")`,
     );
   }
-  const secretValues = secretValuesOf(secrets);
+  let liveConfig = loaded.config;
+  let liveSecrets = loaded.secrets;
+  let liveSecretValues = secretValuesOf(liveSecrets);
   /** Every line the daemon writes to its log (daemon.log) is secret-free. */
-  const log = (message: string): void => deps.log(redactSecrets(message, secretValues));
-  const daemonToken = secrets.DAEMON_TOKEN ?? "";
+  const log = (message: string): void => deps.log(redactSecrets(message, liveSecretValues));
+  const daemonToken = liveSecrets.DAEMON_TOKEN ?? "";
   if (daemonToken.length === 0) {
     throw new Error(
       `daemon token not found at ${join(homeDir, "daemon.token")}; run "herald init" first`,
@@ -498,9 +598,9 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
   // the dispatcher below tracks in-flight hooks so teardown can kill them.
   const hooks: HookDispatcher = deps.createHookDispatcher({
     homeDir,
-    enabled: config.hooks.enabled,
-    timeoutSec: config.hooks.timeoutSec,
-    secrets: secretValues,
+    enabled: liveConfig.hooks.enabled,
+    timeoutSec: liveConfig.hooks.timeoutSec,
+    secrets: liveSecretValues,
     log,
   });
   const fire = (event: HookEventName, payload: Record<string, unknown>): void => {
@@ -517,20 +617,21 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
   // skill writes stay reserved for the user's terminal (spec §8 "Roles").
   // Profile "hub" MCP servers are passed to HubOrchestrator below (NOT here)
   // because CronScheduler shares this runnerFactory and must receive [].
-  const mcpCount = countEnabledMcpServers(config);
-  const hubMcpServers = resolveMcpServersForRole({
-    config,
-    secrets,
+  let liveMcpCount = countEnabledMcpServers(liveConfig);
+  let liveHubMcpServers = resolveMcpServersForRole({
+    config: liveConfig,
+    secrets: liveSecrets,
     role: "hub",
     warn: log,
   });
-  log(`mcp: ${mcpCount} enabled server(s)`);
+  log(`mcp: ${liveMcpCount} enabled server(s)`);
   const runnerFactory = (): AgentRunner =>
     new deps.AgyAcpRunner({
-      guardrails: config.guardrails,
-      secretValues,
+      command: liveConfig.acp.command,
+      guardrails: liveConfig.guardrails,
+      secretValues: liveSecretValues,
       cwd: homeDir,
-      model: config.models.hub,
+      model: liveConfig.models.hub,
       name: "hub",
       env: withoutRoleMarkers(buildSafeAcpEnv()),
       onWarning: log,
@@ -547,45 +648,68 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
   let orchestratorRef: {
     postSystemMessage?: (text: string, options?: { media?: boolean; excludeSource?: HubSource }) => unknown;
     publishMessage?: (message: StoredMessage, excludeSource?: HubSource) => void;
+    updateConfig?: (nextConfig: AppConfig, nextMcpServers?: ReturnType<typeof resolveMcpServersForRole>) => void;
+    updateSecrets?: (secrets: string[]) => void;
   } | null = null;
+  const persistGuardrailRule = (rule: PermissionRuleSpec, projectSlug?: string): void => {
+    try {
+      persistGuardrailRuleToConfig(homeDir, rule, projectSlug);
+      const reloaded = reloadConfig();
+      if (!reloaded.ok) {
+        log(`permission rule saved, reload failed: ${reloaded.error}`);
+      } else {
+        log(`permission rule persisted (${rule.kind}${projectSlug ? `, project=${projectSlug}` : ""})`);
+      }
+    } catch (err) {
+      log(`failed to persist permission rule: ${errorMessage(err)}`);
+    }
+  };
+
   const dispatcher = new deps.KanbanDispatcher({
     db,
-    config,
-    secrets: secretValues,
+    config: liveConfig,
+    secrets: liveSecretValues,
     pipeline: async (task, opts) => {
+      const cfg = liveConfig;
+      const secs = liveSecrets;
+      const secVals = liveSecretValues;
       const project =
-        config.projects.find((candidate) => candidate.slug === task.projectSlug) ??
-        config.projects[0]!;
+        cfg.projects.find((candidate) => candidate.slug === task.projectSlug) ??
+        cfg.projects[0]!;
+      const projectGuardrails = mergeGuardrails(cfg.guardrails, project.guardrails);
       const workerMcpServers = resolveMcpServersForRole({
-        config,
-        secrets,
+        config: cfg,
+        secrets: secs,
         role: "worker",
         project,
         warn: log,
       });
       const judgeMcpServers = resolveMcpServersForRole({
-        config,
-        secrets,
+        config: cfg,
+        secrets: secs,
         role: "judge",
         project,
         warn: log,
       });
       const workerRunner = new deps.AgyAcpRunner({
-        guardrails: config.guardrails,
-        secretValues,
+        command: cfg.acp.command,
+        guardrails: projectGuardrails,
+        secretValues: secVals,
         cwd: task.workspacePath ?? homeDir,
         workspaceRoot: task.workspacePath ?? undefined,
-        model: config.models.worker,
+        model: cfg.models.worker,
         name: "worker",
         env: withRoleMarkers(buildSafeAcpEnv(), { role: "worker", project: task.projectSlug }),
         onWarning: log,
       });
       const judgeRunner = new deps.AgyAcpRunner({
-        guardrails: config.guardrails,
-        secretValues,
+        command: cfg.acp.command,
+        guardrails: projectGuardrails,
+        permissionPolicy: "deny_all",
+        secretValues: secVals,
         cwd: task.workspacePath ?? homeDir,
         workspaceRoot: task.workspacePath ?? undefined,
-        model: config.models.judge,
+        model: cfg.models.judge,
         name: "judge",
         env: withRoleMarkers(buildSafeAcpEnv(), { role: "judge", project: null }),
         onWarning: log,
@@ -595,8 +719,8 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
           {
             homeDir,
             db,
-            config,
-            secrets: secretValues,
+            config: cfg,
+            secrets: secVals,
             runner: workerRunner,
             judgeRunner,
             mcpServers: workerMcpServers,
@@ -604,6 +728,37 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
             approvals: dispatcher.approvals,
             project,
             notify: (text, _taskId, message) => postNotice(text, message),
+            onActivity: (activity) => dispatcher.recordActivity(activity),
+            onPersistRule: persistGuardrailRule,
+            supervisor: (t, req, signal) =>
+              evaluateWithSupervisor({
+                runnerFactory: () =>
+                  new deps.AgyAcpRunner({
+                    command: cfg.acp.command,
+                    guardrails: projectGuardrails,
+                    permissionPolicy: "deny_all",
+                    secretValues: secVals,
+                    cwd: homeDir,
+                    model: projectGuardrails.supervisor.model ?? cfg.models.judge ?? cfg.models.hub,
+                    name: "supervisor",
+                    env: withRoleMarkers(buildSafeAcpEnv(), { role: "judge", project: null }),
+                    onWarning: log,
+                  }),
+                cwd: homeDir,
+                secrets: secVals,
+                timeoutMs: projectGuardrails.supervisor.timeoutSec * 1000,
+                signal,
+                request: {
+                  taskId: t.id,
+                  taskTitle: t.title,
+                  taskBody: t.body,
+                  projectSlug: t.projectSlug,
+                  toolTitle: req.title,
+                  toolKind: req.kind,
+                  reason: req.reason,
+                  preview: req.preview,
+                },
+              }),
           },
           task,
           opts,
@@ -636,16 +791,19 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
   // reserved for the hub session; the hook applies lessons itself through the
   // pipeline). Built here so the dispatcher listener below can stay sync.
   const reflectionHook = createReflectionHook({
-    config,
+    config: liveConfig,
+    getConfig: () => liveConfig,
     db,
     homeDir,
-    secrets: secretValues,
+    secrets: liveSecretValues,
+    getSecrets: () => liveSecretValues,
     runnerFactory: () =>
       new deps.AgyAcpRunner({
-        guardrails: config.guardrails,
-        secretValues,
+        command: liveConfig.acp.command,
+        guardrails: liveConfig.guardrails,
+        secretValues: liveSecretValues,
         cwd: homeDir,
-        model: config.models.reflector,
+        model: liveConfig.models.reflector,
         name: "reflector",
         env: withRoleMarkers(buildSafeAcpEnv(), { role: "reflector", project: null }),
         onWarning: log,
@@ -706,11 +864,14 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
   // Set when teardown begins: a reload that lands during shutdown must not
   // create + start a scheduler that nothing would stop afterwards.
   let shuttingDown = false;
-  const buildSchedulerDeps = (): CronSchedulerDeps =>
-    buildCronSchedulerDeps({
-      config,
+  const buildSchedulerDeps = (
+    overrideConfig?: AppConfig,
+    overrideSecrets?: string[],
+  ): CronSchedulerDeps => {
+    const base = buildCronSchedulerDeps({
+      config: overrideConfig ?? liveConfig,
       db,
-      secrets: secretValues,
+      secrets: overrideSecrets ?? liveSecretValues,
       runnerFactory,
       chat: orchestrator,
       cwd: homeDir,
@@ -718,7 +879,17 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
       log,
       onJobFired: (info) => fire("cron_fired", buildCronFiredPayload(info)),
     });
-  const applyCronJobs = (jobs: AppConfig["cronJobs"]): CronReloadResult => {
+    return {
+      ...base,
+      // Always read liveConfig at session start so hot reloads reach future ticks.
+      systemPromptAppend: () => buildCronSystemPromptAppend(liveConfig, homeDir, log),
+    };
+  };
+  const applyCronJobs = (
+    jobs: AppConfig["cronJobs"],
+    overrideConfig?: AppConfig,
+    overrideSecrets?: string[],
+  ): CronReloadResult => {
     if (shuttingDown) return { ok: false, error: "daemon is shutting down" };
     if (scheduler !== null) {
       try {
@@ -730,11 +901,19 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
       }
     }
     if (jobs.length === 0) return { ok: true, count: 0, added: [], removed: [], updated: [] };
+    let nextScheduler: CronScheduler | null = null;
     try {
-      scheduler = new deps.CronScheduler({ ...buildSchedulerDeps(), jobs });
-      scheduler.start();
+      nextScheduler = new deps.CronScheduler({
+        ...buildSchedulerDeps(overrideConfig, overrideSecrets),
+        jobs,
+      });
+      nextScheduler.start();
+      scheduler = nextScheduler;
       return { ok: true, count: jobs.length, added: jobs.map((job) => job.id), removed: [], updated: [] };
     } catch (err) {
+      if (nextScheduler !== null) {
+        void Promise.resolve(nextScheduler.stop()).catch(() => {});
+      }
       if (err instanceof CronConfigError) return { ok: false, error: errorMessage(err) };
       throw err;
     }
@@ -750,24 +929,94 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
     return applyCronJobs(jobs);
   };
 
+  /**
+   * Unified hot reload (`POST /api/reload`): validates the new config, project
+   * list, MCP resolution, and cron jobs BEFORE mutating any live state.
+   */
+  const reloadConfig = (): ConfigReloadResult => {
+    if (shuttingDown) return { ok: false, error: "daemon is shutting down" };
+    let next: ReturnType<typeof loadConfig>;
+    try {
+      next = loadConfig(homeDir);
+    } catch (err) {
+      return { ok: false, error: err instanceof ConfigError ? err.message : errorMessage(err) };
+    }
+    if (next.config.projects.length === 0) {
+      return { ok: false, error: "at least one project is required" };
+    }
+    const nextSecretValues = secretValuesOf(next.secrets);
+    const combinedSecrets = [...new Set([...liveSecretValues, ...nextSecretValues])];
+    const nextMcpCount = countEnabledMcpServers(next.config);
+    const nextHubMcpServers = resolveMcpServersForRole({
+      config: next.config,
+      secrets: next.secrets,
+      role: "hub",
+      warn: (msg) => deps.log(redactSecrets(msg, combinedSecrets)),
+    });
+    const cronResult = applyCronJobs(next.config.cronJobs, next.config, nextSecretValues);
+    if (!cronResult.ok) {
+      return { ok: false, error: cronResult.error };
+    }
+    liveConfig = next.config;
+    liveSecrets = next.secrets;
+    liveSecretValues = nextSecretValues;
+    liveHubMcpServers = nextHubMcpServers;
+    liveMcpCount = nextMcpCount;
+    orchestratorRef?.updateSecrets?.(liveSecretValues);
+    orchestratorRef?.updateConfig?.(liveConfig, liveHubMcpServers);
+    telegram?.updateSecrets(liveSecretValues);
+    dispatcher.updateSecrets?.(liveSecretValues);
+    dispatcher.updateConfig?.(liveConfig);
+    scheduler?.updateSecrets?.(liveSecretValues);
+    scheduler?.updateConfig?.(liveConfig);
+    log(
+      `config reloaded: projects=${liveConfig.projects.length} mcp=${liveMcpCount} cron=${cronResult.count}`,
+    );
+    return {
+      ok: true,
+      reloaded: ["models", "projects", "mcp", "cron", "secrets"],
+      mcpCount: liveMcpCount,
+      projectCount: liveConfig.projects.length,
+      cron: cronResult,
+    };
+  };
+
   // d. hub orchestrator (wraps dispatcher.onEvent, forwards approvals). The
   // skillsIndex provider is evaluated on every ensureSession so each new hub
   // session sees the current profile-tier index (spec §6.3).
   const orchestrator = new deps.HubOrchestrator({
     db,
-    config,
-    secrets: secretValues,
+    config: liveConfig,
+    secrets: liveSecretValues,
     runnerFactory,
     cwd: homeDir,
-    mcpServers: hubMcpServers,
+    mcpServers: liveHubMcpServers,
     cliBinPath: "herald",
     dispatcher,
     workflowTexts,
-    skillsIndex: () => renderProfileSkillsIndex({ homeDir, config, cliBinPath: "herald" }),
+    skillsIndex: () => renderProfileSkillsIndex({ homeDir, config: liveConfig, cliBinPath: "herald" }),
     // Persona / user / memory files (chat-ops spec §7), read on every session
     // start; truncation warnings go to the daemon log.
-    loadMemoryFiles: () => loadMemoryFiles(homeDir, config),
+    loadMemoryFiles: () => loadMemoryFiles(homeDir, liveConfig),
     log,
+    onPersistRule: (rule) => persistGuardrailRule(rule),
+    setHubModel: (modelId: string) => {
+      try {
+        const next = mutateConfig(homeDir, (root) => {
+          const models =
+            root.models !== null && typeof root.models === "object" && !Array.isArray(root.models)
+              ? { ...(root.models as Record<string, unknown>) }
+              : {};
+          models.hub = modelId;
+          root.models = models;
+        });
+        liveConfig = next;
+        orchestratorRef?.updateConfig?.(liveConfig, liveHubMcpServers);
+        return { ok: true };
+      } catch (err) {
+        return { ok: false, error: redactSecrets(errorMessage(err), liveSecretValues) };
+      }
+    },
     // `/loop` (chat-ops spec §5.3): mutateConfig + the live scheduler above.
     cron: createCronControl({ homeDir, db, reload: applyCronJobs }),
     // `/search` (chat-ops spec §8): the FTS5 index over this daemon's database;
@@ -802,7 +1051,7 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
   // d3. `daemon_started` is the first lifecycle event a hook can see: the
   // wiring above is complete and nothing has run yet (recovery below may
   // raise `task_recovered` / `task_started` / `task_finished`).
-  fire("daemon_started", buildDaemonStartedPayload({ pid: process.pid, version: CLI_VERSION, profile: config.profile }));
+  fire("daemon_started", buildDaemonStartedPayload({ pid: process.pid, version: CLI_VERSION, profile: liveConfig.profile }));
 
   // h. start the dispatcher first so recovery runs before anything else. A
   // failure here must still release the database (and the dispatcher) so the
@@ -875,18 +1124,19 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
     // curator.minIdleMinutes (no pipeline in flight, no pending approval, no
     // reflection running). Started after the dispatcher, stopped before it.
     // Each result is logged and posted to the chat as one system message.
-    if (config.skills.enabled && config.skills.curator.enabled) {
+    if (liveConfig.skills.enabled && liveConfig.skills.curator.enabled) {
       curatorScheduler = new deps.CuratorScheduler({
         homeDir,
-        config,
-        secrets: secretValues,
+        config: liveConfig,
+        secrets: liveSecretValues,
         isIdle: () => dispatcher.inProgress === 0 && !dispatcher.approvals.hasPending() && reflectionHook.inFlight === 0,
         runnerFactory: () =>
           new deps.AgyAcpRunner({
-            guardrails: config.guardrails,
-            secretValues,
+            command: liveConfig.acp.command,
+            guardrails: liveConfig.guardrails,
+            secretValues: liveSecretValues,
             cwd: homeDir,
-            model: config.models.curator,
+            model: liveConfig.models.curator,
             name: "curator",
             env: withRoleMarkers(buildSafeAcpEnv(), { role: "curator", project: null }),
             onWarning: log,
@@ -907,8 +1157,32 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
 
     // i. ws server (loopback, bearer-authenticated). A port conflict is a
     // common "daemon already running" situation; surface it clearly.
+    const buildMeta = () => ({
+      profile: liveConfig.profile,
+      version: CLI_VERSION,
+      executionMode: liveConfig.execution.mode,
+      models: {
+        hub: liveConfig.models.hub,
+        worker: liveConfig.models.worker,
+        judge: liveConfig.models.judge,
+      },
+      telegramEnabled: (liveSecrets.TELEGRAM_BOT_TOKEN ?? "").length > 0,
+      mcpCount: liveMcpCount,
+      projects: liveConfig.projects.map((project) => ({
+        slug: project.slug,
+        name: project.name,
+        defaultBranch: project.defaultBranch,
+      })),
+      getSkillsCount: () => {
+        try {
+          return liveConfig.skills.enabled ? activeSkills(loadSkillCatalog({ homeDir, config: liveConfig })).length : 0;
+        } catch {
+          return 0;
+        }
+      },
+    });
     ws = await deps.startWsServer({
-      port: config.wsPort,
+      port: liveConfig.wsPort,
       token: daemonToken,
       orchestrator,
       db,
@@ -918,46 +1192,48 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
         log(`ws handler failed: ${errorMessage(err)}`);
       },
       reloadCron,
-      meta: {
-        profile: config.profile,
-        version: CLI_VERSION,
-        executionMode: config.execution.mode,
-        models: {
-          hub: config.models.hub,
-          worker: config.models.worker,
-          judge: config.models.judge,
-        },
-        telegramEnabled: (secrets.TELEGRAM_BOT_TOKEN ?? "").length > 0,
-        mcpCount,
-        projects: config.projects.map((project) => ({
-          slug: project.slug,
-          name: project.name,
-          defaultBranch: project.defaultBranch,
-        })),
-        getSkillsCount: () => {
-          try {
-            return config.skills.enabled ? activeSkills(loadSkillCatalog({ homeDir, config })).length : 0;
-          } catch {
-            return 0;
-          }
-        },
-      },
+      reloadConfig,
+      meta: buildMeta(),
+      getMeta: buildMeta,
       wakeDispatcher: () => dispatcher.wake(),
+      getTaskActivity: (id) => dispatcher.getTaskActivity(id),
+      getActiveTaskSummary: (id) => dispatcher.getActiveTaskSummary(id),
+      abortTask: (id) => dispatcher.abortTask(id),
+      getTaskDiff: async (task): Promise<TaskDiffSnapshot> => {
+        const project =
+          liveConfig.projects.find((candidate) => candidate.slug === task.projectSlug) ??
+          liveConfig.projects[0];
+        const defaultBranch = project?.defaultBranch ?? "main";
+        if (!task.workspacePath) {
+          return {
+            available: false,
+            reason: "no_workspace",
+            branch: null,
+            baseBranch: defaultBranch,
+            diff: "",
+            truncated: false,
+            commits: [],
+            dirtyFiles: [],
+          };
+        }
+        const snap = await getTaskDiffSnapshot(task.workspacePath, defaultBranch, 120_000, liveSecretValues);
+        return snap;
+      },
     });
 
     // j. Telegram: only when a bot token is configured.
-    if ((secrets.TELEGRAM_BOT_TOKEN ?? "").length > 0) {
+    if ((liveSecrets.TELEGRAM_BOT_TOKEN ?? "").length > 0) {
       try {
         telegram = new deps.TelegramChannel({
-          bot: new deps.Bot(secrets.TELEGRAM_BOT_TOKEN!),
+          bot: new deps.Bot(liveSecrets.TELEGRAM_BOT_TOKEN!),
           orchestrator,
           db,
-          secrets: secretValues,
-          allowedUserIds: config.telegram.allowedUserIds,
+          secrets: liveSecretValues,
+          allowedUserIds: liveConfig.telegram.allowedUserIds,
           // Media limits and inbox dir (spec §3.3, §3.4).
-          maxAttachmentBytes: config.telegram.maxAttachmentBytes,
-          maxInboundBytes: config.telegram.maxInboundBytes,
-          longMessages: config.telegram.longMessages,
+          maxAttachmentBytes: liveConfig.telegram.maxAttachmentBytes,
+          maxInboundBytes: liveConfig.telegram.maxInboundBytes,
+          longMessages: liveConfig.telegram.longMessages,
           inboxDir: join(homeDir, "inbox"),
           wakeDispatcher: () => dispatcher.wake(),
         });
@@ -973,7 +1249,7 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
     // k. cron scheduler; a broken job list must not crash the daemon. A reload
     // that already created one between steps i and k must not be overwritten
     // (its timers would leak), so only start when there is none yet.
-    if (scheduler === null && config.cronJobs.length > 0) {
+    if (scheduler === null && liveConfig.cronJobs.length > 0) {
       try {
         scheduler = new deps.CronScheduler(buildSchedulerDeps());
         scheduler.start();
@@ -990,17 +1266,17 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
     await teardown();
     if (ws === null) {
       throw new Error(
-        `cannot bind ws server on 127.0.0.1:${config.wsPort}: another herald daemon is already running for this profile? (${errorMessage(err)})`,
+        `cannot bind ws server on 127.0.0.1:${liveConfig.wsPort}: another herald daemon is already running for this profile? (${errorMessage(err)})`,
       );
     }
     throw err;
   }
 
   // l. ready line.
-  const wsPort = ws?.port ?? config.wsPort;
+  const wsPort = ws?.port ?? liveConfig.wsPort;
   log(
-    `herald daemon ready: profile=${config.profile} ws=http://127.0.0.1:${wsPort} ` +
-      `telegram=${telegram !== null ? "on" : "off"} cron=${scheduler?.listJobs().length ?? config.cronJobs.length} jobs recovered=${recovered.length}`,
+    `herald daemon ready: profile=${liveConfig.profile} ws=http://127.0.0.1:${wsPort} ` +
+      `telegram=${telegram !== null ? "on" : "off"} cron=${scheduler?.listJobs().length ?? liveConfig.cronJobs.length} jobs recovered=${recovered.length}`,
   );
 
   // m. shutdown: idempotent, ordered, bounded (each stop has its own timeout).
