@@ -9,6 +9,8 @@ import { HubOrchestrator } from "../src/hub/orchestrator";
 import { examplesDir } from "../src/paths";
 import {
   ArgError,
+  defaultCopyText,
+  defaultOpenUrl,
   helpText,
   INIT_TEMPLATES,
   loadRedactionSecrets,
@@ -2455,7 +2457,7 @@ describe("README CLI reference", () => {
   test("every top-level command and Task 11/12 flag of the help text is documented in README", () => {
     const help = helpText();
     // Top-level commands from the help's command list.
-    const commands = ["init", "doctor", "logs", "daemon", "chat", "task", "project", "cron", "memory", "send", "skill", "curator", "usage", "service"];
+    const commands = ["init", "doctor", "logs", "daemon", "chat", "ui", "task", "project", "cron", "memory", "send", "skill", "curator", "usage", "service"];
     for (const command of commands) {
       // Each command starts its own line in the help text (with or without flags).
       expect(help).toMatch(new RegExp(`\\n  ${command}(?: |\\n)`));
@@ -3507,7 +3509,7 @@ describe("doctor command", () => {
     expect(await runCli(["--home", home, "doctor"], io)).toBe(0);
     expect(io.out()).toContain("[ok  ] Bun runtime: Bun 1.4.0");
     expect(io.out()).toContain("launchd service: running (pid 1)");
-    expect(io.out()).toContain("15 check(s):");
+    expect(io.out()).toContain("16 check(s):");
   });
 
   test("--json prints the structured report; a failing check exits 1", async () => {
@@ -3873,8 +3875,298 @@ describe("help text", () => {
       "service install|uninstall|start|stop|restart|status|print [--profile <p>]",
       "[--init launchd|systemd]",
       "      the Linux systemd user unit (default on Linux; --init overrides). stop = bootout",
+      // Task 5: ui command and chat --plain.
+      "chat [--home <dir>] [--plain]",
+      "ui [--no-open]",
     ]) {
       expect(text).toContain(needle);
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// ui
+// ---------------------------------------------------------------------------
+
+describe("runCli ui", () => {
+  function uiHome(wsPort = 47315, token = "secret+token/abc=123"): string {
+    const home = makeTempDir("herald-ui-");
+    writeConfig(home, { wsPort });
+    if (token.length > 0) writeToken(home, token);
+    return home;
+  }
+
+  function fakeFetch(handler: (input: string | Request | URL, init?: RequestInit) => Promise<Response>): typeof fetch {
+    return (async (input: string | Request | URL, init?: RequestInit) => handler(input, init)) as unknown as typeof fetch;
+  }
+
+  test("exits 1 when daemon /health is unreachable", async () => {
+    const home = uiHome();
+    let openCalled = false;
+    const io = makeIO({
+      fetch: fakeFetch(async () => {
+        throw new Error("connection refused");
+      }),
+      openUrl: async () => {
+        openCalled = true;
+        return true;
+      },
+    });
+    const code = await runCli(["--home", home, "ui"], io);
+    expect(code).toBe(1);
+    expect(io.err()).toBe("error: daemon is not running (try: herald service start)\n");
+    expect(io.out()).toBe("");
+    expect(openCalled).toBe(false);
+  });
+
+  test("exits 1 when daemon /health returns non-OK status", async () => {
+    const home = uiHome();
+    let openCalled = false;
+    const io = makeIO({
+      fetch: fakeFetch(async () => new Response("unavailable", { status: 503 })),
+      openUrl: async () => {
+        openCalled = true;
+        return true;
+      },
+    });
+    const code = await runCli(["--home", home, "ui"], io);
+    expect(code).toBe(1);
+    expect(io.err()).toBe("error: daemon is not running (try: herald service start)\n");
+    expect(io.out()).toBe("");
+    expect(openCalled).toBe(false);
+  });
+
+  test("opens browser with encoded hash token, prints base URL only, and never leaks token", async () => {
+    const token = "secret+token/abc=123";
+    const encoded = encodeURIComponent(token);
+    const home = uiHome(47315, token);
+    const fetchedUrls: string[] = [];
+    const openedUrls: string[] = [];
+    const io = makeIO({
+      fetch: fakeFetch(async (input) => {
+        fetchedUrls.push(String(input));
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }),
+      openUrl: async (url) => {
+        openedUrls.push(url);
+        return true;
+      },
+    });
+    const code = await runCli(["--home", home, "ui"], io);
+    expect(code).toBe(0);
+    expect(fetchedUrls).toEqual(["http://127.0.0.1:47315/health"]);
+    expect(openedUrls).toEqual([`http://127.0.0.1:47315/#token=${encoded}`]);
+    expect(io.out()).toBe("Web UI: http://127.0.0.1:47315/\n");
+    expect(io.err()).toBe("");
+    expect(io.out()).not.toContain(token);
+    expect(io.out()).not.toContain(encoded);
+    expect(io.err()).not.toContain(token);
+    expect(io.err()).not.toContain(encoded);
+  });
+
+  test("prints fallback hint and exits 0 when openUrl returns false without leaking token", async () => {
+    const token = "secret+token/xyz=789";
+    const encoded = encodeURIComponent(token);
+    const home = uiHome(47316, token);
+    const io = makeIO({
+      fetch: fakeFetch(async () => new Response(JSON.stringify({ ok: true }), { status: 200 })),
+      openUrl: async () => false,
+    });
+    const code = await runCli(["--home", home, "ui"], io);
+    expect(code).toBe(0);
+    expect(io.out()).toBe(
+      `Web UI: http://127.0.0.1:47316/\n(could not open browser; paste token from ${join(home, "daemon.token")})\n`,
+    );
+    expect(io.err()).toBe("");
+    expect(io.out()).not.toContain(token);
+    expect(io.out()).not.toContain(encoded);
+    expect(io.err()).not.toContain(token);
+    expect(io.err()).not.toContain(encoded);
+  });
+
+  test("--no-open skips openUrl, prints base URL and token path hint, and never leaks token", async () => {
+    const token = "secret+token/noopen=456";
+    const encoded = encodeURIComponent(token);
+    const home = uiHome(47317, token);
+    let openCalled = false;
+    const io = makeIO({
+      fetch: fakeFetch(async () => new Response(JSON.stringify({ ok: true }), { status: 200 })),
+      openUrl: async () => {
+        openCalled = true;
+        return true;
+      },
+    });
+    const code = await runCli(["--home", home, "ui", "--no-open"], io);
+    expect(code).toBe(0);
+    expect(openCalled).toBe(false);
+    expect(io.out()).toBe(
+      `Web UI: http://127.0.0.1:47317/\n(paste token from ${join(home, "daemon.token")})\n`,
+    );
+    expect(io.err()).toBe("");
+    expect(io.out()).not.toContain(token);
+    expect(io.out()).not.toContain(encoded);
+    expect(io.err()).not.toContain(token);
+    expect(io.err()).not.toContain(encoded);
+  });
+
+  test("falls back cleanly on unsupported platform when openUrl is not injected", async () => {
+    const token = "secret+token/win=321";
+    const encoded = encodeURIComponent(token);
+    const home = uiHome(47318, token);
+    const io = makeIO({
+      platform: "win32",
+      fetch: fakeFetch(async () => new Response(JSON.stringify({ ok: true }), { status: 200 })),
+    });
+    const code = await runCli(["--home", home, "ui"], io);
+    expect(code).toBe(0);
+    expect(io.out()).toBe(
+      `Web UI: http://127.0.0.1:47318/\n(could not open browser; paste token from ${join(home, "daemon.token")})\n`,
+    );
+    expect(io.out()).not.toContain(token);
+    expect(io.out()).not.toContain(encoded);
+  });
+
+  test("exits 1 when daemon /health is 200 but daemon.token is missing", async () => {
+    const home = uiHome(47319, "");
+    let openCalled = false;
+    const io = makeIO({
+      fetch: fakeFetch(async () => new Response(JSON.stringify({ ok: true }), { status: 200 })),
+      openUrl: async () => {
+        openCalled = true;
+        return true;
+      },
+    });
+    const code = await runCli(["--home", home, "ui"], io);
+    expect(code).toBe(1);
+    expect(io.err()).toContain("daemon token not found");
+    expect(openCalled).toBe(false);
+  });
+
+  test("herald --help, herald ui --help, and herald chat --help mention ui, inline scrollback TUI, and --plain", async () => {
+    for (const args of [["--help"], ["ui", "--help"], ["chat", "--help"]]) {
+      const io = makeIO();
+      const code = await runCli(args, io);
+      expect(code).toBe(0);
+      expect(io.out()).toContain("ui");
+      expect(io.out()).toContain("inline scrollback TUI");
+      expect(io.out()).toContain("--plain");
+    }
+  });
+
+  test("defaultOpenUrl and defaultCopyText fail gracefully on unsupported platforms", async () => {
+    expect(await defaultOpenUrl("http://127.0.0.1:47310/", "win32")).toBe(false);
+    expect(await defaultCopyText("hello", "win32")).toBe(false);
+  });
+
+  test("cmdChat wires openUrl and copyText through runCliChat to TUI /ui and /copy", async () => {
+    const { PassThrough } = await import("node:stream");
+    const { openDatabase } = await import("../src/db");
+    const { appendMessage } = await import("../src/kanban/state");
+    const { startWsServer } = await import("../src/channels/ws-server");
+
+    const db = openDatabase(":memory:");
+    const config = appConfigSchema.parse({
+      profile: "wire-test",
+      projects: [{ slug: "demo", paths: ["/tmp/demo"] }],
+    });
+    const orch = new HubOrchestrator({
+      db,
+      config,
+      secrets: ["tok"],
+      runnerFactory: () => ({
+        startSession: async () => ({
+          sessionId: "s_wire",
+          agentCapabilities: {},
+          loadSessionSupported: true,
+          systemPromptAppendSupported: true,
+        }),
+        loadSession: async (sessionId: string) => ({
+          sessionId,
+          agentCapabilities: {},
+          loadSessionSupported: true,
+          systemPromptAppendSupported: true,
+        }),
+        sendPrompt: async (sessionId: string) => ({
+          sessionId,
+          stopReason: "end_turn" as const,
+          text: "ok",
+          cancelled: false,
+        }),
+        cancel: async () => {},
+        closeSession: async () => {},
+        close: async () => {},
+      }),
+      cwd: "/tmp/herald-cli-wire",
+      timeouts: { acpIdleTimeoutMs: 60, approvalTimeoutMs: 5000 },
+    });
+    appendMessage(db, { taskId: null, role: "assistant", source: "cli", content: "copy-me-via-cli" });
+    const token = "cli-wire-token+abc";
+    const handle = await startWsServer({ port: 0, token, orchestrator: orch, db });
+    const home = uiHome(handle.port, token);
+
+    const stdin = new PassThrough() as unknown as NodeJS.ReadStream & {
+      isTTY: boolean;
+      setRawMode: (mode: boolean) => unknown;
+    };
+    stdin.isTTY = true;
+    stdin.setRawMode = () => stdin;
+    const stdout = new PassThrough() as unknown as NodeJS.WriteStream & {
+      isTTY: boolean;
+      columns: number;
+      rows: number;
+    };
+    stdout.isTTY = true;
+    stdout.columns = 80;
+    stdout.rows = 24;
+    let out = "";
+    stdout.on("data", (c: Buffer) => {
+      out += c.toString("utf8");
+    });
+    const stderr = new PassThrough() as unknown as NodeJS.WriteStream;
+
+    const opened: string[] = [];
+    const copied: string[] = [];
+    const runPromise = runCli(["--home", home, "chat"], {
+      stdin,
+      stdout,
+      stderr,
+      env: {},
+      isTTY: true,
+      openUrl: async (url) => {
+        opened.push(url);
+        return true;
+      },
+      copyText: async (text) => {
+        copied.push(text);
+        return true;
+      },
+    });
+
+    try {
+      const waitFor = async (pred: () => boolean) => {
+        const end = Date.now() + 3000;
+        while (Date.now() < end) {
+          if (pred()) return;
+          await new Promise((r) => setTimeout(r, 10));
+        }
+        throw new Error("timed out waiting for CLI TUI output");
+      };
+      await waitFor(() => out.includes("copy-me-via-cli"));
+      stdin.write("/ui\r");
+      await waitFor(() => opened.length === 1);
+      expect(opened).toEqual([`http://127.0.0.1:${handle.port}/#token=${encodeURIComponent(token)}`]);
+      expect(out).not.toContain(token);
+      expect(out).not.toContain(encodeURIComponent(token));
+
+      stdin.write("/copy\r");
+      await waitFor(() => copied.length === 1);
+      expect(copied).toEqual(["copy-me-via-cli"]);
+
+      stdin.write("/exit\r");
+      expect(await runPromise).toBe(0);
+    } finally {
+      await handle.close();
+      db.close();
     }
   });
 });

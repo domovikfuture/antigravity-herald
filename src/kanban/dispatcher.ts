@@ -12,6 +12,7 @@ import {
   pickNextReadyTask,
   recoverInterruptedTasks,
   startTask,
+  type StoredMessage,
   type TaskRecord,
 } from "./state";
 import { ApprovalBroker, type ApprovalPending, type PipelineOutcome } from "./worker";
@@ -33,7 +34,7 @@ export interface DispatcherDeps {
 }
 
 export type DispatcherEvent =
-  | { type: "recovered"; tasks: TaskRecord[] }
+  | { type: "recovered"; tasks: TaskRecord[]; message?: StoredMessage }
   | { type: "task_started"; task: TaskRecord }
   | { type: "task_finished"; task: TaskRecord; outcome: PipelineOutcome | void }
   | { type: "approval_needed"; approval: ApprovalPending };
@@ -103,8 +104,8 @@ export class KanbanDispatcher {
         `Recovered ${recovered.length} task(s) after daemon restart`,
         this.deps.secrets,
       );
-      appendMessage(this.deps.db, { taskId: null, role: "assistant", source: "system", content }, now);
-      this.emit({ type: "recovered", tasks: recovered });
+      const message = appendMessage(this.deps.db, { taskId: null, role: "assistant", source: "system", content }, now);
+      this.emit({ type: "recovered", tasks: recovered, message });
     }
     if (!this.running) {
       this.running = true;

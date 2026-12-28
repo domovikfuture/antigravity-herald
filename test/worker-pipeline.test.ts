@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import type * as acp from "@agentclientprotocol/sdk";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -192,7 +193,7 @@ function hangUntilAborted(opts?: SendPromptOptions): Promise<AcpTurnResult> {
 
 class FakeRunner implements AgentRunner {
   readonly startCalls: StartSessionOptions[] = [];
-  readonly loadCalls: { sessionId: string; cwd: string; opts?: { systemPromptAppend?: string } }[] = [];
+  readonly loadCalls: { sessionId: string; cwd: string; opts?: { systemPromptAppend?: string; mcpServers?: acp.McpServer[] } }[] = [];
   readonly prompts: { sessionId: string; prompt: string; opts?: SendPromptOptions }[] = [];
   readonly decisions: ("allow" | "deny")[] = [];
   readonly cancelCalls: string[] = [];
@@ -212,7 +213,7 @@ class FakeRunner implements AgentRunner {
   async loadSession(
     sessionId: string,
     cwd: string,
-    opts?: { systemPromptAppend?: string },
+    opts?: { systemPromptAppend?: string; mcpServers?: acp.McpServer[] },
   ): Promise<StartSessionResult> {
     this.loadCalls.push({ sessionId, cwd, opts });
     this.lastCwd = cwd;
@@ -960,11 +961,13 @@ describe("runTaskPipeline error mapping", () => {
     expect(t.resultSummary).toContain("agy login");
   }, PIPELINE_TEST_TIMEOUT_MS);
 
-  test("generic error fails the task with redacted error_text", async () => {
+  test("generic error fails the task with redacted error_text and notifies with persisted message", async () => {
     const h = makeHarness({
       mode: "single-pass",
       workerScripts: [[{ kind: "error", message: `upload failed with token ${SECRET}` }]],
     });
+    const notices: Array<{ text: string; taskId: string; message?: { id: number; taskId: string | null; content: string } }> = [];
+    h.deps.notify = (text, taskId, message) => notices.push({ text, taskId, message });
     const task = makeTask(h.db, "single-pass");
 
     const outcome = await runTaskPipeline(h.deps, task);
@@ -975,6 +978,85 @@ describe("runTaskPipeline error mapping", () => {
     expect(t.failCount).toBe(1);
     expect(t.errorText).toContain("[REDACTED]");
     expect(t.errorText).not.toContain(SECRET);
+    const rows = h.db
+      .query<{ id: number; task_id: string | null; content: string }, [string]>(
+        "SELECT id, task_id, content FROM messages WHERE task_id = ?",
+      )
+      .all(task.id);
+    expect(rows).toHaveLength(1);
+    expect(notices).toEqual([
+      {
+        taskId: task.id,
+        text: `Task ${task.id} failed: upload failed with token [REDACTED]`,
+        message: expect.objectContaining({ id: rows[0]!.id, taskId: task.id, content: rows[0]!.content }),
+      },
+    ]);
+  }, PIPELINE_TEST_TIMEOUT_MS);
+
+  test("push_failed fails the task, persists one redacted system message, and notifies", async () => {
+    const h = makeHarness({
+      mode: "gated",
+      workerScripts: [[{ kind: "text", text: "ready to push" }]],
+      judgeScripts: [[{ kind: "text", text: "Verdict: PASS" }]],
+    });
+    h.deps.pushBranch = async () => {
+      throw new Error(`git push rejected token=${SECRET}`);
+    };
+    const notices: Array<{ text: string; taskId: string; message?: { id: number; taskId: string | null; content: string } }> = [];
+    h.deps.notify = (text, taskId, message) => notices.push({ text, taskId, message });
+    const task = makeTask(h.db, "gated");
+
+    const outcome = await runTaskPipeline(h.deps, task);
+
+    expect(outcome).toEqual({ kind: "failed", reason: "push_failed" });
+    const rows = h.db
+      .query<{ id: number; task_id: string | null; content: string }, [string]>(
+        "SELECT id, task_id, content FROM messages WHERE task_id = ?",
+      )
+      .all(task.id);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.content).toBe(`Task ${task.id} failed: git push rejected token=[REDACTED]`);
+    expect(notices).toEqual([
+      {
+        taskId: task.id,
+        text: `Task ${task.id} failed: git push rejected token=[REDACTED]`,
+        message: expect.objectContaining({ id: rows[0]!.id, taskId: task.id, content: rows[0]!.content }),
+      },
+    ]);
+  }, PIPELINE_TEST_TIMEOUT_MS);
+
+  test("exception escaping runPipelineInner fails the task, persists one redacted system message, and notifies", async () => {
+    const h = makeHarness({
+      mode: "single-pass",
+      workerScripts: [],
+    });
+    h.runner.startSession = async () => {
+      throw new Error(`spawn crashed with token=${SECRET}`);
+    };
+    const notices: Array<{ text: string; taskId: string; message?: { id: number; taskId: string | null; content: string } }> = [];
+    h.deps.notify = (text, taskId, message) => notices.push({ text, taskId, message });
+    const task = makeTask(h.db, "single-pass");
+
+    const outcome = await runTaskPipeline(h.deps, task);
+
+    expect(outcome.kind).toBe("failed");
+    const t = getTask(h.db, task.id)!;
+    expect(t.status).toBe("failed");
+    expect(t.errorText).toBe("spawn crashed with token=[REDACTED]");
+    const rows = h.db
+      .query<{ id: number; task_id: string | null; content: string }, [string]>(
+        "SELECT id, task_id, content FROM messages WHERE task_id = ?",
+      )
+      .all(task.id);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.content).toBe(`Task ${task.id} failed: spawn crashed with token=[REDACTED]`);
+    expect(notices).toEqual([
+      {
+        taskId: task.id,
+        text: `Task ${task.id} failed: spawn crashed with token=[REDACTED]`,
+        message: expect.objectContaining({ id: rows[0]!.id, taskId: task.id, content: rows[0]!.content }),
+      },
+    ]);
   }, PIPELINE_TEST_TIMEOUT_MS);
 
   test("agent blocking the task itself stops the pipeline and keeps the question", async () => {
@@ -1119,7 +1201,7 @@ describe("runTaskPipeline approvals", () => {
 // ---------------------------------------------------------------------------
 
 describe("runTaskPipeline timeouts", () => {
-  test("task timeout fails a hanging worker", async () => {
+  test("task timeout fails a hanging worker and notifies", async () => {
     const h = makeHarness({
       mode: "single-pass",
       workerScripts: [[{ kind: "hang" }]],
@@ -1129,6 +1211,8 @@ describe("runTaskPipeline timeouts", () => {
       taskTimeoutMs: LOAD_BUDGET_MS,
       approvalTimeoutMs: 5000,
     });
+    const notices: Array<{ text: string; taskId?: string }> = [];
+    h.deps.notify = (text, taskId) => notices.push({ text, taskId });
     const task = makeTask(h.db, "single-pass");
 
     const run = runTaskPipeline(h.deps, task);
@@ -1142,6 +1226,9 @@ describe("runTaskPipeline timeouts", () => {
     expect(t.status).toBe("failed");
     expect(t.errorText).toMatch(/timed out/i);
     expect(h.runner.cancelCalls.length).toBe(1);
+    expect(notices).toHaveLength(1);
+    expect(notices[0]!.taskId).toBe(task.id);
+    expect(notices[0]!.text).toMatch(new RegExp(`^Task ${task.id} timed out after \\d+ s$`));
   }, TIMING_TEST_TIMEOUT_MS);
 
   test("external stop leaves the task in_progress for startup recovery", async () => {
@@ -1523,4 +1610,42 @@ describe("KanbanDispatcher", () => {
     expect(broker.hasPending()).toBe(false);
     db.close();
   });
+});
+
+describe("runTaskPipeline MCP server wiring", () => {
+  test("passes mcpServers to worker (startSession & loadSession) and judgeMcpServers to judge", async () => {
+    const workerServers: acp.McpServer[] = [
+      { name: "worker-mcp", command: "node", args: ["worker.js"], env: [] },
+    ];
+    const judgeServers: acp.McpServer[] = [
+      { name: "judge-mcp", command: "node", args: ["judge.js"], env: [] },
+    ];
+    const h = makeHarness({
+      mode: "gated",
+      workerScripts: [[{ kind: "text", text: "did it" }], [{ kind: "text", text: "resumed it" }]],
+      judgeScripts: [[{ kind: "text", text: "Verdict: PASS" }], [{ kind: "text", text: "Verdict: PASS" }]],
+    });
+    const depsWithMcp: WorkerDeps = {
+      ...h.deps,
+      mcpServers: workerServers,
+      judgeMcpServers: judgeServers,
+    };
+
+    const fresh = makeTask(h.db, "gated");
+    const resumed = makeTask(h.db, "gated");
+    startTask(h.db, resumed.id, { acpSessionId: "resume-mcp-session" }, 1000);
+
+    expect((await runTaskPipeline(depsWithMcp, fresh)).kind).toBe("done");
+    expect((await runTaskPipeline(depsWithMcp, resumed)).kind).toBe("done");
+
+    expect(h.runner.startCalls).toHaveLength(1);
+    expect(h.runner.startCalls[0]!.mcpServers).toEqual(workerServers);
+    expect(h.runner.loadCalls).toHaveLength(1);
+    expect(h.runner.loadCalls[0]!.opts?.mcpServers).toEqual(workerServers);
+
+    expect(h.judge.startCalls).toHaveLength(2);
+    for (const call of h.judge.startCalls) {
+      expect(call.mcpServers).toEqual(judgeServers);
+    }
+  }, PIPELINE_TEST_TIMEOUT_MS);
 });

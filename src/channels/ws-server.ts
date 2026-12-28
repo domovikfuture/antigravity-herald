@@ -7,10 +7,27 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import * as path from "node:path";
 import type { Database } from "bun:sqlite";
 import type { Server, ServerWebSocket } from "bun";
-import { listMessagesSince, type StoredMessage } from "../kanban/state";
+import {
+  cancelTask,
+  createTask,
+  getTask,
+  listMessagesSince,
+  listPendingApprovals,
+  listRecentMessages,
+  listTaskEvents,
+  listTasks,
+  retryTask,
+  unblockTask,
+  type StoredMessage,
+  type TaskStatus,
+  type TaskWorkflow,
+} from "../kanban/state";
 import { checkDeliverableFile, type Attachment } from "../media";
 import type { HubEvent, HubOrchestrator } from "../hub/orchestrator";
 import type { CronReloadOutcome } from "../cron/manager";
+import { errorMessage } from "../util";
+import { CLI_VERSION } from "../version";
+import { renderWebUiHtml } from "./web-ui";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -19,6 +36,32 @@ import type { CronReloadOutcome } from "../cron/manager";
 /** One shape for the reload result on both sides of `POST /api/cron/reload` (chat-ops spec §5.2). */
 export type CronReloadResult = CronReloadOutcome;
 
+/** Non-secret daemon metadata exposed by `GET /api/status` for local UI clients. */
+export interface WsServerMeta {
+  profile: string;
+  version: string;
+  executionMode: string;
+  models: { hub: string; worker: string; judge: string };
+  telegramEnabled: boolean;
+  mcpCount?: number;
+  projects: Array<{ slug: string; name: string; defaultBranch: string }>;
+  getSkillsCount?: () => number;
+}
+
+/** All valid Kanban task statuses, shared with query validation and status counts. */
+export const ALLOWED_TASK_STATUSES: readonly TaskStatus[] = [
+  "todo",
+  "ready",
+  "in_progress",
+  "waiting_approval",
+  "blocked",
+  "done",
+  "failed",
+  "cancelled",
+];
+
+const ALLOWED_TASK_STATUS_SET = new Set<string>(ALLOWED_TASK_STATUSES);
+
 export interface WsServerOptions {
   /** 0 picks an ephemeral port. */
   port: number;
@@ -26,6 +69,10 @@ export interface WsServerOptions {
   token: string;
   orchestrator: HubOrchestrator;
   db: Database;
+  /** Optional non-secret runtime metadata served by `GET /api/status`. */
+  meta?: WsServerMeta;
+  /** Optional hook invoked after task creation, retry, or unblock to wake the dispatcher immediately. */
+  wakeDispatcher?: () => void;
   /**
    * Hot reload of cron jobs (chat-ops spec §5.2): re-reads `config.json` and
    * applies `cronJobs` to the live scheduler. Called by `POST /api/cron/reload`
@@ -62,6 +109,16 @@ interface WsClientData {
 
 /** Upper bound for one replay window (`?after=<id>`); clients page via reconnects. */
 const REPLAY_DEFAULT_LIMIT = 500;
+
+const WEB_UI_HEADERS = {
+  "content-type": "text/html; charset=utf-8",
+  "cache-control": "no-store",
+  "x-frame-options": "DENY",
+  "x-content-type-options": "nosniff",
+  "referrer-policy": "no-referrer",
+  "content-security-policy":
+    "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self' ws://127.0.0.1:* ws://localhost:*; img-src 'self' data:",
+} as const;
 
 // ---------------------------------------------------------------------------
 // Replay merger (pure): merges persisted history with concurrently buffered
@@ -160,6 +217,14 @@ function parseNonNegativeInt(raw: string): number | null {
   return integerLiteral(raw);
 }
 
+function decodePathSegment(raw: string): string | null {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Validates an `attachments` list from a client frame or POST body
  * (spec §3.5): an array of `{ path, kind, mimeType, bytes, name }` objects
@@ -208,9 +273,219 @@ export async function startWsServer(opts: WsServerOptions): Promise<WsServerHand
     return provided !== null && constantTimeEquals(provided, token);
   };
 
+  // Browser WebSocket API cannot set Authorization headers; /ws additionally accepts `?token=`.
+  const isWsAuthorized = (req: Request, url: URL): boolean => {
+    if (isAuthorized(req)) return true;
+    const queryToken = url.searchParams.get("token");
+    return queryToken !== null && constantTimeEquals(queryToken, token);
+  };
+
+  const wakeDispatcher = (): void => {
+    try {
+      opts.wakeDispatcher?.();
+    } catch (err) {
+      try {
+        opts.onError?.(err);
+      } catch {
+        // The listener is diagnostic only; never break the HTTP response.
+      }
+    }
+  };
+
   const unauthorized = (): Response => json(401, { error: "unauthorized" });
   const methodNotAllowed = (): Response => json(405, { error: "method_not_allowed" });
   const notFound = (): Response => json(404, { error: "not_found" });
+
+  const getStatus = (): Response => {
+    const counts: Record<TaskStatus, number> = {
+      todo: 0,
+      ready: 0,
+      in_progress: 0,
+      waiting_approval: 0,
+      blocked: 0,
+      done: 0,
+      failed: 0,
+      cancelled: 0,
+    };
+    const activeTasks: Array<{
+      id: string;
+      title: string;
+      projectSlug: string;
+      startedAt: number | null;
+    }> = [];
+    for (const task of listTasks(db)) {
+      counts[task.status] = (counts[task.status] ?? 0) + 1;
+      if (task.status === "in_progress") {
+        activeTasks.push({
+          id: task.id,
+          title: task.title,
+          projectSlug: task.projectSlug,
+          startedAt: task.startedAt,
+        });
+      }
+    }
+    activeTasks.sort((a, b) => {
+      if (a.startedAt !== b.startedAt) {
+        if (a.startedAt === null) return 1;
+        if (b.startedAt === null) return -1;
+        return a.startedAt - b.startedAt;
+      }
+      return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+    });
+    const meta: WsServerMeta = opts.meta ?? {
+      profile: "default",
+      version: CLI_VERSION,
+      executionMode: "gated",
+      models: { hub: "", worker: "", judge: "" },
+      telegramEnabled: false,
+      projects: [],
+    };
+    let skillsCount = 0;
+    if (meta.getSkillsCount !== undefined) {
+      try {
+        skillsCount = meta.getSkillsCount();
+      } catch {
+        skillsCount = 0;
+      }
+    }
+    return json(200, {
+      profile: meta.profile,
+      version: meta.version,
+      executionMode: meta.executionMode,
+      models: meta.models,
+      telegramEnabled: meta.telegramEnabled,
+      mcpCount: meta.mcpCount ?? 0,
+      projects: meta.projects,
+      skillsCount,
+      counts,
+      activeTasks,
+      pendingApprovals: listPendingApprovals(db),
+    });
+  };
+
+  const getTasks = (url: URL): Response => {
+    const statusRaw = url.searchParams.get("status");
+    let status: TaskStatus | undefined;
+    if (statusRaw !== null) {
+      if (!ALLOWED_TASK_STATUS_SET.has(statusRaw)) {
+        return json(400, { error: "invalid_status" });
+      }
+      status = statusRaw as TaskStatus;
+    }
+    const projectRaw = url.searchParams.get("project");
+    const projectSlug = projectRaw !== null && projectRaw.length > 0 ? projectRaw : undefined;
+    return json(200, { tasks: listTasks(db, { status, projectSlug }) });
+  };
+
+  const postTask = async (req: Request): Promise<Response> => {
+    const parsed = await readJsonBody(req, maxBodyBytes);
+    if (!parsed.ok) return json(parsed.status, { error: parsed.error });
+    if (parsed.body === null || typeof parsed.body !== "object" || Array.isArray(parsed.body)) {
+      return json(400, { error: "invalid_body" });
+    }
+    const body = parsed.body as Record<string, unknown>;
+    if (typeof body.title !== "string" || body.title.trim().length === 0) {
+      return json(400, { error: "invalid_title" });
+    }
+    if (body.body !== undefined && typeof body.body !== "string") {
+      return json(400, { error: "invalid_body" });
+    }
+    let projectSlug: string;
+    const rawProject = body.projectSlug;
+    if (rawProject === undefined && opts.meta !== undefined && opts.meta.projects.length > 0) {
+      projectSlug = opts.meta.projects[0]!.slug;
+    } else if (typeof rawProject === "string" && rawProject.trim().length > 0) {
+      projectSlug = rawProject.trim();
+    } else {
+      return json(400, { error: "invalid_project" });
+    }
+    if (
+      opts.meta !== undefined &&
+      opts.meta.projects.length > 0 &&
+      !opts.meta.projects.some((project) => project.slug === projectSlug)
+    ) {
+      return json(400, { error: "unknown_project" });
+    }
+    let workflow: TaskWorkflow;
+    if (body.workflow === undefined) {
+      workflow = opts.meta?.executionMode === "single-pass" ? "single-pass" : "gated";
+    } else if (body.workflow === "single-pass" || body.workflow === "gated") {
+      workflow = body.workflow;
+    } else {
+      return json(400, { error: "invalid_workflow" });
+    }
+    let priority = 0;
+    if (body.priority !== undefined) {
+      if (typeof body.priority !== "number" || !Number.isInteger(body.priority)) {
+        return json(400, { error: "invalid_priority" });
+      }
+      priority = body.priority;
+    }
+    let dependsOn: string[] = [];
+    if (body.dependsOn !== undefined) {
+      if (
+        !Array.isArray(body.dependsOn) ||
+        !body.dependsOn.every((dep): dep is string => typeof dep === "string" && dep.trim().length > 0)
+      ) {
+        return json(400, { error: "invalid_depends_on" });
+      }
+      dependsOn = body.dependsOn;
+    }
+    let task;
+    try {
+      task = createTask(db, {
+        title: body.title,
+        body: body.body ?? "",
+        projectSlug,
+        workflow,
+        priority,
+        dependsOn,
+      });
+    } catch (err) {
+      return json(400, { error: errorMessage(err) });
+    }
+    wakeDispatcher();
+    return json(201, { task });
+  };
+
+  const getTaskDetail = (taskId: string): Response => {
+    const task = getTask(db, taskId);
+    if (!task) return notFound();
+    return json(200, { task, events: listTaskEvents(db, taskId) });
+  };
+
+  const postTaskAction = async (
+    taskId: string,
+    action: "retry" | "cancel" | "unblock",
+    req: Request,
+  ): Promise<Response> => {
+    if (!getTask(db, taskId)) return notFound();
+    try {
+      if (action === "retry") {
+        const task = retryTask(db, taskId, "cli");
+        wakeDispatcher();
+        return json(200, { task });
+      }
+      if (action === "cancel") {
+        const task = cancelTask(db, taskId, "cli");
+        return json(200, { task });
+      }
+      const parsed = await readJsonBody(req, maxBodyBytes);
+      if (!parsed.ok) return json(parsed.status, { error: parsed.error });
+      if (parsed.body === null || typeof parsed.body !== "object" || Array.isArray(parsed.body)) {
+        return json(400, { error: "invalid_body" });
+      }
+      const answer = (parsed.body as { answer?: unknown }).answer;
+      if (typeof answer !== "string" || answer.trim().length === 0) {
+        return json(400, { error: "invalid_answer" });
+      }
+      const task = unblockTask(db, taskId, answer.trim(), "cli");
+      wakeDispatcher();
+      return json(200, { task });
+    } catch (err) {
+      return json(400, { error: errorMessage(err) });
+    }
+  };
 
   const postMessage = async (req: Request): Promise<Response> => {
     const parsed = await readJsonBody(req, maxBodyBytes);
@@ -254,7 +529,11 @@ export async function startWsServer(opts: WsServerOptions): Promise<WsServerHand
       if (parsedLimit === null) return json(400, { error: "invalid_limit" });
       limit = parsedLimit;
     }
-    return json(200, { messages: listMessagesSince(db, after, limit) });
+    const tailRaw = url.searchParams.get("tail");
+    const useTail = afterRaw === null && (tailRaw === "1" || tailRaw === "true");
+    return json(200, {
+      messages: useTail ? listRecentMessages(db, limit) : listMessagesSince(db, after, limit),
+    });
   };
 
   const postApproval = async (approvalId: string, req: Request): Promise<Response> => {
@@ -271,13 +550,20 @@ export async function startWsServer(opts: WsServerOptions): Promise<WsServerHand
       const url = new URL(req.url);
       const path = url.pathname;
 
+      if (path === "/") {
+        if (req.method === "GET") {
+          return new Response(renderWebUiHtml(), { status: 200, headers: WEB_UI_HEADERS });
+        }
+        return methodNotAllowed();
+      }
+
       if (path === "/health") {
         if (req.method === "GET") return json(200, { ok: true });
         return methodNotAllowed();
       }
 
       if (path === "/ws") {
-        if (!isAuthorized(req)) return unauthorized();
+        if (!isWsAuthorized(req, url)) return unauthorized();
         if (req.method !== "GET") return methodNotAllowed();
         // Replay request: validate `after` BEFORE upgrading so bad values get
         // a plain HTTP 400 instead of a doomed socket. Absent => live only.
@@ -293,6 +579,37 @@ export async function startWsServer(opts: WsServerOptions): Promise<WsServerHand
         });
         if (!upgraded) return json(500, { error: "upgrade_failed" });
         return undefined;
+      }
+
+      if (path === "/api/status") {
+        if (!isAuthorized(req)) return unauthorized();
+        if (req.method !== "GET") return methodNotAllowed();
+        return getStatus();
+      }
+
+      if (path === "/api/tasks") {
+        if (!isAuthorized(req)) return unauthorized();
+        if (req.method === "GET") return getTasks(url);
+        if (req.method === "POST") return await postTask(req);
+        return methodNotAllowed();
+      }
+
+      const taskActionMatch = /^\/api\/tasks\/([^/]+)\/(retry|cancel|unblock)$/.exec(path);
+      if (taskActionMatch !== null) {
+        if (!isAuthorized(req)) return unauthorized();
+        if (req.method !== "POST") return methodNotAllowed();
+        const taskId = decodePathSegment(taskActionMatch[1]!);
+        if (taskId === null) return json(400, { error: "invalid_id" });
+        return await postTaskAction(taskId, taskActionMatch[2] as "retry" | "cancel" | "unblock", req);
+      }
+
+      const taskDetailMatch = /^\/api\/tasks\/([^/]+)$/.exec(path);
+      if (taskDetailMatch !== null) {
+        if (!isAuthorized(req)) return unauthorized();
+        if (req.method !== "GET") return methodNotAllowed();
+        const taskId = decodePathSegment(taskDetailMatch[1]!);
+        if (taskId === null) return json(400, { error: "invalid_id" });
+        return getTaskDetail(taskId);
       }
 
       if (path === "/api/messages") {

@@ -10,6 +10,8 @@ import {
   ensureSecureFile,
   ensureUserDirs,
   loadConfig,
+  MCP_ROLES,
+  mcpServerConfigSchema,
   parseEnvFile,
 } from "../src/config";
 import { collectJobProblems } from "../src/cron/scheduler";
@@ -703,6 +705,226 @@ describe("cronJobs[].project (memory-facts II spec §4.2)", () => {
     writeFileSync(
       join(dir, "config.json"),
       JSON.stringify({ cronJobs: [{ id: "bad", intervalSec: 60, project: ["demo"], prompt: "ping" }] }),
+    );
+    expect(() => loadConfig(dir)).toThrow(ConfigError);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// MCP server config schema (mcpServers at profile and project level)
+// ---------------------------------------------------------------------------
+
+describe("mcpServers config", () => {
+  test("MCP_ROLES exports hub, worker, judge and appConfigSchema defaults mcpServers to []", () => {
+    expect(MCP_ROLES).toEqual(["hub", "worker", "judge"]);
+    const parsed = appConfigSchema.parse({});
+    expect(parsed.mcpServers).toEqual([]);
+  });
+
+  test("projectSchema omits mcpServers by default and accepts valid overrides", () => {
+    const withoutOverride = appConfigSchema.parse({
+      projects: [{ slug: "demo", paths: ["/tmp/demo"] }],
+    });
+    expect(withoutOverride.projects[0]?.mcpServers).toBeUndefined();
+
+    const withOverride = appConfigSchema.parse({
+      projects: [
+        {
+          slug: "demo",
+          paths: ["/tmp/demo"],
+          mcpServers: [
+            { name: "remote", type: "http", url: "http://127.0.0.1:0/mcp", enabled: false },
+          ],
+        },
+      ],
+    });
+    expect(withOverride.projects[0]?.mcpServers).toEqual([
+      {
+        name: "remote",
+        type: "http",
+        url: "http://127.0.0.1:0/mcp",
+        headers: {},
+        enabled: false,
+        roles: ["hub", "worker"],
+      },
+    ]);
+  });
+
+  test("parses valid stdio, http, and sse entries with schema defaults", () => {
+    const stdio = mcpServerConfigSchema.parse({
+      name: "local.tools_1-a",
+      type: "stdio",
+      command: "/usr/bin/env",
+    });
+    expect(stdio).toEqual({
+      name: "local.tools_1-a",
+      type: "stdio",
+      command: "/usr/bin/env",
+      args: [],
+      env: {},
+      enabled: true,
+      roles: ["hub", "worker"],
+    });
+
+    const http = mcpServerConfigSchema.parse({
+      name: "api",
+      type: "http",
+      url: "https://example.com/mcp?key=${MCP_DEMO_KEY}",
+      headers: { Authorization: "Bearer ${MCP_DEMO_KEY}" },
+      roles: ["worker", "judge"],
+    });
+    expect(http).toEqual({
+      name: "api",
+      type: "http",
+      url: "https://example.com/mcp?key=${MCP_DEMO_KEY}",
+      headers: { Authorization: "Bearer ${MCP_DEMO_KEY}" },
+      enabled: true,
+      roles: ["worker", "judge"],
+    });
+
+    const sse = mcpServerConfigSchema.parse({
+      name: "events",
+      type: "sse",
+      url: "http://127.0.0.1:0/mcp",
+      enabled: false,
+    });
+    expect(sse).toEqual({
+      name: "events",
+      type: "sse",
+      url: "http://127.0.0.1:0/mcp",
+      headers: {},
+      enabled: false,
+      roles: ["hub", "worker"],
+    });
+  });
+
+  test("rejects invalid name, role, transport, NUL/blank command, and non-http(s) URL", () => {
+    for (const name of ["", "Upper", "-dash", "bad name", "bad/slash"]) {
+      const res = mcpServerConfigSchema.safeParse({
+        name,
+        type: "stdio",
+        command: "/usr/bin/env",
+      });
+      expect(res.success).toBe(false);
+    }
+
+    expect(
+      mcpServerConfigSchema.safeParse({
+        name: "ok",
+        type: "stdio",
+        command: "/usr/bin/env",
+        roles: [],
+      }).success,
+    ).toBe(false);
+
+    expect(
+      mcpServerConfigSchema.safeParse({
+        name: "ok",
+        type: "stdio",
+        command: "/usr/bin/env",
+        roles: ["admin"],
+      }).success,
+    ).toBe(false);
+
+    expect(
+      mcpServerConfigSchema.safeParse({
+        name: "ok",
+        type: "ws",
+        url: "http://127.0.0.1:0/mcp",
+      }).success,
+    ).toBe(false);
+
+    for (const command of ["", "   ", "/usr/bin/env\0--bad"]) {
+      expect(
+        mcpServerConfigSchema.safeParse({
+          name: "ok",
+          type: "stdio",
+          command,
+        }).success,
+      ).toBe(false);
+    }
+
+    for (const url of ["", "not-a-url", "ftp://example.com/mcp", "ws://127.0.0.1:0/mcp", "file:///etc/hosts"]) {
+      expect(
+        mcpServerConfigSchema.safeParse({
+          name: "ok",
+          type: "http",
+          url,
+        }).success,
+      ).toBe(false);
+      expect(
+        mcpServerConfigSchema.safeParse({
+          name: "ok",
+          type: "sse",
+          url,
+        }).success,
+      ).toBe(false);
+    }
+  });
+
+  test("rejects duplicate MCP server names at profile level and inside a project", () => {
+    const profileDup = appConfigSchema.safeParse({
+      mcpServers: [
+        { name: "dup", type: "stdio", command: "/usr/bin/env" },
+        { name: "dup", type: "http", url: "http://127.0.0.1:0/mcp" },
+      ],
+    });
+    expect(profileDup.success).toBe(false);
+    if (!profileDup.success) {
+      const paths = profileDup.error.issues.map((issue) => issue.path.map(String).join("."));
+      expect(paths).toContain("mcpServers.1.name");
+    }
+
+    const projectDup = appConfigSchema.safeParse({
+      projects: [
+        {
+          slug: "demo",
+          paths: ["/tmp/demo"],
+          mcpServers: [
+            { name: "dup", type: "stdio", command: "/usr/bin/env" },
+            { name: "dup", type: "sse", url: "http://127.0.0.1:0/mcp" },
+          ],
+        },
+      ],
+    });
+    expect(projectDup.success).toBe(false);
+    if (!projectDup.success) {
+      const paths = projectDup.error.issues.map((issue) => issue.path.map(String).join("."));
+      expect(paths).toContain("projects.0.mcpServers.1.name");
+    }
+  });
+
+  test("allows same MCP server name across profile and project (override) or across two projects", () => {
+    const parsed = appConfigSchema.parse({
+      mcpServers: [{ name: "shared", type: "http", url: "http://127.0.0.1:0/mcp" }],
+      projects: [
+        {
+          slug: "a",
+          paths: ["/tmp/a"],
+          mcpServers: [{ name: "shared", type: "http", url: "http://127.0.0.1:0/mcp", enabled: false }],
+        },
+        {
+          slug: "b",
+          paths: ["/tmp/b"],
+          mcpServers: [{ name: "shared", type: "stdio", command: "/usr/bin/env" }],
+        },
+      ],
+    });
+    expect(parsed.mcpServers).toHaveLength(1);
+    expect(parsed.projects[0]?.mcpServers).toHaveLength(1);
+    expect(parsed.projects[1]?.mcpServers).toHaveLength(1);
+  });
+
+  test("loadConfig reports duplicate mcpServers via ConfigError", () => {
+    const dir = makeTempHome();
+    writeFileSync(
+      join(dir, "config.json"),
+      JSON.stringify({
+        mcpServers: [
+          { name: "same", type: "stdio", command: "/usr/bin/env" },
+          { name: "same", type: "http", url: "http://127.0.0.1:0/mcp" },
+        ],
+      }),
     );
     expect(() => loadConfig(dir)).toThrow(ConfigError);
   });

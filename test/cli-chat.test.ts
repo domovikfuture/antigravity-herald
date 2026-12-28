@@ -17,6 +17,11 @@ import {
   runCliChat,
   nextReconnectDelayMs,
   createMessageDeduper,
+  trailingPrefixLength,
+  createBracketedPasteStream,
+  formatToolCallSummary,
+  PASTE_START,
+  PASTE_END,
 } from "../src/channels/cli-chat";
 import type { HubEvent } from "../src/hub/orchestrator";
 
@@ -95,6 +100,13 @@ describe("parseChatInput", () => {
       path: "/tmp/shot.png",
     });
     expect(parseChatInput("/attach")).toEqual({ kind: "attach_usage" });
+  });
+
+  test("multi-line text starting with '/' is a message, not a command", () => {
+    expect(parseChatInput("/Users/me/file\nsecond line")).toEqual({
+      kind: "message",
+      content: "/Users/me/file\nsecond line",
+    });
   });
 });
 
@@ -287,6 +299,55 @@ describe("createChatRenderer", () => {
     const renderer = createChatRenderer(c.write);
     renderer.handleError("invalid_json");
     expect(c.out()).toBe("⚠ invalid_json\n");
+  });
+
+  test("deduplicates repeated turn_tool_call updates and separates them from reply text", () => {
+    const c = capture();
+    const renderer = createChatRenderer(c.write);
+    const tc1 = {
+      toolCallId: "tc_1",
+      name: "run_command",
+      kind: "execute",
+      title: "herald task create --project demo --title \"One\"\n--body \"line two\nline three\"",
+      status: "pending",
+      paths: [],
+    };
+    const tc2 = {
+      toolCallId: "tc_2",
+      name: "run_command",
+      kind: "execute",
+      title: "twg jira workitem get APP-1",
+      status: "completed",
+      paths: [],
+    };
+    renderer.handleEvent({ type: "turn_started", turnId: 1, source: "cli" } as HubEvent);
+    renderer.handleEvent({ type: "turn_tool_call", turnId: 1, toolCall: tc1 } as HubEvent);
+    renderer.handleEvent({ type: "turn_tool_call", turnId: 1, toolCall: { ...tc1, status: "in_progress" } } as HubEvent);
+    renderer.handleEvent({ type: "turn_tool_call", turnId: 1, toolCall: { ...tc1, status: "completed" } } as HubEvent);
+    renderer.handleEvent({ type: "turn_tool_call", turnId: 1, toolCall: { ...tc1, status: "completed" } } as HubEvent);
+    renderer.handleEvent({ type: "turn_tool_call", turnId: 1, toolCall: tc2 } as HubEvent);
+    renderer.handleEvent({ type: "turn_text_delta", turnId: 1, text: "Done." } as HubEvent);
+    renderer.handleEvent(messageEvent("assistant", "Done."));
+    renderer.handleEvent({ type: "turn_completed", turnId: 1, text: "Done.", cancelled: false, stopReason: "end_turn" } as HubEvent);
+
+    const out = c.out();
+    const toolLines = out.split("\n").filter((l) => l.startsWith("🔧 "));
+    expect(toolLines).toHaveLength(2);
+    expect(toolLines[0]).toBe('🔧 herald task create --project demo --title "One" --body "line two line three"');
+    expect(toolLines[1]).toBe("🔧 twg jira workitem get APP-1");
+    expect(out).toContain("🔧 twg jira workitem get APP-1\n\nDone.\n");
+    expect(out.split("Done.")).toHaveLength(2);
+  });
+});
+
+describe("formatToolCallSummary", () => {
+  test("collapses multi-line whitespace and truncates long commands with ellipsis", () => {
+    expect(formatToolCallSummary({ toolCallId: "1", title: "line1\n   line2\t\tline3" })).toBe("line1 line2 line3");
+    const long = `herald task create ${"x".repeat(140)}`;
+    const formatted = formatToolCallSummary({ toolCallId: "2", title: long });
+    expect(formatted.length).toBeLessThanOrEqual(100);
+    expect(formatted.endsWith("…")).toBe(true);
+    expect(formatToolCallSummary({ toolCallId: "fallback_id", title: null, name: null })).toBe("fallback_id");
   });
 });
 
@@ -667,6 +728,314 @@ describe("parseAttachments", () => {
       });
       expect(bad.status).toBe(400);
       expect(((await bad.json()) as { error?: string }).error).toBe("invalid_attachments");
+    } finally {
+      await h.close();
+    }
+  }, 8000);
+});
+
+// ---------------------------------------------------------------------------
+// Bracketed paste helpers and multi-line chat input
+// ---------------------------------------------------------------------------
+
+describe("trailingPrefixLength", () => {
+  test("finds partial escape prefixes at the end of a chunk", () => {
+    expect(trailingPrefixLength("hello", PASTE_START)).toBe(0);
+    expect(trailingPrefixLength("hello\x1b", PASTE_START)).toBe(1);
+    expect(trailingPrefixLength("hello\x1b[20", PASTE_START)).toBe(4);
+    expect(trailingPrefixLength("hello\x1b[200", PASTE_START)).toBe(5);
+    expect(trailingPrefixLength(PASTE_START, PASTE_START)).toBe(0);
+    expect(trailingPrefixLength("abc\x1b[201", PASTE_END)).toBe(5);
+  });
+});
+
+describe("createBracketedPasteStream", () => {
+  test("passes plain input (including split UTF-8 Cyrillic) through verbatim", async () => {
+    const source = new PassThrough();
+    const pastes: string[] = [];
+    const filter = createBracketedPasteStream(source, (text) => pastes.push(text));
+    let out = "";
+    filter.stream.on("data", (chunk: Buffer) => {
+      out += chunk.toString("utf8");
+    });
+
+    const bytes = Buffer.from("привет мир\n", "utf8");
+    // Split mid-codepoint (first Cyrillic character is 2 UTF-8 bytes).
+    source.write(bytes.subarray(0, 1));
+    source.write(bytes.subarray(1));
+    source.end();
+
+    await sleep(30);
+    expect(out).toBe("привет мир\n");
+    expect(pastes).toEqual([]);
+    filter.dispose();
+  });
+
+  test("captures bracketed paste split across chunks and normalizes CRLF/CR", async () => {
+    const source = new PassThrough();
+    const pastes: string[] = [];
+    const filter = createBracketedPasteStream(source, (text) => pastes.push(text));
+    let out = "";
+    filter.stream.on("data", (chunk: Buffer) => {
+      out += chunk.toString("utf8");
+    });
+
+    source.write("before \x1b[20");
+    source.write("0~line1\r\nline2\rline3\x1b[20");
+    source.write("1~ after\n");
+    source.end();
+
+    await sleep(30);
+    expect(out).toBe("before  after\n");
+    expect(pastes).toEqual(["line1\nline2\nline3"]);
+    filter.dispose();
+  });
+
+  test("flushes a lone ESC after escapeFlushMs without hanging", async () => {
+    const source = new PassThrough();
+    const pastes: string[] = [];
+    const filter = createBracketedPasteStream(source, (text) => pastes.push(text), { escapeFlushMs: 15 });
+    let out = "";
+    filter.stream.on("data", (chunk: Buffer) => {
+      out += chunk.toString("utf8");
+    });
+
+    source.write("\x1b");
+    await sleep(40);
+    expect(out).toBe("\x1b");
+    expect(pastes).toEqual([]);
+    filter.dispose();
+    source.end();
+  });
+});
+
+describe("runCliChat multi-line paste and continuation", () => {
+  test("sends a multi-line bracketed paste (5 Jira URLs) as exactly one message on Enter", async () => {
+    const h = await makeChatHarness();
+    const input = new PassThrough();
+    const output = new PassThrough();
+    let out = "";
+    output.on("data", (chunk: Buffer) => {
+      out += chunk.toString("utf8");
+    });
+    const chat = runCliChat({
+      port: h.port,
+      token: h.token,
+      input: input as unknown as NodeJS.ReadableStream,
+      output,
+      maxReconnectAttempts: 0,
+    });
+
+    const pasted = [
+      "привет, поставь следующие задачи в планы на канбан доску",
+      "",
+      "https://tracker.example.com/browse/APP-17282",
+      "https://tracker.example.com/browse/APP-17135",
+      "https://tracker.example.com/browse/APP-17134",
+      "https://tracker.example.com/browse/APP-15817",
+      "https://tracker.example.com/browse/APP-15971",
+    ].join("\n");
+
+    try {
+      await pollUntil(() => out.includes("> "), 2000);
+      input.write(`${PASTE_START}${pasted}${PASTE_END}`);
+      await pollUntil(() => out.includes("[pasted 7 lines"), 2000);
+      expect(h.prompts).toHaveLength(0);
+
+      input.write("\n");
+      await pollUntil(() => h.prompts.length > 0, 3000);
+      await h.orch.idle();
+
+      expect(h.prompts).toHaveLength(1);
+      expect(h.prompts[0]!.prompt).toBe(pasted);
+    } finally {
+      input.end();
+      await chat;
+      await h.close();
+    }
+  }, 8000);
+
+  test("combines typed prefix, multi-line paste, and follow-up line into one message", async () => {
+    const h = await makeChatHarness();
+    const input = new PassThrough();
+    const output = new PassThrough();
+    let out = "";
+    output.on("data", (chunk: Buffer) => {
+      out += chunk.toString("utf8");
+    });
+    const chat = runCliChat({
+      port: h.port,
+      token: h.token,
+      input: input as unknown as NodeJS.ReadableStream,
+      output,
+      maxReconnectAttempts: 0,
+    });
+
+    try {
+      await pollUntil(() => out.includes("> "), 2000);
+      input.write("Задачи: ");
+      input.write(`${PASTE_START}ESM-1\nESM-2${PASTE_END}`);
+      await pollUntil(() => out.includes("[pasted 2 lines"), 2000);
+      input.write("приоритет высокий\n");
+      await pollUntil(() => h.prompts.length > 0, 3000);
+      await h.orch.idle();
+
+      expect(h.prompts).toHaveLength(1);
+      expect(h.prompts[0]!.prompt).toBe("Задачи: ESM-1\nESM-2\nприоритет высокий");
+    } finally {
+      input.end();
+      await chat;
+      await h.close();
+    }
+  }, 8000);
+
+  test("single-line bracketed paste with trailing newline does not auto-submit", async () => {
+    const h = await makeChatHarness();
+    const input = new PassThrough();
+    const output = new PassThrough();
+    let out = "";
+    output.on("data", (chunk: Buffer) => {
+      out += chunk.toString("utf8");
+    });
+    const chat = runCliChat({
+      port: h.port,
+      token: h.token,
+      input: input as unknown as NodeJS.ReadableStream,
+      output,
+      maxReconnectAttempts: 0,
+    });
+
+    try {
+      await pollUntil(() => out.includes("> "), 2000);
+      input.write(`${PASTE_START}only one line\n${PASTE_END}`);
+      await sleep(80);
+      expect(h.prompts).toHaveLength(0);
+
+      input.write("\n");
+      await pollUntil(() => h.prompts.length > 0, 3000);
+      await h.orch.idle();
+      expect(h.prompts).toHaveLength(1);
+      expect(h.prompts[0]!.prompt).toBe("only one line");
+    } finally {
+      input.end();
+      await chat;
+      await h.close();
+    }
+  }, 8000);
+
+  test("trailing backslash continues the message onto the next line", async () => {
+    const h = await makeChatHarness();
+    const input = new PassThrough();
+    const output = new PassThrough();
+    let out = "";
+    output.on("data", (chunk: Buffer) => {
+      out += chunk.toString("utf8");
+    });
+    const chat = runCliChat({
+      port: h.port,
+      token: h.token,
+      input: input as unknown as NodeJS.ReadableStream,
+      output,
+      maxReconnectAttempts: 0,
+    });
+
+    try {
+      await pollUntil(() => out.includes("> "), 2000);
+      input.write("первая строка\\\n");
+      await pollUntil(() => out.includes("... "), 2000);
+      expect(h.prompts).toHaveLength(0);
+      input.write("вторая строка\n");
+      await pollUntil(() => h.prompts.length > 0, 3000);
+      await h.orch.idle();
+
+      expect(h.prompts).toHaveLength(1);
+      expect(h.prompts[0]!.prompt).toBe("первая строка\nвторая строка");
+    } finally {
+      input.end();
+      await chat;
+      await h.close();
+    }
+  }, 8000);
+
+  test("SIGINT clears a pending multi-line draft without exiting (and toggles bracketed paste on TTY)", async () => {
+    const h = await makeChatHarness();
+    const input = new PassThrough();
+    const output = new PassThrough();
+    (input as unknown as { isTTY: boolean; setRawMode: (mode: boolean) => unknown }).isTTY = true;
+    (input as unknown as { setRawMode: (mode: boolean) => unknown }).setRawMode = () => input;
+    (output as unknown as { isTTY: boolean }).isTTY = true;
+    let out = "";
+    output.on("data", (chunk: Buffer) => {
+      out += chunk.toString("utf8");
+    });
+    const chat = runCliChat({
+      port: h.port,
+      token: h.token,
+      plain: true,
+      input: input as unknown as NodeJS.ReadableStream,
+      output,
+      maxReconnectAttempts: 0,
+    });
+
+    try {
+      await pollUntil(() => out.includes("> "), 2000);
+      expect(out).toContain("\x1b[?2004h");
+      input.write(`${PASTE_START}line one\nline two${PASTE_END}`);
+      await pollUntil(() => out.includes("[pasted 2 lines"), 2000);
+
+      // Simulate Ctrl+C while a draft is pending (TTY readline fires SIGINT).
+      input.write("\x03");
+      await pollUntil(() => out.includes("(draft cleared)"), 2000);
+      expect(h.prompts).toHaveLength(0);
+
+      input.write("clean message\n");
+      await pollUntil(() => h.prompts.length > 0, 3000);
+      await h.orch.idle();
+      expect(h.prompts).toHaveLength(1);
+      expect(h.prompts[0]!.prompt).toBe("clean message");
+    } finally {
+      input.end();
+      await chat;
+      expect(out).toContain("\x1b[?2004l");
+      await h.close();
+    }
+  }, 8000);
+
+  test("runCliChat plain /exit pauses and unrefs stdin", async () => {
+    const h = await makeChatHarness();
+    const input = new PassThrough();
+    const output = new PassThrough();
+    let pauseCalls = 0;
+    let unrefCalls = 0;
+    const origPause = input.pause.bind(input);
+    (input as unknown as { pause: () => unknown; unref: () => unknown }).pause = () => {
+      pauseCalls += 1;
+      return origPause();
+    };
+    (input as unknown as { unref: () => unknown }).unref = () => {
+      unrefCalls += 1;
+      return input;
+    };
+    let out = "";
+    output.on("data", (chunk: Buffer) => {
+      out += chunk.toString("utf8");
+    });
+    const chat = runCliChat({
+      port: h.port,
+      token: h.token,
+      plain: true,
+      input: input as unknown as NodeJS.ReadableStream,
+      output,
+      maxReconnectAttempts: 0,
+    });
+
+    try {
+      await pollUntil(() => out.includes("> "), 2000);
+      input.write("/exit\n");
+      expect(await chat).toBe(0);
+      expect(pauseCalls).toBeGreaterThan(0);
+      expect(input.isPaused()).toBe(true);
+      expect(unrefCalls).toBeGreaterThan(0);
     } finally {
       await h.close();
     }

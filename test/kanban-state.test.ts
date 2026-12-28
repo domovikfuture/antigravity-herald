@@ -10,8 +10,10 @@ import {
   completeTask,
   createTask,
   failTask,
+  getLatestTaskSystemMessage,
   getTask,
   listMessagesSince,
+  listRecentMessages,
   listTaskEvents,
   listTasks,
   pickNextReadyTask,
@@ -475,6 +477,35 @@ describe("messages", () => {
     expect(listMessagesSince(db, 0, 1).map((m) => m.content)).toEqual(["one"]);
     expect(() => listMessagesSince(db, 0, 0)).toThrow();
     expect(() => listMessagesSince(db, 0, 1.5)).toThrow();
+    db.close();
+  });
+
+  test("listRecentMessages returns the newest N messages in ascending id order and validates limit", () => {
+    const db = openDatabase(":memory:");
+    expect(listRecentMessages(db, 3)).toEqual([]);
+    for (let i = 1; i <= 5; i += 1) {
+      appendMessage(db, { taskId: null, role: "assistant", source: "system", content: `m${i}` }, i * 10);
+    }
+    expect(listRecentMessages(db, 3).map((m) => m.content)).toEqual(["m3", "m4", "m5"]);
+    expect(listRecentMessages(db).map((m) => m.content)).toEqual(["m1", "m2", "m3", "m4", "m5"]);
+    expect(() => listRecentMessages(db, 0)).toThrow();
+    expect(() => listRecentMessages(db, -1)).toThrow();
+    expect(() => listRecentMessages(db, 1.5)).toThrow();
+    db.close();
+  });
+
+  test("getLatestTaskSystemMessage returns the latest system assistant row for a task", () => {
+    const db = openDatabase(":memory:");
+    const t1 = makeTask(db, "Task one", 100);
+    const t2 = makeTask(db, "Task two", 101);
+    expect(getLatestTaskSystemMessage(db, t1.id)).toBeNull();
+
+    appendMessage(db, { taskId: t1.id, role: "assistant", source: "system", content: "first question" }, 110);
+    appendMessage(db, { taskId: t1.id, role: "user", source: "cli", content: "user answer" }, 111);
+    const second = appendMessage(db, { taskId: t1.id, role: "assistant", source: "system", content: "second question" }, 112);
+    appendMessage(db, { taskId: t2.id, role: "assistant", source: "system", content: "other task" }, 113);
+
+    expect(getLatestTaskSystemMessage(db, t1.id)).toEqual(second);
     db.close();
   });
 });

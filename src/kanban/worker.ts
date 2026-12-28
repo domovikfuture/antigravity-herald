@@ -18,6 +18,7 @@
 //   exceptions fail the task with a redacted message.
 
 import type { Database } from "bun:sqlite";
+import type * as acp from "@agentclientprotocol/sdk";
 import { readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { buildSafeAcpEnv } from "../acp/env";
@@ -29,6 +30,7 @@ import {
   type AcpTurnResult,
   type AgentRunner,
   type SendPromptOptions,
+  type StartSessionOptions,
 } from "../acp/runner";
 import { defaultHomeDir, type AppConfig } from "../config";
 import { loadProjectMemory, renderProjectFactsAppendix } from "../memory";
@@ -50,6 +52,7 @@ import {
   scheduleQuotaRetry,
   setTaskSessionId,
   startTask,
+  type StoredMessage,
   type TaskRecord,
   type TaskWorkflow,
 } from "./state";
@@ -577,6 +580,10 @@ export interface WorkerDeps {
   secrets: string[];
   runner: AgentRunner;
   judgeRunner?: AgentRunner;
+  /** Resolved MCP servers attached to worker startSession/loadSession calls. */
+  mcpServers?: acp.McpServer[];
+  /** Resolved MCP servers attached to judge startSession calls. */
+  judgeMcpServers?: acp.McpServer[];
   approvals: ApprovalBroker;
   project: AppConfig["projects"][number];
   /**
@@ -585,8 +592,8 @@ export interface WorkerDeps {
    * the repo tier from the task's worktree.
    */
   homeDir?: string;
-  /** Broadcast hook; the worker always also appends a redacted chat message. */
-  notify?: (text: string, taskId: string) => void;
+  /** Broadcast hook; the worker persists the redacted chat message first and passes it here. */
+  notify?: (text: string, taskId: string, message?: StoredMessage) => void;
   /** Unix seconds; default Date.now()/1000. */
   now?: () => number;
   /** Test overrides for config.runtime.*Sec. */
@@ -681,6 +688,22 @@ export async function runTaskPipeline(
     } catch {
       // Terminal states reject failTask; the outer outcome is what matters.
     }
+    const content = redactSecrets(`Task ${taskInput.id} failed: ${message}`, deps.secrets);
+    let stored: StoredMessage | undefined;
+    try {
+      stored = appendMessage(
+        deps.db,
+        { taskId: taskInput.id, role: "assistant", source: "system", content },
+        nowSecOf(deps),
+      );
+    } catch {
+      // Closed database or missing task row must not crash the outer catch.
+    }
+    try {
+      deps.notify?.(content, taskInput.id, stored);
+    } catch {
+      // Broken broadcast hooks must not break the pipeline.
+    }
     // The ACP session is intentionally left for the idle reaper / startup
     // recovery: closing it here could break a later session/load resume.
     return { kind: "failed", reason: message };
@@ -754,12 +777,12 @@ async function runPipelineInner(deps: WorkerDeps, taskInput: TaskRecord, opts: R
   const redact = (text: string) => redactSecrets(text, deps.secrets);
   const notify = (taskId: string, text: string): void => {
     const content = redact(text);
+    const message = appendMessage(db, { taskId, role: "assistant", source: "system", content }, now());
     try {
-      deps.notify?.(content, taskId);
+      deps.notify?.(content, taskId, message);
     } catch {
       // Broken broadcast hooks must not break the pipeline.
     }
-    appendMessage(db, { taskId, role: "assistant", source: "system", content }, now());
   };
 
   let task = getTask(db, taskInput.id) ?? taskInput;
@@ -840,9 +863,10 @@ async function runPipelineInner(deps: WorkerDeps, taskInput: TaskRecord, opts: R
     const projectFactsAppendix = renderTaskProjectFactsAppendix(deps, task, wt.worktreePath);
     const skillsAppendix = renderTaskSkillsAppendix(deps, wt.worktreePath);
     const systemPromptAppend = composeWorkerSystemPromptAppend(workflowText, projectFactsAppendix, skillsAppendix);
+    const workerMcp = deps.mcpServers !== undefined ? { mcpServers: deps.mcpServers } : {};
     sessionId = task.acpSessionId !== null
-      ? (await deps.runner.loadSession(task.acpSessionId, wt.worktreePath, { systemPromptAppend })).sessionId
-      : (await deps.runner.startSession({ cwd: wt.worktreePath, systemPromptAppend })).sessionId;
+      ? (await deps.runner.loadSession(task.acpSessionId, wt.worktreePath, { systemPromptAppend, ...workerMcp })).sessionId
+      : (await deps.runner.startSession({ cwd: wt.worktreePath, systemPromptAppend, ...workerMcp })).sessionId;
     setTaskSessionId(db, task.id, sessionId, now());
 
     // --------------------------------------------------- permission handler
@@ -952,13 +976,16 @@ async function runPipelineInner(deps: WorkerDeps, taskInput: TaskRecord, opts: R
           return { kind: "blocked", reason: "auth_required" };
         }
         case "timeout": {
-          failTask(db, task.id, redact(`Task timed out after ${Math.max(1, Math.round(taskTimeoutMs / 1000))} s`), now());
+          const timeoutSec = Math.max(1, Math.round(taskTimeoutMs / 1000));
+          failTask(db, task.id, redact(`Task timed out after ${timeoutSec} s`), now());
+          notify(task.id, `Task ${task.id} timed out after ${timeoutSec} s`);
           opts.onStage?.("failed", { reason: "timeout" });
           await closeWorkerSession();
           return { kind: "failed", reason: "timeout" };
         }
         case "failed": {
           failTask(db, task.id, redact(outcome.message), now());
+          notify(task.id, `Task ${task.id} failed: ${outcome.message}`);
           opts.onStage?.("failed");
           await closeWorkerSession();
           return { kind: "failed", reason: outcome.message };
@@ -1028,10 +1055,13 @@ async function runPipelineInner(deps: WorkerDeps, taskInput: TaskRecord, opts: R
       try {
         // The judge checks the diff against the project's conventions, so it
         // gets the same project facts as the worker (memory-facts spec §3.2).
-        // Without facts the options object stays `{ cwd }` as before.
-        judgeSessionId = (await judgeRunner.startSession(
-          projectFactsAppendix === "" ? { cwd: wt.worktreePath } : { cwd: wt.worktreePath, systemPromptAppend: projectFactsAppendix },
-        )).sessionId;
+        // Without facts or MCP servers the options object stays `{ cwd }` as before.
+        const judgeSessionOpts: StartSessionOptions = {
+          cwd: wt.worktreePath,
+          ...(projectFactsAppendix === "" ? {} : { systemPromptAppend: projectFactsAppendix }),
+          ...(deps.judgeMcpServers !== undefined ? { mcpServers: deps.judgeMcpServers } : {}),
+        };
+        judgeSessionId = (await judgeRunner.startSession(judgeSessionOpts)).sessionId;
         let judgeResult: AcpTurnResult;
         try {
           judgeResult = await judgeRunner.sendPrompt(judgeSessionId, judgePrompt, {
@@ -1093,7 +1123,9 @@ async function runPipelineInner(deps: WorkerDeps, taskInput: TaskRecord, opts: R
     try {
       await pushBranchFn(wt.worktreePath, wt.branchName);
     } catch (err) {
-      failTask(db, task.id, redact(describeError(err)), now());
+      const message = describeError(err);
+      failTask(db, task.id, redact(message), now());
+      notify(task.id, `Task ${task.id} failed: ${message}`);
       opts.onStage?.("failed", { reason: "push_failed" });
       await closeWorkerSession();
       return { kind: "failed", reason: "push_failed" };

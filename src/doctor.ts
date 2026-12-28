@@ -12,8 +12,9 @@
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import * as path from "node:path";
 import { Database } from "bun:sqlite";
-import { appConfigSchema, ConfigError, loadConfig, loadSecrets, type AppConfig } from "./config";
+import { appConfigSchema, ConfigError, loadConfig, loadSecrets, type AppConfig, type McpServerConfig } from "./config";
 import { compareSemver, resolveNode24BinDir } from "./acp/env";
+import { formatMcpVarStatus, mergeMcpServers } from "./acp/mcp";
 import { AgyAcpRunner, type AgyAcpRunnerOptions } from "./acp/runner";
 import { createRedactingLaunchctlRunner, readLaunchdServiceState, type LaunchdServiceState } from "./service/launchd";
 import { createRedactingSystemctlRunner, readSystemdServiceState, type SystemdServiceState } from "./service/systemd";
@@ -46,7 +47,7 @@ import { loadSkillCatalog, type SkillProblem, type SkillRecord, type SkillRoot }
 export type CheckStatus = "ok" | "warn" | "fail" | "skip";
 
 export interface DoctorCheck {
-  /** Stable machine id (bun, node24, agy-binary, agy-acp, config, projects, cron, env-perms, hooks, telegram, sqlite, launchd|systemd). */
+  /** Stable machine id (bun, node24, agy-binary, agy-acp, config, projects, cron, env-perms, hooks, memory, skills, curator, telegram, sqlite, launchd|systemd, mcp). */
   id: string;
   /** Human label. */
   label: string;
@@ -69,6 +70,8 @@ export interface AcpHandshakeResult {
   ok: boolean;
   loadSession?: boolean;
   systemPromptAppend?: boolean;
+  /** Agent-advertised MCP transport capabilities from `initialize`. */
+  mcpCapabilities?: { http?: boolean; sse?: boolean };
   /** Agent's model list as reported on session/new (opaque, redacted). */
   models?: unknown;
   error?: string;
@@ -173,10 +176,15 @@ export async function defaultAcpHandshake(
   try {
     const session = await runner.startSession({ cwd: opts.cwd });
     await runner.closeSession(session.sessionId);
+    const mcpCaps = session.agentCapabilities?.mcpCapabilities;
     return {
       ok: true,
       loadSession: session.loadSessionSupported,
       systemPromptAppend: session.systemPromptAppendSupported,
+      mcpCapabilities: {
+        ...(mcpCaps?.http !== undefined ? { http: mcpCaps.http } : {}),
+        ...(mcpCaps?.sse !== undefined ? { sse: mcpCaps.sse } : {}),
+      },
       models: session.models,
     };
   } catch (err) {
@@ -298,9 +306,9 @@ async function checkAcpHandshake(
   opts: DoctorOptions,
   secretValues: string[],
   agyAvailable: boolean,
-): Promise<DoctorCheck> {
+): Promise<{ check: DoctorCheck; mcpCapabilities?: { http?: boolean; sse?: boolean } }> {
   if (!agyAvailable) {
-    return { id: "agy-acp", label: "agy acp handshake", status: "skip", summary: "skipped: agy CLI not found" };
+    return { check: { id: "agy-acp", label: "agy acp handshake", status: "skip", summary: "skipped: agy CLI not found" } };
   }
   const run = opts.runAcpHandshake ?? ((inner) => defaultAcpHandshake(inner));
   let result: AcpHandshakeResult;
@@ -314,18 +322,23 @@ async function checkAcpHandshake(
       `initialize + session/new OK; loadSession: ${result.loadSession === true ? "yes" : "no"}; systemPrompt.append: ${result.systemPromptAppend === true ? "yes" : "no"}`,
       result.models !== undefined ? `models: ${JSON.stringify(result.models).slice(0, 400)}` : "models: (not reported)",
     ].join("\n");
-    return { id: "agy-acp", label: "agy acp handshake", status: "ok", summary: "live `agy acp --stdio` initialize + session/new succeeded", detail };
+    return {
+      check: { id: "agy-acp", label: "agy acp handshake", status: "ok", summary: "live `agy acp --stdio` initialize + session/new succeeded", detail },
+      ...(result.mcpCapabilities !== undefined ? { mcpCapabilities: result.mcpCapabilities } : {}),
+    };
   }
   const detail = [result.error !== undefined ? `error: ${result.error}` : "", result.stderrTail !== undefined && result.stderrTail.trim().length > 0 ? `stderr tail: ${result.stderrTail.trim()}` : ""]
     .filter((line) => line.length > 0)
     .join("\n");
   return {
-    id: "agy-acp",
-    label: "agy acp handshake",
-    status: "fail",
-    summary: "`agy acp --stdio` did not complete the initialize/session handshake",
-    ...(detail.length > 0 ? { detail } : {}),
-    fix: "Run `agy` once in a terminal to finish first-run setup/login, then try `agy acp --stdio` by hand and re-run `herald doctor`.",
+    check: {
+      id: "agy-acp",
+      label: "agy acp handshake",
+      status: "fail",
+      summary: "`agy acp --stdio` did not complete the initialize/session handshake",
+      ...(detail.length > 0 ? { detail } : {}),
+      fix: "Run `agy` once in a terminal to finish first-run setup/login, then try `agy acp --stdio` by hand and re-run `herald doctor`.",
+    },
   };
 }
 
@@ -1111,6 +1124,177 @@ async function checkSystemd(
   };
 }
 
+/**
+ * Check #16 (`mcp`): validates profile- and project-scoped MCP servers in
+ * `config.json` without ever printing resolved secret values. Only enabled
+ * servers are validated; identical project overrides cloned from the profile
+ * are skipped so errors are never reported twice.
+ */
+function checkMcp(
+  opts: DoctorOptions,
+  config: AppConfig | null,
+  secretRecord: Record<string, string>,
+  mcpCapabilities: { http?: boolean; sse?: boolean } | undefined,
+): DoctorCheck {
+  if (config === null) {
+    return { id: "mcp", label: "MCP servers", status: "skip", summary: "skipped: config.json invalid" };
+  }
+
+  const hasProjectServers = config.projects.some((project) => (project.mcpServers?.length ?? 0) > 0);
+  if (config.mcpServers.length === 0 && !hasProjectServers) {
+    return { id: "mcp", label: "MCP servers", status: "ok", summary: "no MCP servers configured" };
+  }
+
+  const entries: Array<{ scope: "profile" | "project"; projectSlug?: string; server: McpServerConfig }> = [];
+  const profileSerializedByName = new Map<string, string>();
+  for (const server of config.mcpServers) {
+    profileSerializedByName.set(server.name, JSON.stringify(server));
+    entries.push({ scope: "profile", server });
+  }
+  for (const project of config.projects) {
+    if (project.mcpServers === undefined || project.mcpServers.length === 0) continue;
+    const projectNames = new Set(project.mcpServers.map((server) => server.name));
+    const merged = mergeMcpServers(config.mcpServers, project.mcpServers);
+    for (const server of merged) {
+      if (!projectNames.has(server.name)) continue;
+      if (profileSerializedByName.get(server.name) === JSON.stringify(server)) continue;
+      entries.push({ scope: "project", projectSlug: project.slug, server });
+    }
+  }
+
+  const detailLines: string[] = [];
+  const fixes: string[] = [];
+  const reportedIssues = new Set<string>();
+  let enabledCount = 0;
+  let disabledCount = 0;
+  let issueCount = 0;
+
+  for (const entry of entries) {
+    const { server } = entry;
+    const label = entry.scope === "profile" ? server.name : `${server.name} (project ${entry.projectSlug})`;
+    if (!server.enabled) {
+      disabledCount += 1;
+      detailLines.push(`${label} (${server.type}): disabled`);
+      continue;
+    }
+    enabledCount += 1;
+    let serverIssues = 0;
+    let emittedIssues = 0;
+    const addIssue = (issue: string, fix: string): void => {
+      serverIssues += 1;
+      const dedupeKey = `${server.name}|${issue}`;
+      if (reportedIssues.has(dedupeKey)) return;
+      reportedIssues.add(dedupeKey);
+      emittedIssues += 1;
+      issueCount += 1;
+      detailLines.push(`${label} (${server.type}): ${issue}`);
+      fixes.push(fix);
+    };
+
+    if (server.type === "stdio") {
+      if (path.isAbsolute(server.command)) {
+        let st: ReturnType<typeof statSync> | null = null;
+        try {
+          st = statSync(server.command);
+        } catch {
+          st = null;
+        }
+        if (st === null || !st.isFile()) {
+          addIssue(
+            `stdio command "${server.command}" not found`,
+            `install the MCP server binary or update "${server.name}" in config.json`,
+          );
+        } else if ((st.mode & 0o111) === 0) {
+          addIssue(
+            `stdio command "${server.command}" is not executable`,
+            `chmod +x ${server.command}`,
+          );
+        }
+      } else if (!server.command.includes("/")) {
+        const resolved = locateOnPath(server.command, opts.env);
+        if (resolved !== null) {
+          addIssue(
+            `bare stdio command "${server.command}" resolved to ${resolved} — ACP prefers absolute paths`,
+            `use the absolute path ${resolved} for MCP server "${server.name}"`,
+          );
+        } else {
+          addIssue(
+            `bare stdio command "${server.command}" not found on PATH (and ACP prefers absolute paths)`,
+            `install "${server.command}" or configure an absolute command path for MCP server "${server.name}"`,
+          );
+        }
+      } else {
+        addIssue(
+          `stdio command "${server.command}" is not an absolute path; ACP prefers absolute paths`,
+          `use an absolute command path for MCP server "${server.name}"`,
+        );
+      }
+    } else if (server.type === "http") {
+      if (mcpCapabilities !== undefined && mcpCapabilities.http !== true) {
+        addIssue(
+          "agent did not advertise http MCP capability",
+          `upgrade agy or switch MCP server "${server.name}" to stdio transport`,
+        );
+      }
+    } else if (server.type === "sse") {
+      if (mcpCapabilities === undefined) {
+        addIssue(
+          'transport "sse" is not advertised by typical ACP agents (handshake capabilities unavailable)',
+          `switch MCP server "${server.name}" to --transport http or --transport stdio`,
+        );
+      } else if (mcpCapabilities.sse !== true) {
+        addIssue(
+          'transport "sse" is not advertised by the ACP agent (agy acp --stdio typically supports stdio and http only)',
+          `switch MCP server "${server.name}" to --transport http or --transport stdio`,
+        );
+      }
+    }
+
+    const vars = formatMcpVarStatus(server, secretRecord);
+    for (const v of vars) {
+      if (v.status === "missing") {
+        addIssue(
+          `missing env var ${v.name} (not set in .env)`,
+          `add ${v.name}=... to ${path.join(opts.homeDir, ".env")}`,
+        );
+      } else if (v.status === "blocked") {
+        addIssue(
+          `blocked hub secret placeholder \${${v.name}} (forbidden in MCP servers)`,
+          `remove \${${v.name}} from MCP server "${server.name}" in config.json`,
+        );
+      }
+    }
+
+    if (serverIssues === 0) {
+      const varsText = vars.length > 0 ? `; vars: ${vars.map((v) => `${v.name}=${v.status}`).join(", ")}` : "";
+      detailLines.push(`${label} (${server.type}): ok${varsText}`);
+    } else if (emittedIssues === 0) {
+      detailLines.push(`${label} (${server.type}): same issue(s) reported above`);
+    }
+  }
+
+  let summary: string;
+  if (issueCount > 0) {
+    summary = `${issueCount} issue(s) across ${enabledCount} enabled MCP server(s)${disabledCount > 0 ? ` (${disabledCount} disabled)` : ""}`;
+  } else if (enabledCount === 0) {
+    summary = `${disabledCount} MCP server(s) configured, all disabled`;
+  } else {
+    summary = `${enabledCount} enabled MCP server(s) ready${disabledCount > 0 ? `, ${disabledCount} disabled` : ""}`;
+  }
+
+  const check: DoctorCheck = {
+    id: "mcp",
+    label: "MCP servers",
+    status: issueCount > 0 ? "warn" : "ok",
+    summary,
+    detail: detailLines.join("\n"),
+  };
+  if (fixes.length > 0) {
+    check.fix = [...new Set(fixes)].join("; ");
+  }
+  return check;
+}
+
 /** Runs every check in order; never throws (a throwing check becomes a fail). */
 export async function runDoctor(opts: DoctorOptions): Promise<DoctorResult> {
   // Secrets come from .env + daemon.token independently of config.json, so
@@ -1149,7 +1333,14 @@ export async function runDoctor(opts: DoctorOptions): Promise<DoctorResult> {
   add(await guarded("node24", "Node >= 24", () => checkNode24(opts)));
   const agy = await guarded("agy-binary", "agy CLI", () => checkAgyBinary(opts).check);
   add(agy);
-  add(await guarded("agy-acp", "agy acp handshake", () => checkAcpHandshake(opts, secretValues, agy.status === "ok")));
+  let acpMcpCapabilities: { http?: boolean; sse?: boolean } | undefined;
+  add(
+    await guarded("agy-acp", "agy acp handshake", async () => {
+      const acpCheck = await checkAcpHandshake(opts, secretValues, agy.status === "ok");
+      acpMcpCapabilities = acpCheck.mcpCapabilities;
+      return acpCheck.check;
+    }),
+  );
   add(await guarded("config", "config.json", () => checkConfig(opts).check));
   add(await guarded("projects", "projects", () => checkProjects(config)));
   add(await guarded("cron", "cron jobs", () => checkCronJobs(config)));
@@ -1171,6 +1362,11 @@ export async function runDoctor(opts: DoctorOptions): Promise<DoctorResult> {
   } else {
     add(await guarded("launchd", "launchd service", () => checkLaunchd(opts, config, secretValues)));
   }
+  add(
+    await guarded("mcp", "MCP servers", () =>
+      checkMcp(opts, config?.config ?? null, secretRecord, acpMcpCapabilities),
+    ),
+  );
 
   return { checks, ok: checks.every((check) => check.status !== "fail") };
 }

@@ -14,8 +14,9 @@ import type { Database } from "bun:sqlite";
 import { ConfigError, loadConfig, type AppConfig } from "./config";
 import { openDatabase } from "./db";
 import { buildSafeAcpEnv } from "./acp/env";
+import { countEnabledMcpServers, resolveMcpServersForRole } from "./acp/mcp";
 import { AgyAcpRunner, type AgentRunner } from "./acp/runner";
-import { HubOrchestrator } from "./hub/orchestrator";
+import { HubOrchestrator, type HubSource } from "./hub/orchestrator";
 import type { HubWorkflowText } from "./hub/prompt";
 import { TelegramChannel } from "./channels/telegram";
 import { startWsServer, type CronReloadResult, type WsServerHandle } from "./channels/ws-server";
@@ -29,11 +30,11 @@ import {
 import { createCronControl } from "./cron/manager";
 import { KanbanDispatcher } from "./kanban/dispatcher";
 import type { DispatcherEvent } from "./kanban/dispatcher";
-import { listTaskEvents } from "./kanban/state";
-import type { TaskRecord } from "./kanban/state";
+import { getLatestTaskSystemMessage, listTaskEvents, type StoredMessage, type TaskRecord } from "./kanban/state";
 import { runTaskPipeline, type ApprovalResolvedEvent } from "./kanban/worker";
 import { redactSecrets, secretValuesOf } from "./redact";
 import { renderProfileSkillsIndex } from "./skills/render";
+import { activeSkills, loadSkillCatalog } from "./skills/store";
 import { loadMemoryFiles } from "./memory";
 import { loadFactDocuments, searchHub } from "./search";
 import { renderUserMemoryAppendix } from "./hub/prompt";
@@ -304,8 +305,8 @@ export interface ReflectionHookArgs {
   secrets: string[];
   /** One fresh read-only reflector runner per reflection (AgyAcpRunner with HERALD_ROLE=reflector). */
   runnerFactory: () => AgentRunner;
-  /** Telegram / broadcast hook for the per-task notice; exceptions are swallowed. */
-  notify?: (text: string) => void;
+  /** Telegram / broadcast hook for the per-task notice; persisted message is passed when available; exceptions are swallowed. */
+  notify?: (text: string, message?: StoredMessage) => void;
   /**
    * Lifecycle hook for `skill_learned` / `skill_proposed` (chat-ops spec §6),
    * called with the payload built by `buildSkillEventPayload`; exceptions are swallowed.
@@ -514,6 +515,16 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
   // `_meta.antigravity.model`, verified live against agy 1.5.30). The hub chat
   // runner carries NO role markers — an inherited HERALD_ROLE is stripped so
   // skill writes stay reserved for the user's terminal (spec §8 "Roles").
+  // Profile "hub" MCP servers are passed to HubOrchestrator below (NOT here)
+  // because CronScheduler shares this runnerFactory and must receive [].
+  const mcpCount = countEnabledMcpServers(config);
+  const hubMcpServers = resolveMcpServersForRole({
+    config,
+    secrets,
+    role: "hub",
+    warn: log,
+  });
+  log(`mcp: ${mcpCount} enabled server(s)`);
   const runnerFactory = (): AgentRunner =>
     new deps.AgyAcpRunner({
       guardrails: config.guardrails,
@@ -522,6 +533,7 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
       model: config.models.hub,
       name: "hub",
       env: withoutRoleMarkers(buildSafeAcpEnv()),
+      onWarning: log,
     });
 
   // e. user workflow texts for the hub system prompt.
@@ -532,52 +544,89 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
   // `dispatcher` is referenced lazily inside the pipeline closure, after the
   // constructor has returned and `dispatcher.approvals` exists.
   let telegram: TelegramChannel | null = null;
+  let orchestratorRef: {
+    postSystemMessage?: (text: string, options?: { media?: boolean; excludeSource?: HubSource }) => unknown;
+    publishMessage?: (message: StoredMessage, excludeSource?: HubSource) => void;
+  } | null = null;
   const dispatcher = new deps.KanbanDispatcher({
     db,
     config,
     secrets: secretValues,
-    pipeline: (task, opts) =>
-      runTaskPipeline(
-        {
-          homeDir,
-          db,
-          config,
-          secrets: secretValues,
-          runner: new deps.AgyAcpRunner({
-            guardrails: config.guardrails,
-            secretValues,
-            cwd: task.workspacePath ?? homeDir,
-            workspaceRoot: task.workspacePath ?? undefined,
-            model: config.models.worker,
-            name: "worker",
-            env: withRoleMarkers(buildSafeAcpEnv(), { role: "worker", project: task.projectSlug }),
-          }),
-          judgeRunner: new deps.AgyAcpRunner({
-            guardrails: config.guardrails,
-            secretValues,
-            cwd: task.workspacePath ?? homeDir,
-            workspaceRoot: task.workspacePath ?? undefined,
-            model: config.models.judge,
-            name: "judge",
-            env: withRoleMarkers(buildSafeAcpEnv(), { role: "judge", project: null }),
-          }),
-          approvals: dispatcher.approvals,
-          project:
-            config.projects.find((project) => project.slug === task.projectSlug) ??
-            config.projects[0]!,
-          notify: (text) => notifyTelegram(text),
-        },
-        task,
-        opts,
-      ),
+    pipeline: async (task, opts) => {
+      const project =
+        config.projects.find((candidate) => candidate.slug === task.projectSlug) ??
+        config.projects[0]!;
+      const workerMcpServers = resolveMcpServersForRole({
+        config,
+        secrets,
+        role: "worker",
+        project,
+        warn: log,
+      });
+      const judgeMcpServers = resolveMcpServersForRole({
+        config,
+        secrets,
+        role: "judge",
+        project,
+        warn: log,
+      });
+      const workerRunner = new deps.AgyAcpRunner({
+        guardrails: config.guardrails,
+        secretValues,
+        cwd: task.workspacePath ?? homeDir,
+        workspaceRoot: task.workspacePath ?? undefined,
+        model: config.models.worker,
+        name: "worker",
+        env: withRoleMarkers(buildSafeAcpEnv(), { role: "worker", project: task.projectSlug }),
+        onWarning: log,
+      });
+      const judgeRunner = new deps.AgyAcpRunner({
+        guardrails: config.guardrails,
+        secretValues,
+        cwd: task.workspacePath ?? homeDir,
+        workspaceRoot: task.workspacePath ?? undefined,
+        model: config.models.judge,
+        name: "judge",
+        env: withRoleMarkers(buildSafeAcpEnv(), { role: "judge", project: null }),
+        onWarning: log,
+      });
+      try {
+        return await runTaskPipeline(
+          {
+            homeDir,
+            db,
+            config,
+            secrets: secretValues,
+            runner: workerRunner,
+            judgeRunner,
+            mcpServers: workerMcpServers,
+            judgeMcpServers,
+            approvals: dispatcher.approvals,
+            project,
+            notify: (text, _taskId, message) => postNotice(text, message),
+          },
+          task,
+          opts,
+        );
+      } finally {
+        await Promise.allSettled([workerRunner.close(), judgeRunner.close()]);
+      }
+    },
   });
 
-  // g. dispatcher events -> Telegram. approval_needed is NOT forwarded here:
-  // the orchestrator re-emits dispatcher approvals to its listeners and the
-  // TelegramChannel already subscribes to the hub, so forwarding directly
-  // would prompt the user twice.
-  const notifyTelegram = (text: string): void => {
-    void telegram?.sendNotice(text);
+  // g. dispatcher events -> hub chat (terminal, Web UI, Telegram). Falls back
+  // to direct Telegram sendNotice when a fake orchestrator lacks
+  // postSystemMessage. approval_needed is NOT forwarded here: the orchestrator
+  // re-emits dispatcher approvals to its listeners and TelegramChannel already
+  // subscribes to the hub, so forwarding directly would prompt the user twice.
+  const postNotice = (text: string, message?: StoredMessage): void => {
+    if (message !== undefined && typeof orchestratorRef?.publishMessage === "function") {
+      orchestratorRef.publishMessage(message);
+    } else if (typeof orchestratorRef?.postSystemMessage === "function") {
+      orchestratorRef.postSystemMessage(text);
+    } else {
+      void telegram?.sendNotice(text);
+    }
   };
 
   // g2. reflector hook (spec §7.4, Task 16): every finished / failed /
@@ -599,8 +648,9 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
         model: config.models.reflector,
         name: "reflector",
         env: withRoleMarkers(buildSafeAcpEnv(), { role: "reflector", project: null }),
+        onWarning: log,
       }),
-    notify: (text) => notifyTelegram(text),
+    notify: (text, message) => postNotice(text, message),
     onSkillEvent: fire,
     log,
   });
@@ -608,15 +658,33 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
   dispatcher.onEvent = (event: DispatcherEvent) => {
     if (event.type === "recovered") {
       fire("task_recovered", buildTaskRecoveredPayload(event.tasks));
-      void telegram?.sendNotice(`Recovered ${event.tasks.length} interrupted task(s) -> ready`);
+      postNotice(event.message?.content ?? `Recovered ${event.tasks.length} interrupted task(s) -> ready`, event.message);
     } else if (event.type === "task_started") {
       fire("task_started", buildTaskStartedPayload(event.task));
+      postNotice(`▶ Task ${event.task.id} started (${event.task.projectSlug}): ${event.task.title}`);
     } else if (event.type === "task_finished") {
       fire("task_finished", buildTaskFinishedPayload(event.task, event.outcome));
       if (event.outcome && !Array.isArray(event.outcome)) {
         const outcome = event.outcome as { kind?: string };
         if (outcome.kind === "blocked") {
-          void telegram?.sendTaskQuestion(event.task.id, event.task.resultSummary ?? "");
+          const question = event.task.resultSummary;
+          void telegram?.sendTaskQuestion(event.task.id, question ?? "");
+          const blockedMsg =
+            question !== null && typeof orchestratorRef?.publishMessage === "function"
+              ? getLatestTaskSystemMessage(db, event.task.id)
+              : null;
+          if (
+            blockedMsg !== null &&
+            blockedMsg.content === question &&
+            typeof orchestratorRef?.publishMessage === "function"
+          ) {
+            orchestratorRef.publishMessage(blockedMsg, "telegram");
+          } else if (typeof orchestratorRef?.postSystemMessage === "function") {
+            orchestratorRef.postSystemMessage(
+              `⏸ Task ${event.task.id} blocked (${event.task.projectSlug}): ${question ?? "needs input"}`,
+              { excludeSource: "telegram" },
+            );
+          }
         }
       }
       // Fire-and-forget: returns immediately, the listener never blocks.
@@ -691,6 +759,7 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
     secrets: secretValues,
     runnerFactory,
     cwd: homeDir,
+    mcpServers: hubMcpServers,
     cliBinPath: "herald",
     dispatcher,
     workflowTexts,
@@ -713,6 +782,7 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
         { facts: options?.kinds?.includes("facts") ? loadFactDocuments(homeDir, loadConfig(homeDir).config) : undefined },
       ),
   });
+  orchestratorRef = orchestrator;
 
   // d2. approval lifecycle hooks (chat-ops spec §6). `approval_needed` comes
   // from the hub event stream, which carries both hub approvals and the
@@ -819,6 +889,7 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
             model: config.models.curator,
             name: "curator",
             env: withRoleMarkers(buildSafeAcpEnv(), { role: "curator", project: null }),
+            onWarning: log,
           }),
         ...(deps.curatorTickMs === undefined ? {} : { tickMs: deps.curatorTickMs }),
         onResult: (summary) => {
@@ -847,6 +918,31 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
         log(`ws handler failed: ${errorMessage(err)}`);
       },
       reloadCron,
+      meta: {
+        profile: config.profile,
+        version: CLI_VERSION,
+        executionMode: config.execution.mode,
+        models: {
+          hub: config.models.hub,
+          worker: config.models.worker,
+          judge: config.models.judge,
+        },
+        telegramEnabled: (secrets.TELEGRAM_BOT_TOKEN ?? "").length > 0,
+        mcpCount,
+        projects: config.projects.map((project) => ({
+          slug: project.slug,
+          name: project.name,
+          defaultBranch: project.defaultBranch,
+        })),
+        getSkillsCount: () => {
+          try {
+            return config.skills.enabled ? activeSkills(loadSkillCatalog({ homeDir, config })).length : 0;
+          } catch {
+            return 0;
+          }
+        },
+      },
+      wakeDispatcher: () => dispatcher.wake(),
     });
 
     // j. Telegram: only when a bot token is configured.

@@ -1,0 +1,285 @@
+// Pure Hermes-style welcome banner and /tasks Kanban summary card for the TUI.
+
+import type { TaskRecord, TaskStatus } from "../kanban/state";
+import { sanitizeSingleLine, truncateAnsi, visibleWidth } from "./tui-markdown";
+import { formatDuration, shortenModelName, type TuiTheme } from "./tui-theme";
+
+export interface BannerData {
+  profile: string;
+  version: string;
+  executionMode: string;
+  hubModel: string;
+  workerModel: string;
+  telegramEnabled: boolean;
+  skillsCount: number;
+  projectsCount: number;
+  projectNames: string[];
+  counts: Partial<Record<TaskStatus, number>>;
+  activeTasks: Array<{ id: string; title: string; projectSlug: string; startedAt: number | null }>;
+  mcpCount?: number;
+}
+
+const HERALD_WORDMARK = [
+  "╦ ╦╔═╗╦═╗╔═╗╦  ╔╦╗",
+  "╠═╣║╣ ╠╦╝╠═╣║   ║║",
+  "╩ ╩╚═╝╩╚═╩ ╩╩═╝═╩╝",
+] as const;
+
+const WIDE_BANNER_MIN_COLS = 74;
+const MAX_CARD_WIDTH = 96;
+const MAX_TASKS_PER_GROUP = 5;
+
+function padRightVisible(text: string, targetWidth: number): string {
+  const pad = Math.max(0, targetWidth - visibleWidth(text));
+  return `${text}${" ".repeat(pad)}`;
+}
+
+function topBorder(title: string, boxWidth: number, theme: TuiTheme): string {
+  if (boxWidth < 6) {
+    if (boxWidth < 2) return truncateAnsi(theme.border("╭"), boxWidth);
+    return theme.border(`╭${"─".repeat(boxWidth - 2)}╮`);
+  }
+  const maxTitleWidth = Math.max(0, boxWidth - 5);
+  const clippedTitle = truncateAnsi(title, maxTitleWidth);
+  const usedWidth = 4 + visibleWidth(clippedTitle); // "╭─ " + title + " "
+  const fillCount = Math.max(0, boxWidth - 1 - usedWidth);
+  return `${theme.border("╭─")} ${clippedTitle} ${theme.border(`${"─".repeat(fillCount)}╮`)}`;
+}
+
+function bottomBorder(boxWidth: number, theme: TuiTheme): string {
+  if (boxWidth < 2) return truncateAnsi(theme.border("╰"), boxWidth);
+  return theme.border(`╰${"─".repeat(boxWidth - 2)}╯`);
+}
+
+function boxLine(content: string, boxWidth: number, theme: TuiTheme): string {
+  if (boxWidth < 4) {
+    return truncateAnsi(`${theme.border("│")}${content}`, boxWidth);
+  }
+  const innerWidth = boxWidth - 4;
+  const clipped = truncateAnsi(content, innerWidth);
+  const padded = padRightVisible(clipped, innerWidth);
+  return `${theme.border("│")} ${padded} ${theme.border("│")}`;
+}
+
+function formatBoardCounts(counts: Partial<Record<TaskStatus, number>>, theme: TuiTheme): string {
+  const active = counts.in_progress ?? 0;
+  const ready = counts.ready ?? 0;
+  const blocked = counts.blocked ?? 0;
+  const failed = counts.failed ?? 0;
+  const waiting = counts.waiting_approval ?? 0;
+
+  const parts: string[] = [
+    `${active > 0 ? theme.sky(String(active)) : theme.muted("0")} active`,
+    `${ready > 0 ? theme.text(String(ready)) : theme.muted("0")} ready`,
+  ];
+  if (waiting > 0) parts.push(`${theme.warn(`${waiting}`)} approval`);
+  if (blocked > 0) parts.push(`${theme.warn(`${blocked}`)} blocked`);
+  if (failed > 0) parts.push(`${theme.error(`${failed}`)} failed`);
+  return parts.join(theme.dim(" · "));
+}
+
+/**
+ * Renders the Hermes-style welcome & telemetry banner.
+ * Uses the wide 2-column ASCII wordmark layout at `cols >= 74`, and a compact
+ * 3-line rounded card when `cols < 74`. All untrusted fields are sanitized.
+ */
+export function renderWelcomeBanner(
+  data: BannerData,
+  cols: number,
+  theme: TuiTheme,
+  nowSec = Math.floor(Date.now() / 1000),
+): string[] {
+  const safeCols = Math.max(1, Math.floor(cols));
+  const profile = sanitizeSingleLine(data.profile);
+  const version = sanitizeSingleLine(data.version);
+  const mode = sanitizeSingleLine(data.executionMode);
+  const hubModel = sanitizeSingleLine(data.hubModel);
+  const workerModel = sanitizeSingleLine(data.workerModel);
+  const projectNames = data.projectNames
+    .map((name) => sanitizeSingleLine(name).trim())
+    .filter((name) => name.length > 0);
+  const mcpCount = data.mcpCount !== undefined && data.mcpCount > 0 ? data.mcpCount : null;
+
+  const title = `${theme.sky("◆")} ${theme.bold(theme.bright("herald"))} ${theme.muted(`v${version}`)}`;
+  const activeCount = data.counts.in_progress ?? 0;
+  const readyCount = data.counts.ready ?? 0;
+
+  if (safeCols < WIDE_BANNER_MIN_COLS) {
+    const hubShort = shortenModelName(hubModel, 14);
+    const tg = data.telegramEnabled ? theme.success("TG on") : theme.muted("TG off");
+    const mcpPart = mcpCount !== null ? ` · MCP ${mcpCount}` : "";
+    const summary = `${theme.text(profile)} ${theme.dim("·")} ${theme.muted(mode)} ${theme.dim("·")} ${theme.sky(hubShort)} ${theme.dim("·")} ${tg}${theme.muted(mcpPart)} ${theme.dim("·")} ${activeCount}a/${readyCount}r`;
+    return [
+      topBorder(title, safeCols, theme),
+      boxLine(summary, safeCols, theme),
+      bottomBorder(safeCols, theme),
+    ];
+  }
+
+  const boxWidth = Math.min(safeCols, MAX_CARD_WIDTH);
+  const innerWidth = boxWidth - 4;
+  const leftWidth = 20;
+  const dividerWidth = 3; // " │ "
+  const rightWidth = Math.max(10, innerWidth - leftWidth - dividerWidth);
+  const labelWidth = 9;
+  const valWidth = Math.max(4, rightWidth - labelWidth);
+
+  const hubBudget = Math.max(8, Math.floor((valWidth - 3) / 2));
+  const workerBudget = Math.max(8, valWidth - 3 - hubBudget);
+  const modelsValue = `${theme.sky(shortenModelName(hubModel, hubBudget))} ${theme.dim("/")} ${theme.indigo(shortenModelName(workerModel, workerBudget))}`;
+
+  const tgValue = data.telegramEnabled ? theme.success("● online") : theme.muted("○ off");
+  const skillsValue = `${theme.muted("Skills")} ${theme.text(String(data.skillsCount))}`;
+  const mcpValue = mcpCount !== null ? `  ${theme.muted("MCP")} ${theme.text(String(mcpCount))}` : "";
+  const statusRow = `${tgValue}  ${skillsValue}${mcpValue}`;
+
+  const projectsValue =
+    projectNames.length > 0
+      ? `${theme.text(String(data.projectsCount))} ${theme.muted(`(${projectNames.join(", ")})`)}`
+      : theme.text(String(data.projectsCount));
+
+  const rightRows: string[] = [
+    `${padRightVisible(theme.muted("Profile"), labelWidth)}${theme.bright(profile)} ${theme.muted(`(${mode})`)}`,
+    `${padRightVisible(theme.muted("Models"), labelWidth)}${modelsValue}`,
+    `${padRightVisible(theme.muted("Telegram"), labelWidth)}${statusRow}`,
+    `${padRightVisible(theme.muted("Projects"), labelWidth)}${projectsValue}`,
+    `${padRightVisible(theme.muted("Board"), labelWidth)}${formatBoardCounts(data.counts, theme)}`,
+  ];
+
+  if (data.activeTasks.length > 0) {
+    const first = data.activeTasks[0]!;
+    const safeTitle = sanitizeSingleLine(first.title);
+    const safeSlug = sanitizeSingleLine(first.projectSlug);
+    const elapsed =
+      first.startedAt !== null
+        ? ` ${theme.dim(formatDuration(Math.max(0, (nowSec - first.startedAt) * 1000)))}`
+        : "";
+    const extra = data.activeTasks.length > 1 ? theme.muted(` +${data.activeTasks.length - 1}`) : "";
+    const activeVal = `${theme.sky("▶")} ${theme.text(safeTitle)} ${theme.muted(`(${safeSlug})`)}${elapsed}${extra}`;
+    rightRows.push(`${padRightVisible(theme.muted("Active"), labelWidth)}${activeVal}`);
+  }
+
+  const leftSubtitle = truncateAnsi(`${profile} · ${mode}`, 18);
+  const leftRows: string[] = [
+    theme.wordmarkLine(HERALD_WORDMARK[0], 0),
+    theme.wordmarkLine(HERALD_WORDMARK[1], 1),
+    theme.wordmarkLine(HERALD_WORDMARK[2], 2),
+    theme.muted(leftSubtitle),
+  ];
+
+  const totalRows = Math.max(leftRows.length, rightRows.length);
+  const divider = ` ${theme.border("│")} `;
+  const out: string[] = [topBorder(title, boxWidth, theme)];
+
+  for (let r = 0; r < totalRows; r += 1) {
+    const leftCell = padRightVisible(truncateAnsi(leftRows[r] ?? "", leftWidth), leftWidth);
+    const rightCell = truncateAnsi(rightRows[r] ?? "", rightWidth);
+    out.push(boxLine(`${leftCell}${divider}${rightCell}`, boxWidth, theme));
+  }
+
+  out.push(bottomBorder(boxWidth, theme));
+  return out;
+}
+
+/**
+ * Renders the `/tasks` bordered Kanban summary card grouped into In Progress,
+ * Needs Attention (`blocked`/`failed`/`waiting_approval`), and Queue
+ * (`ready`/`todo`), capped cleanly with `+N more (open /ui for full board)`.
+ */
+export function renderTasksCard(
+  tasks: TaskRecord[],
+  cols: number,
+  theme: TuiTheme,
+  nowSec = Math.floor(Date.now() / 1000),
+): string[] {
+  const safeCols = Math.max(1, Math.floor(cols));
+  const boxWidth = Math.min(safeCols, MAX_CARD_WIDTH);
+
+  const inProgress = tasks.filter((t) => t.status === "in_progress");
+  const attention = tasks.filter(
+    (t) => t.status === "blocked" || t.status === "failed" || t.status === "waiting_approval",
+  );
+  const queue = tasks.filter((t) => t.status === "ready" || t.status === "todo");
+
+  const summaryParts: string[] = [];
+  if (inProgress.length > 0) summaryParts.push(`${inProgress.length} active`);
+  if (attention.length > 0) summaryParts.push(`${attention.length} attention`);
+  if (queue.length > 0) summaryParts.push(`${queue.length} queued`);
+  const summary = summaryParts.length > 0 ? ` ${theme.muted(`(${summaryParts.join(" · ")})`)}` : "";
+  const title = `${theme.sky("◆")} ${theme.bold(theme.bright("Tasks"))}${summary}`;
+
+  const out: string[] = [topBorder(title, boxWidth, theme)];
+
+  if (inProgress.length === 0 && attention.length === 0 && queue.length === 0) {
+    out.push(boxLine(theme.muted("No active or queued tasks."), boxWidth, theme));
+    out.push(bottomBorder(boxWidth, theme));
+    return out;
+  }
+
+  let omitted = 0;
+  let emittedGroup = false;
+
+  const appendSection = (heading: string, groupTasks: TaskRecord[], renderRow: (t: TaskRecord) => string): void => {
+    if (groupTasks.length === 0) return;
+    if (emittedGroup) out.push(boxLine("", boxWidth, theme));
+    emittedGroup = true;
+    out.push(boxLine(heading, boxWidth, theme));
+    const shown = groupTasks.slice(0, MAX_TASKS_PER_GROUP);
+    omitted += groupTasks.length - shown.length;
+    for (const task of shown) {
+      out.push(boxLine(renderRow(task), boxWidth, theme));
+    }
+  };
+
+  appendSection(
+    theme.bold(theme.sky("In Progress")),
+    inProgress,
+    (task) => {
+      const id = sanitizeSingleLine(task.id);
+      const taskTitle = sanitizeSingleLine(task.title);
+      const slug = sanitizeSingleLine(task.projectSlug);
+      const elapsed =
+        task.startedAt !== null
+          ? ` ${theme.dim(formatDuration(Math.max(0, (nowSec - task.startedAt) * 1000)))}`
+          : "";
+      return `${theme.sky("▶")} ${theme.muted(id)} ${theme.text(taskTitle)} ${theme.dim(`[${slug}]`)}${elapsed}`;
+    },
+  );
+
+  appendSection(
+    theme.bold(theme.warn("Needs Attention")),
+    attention,
+    (task) => {
+      const id = sanitizeSingleLine(task.id);
+      const taskTitle = sanitizeSingleLine(task.title);
+      const slug = sanitizeSingleLine(task.projectSlug);
+      if (task.status === "waiting_approval") {
+        return `${theme.warn("⏸")} ${theme.muted(id)} ${theme.text(taskTitle)} ${theme.dim(`[${slug}]`)} ${theme.warn("approval")}`;
+      }
+      if (task.status === "failed") {
+        return `${theme.error("✕")} ${theme.muted(id)} ${theme.text(taskTitle)} ${theme.dim(`[${slug}]`)} ${theme.error("failed")}`;
+      }
+      return `${theme.warn("!")} ${theme.muted(id)} ${theme.text(taskTitle)} ${theme.dim(`[${slug}]`)} ${theme.warn("blocked")}`;
+    },
+  );
+
+  appendSection(
+    theme.bold(theme.muted("Queue")),
+    queue,
+    (task) => {
+      const id = sanitizeSingleLine(task.id);
+      const taskTitle = sanitizeSingleLine(task.title);
+      const slug = sanitizeSingleLine(task.projectSlug);
+      const icon = task.status === "ready" ? theme.sky("○") : theme.muted("·");
+      return `${icon} ${theme.muted(id)} ${theme.text(taskTitle)} ${theme.dim(`[${slug}]`)}`;
+    },
+  );
+
+  if (omitted > 0) {
+    out.push(boxLine("", boxWidth, theme));
+    out.push(boxLine(theme.muted(`+${omitted} more (open /ui for full board)`), boxWidth, theme));
+  }
+
+  out.push(bottomBorder(boxWidth, theme));
+  return out;
+}

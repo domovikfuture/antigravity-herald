@@ -32,13 +32,14 @@ import { CronScheduler, type CronSchedulerDeps } from "../src/cron/scheduler";
 import { loadConfig } from "../src/config";
 import { mutateConfig } from "../src/config-store";
 import type { CronControl } from "../src/cron/manager";
-import type { CronReloadResult } from "../src/channels/ws-server";
-import { createTask, completeTask, failTask, getTask, listMessagesSince, listTaskEvents, appendMessage } from "../src/kanban/state";
+import type { CronReloadResult, WsServerMeta } from "../src/channels/ws-server";
+import { blockTask, createTask, completeTask, failTask, getTask, listMessagesSince, listTaskEvents, appendMessage } from "../src/kanban/state";
 import { CuratorScheduler, type CuratorSchedulerDeps } from "../src/skills/curator";
 import { recordUsage } from "../src/skills/usage";
 import type { TelegramChannel } from "../src/channels/telegram";
 import type { TaskRecord } from "../src/kanban/state";
 import type { AcpTurnResult, SendPromptOptions, StartSessionOptions, StartSessionResult } from "../src/acp/runner";
+import type * as acp from "@agentclientprotocol/sdk";
 import { existsSync, readFileSync } from "node:fs";
 
 // Regression tests for the judge finding on Task 8: a startup failure after
@@ -555,6 +556,82 @@ describe("runner env role markers", () => {
     } finally {
       process.emit("SIGTERM", "SIGTERM");
       await promise;
+    }
+  }, 15_000);
+
+  test("runDaemon wires meta.getSkillsCount gated on config.skills.enabled and excluding disabled skills", async () => {
+    const writeSkill = (home: string, name: string): void => {
+      const dir = join(home, "skills", name);
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(
+        join(dir, "SKILL.md"),
+        ["---", `name: ${name}`, "description: Use when running this test skill workflow.", "---", "", "Do the thing.", ""].join("\n"),
+      );
+    };
+
+    // Case 1: skills enabled — counts only active valid skills (excludes disabled & invalid)
+    const enabledHome = makeHome({
+      wsPort: 47406,
+      skills: { enabled: true, disabled: ["disabled-skill"] },
+    });
+    writeSkill(enabledHome, "active-one");
+    writeSkill(enabledHome, "active-two");
+    writeSkill(enabledHome, "disabled-skill");
+    const brokenDir = join(enabledHome, "skills", "broken-skill");
+    mkdirSync(brokenDir, { recursive: true });
+    writeFileSync(join(brokenDir, "SKILL.md"), "no frontmatter here\n");
+
+    let enabledMeta: WsServerMeta | undefined;
+    const enabledLog: string[] = [];
+    const enabledPromise = runDaemon({
+      homeDir: enabledHome,
+      deps: {
+        log: (message) => enabledLog.push(message),
+        KanbanDispatcher: FakeDispatcher as unknown as typeof KanbanDispatcher,
+        HubOrchestrator: CapturingOrchestrator as unknown as typeof HubOrchestrator,
+        startWsServer: async (opts) => {
+          enabledMeta = opts.meta;
+          return { port: 47406, url: "http://127.0.0.1:47406", close: async () => {} };
+        },
+      },
+    });
+    try {
+      await pollUntil(() => enabledLog.some((line) => line.includes("daemon ready")));
+      expect(typeof enabledMeta?.getSkillsCount).toBe("function");
+      expect(enabledMeta!.getSkillsCount!()).toBe(2);
+    } finally {
+      process.emit("SIGTERM", "SIGTERM");
+      await enabledPromise;
+    }
+
+    // Case 2: skills disabled — always returns 0 even when valid skills exist
+    const disabledHome = makeHome({
+      wsPort: 47407,
+      skills: { enabled: false },
+    });
+    writeSkill(disabledHome, "active-one");
+
+    let disabledMeta: WsServerMeta | undefined;
+    const disabledLog: string[] = [];
+    const disabledPromise = runDaemon({
+      homeDir: disabledHome,
+      deps: {
+        log: (message) => disabledLog.push(message),
+        KanbanDispatcher: FakeDispatcher as unknown as typeof KanbanDispatcher,
+        HubOrchestrator: CapturingOrchestrator as unknown as typeof HubOrchestrator,
+        startWsServer: async (opts) => {
+          disabledMeta = opts.meta;
+          return { port: 47407, url: "http://127.0.0.1:47407", close: async () => {} };
+        },
+      },
+    });
+    try {
+      await pollUntil(() => disabledLog.some((line) => line.includes("daemon ready")));
+      expect(typeof disabledMeta?.getSkillsCount).toBe("function");
+      expect(disabledMeta!.getSkillsCount!()).toBe(0);
+    } finally {
+      process.emit("SIGTERM", "SIGTERM");
+      await disabledPromise;
     }
   }, 15_000);
 });
@@ -1559,4 +1636,613 @@ describe("lifecycle event hooks (Task 22)", () => {
       await promise;
     }
   });
+});
+
+// ---------------------------------------------------------------------------
+// Task lifecycle notices broadcast (hub chat / TUI / Web UI / Telegram)
+// ---------------------------------------------------------------------------
+
+describe("kanban task lifecycle notices", () => {
+  class NoticeRecordingOrchestrator extends FakeOrchestrator {
+    static calls: Array<{ text: string; options?: { media?: boolean; excludeSource?: string } }> = [];
+    static published: Array<{ id: number; taskId: string | null; content: string }> = [];
+    postSystemMessage(text: string, options?: { media?: boolean; excludeSource?: string }): void {
+      NoticeRecordingOrchestrator.calls.push(options === undefined ? { text } : { text, options });
+    }
+    publishMessage(message: { id: number; taskId: string | null; content: string }): void {
+      NoticeRecordingOrchestrator.published.push({ id: message.id, taskId: message.taskId, content: message.content });
+    }
+  }
+
+  class NoticeRecordingTelegram {
+    static notices: string[] = [];
+    static questions: Array<{ taskId: string; question: string }> = [];
+    constructor(_deps: unknown) {}
+    async start(): Promise<void> {}
+    async stop(): Promise<void> {}
+    async sendNotice(text: string): Promise<boolean> {
+      NoticeRecordingTelegram.notices.push(text);
+      return true;
+    }
+    async sendTaskQuestion(taskId: string, question: string): Promise<boolean> {
+      NoticeRecordingTelegram.questions.push({ taskId, question });
+      return true;
+    }
+  }
+
+  class FakeBot {
+    constructor(_token: string) {}
+  }
+
+  class ControlledDispatcher {
+    approvals: Record<string, unknown> = {};
+    onEvent?: (event: unknown) => void;
+    onError?: unknown;
+    static last: ControlledDispatcher | null = null;
+    constructor(readonly deps: Record<string, unknown>) {
+      ControlledDispatcher.last = this;
+    }
+    async start(): Promise<TaskRecord[]> {
+      return [];
+    }
+    async stop(): Promise<void> {}
+    wake(): void {}
+    async runPipeline(task: TaskRecord): Promise<unknown> {
+      return await (this.deps.pipeline as (task: TaskRecord, opts: { signal: AbortSignal }) => Promise<unknown>)(
+        task,
+        { signal: new AbortController().signal },
+      );
+    }
+  }
+
+  class SinglePassDoneRunner {
+    constructor(_options: AgyAcpRunnerOptions) {}
+    async startSession(): Promise<StartSessionResult> {
+      return { sessionId: "s_worker", agentCapabilities: {}, loadSessionSupported: false, systemPromptAppendSupported: false };
+    }
+    async loadSession(): Promise<StartSessionResult> {
+      throw new Error("not used");
+    }
+    async sendPrompt(sessionId: string): Promise<AcpTurnResult> {
+      return { sessionId, stopReason: "end_turn", text: "finished cleanly", cancelled: false };
+    }
+    async cancel(): Promise<void> {}
+    async closeSession(): Promise<void> {}
+    async close(): Promise<void> {}
+  }
+
+  function initMinimalGitRepo(dir: string): void {
+    const git = (args: string[]) => {
+      const res = Bun.spawnSync(["git", ...args], { cwd: dir, stdout: "pipe", stderr: "pipe" });
+      if (res.exitCode !== 0) throw new Error(`git ${args.join(" ")} failed: ${res.stderr.toString()}`);
+    };
+    git(["init", "--initial-branch=main"]);
+    git(["config", "user.name", "Tests"]);
+    git(["config", "user.email", "tests@example.invalid"]);
+    writeFileSync(join(dir, "README.md"), "# demo\n");
+    git(["add", "README.md"]);
+    git(["commit", "-m", "initial"]);
+  }
+
+  test("recovered, task_started and worker notify route via postSystemMessage/publishMessage without DB duplicates; blocked excludes Telegram", async () => {
+    NoticeRecordingOrchestrator.calls = [];
+    NoticeRecordingOrchestrator.published = [];
+    NoticeRecordingTelegram.notices = [];
+    NoticeRecordingTelegram.questions = [];
+    const home = makeHome({ wsPort: 47402 });
+    const repo = mkdtempSync(join(tmpdir(), "herald-daemon-git-"));
+    tempDirs.push(repo);
+    initMinimalGitRepo(repo);
+    writeFileSync(join(home, "config.json"), JSON.stringify({ profile: "test", projects: [{ slug: "demo", paths: [repo] }], wsPort: 47402 }));
+    writeFileSync(join(home, ".env"), "TELEGRAM_BOT_TOKEN=123456789:FAKE_TOKEN_FOR_TESTS_ONLY\n");
+    const log: string[] = [];
+
+    const promise = runDaemon({
+      homeDir: home,
+      deps: {
+        log: (message) => log.push(message),
+        AgyAcpRunner: SinglePassDoneRunner as unknown as typeof AgyAcpRunner,
+        KanbanDispatcher: ControlledDispatcher as unknown as typeof KanbanDispatcher,
+        HubOrchestrator: NoticeRecordingOrchestrator as unknown as typeof HubOrchestrator,
+        TelegramChannel: NoticeRecordingTelegram as unknown as typeof TelegramChannel,
+        Bot: FakeBot as unknown as typeof Bot,
+        startWsServer: async () => ({ port: 47402, url: "http://127.0.0.1:47402", close: async () => {} }),
+      },
+    });
+    try {
+      await pollUntil(() => log.some((line) => line.includes("daemon ready")));
+      const dispatcher = ControlledDispatcher.last!;
+      const db = dispatcher.deps.db as Parameters<typeof createTask>[0];
+      const task = createTask(db, { title: "Ship notices", body: "", projectSlug: "demo", workflow: "single-pass" });
+      const recoveredMsg = appendMessage(db, { taskId: null, role: "assistant", source: "system", content: "Recovered 1 task(s) after daemon restart" });
+
+      dispatcher.onEvent?.({ type: "recovered", tasks: [task], message: recoveredMsg });
+      dispatcher.onEvent?.({ type: "task_started", task });
+      await dispatcher.runPipeline(task);
+      dispatcher.onEvent?.({ type: "task_finished", task: { ...task, resultSummary: "Need clarification" }, outcome: { kind: "blocked" } });
+      dispatcher.onEvent?.({ type: "task_finished", task: { ...task, resultSummary: null }, outcome: { kind: "blocked" } });
+
+      // Pre-persisted messages (recovered + worker notify) use publishMessage so no second DB row is written.
+      expect(NoticeRecordingOrchestrator.published).toEqual([
+        { id: recoveredMsg.id, taskId: null, content: "Recovered 1 task(s) after daemon restart" },
+        { id: expect.any(Number), taskId: task.id, content: `Task ${task.id} done` },
+      ]);
+      // Events without a prior DB insert use postSystemMessage.
+      expect(NoticeRecordingOrchestrator.calls).toEqual([
+        { text: `▶ Task ${task.id} started (demo): Ship notices` },
+        {
+          text: `⏸ Task ${task.id} blocked (demo): Need clarification`,
+          options: { excludeSource: "telegram" },
+        },
+        {
+          text: `⏸ Task ${task.id} blocked (demo): needs input`,
+          options: { excludeSource: "telegram" },
+        },
+      ]);
+      const allMessages = listMessagesSince(db, 0);
+      expect(allMessages.filter((m) => m.content === "Recovered 1 task(s) after daemon restart")).toHaveLength(1);
+      expect(allMessages.filter((m) => m.content === `Task ${task.id} done`)).toHaveLength(1);
+      // No duplicate direct Telegram notices when postSystemMessage/publishMessage handles broadcasting.
+      expect(NoticeRecordingTelegram.notices).toEqual([]);
+      expect(NoticeRecordingTelegram.questions).toEqual([
+        { taskId: task.id, question: "Need clarification" },
+        { taskId: task.id, question: "" },
+      ]);
+    } finally {
+      process.emit("SIGTERM", "SIGTERM");
+      await promise;
+    }
+  }, 15_000);
+
+  test("falls back to postSystemMessage when recovered event omits message, and to telegram.sendNotice when orchestrator lacks both", async () => {
+    NoticeRecordingOrchestrator.calls = [];
+    NoticeRecordingOrchestrator.published = [];
+    NoticeRecordingTelegram.notices = [];
+    NoticeRecordingTelegram.questions = [];
+    const home = makeHome({ wsPort: 47403 });
+    writeFileSync(join(home, ".env"), "TELEGRAM_BOT_TOKEN=123456789:FAKE_TOKEN_FOR_TESTS_ONLY\n");
+    const log: string[] = [];
+
+    const promise = runDaemon({
+      homeDir: home,
+      deps: {
+        log: (message) => log.push(message),
+        KanbanDispatcher: ControlledDispatcher as unknown as typeof KanbanDispatcher,
+        HubOrchestrator: FakeOrchestrator as unknown as typeof HubOrchestrator,
+        TelegramChannel: NoticeRecordingTelegram as unknown as typeof TelegramChannel,
+        Bot: FakeBot as unknown as typeof Bot,
+        startWsServer: async () => ({ port: 47403, url: "http://127.0.0.1:47403", close: async () => {} }),
+      },
+    });
+    try {
+      await pollUntil(() => log.some((line) => line.includes("daemon ready")));
+      const dispatcher = ControlledDispatcher.last!;
+      const db = dispatcher.deps.db as Parameters<typeof createTask>[0];
+      const task = createTask(db, { title: "Fallback task", body: "", projectSlug: "demo", workflow: "single-pass" });
+
+      dispatcher.onEvent?.({ type: "recovered", tasks: [task] });
+      dispatcher.onEvent?.({ type: "task_started", task });
+      dispatcher.onEvent?.({ type: "task_finished", task: { ...task, resultSummary: "Which port?" }, outcome: { kind: "blocked" } });
+
+      expect(NoticeRecordingTelegram.notices).toEqual([
+        "Recovered 1 interrupted task(s) -> ready",
+        `▶ Task ${task.id} started (demo): Fallback task`,
+      ]);
+      expect(NoticeRecordingTelegram.questions).toEqual([{ taskId: task.id, question: "Which port?" }]);
+    } finally {
+      process.emit("SIGTERM", "SIGTERM");
+      await promise;
+    }
+  }, 15_000);
+
+  test("real HubOrchestrator with dispatcher recovered + worker notify persists exactly 1 DB row each and emits to listeners", async () => {
+    const home = makeHome({ wsPort: 47404 });
+    const repo = mkdtempSync(join(tmpdir(), "herald-daemon-dedup-"));
+    tempDirs.push(repo);
+    initMinimalGitRepo(repo);
+    writeFileSync(join(home, "config.json"), JSON.stringify({ profile: "test", projects: [{ slug: "demo", paths: [repo] }], wsPort: 47404 }));
+    const log: string[] = [];
+    const { HubOrchestrator: RealHubOrchestrator } = await import("../src/hub/orchestrator");
+    const { KanbanDispatcher: RealKanbanDispatcher } = await import("../src/kanban/dispatcher");
+    const received: Array<{ id: number; taskId: string | null; content: string }> = [];
+    let realDb: Parameters<typeof listMessagesSince>[0] | null = null;
+    let recoveredTaskId = "";
+
+    class SubscribingOrchestrator extends RealHubOrchestrator {
+      constructor(deps: ConstructorParameters<typeof RealHubOrchestrator>[0]) {
+        super(deps);
+        realDb = deps.db;
+        this.subscribe((event) => {
+          if (event.type === "message") {
+            received.push({ id: event.message.id, taskId: event.message.taskId, content: event.message.content });
+          }
+        }, { source: "cli" });
+      }
+    }
+
+    class SeedingDispatcher extends RealKanbanDispatcher {
+      constructor(deps: ConstructorParameters<typeof RealKanbanDispatcher>[0]) {
+        super(deps);
+        const task = createTask(deps.db, { title: "Interrupted dedup", body: "", projectSlug: "demo", workflow: "single-pass" });
+        recoveredTaskId = task.id;
+        deps.db.run("UPDATE tasks SET status = 'in_progress' WHERE id = ?", [task.id]);
+      }
+    }
+
+    const promise = runDaemon({
+      homeDir: home,
+      deps: {
+        log: (message) => log.push(message),
+        AgyAcpRunner: SinglePassDoneRunner as unknown as typeof AgyAcpRunner,
+        KanbanDispatcher: SeedingDispatcher as unknown as typeof KanbanDispatcher,
+        HubOrchestrator: SubscribingOrchestrator as unknown as typeof HubOrchestrator,
+        startWsServer: async () => ({ port: 47404, url: "http://127.0.0.1:47404", close: async () => {} }),
+      },
+    });
+    try {
+      await pollUntil(() => log.some((line) => line.includes("daemon ready")));
+      await pollUntil(() => received.some((m) => m.content === `Task ${recoveredTaskId} done`));
+
+      const all = listMessagesSince(realDb!, 0);
+      expect(all.filter((m) => m.content === "Recovered 1 task(s) after daemon restart")).toHaveLength(1);
+      expect(all.filter((m) => m.content === `Task ${recoveredTaskId} done`)).toHaveLength(1);
+      expect(received.filter((m) => m.content === "Recovered 1 task(s) after daemon restart")).toHaveLength(1);
+      expect(received.filter((m) => m.content === `Task ${recoveredTaskId} done`)).toHaveLength(1);
+    } finally {
+      process.emit("SIGTERM", "SIGTERM");
+      await promise;
+    }
+  }, 15_000);
+
+  test("blocked task emits the single blockTask DB row to non-telegram listeners and calls sendTaskQuestion once", async () => {
+    NoticeRecordingTelegram.notices = [];
+    NoticeRecordingTelegram.questions = [];
+    const home = makeHome({ wsPort: 47405 });
+    writeFileSync(join(home, ".env"), "TELEGRAM_BOT_TOKEN=123456789:FAKE_TOKEN_FOR_TESTS_ONLY\n");
+    const log: string[] = [];
+    const { HubOrchestrator: RealHubOrchestrator } = await import("../src/hub/orchestrator");
+    const cliEvents: Array<{ id: number; taskId: string | null; content: string }> = [];
+    const telegramEvents: Array<{ id: number; taskId: string | null; content: string }> = [];
+
+    class SubscribingOrchestrator extends RealHubOrchestrator {
+      constructor(deps: ConstructorParameters<typeof RealHubOrchestrator>[0]) {
+        super(deps);
+        this.subscribe((event) => {
+          if (event.type === "message") {
+            cliEvents.push({ id: event.message.id, taskId: event.message.taskId, content: event.message.content });
+          }
+        }, { source: "cli" });
+        this.subscribe((event) => {
+          if (event.type === "message") {
+            telegramEvents.push({ id: event.message.id, taskId: event.message.taskId, content: event.message.content });
+          }
+        }, { source: "telegram" });
+      }
+    }
+
+    const promise = runDaemon({
+      homeDir: home,
+      deps: {
+        log: (message) => log.push(message),
+        KanbanDispatcher: ControlledDispatcher as unknown as typeof KanbanDispatcher,
+        HubOrchestrator: SubscribingOrchestrator as unknown as typeof HubOrchestrator,
+        TelegramChannel: NoticeRecordingTelegram as unknown as typeof TelegramChannel,
+        Bot: FakeBot as unknown as typeof Bot,
+        startWsServer: async () => ({ port: 47405, url: "http://127.0.0.1:47405", close: async () => {} }),
+      },
+    });
+    try {
+      await pollUntil(() => log.some((line) => line.includes("daemon ready")));
+      const dispatcher = ControlledDispatcher.last!;
+      const db = dispatcher.deps.db as Parameters<typeof createTask>[0];
+      const task = createTask(db, { title: "Needs answer", body: "", projectSlug: "demo", workflow: "single-pass" });
+      const blocked = blockTask(db, task.id, "Which branch?");
+
+      dispatcher.onEvent?.({ type: "task_finished", task: blocked, outcome: { kind: "blocked" } });
+
+      const allRows = listMessagesSince(db, 0);
+      expect(allRows).toHaveLength(1);
+      expect(allRows[0]!.taskId).toBe(task.id);
+      expect(allRows[0]!.content).toBe("Which branch?");
+      expect(cliEvents).toEqual([{ id: allRows[0]!.id, taskId: task.id, content: "Which branch?" }]);
+      expect(telegramEvents).toEqual([]);
+      expect(NoticeRecordingTelegram.notices).toEqual([]);
+      expect(NoticeRecordingTelegram.questions).toEqual([{ taskId: task.id, question: "Which branch?" }]);
+    } finally {
+      process.emit("SIGTERM", "SIGTERM");
+      await promise;
+    }
+  }, 15_000);
+});
+
+describe("MCP role-scoped server wiring", () => {
+  class McpGatedDispatcher {
+    approvals = { hasPending: () => false };
+    onEvent?: (event: unknown) => void;
+    onError?: unknown;
+    static last: McpGatedDispatcher | null = null;
+    constructor(readonly deps: Record<string, unknown>) {
+      McpGatedDispatcher.last = this;
+    }
+    get inProgress(): number {
+      return 0;
+    }
+    async start(): Promise<TaskRecord[]> {
+      return [];
+    }
+    async stop(): Promise<void> {}
+    wake(): void {}
+    async runPipeline(task: TaskRecord): Promise<unknown> {
+      return await (this.deps.pipeline as (task: TaskRecord, opts: { signal: AbortSignal }) => Promise<unknown>)(
+        task,
+        { signal: new AbortController().signal },
+      );
+    }
+    finish(outcome: Record<string, unknown>): TaskRecord {
+      const db = this.deps.db as Parameters<typeof createTask>[0];
+      const task = createTask(db, { title: "Reflect MCP", body: "", projectSlug: "demo", workflow: "gated" });
+      const finished = completeTask(db, task.id, "Worker text", 2000);
+      this.onEvent?.({ type: "task_finished", task: finished, outcome });
+      return finished;
+    }
+  }
+
+  class McpScriptedRunner {
+    static instances: McpScriptedRunner[] = [];
+    readonly startCalls: StartSessionOptions[] = [];
+    readonly loadCalls: { sessionId: string; cwd: string; opts?: { systemPromptAppend?: string; mcpServers?: acp.McpServer[] } }[] = [];
+    constructor(readonly options: AgyAcpRunnerOptions) {
+      McpScriptedRunner.instances.push(this);
+    }
+    async startSession(opts: StartSessionOptions): Promise<StartSessionResult> {
+      this.startCalls.push(opts);
+      return { sessionId: `s_${this.options.name ?? "anon"}`, agentCapabilities: {}, loadSessionSupported: true, systemPromptAppendSupported: false };
+    }
+    async loadSession(
+      sessionId: string,
+      cwd: string,
+      opts?: { systemPromptAppend?: string; mcpServers?: acp.McpServer[] },
+    ): Promise<StartSessionResult> {
+      this.loadCalls.push({ sessionId, cwd, opts });
+      return { sessionId, agentCapabilities: {}, loadSessionSupported: true, systemPromptAppendSupported: false };
+    }
+    async sendPrompt(sessionId: string): Promise<AcpTurnResult> {
+      if (this.options.name === "judge") {
+        return { sessionId, stopReason: "end_turn", text: "Verdict: PASS", cancelled: false };
+      }
+      if (this.options.name === "reflector") {
+        return { sessionId, stopReason: "end_turn", text: JSON.stringify({ candidates: [], reason: "none" }), cancelled: false };
+      }
+      return { sessionId, stopReason: "end_turn", text: "ok", cancelled: false };
+    }
+    async cancel(): Promise<void> {}
+    async closeSession(): Promise<void> {}
+    async close(): Promise<void> {}
+  }
+
+  function initGitRepo(dir: string): void {
+    const git = (args: string[]) => {
+      const res = Bun.spawnSync(["git", ...args], { cwd: dir, stdout: "pipe", stderr: "pipe" });
+      if (res.exitCode !== 0) throw new Error(`git ${args.join(" ")} failed: ${res.stderr.toString()}`);
+    };
+    git(["init", "--initial-branch=main"]);
+    git(["config", "user.name", "Tests"]);
+    git(["config", "user.email", "tests@example.invalid"]);
+    writeFileSync(join(dir, "README.md"), "# demo\n");
+    git(["add", "README.md"]);
+    git(["commit", "-m", "initial"]);
+  }
+
+  test("wires profile hub, merged worker/judge, empty cron/reflector/curator, onWarning, mcpCount, and redacted log", async () => {
+    seq.length = 0;
+    McpScriptedRunner.instances = [];
+    McpGatedDispatcher.last = null;
+    DepsRecordingCronScheduler.lastDeps = null;
+    capturedOrchestratorDeps = null;
+    capturedCuratorDeps = null;
+    let wsOptions: Record<string, unknown> | null = null;
+
+    const MCP_TOKEN = "mcp-tok-super-secret-value";
+    const MCP_URL_KEY = "mcp-url-secret-key-value";
+    const SECRET_HOST = "mcp-secret.example";
+    const repo = mkdtempSync(join(tmpdir(), "herald-daemon-mcp-repo-"));
+    tempDirs.push(repo);
+    initGitRepo(repo);
+
+    const home = makeHome({
+      wsPort: 47406,
+      cronJobs: [{ id: "nightly", intervalSec: 3600, prompt: "status" }],
+      mcpServers: [
+        { name: "hub-only", type: "stdio", command: "node", args: ["hub.js"], roles: ["hub"] },
+        {
+          name: "shared-override",
+          type: "stdio",
+          command: "node",
+          args: ["shared.js"],
+          env: { API_TOKEN: "${MCP_TOKEN}" },
+          roles: ["hub", "worker", "judge"],
+        },
+        {
+          name: "worker-only",
+          type: "http",
+          url: `https://${SECRET_HOST}/mcp?k=\${MCP_URL_KEY}`,
+          headers: { Authorization: "Bearer ${MCP_TOKEN}" },
+          roles: ["worker"],
+        },
+        { name: "judge-only", type: "stdio", command: "node", args: ["judge.js"], roles: ["judge"] },
+        {
+          name: "missing-var",
+          type: "stdio",
+          command: "node",
+          args: ["missing.js"],
+          env: { KEY: "${UNSET_MCP_VAR}" },
+          roles: ["hub", "worker"],
+        },
+      ],
+      projects: [
+        {
+          slug: "demo",
+          paths: [repo],
+          mcpServers: [
+            { name: "shared-override", type: "stdio", command: "node", args: ["disabled.js"], enabled: false, roles: ["hub", "worker", "judge"] },
+            { name: "project-worker", type: "stdio", command: "node", args: ["proj-w.js"], roles: ["worker"] },
+            { name: "project-judge", type: "stdio", command: "node", args: ["proj-j.js"], roles: ["judge"] },
+            { name: "project-hub", type: "stdio", command: "node", args: ["proj-h.js"], roles: ["hub"] },
+          ],
+        },
+      ],
+    });
+    writeFileSync(join(home, ".env"), `MCP_TOKEN=${MCP_TOKEN}\nMCP_URL_KEY=${MCP_URL_KEY}\n`);
+
+    const log: string[] = [];
+    const promise = runDaemon({
+      homeDir: home,
+      deps: {
+        log: (message) => log.push(message),
+        AgyAcpRunner: McpScriptedRunner as unknown as typeof AgyAcpRunner,
+        KanbanDispatcher: McpGatedDispatcher as unknown as typeof KanbanDispatcher,
+        HubOrchestrator: CapturingOrchestrator as unknown as typeof HubOrchestrator,
+        CronScheduler: DepsRecordingCronScheduler as unknown as typeof CronScheduler,
+        CuratorScheduler: TracingCuratorScheduler as unknown as typeof CuratorScheduler,
+        startWsServer: async (opts) => {
+          wsOptions = opts as unknown as Record<string, unknown>;
+          return { port: 47406, url: "http://127.0.0.1:47406", close: async () => {} };
+        },
+      },
+    });
+    try {
+      await pollUntil(() => log.some((line) => line.includes("daemon ready")));
+
+      // 1. HubOrchestrator gets profile "hub" servers only (no project-hub, no missing-var, no worker/judge).
+      const hubMcp = (capturedOrchestratorDeps!.mcpServers as acp.McpServer[] | undefined) ?? [];
+      expect(hubMcp.map((s) => s.name)).toEqual(["hub-only", "shared-override"]);
+      const sharedForHub = hubMcp.find((s) => s.name === "shared-override") as { env: Array<{ name: string; value: string }> };
+      expect(sharedForHub.env).toEqual([{ name: "API_TOKEN", value: MCP_TOKEN }]);
+
+      // 2. CronScheduler uses the shared runnerFactory with NO mcpServers.
+      const cronRunner = DepsRecordingCronScheduler.lastDeps!.runnerFactory() as unknown as McpScriptedRunner;
+      expect("mcpServers" in DepsRecordingCronScheduler.lastDeps!).toBe(false);
+      await cronRunner.startSession({ cwd: home });
+      expect(cronRunner.startCalls[0]!.mcpServers).toBeUndefined();
+
+      // 3. Worker & judge get merged profile+project role-scoped servers (shared-override disabled by project).
+      const dispatcher = McpGatedDispatcher.last!;
+      const db = dispatcher.deps.db as Parameters<typeof createTask>[0];
+      const task = createTask(db, { title: "Check MCP", body: "", projectSlug: "demo", workflow: "gated" });
+      await dispatcher.runPipeline(task);
+
+      const workerRunner = McpScriptedRunner.instances.find((r) => r.options.name === "worker")!;
+      const judgeRunner = McpScriptedRunner.instances.find((r) => r.options.name === "judge")!;
+      expect((workerRunner.startCalls[0]!.mcpServers ?? []).map((s) => s.name)).toEqual(["worker-only", "project-worker"]);
+      expect((judgeRunner.startCalls[0]!.mcpServers ?? []).map((s) => s.name)).toEqual(["judge-only", "project-judge"]);
+
+      // 4. Reflector and curator receive no MCP servers ([] effective).
+      dispatcher.finish({ kind: "done", summary: "done", judgeText: "Verdict: PASS" });
+      await pollUntil(() => McpScriptedRunner.instances.some((r) => r.options.name === "reflector"));
+      const reflectorRunner = McpScriptedRunner.instances.find((r) => r.options.name === "reflector")!;
+      await pollUntil(() => reflectorRunner.startCalls.length > 0);
+      expect(reflectorRunner.startCalls[0]!.mcpServers).toBeUndefined();
+
+      const curatorRunner = capturedCuratorDeps!.runnerFactory!() as unknown as McpScriptedRunner;
+      await curatorRunner.startSession({ cwd: home });
+      expect(curatorRunner.startCalls[0]!.mcpServers).toBeUndefined();
+
+      // 5. All AgyAcpRunner instances receive redacted onWarning wired to log.
+      for (const instance of McpScriptedRunner.instances) {
+        expect(typeof instance.options.onWarning).toBe("function");
+      }
+      workerRunner.options.onWarning!(`skipped with ${MCP_TOKEN}`);
+      expect(log.some((line) => line.includes("skipped with [REDACTED]"))).toBe(true);
+
+      // 6. ws meta receives mcpCount matching countEnabledMcpServers(config).
+      // Enabled unique names: hub-only, shared-override, worker-only, judge-only, missing-var, project-worker, project-judge, project-hub = 8.
+      expect((wsOptions!.meta as { mcpCount?: number }).mcpCount).toBe(8);
+
+      // 7. Log contains redacted count summary & missing-var warning, never secret values/URLs.
+      const fullLog = log.join("\n");
+      expect(fullLog).toContain("mcp: 8 enabled server(s)");
+      expect(fullLog).toContain("missing-var");
+      expect(fullLog).toContain("UNSET_MCP_VAR");
+      expect(fullLog).not.toContain(MCP_TOKEN);
+      expect(fullLog).not.toContain(MCP_URL_KEY);
+      expect(fullLog).not.toContain(SECRET_HOST);
+    } finally {
+      process.emit("SIGTERM", "SIGTERM");
+      await promise;
+    }
+  }, 15_000);
+
+  test("closes both worker and judge ACP runners after a task finishes or throws", async () => {
+    class ClosingScriptedRunner {
+      static instances: ClosingScriptedRunner[] = [];
+      closeCalls = 0;
+      constructor(public options: Record<string, unknown>) {
+        ClosingScriptedRunner.instances.push(this);
+      }
+      async startSession() {
+        return { sessionId: `sess_${this.options.name}`, loadSessionSupported: false, systemPromptAppendSupported: false };
+      }
+      async loadSession() {
+        return { sessionId: `sess_${this.options.name}`, loadSessionSupported: false, systemPromptAppendSupported: false };
+      }
+      async sendPrompt() {
+        return { text: "Verdict: PASS", stopReason: "end_turn" };
+      }
+      async cancel() {}
+      async closeSession() {}
+      async close() {
+        this.closeCalls += 1;
+        if (this.options.name === "judge" && ClosingScriptedRunner.instances.length >= 4) {
+          throw new Error("simulated close failure");
+        }
+      }
+    }
+
+    ClosingScriptedRunner.instances = [];
+    const repo = mkdtempSync(join(tmpdir(), "herald-daemon-close-"));
+    tempDirs.push(repo);
+    initGitRepo(repo);
+    const home = makeHome({
+      wsPort: 47407,
+      projects: [{ slug: "demo", paths: [repo] }],
+    });
+    const log: string[] = [];
+    const promise = runDaemon({
+      homeDir: home,
+      deps: {
+        log: (message) => log.push(message),
+        AgyAcpRunner: ClosingScriptedRunner as unknown as typeof AgyAcpRunner,
+        KanbanDispatcher: McpGatedDispatcher as unknown as typeof KanbanDispatcher,
+        HubOrchestrator: CapturingOrchestrator as unknown as typeof HubOrchestrator,
+        CuratorScheduler: TracingCuratorScheduler as unknown as typeof CuratorScheduler,
+        startWsServer: async () => ({ port: 47407, url: "http://127.0.0.1:47407", close: async () => {} }),
+      },
+    });
+    try {
+      await pollUntil(() => log.some((line) => line.includes("daemon ready")));
+      const dispatcher = McpGatedDispatcher.last!;
+      const db = dispatcher.deps.db as Parameters<typeof createTask>[0];
+
+      // 1. Normal completion closes both worker and judge runners.
+      const okTask = createTask(db, { title: "Close on done", body: "", projectSlug: "demo", workflow: "gated" });
+      await dispatcher.runPipeline(okTask);
+      const worker1 = ClosingScriptedRunner.instances.find((r) => r.options.name === "worker")!;
+      const judge1 = ClosingScriptedRunner.instances.find((r) => r.options.name === "judge")!;
+      expect(worker1.closeCalls).toBe(1);
+      expect(judge1.closeCalls).toBe(1);
+
+      // 2. Failing task (and throwing judge.close) still closes both runners without rejecting.
+      const badTask = createTask(db, { title: "Close on error", body: "", projectSlug: "demo", workflow: "gated" });
+      const before = ClosingScriptedRunner.instances.length;
+      await dispatcher.runPipeline({ ...badTask, workspacePath: "/nonexistent/herald/missing-dir" });
+      const batch = ClosingScriptedRunner.instances.slice(before);
+      const worker2 = batch.find((r) => r.options.name === "worker")!;
+      const judge2 = batch.find((r) => r.options.name === "judge")!;
+      expect(worker2.closeCalls).toBe(1);
+      expect(judge2.closeCalls).toBe(1);
+    } finally {
+      process.emit("SIGTERM", "SIGTERM");
+      await promise;
+    }
+  }, 15_000);
 });

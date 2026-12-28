@@ -1,0 +1,2257 @@
+// Inline scrollback Terminal TUI engine (`herald chat`) with Arctic Slate &
+// Indigo theming, synchronized bottom live dock, interactive `/` slash palette,
+// interactive bordered approval card, Kitty/modifyOtherKeys Shift+Enter support,
+// per-tool elapsed timers, and local commands (`/tasks`, `/ui`, `/status`,
+// `/copy`, `/clear`). Zero alt-screen (`\x1b[?1049h`) and zero mouse tracking.
+
+import * as path from "node:path";
+import type { HandleResult, HubEvent } from "../hub/orchestrator";
+import type { ApprovalRecord, TaskRecord, TaskStatus } from "../kanban/state";
+import {
+  DEFAULT_MAX_ATTACHMENT_BYTES,
+  type Attachment,
+  checkDeliverableFile,
+  describeAttachment,
+  formatBytes,
+} from "../media";
+import { CLI_VERSION } from "../version";
+import {
+  BRACKETED_PASTE_DISABLE,
+  BRACKETED_PASTE_ENABLE,
+  CHAT_EXIT_DISCONNECTED,
+  CHAT_EXIT_OK,
+  TRAILING_GRACE_MS,
+  createMessageDeduper,
+  formatToolCallSummary,
+  nextReconnectDelayMs,
+  parseChatInput,
+  type CliChatOptions,
+} from "./cli-chat";
+import { renderTasksCard, renderWelcomeBanner, type BannerData } from "./tui-banner";
+import { MultiLineEditor, createKeyParser, type TuiKey } from "./tui-editor";
+import {
+  renderMarkdownLines,
+  sanitizeSingleLine,
+  stripTerminalEscapes,
+  truncateAnsi,
+  visibleWidth,
+  wrapAnsiLine,
+} from "./tui-markdown";
+import {
+  createTheme,
+  detectColorDepth,
+  formatDuration,
+  isSystemNotice,
+  type TuiTheme,
+} from "./tui-theme";
+
+export { renderMarkdownLines, stripTerminalEscapes, visibleWidth, wrapAnsiLine };
+
+// ---------------------------------------------------------------------------
+// Types & constants
+// ---------------------------------------------------------------------------
+
+export interface TuiToolCall {
+  id: string;
+  summary: string;
+  status: "active" | "done";
+  startedAtMs?: number;
+  endedAtMs?: number;
+}
+
+export type TuiItem =
+  | { kind: "user"; source: string; content: string; files?: string[] }
+  | {
+      kind: "assistant";
+      content: string;
+      streaming?: boolean;
+      toolCalls?: TuiToolCall[];
+      files?: string[];
+    }
+  | { kind: "system"; content: string }
+  | { kind: "error"; content: string };
+
+export interface TuiActiveTask {
+  id: string;
+  title: string;
+  projectSlug: string;
+  startedAt: number | null;
+}
+
+export interface TuiState {
+  profile: string;
+  version?: string;
+  executionMode?: string;
+  models?: { hub: string; worker: string; judge: string };
+  skillsCount?: number;
+  mcpCount?: number;
+  projects?: Array<{ slug: string; name: string; defaultBranch: string }>;
+  activeTasks?: TuiActiveTask[];
+  connected: boolean;
+  reconnecting: boolean;
+  reconnectDelayMs: number | null;
+  telegramEnabled: boolean;
+  counts: Partial<Record<TaskStatus, number>>;
+  items: TuiItem[];
+  pendingApprovals: ApprovalRecord[];
+  busy: boolean;
+  activeTool: string | null;
+  activeToolStartedAtMs?: number | null;
+  spinnerFrame: number;
+  queuedCount: number;
+  attachments: Attachment[];
+  scrollOffset: number;
+  expandedTools?: boolean;
+  streamingItem?: Extract<TuiItem, { kind: "assistant" }> | null;
+}
+
+export interface TuiCommandEntry {
+  cmd: string;
+  description: string;
+  needsArgs?: boolean;
+}
+
+export const TUI_COMMAND_CATALOG: ReadonlyArray<TuiCommandEntry> = [
+  { cmd: "/tasks", description: "Show Kanban board summary" },
+  { cmd: "/ui", description: "Open Web UI in browser" },
+  { cmd: "/status", description: "Show live daemon & board summary" },
+  { cmd: "/copy", description: "Copy last reply to clipboard" },
+  { cmd: "/new", description: "Start fresh hub session" },
+  { cmd: "/stop", description: "Cancel active turn & clear queue" },
+  { cmd: "/usage", description: "Show session token & turn stats" },
+  { cmd: "/skills", description: "List loaded skills" },
+  { cmd: "/loop", description: "Manage scheduled cron jobs", needsArgs: true },
+  { cmd: "/search", description: "Search chat & task history", needsArgs: true },
+  { cmd: "/approve", description: "Approve pending action", needsArgs: true },
+  { cmd: "/a", description: "Approve pending action (alias)", needsArgs: true },
+  { cmd: "/deny", description: "Deny pending action", needsArgs: true },
+  { cmd: "/d", description: "Deny pending action (alias)", needsArgs: true },
+  { cmd: "/attach", description: "Attach a local file to next message", needsArgs: true },
+  { cmd: "/clear", description: "Clear screen & reprint banner" },
+  { cmd: "/help", description: "Show keybindings & commands" },
+  { cmd: "/exit", description: "Exit Herald chat" },
+  { cmd: "/quit", description: "Exit Herald chat" },
+  { cmd: "/q", description: "Exit Herald chat" },
+];
+
+export const TUI_SLASH_COMMANDS: readonly string[] = TUI_COMMAND_CATALOG.map((entry) => entry.cmd);
+
+const KITTY_KEYBOARD_ENABLE = "\x1b[>1u";
+const KITTY_KEYBOARD_DISABLE = "\x1b[<u";
+const MODIFY_OTHER_KEYS_ENABLE = "\x1b[>4;2m";
+const MODIFY_OTHER_KEYS_DISABLE = "\x1b[>4;0m";
+const SYNC_START = "\x1b[?2026h";
+const SYNC_END = "\x1b[?2026l";
+const CURSOR_HIDE = "\x1b[?25l";
+const CURSOR_SHOW = "\x1b[?25h";
+const CLEAR_SCREEN_HOME = "\x1b[2J\x1b[H";
+
+const SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"] as const;
+const SPINNER_INTERVAL_MS = 120;
+const RENDER_COALESCE_MS = 16;
+const STATUS_POLL_INTERVAL_MS = 5_000;
+const STARTUP_FALLBACK_MS = 400;
+const MAX_EDITOR_ROWS = 6;
+const MAX_SLASH_PICKER_ROWS = 6;
+const INITIAL_HISTORY_LIMIT = 30;
+const DONE_TOOL_STATUSES = new Set(["completed", "done", "failed", "cancelled", "canceled", "error"]);
+
+// ---------------------------------------------------------------------------
+// Slash command matching
+// ---------------------------------------------------------------------------
+
+/** Returns matching command catalog entries for single-line `/` prefixes, else `[]`. */
+export function matchSlashCommandEntries(input: string): TuiCommandEntry[] {
+  if (input.length === 0 || input.includes("\n") || !input.startsWith("/") || /\s/.test(input)) {
+    return [];
+  }
+  const needle = input.toLowerCase();
+  return TUI_COMMAND_CATALOG.filter((entry) => entry.cmd.startsWith(needle));
+}
+
+/** Returns matching slash command strings for single-line `/` prefixes, else `[]`. */
+export function matchSlashCommands(input: string): string[] {
+  return matchSlashCommandEntries(input).map((entry) => entry.cmd);
+}
+
+function longestCommonPrefix(values: string[]): string {
+  if (values.length === 0) return "";
+  let prefix = values[0]!;
+  for (let i = 1; i < values.length; i += 1) {
+    const candidate = values[i]!;
+    let j = 0;
+    while (j < prefix.length && j < candidate.length && prefix[j] === candidate[j]) {
+      j += 1;
+    }
+    prefix = prefix.slice(0, j);
+    if (prefix.length === 0) break;
+  }
+  return prefix;
+}
+
+// ---------------------------------------------------------------------------
+// Pure block & dock formatters (shared with unit tests)
+// ---------------------------------------------------------------------------
+
+function padRightVisible(text: string, targetWidth: number): string {
+  const pad = Math.max(0, targetWidth - visibleWidth(text));
+  return `${text}${" ".repeat(pad)}`;
+}
+
+function roundedTopBorder(title: string, boxWidth: number, theme: TuiTheme): string {
+  if (boxWidth < 6) {
+    if (boxWidth < 2) return truncateAnsi(theme.border("╭"), boxWidth);
+    return theme.border(`╭${"─".repeat(boxWidth - 2)}╮`);
+  }
+  const maxTitleWidth = Math.max(0, boxWidth - 5);
+  const clippedTitle = truncateAnsi(title, maxTitleWidth);
+  const usedWidth = 4 + visibleWidth(clippedTitle); // "╭─ " + title + " "
+  const fillCount = Math.max(0, boxWidth - 1 - usedWidth);
+  return `${theme.border("╭─")} ${clippedTitle} ${theme.border(`${"─".repeat(fillCount)}╮`)}`;
+}
+
+function roundedBottomBorder(boxWidth: number, theme: TuiTheme): string {
+  if (boxWidth < 2) return truncateAnsi(theme.border("╰"), boxWidth);
+  return theme.border(`╰${"─".repeat(boxWidth - 2)}╯`);
+}
+
+function roundedBoxLine(content: string, boxWidth: number, theme: TuiTheme): string {
+  if (boxWidth < 4) {
+    return truncateAnsi(`${theme.border("│")}${content}`, boxWidth);
+  }
+  const innerWidth = boxWidth - 4;
+  const clipped = truncateAnsi(content, innerWidth);
+  const padded = padRightVisible(clipped, innerWidth);
+  return `${theme.border("│")} ${padded} ${theme.border("│")}`;
+}
+
+function toolElapsedMs(tc: TuiToolCall, nowMs: number): number | null {
+  if (tc.startedAtMs === undefined) return null;
+  const end = tc.status === "done" ? (tc.endedAtMs ?? nowMs) : nowMs;
+  return Math.max(0, end - tc.startedAtMs);
+}
+
+/**
+ * Formats a user turn with a clean `› ` prompt (or compact `[telegram] ›` pill
+ * for Telegram messages) in native terminal foreground with zero background fill.
+ * Never emits a `You` label.
+ */
+export function formatUserBlock(
+  item: { source: string; content: string; files?: string[] },
+  cols: number,
+  theme: TuiTheme = createTheme(),
+): string[] {
+  const safeCols = Math.max(1, Math.floor(cols));
+  const safeSource = sanitizeSingleLine(item.source);
+  const isCli = safeSource === "cli";
+  const contPrefix = "  ";
+  const contWidth = 2;
+  const rawLines = stripTerminalEscapes(item.content).replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n");
+  const out: string[] = [];
+
+  if (isCli) {
+    const firstPrefix = `${theme.indigo("›")} `;
+    const bodyWidth = Math.max(1, safeCols - 2);
+    for (let r = 0; r < rawLines.length; r += 1) {
+      const wrapped = wrapAnsiLine(theme.bright(rawLines[r]!), bodyWidth);
+      for (let w = 0; w < wrapped.length; w += 1) {
+        const prefix = r === 0 && w === 0 ? firstPrefix : contPrefix;
+        out.push(truncateAnsi(`${prefix}${wrapped[w]!}`, safeCols));
+      }
+    }
+  } else {
+    const badge = `[${safeSource}]`;
+    const firstPrefixPlainWidth = visibleWidth(badge) + 3; // "[source] › "
+    if (safeCols < firstPrefixPlainWidth + 4) {
+      out.push(truncateAnsi(theme.muted(badge), safeCols));
+      const bodyWidth = Math.max(1, safeCols - 2);
+      for (let r = 0; r < rawLines.length; r += 1) {
+        const wrapped = wrapAnsiLine(theme.bright(rawLines[r]!), bodyWidth);
+        for (let w = 0; w < wrapped.length; w += 1) {
+          const prefix = r === 0 && w === 0 ? `${theme.indigo("›")} ` : contPrefix;
+          out.push(truncateAnsi(`${prefix}${wrapped[w]!}`, safeCols));
+        }
+      }
+    } else {
+      const firstPrefix = `${theme.muted(badge)} ${theme.indigo("›")} `;
+      const firstBodyWidth = Math.max(1, safeCols - firstPrefixPlainWidth);
+      const contBodyWidth = Math.max(1, safeCols - contWidth);
+      for (let r = 0; r < rawLines.length; r += 1) {
+        if (r === 0) {
+          const firstWrapped = wrapAnsiLine(theme.bright(rawLines[0]!), firstBodyWidth);
+          out.push(truncateAnsi(`${firstPrefix}${firstWrapped[0]!}`, safeCols));
+          for (let w = 1; w < firstWrapped.length; w += 1) {
+            out.push(truncateAnsi(`${contPrefix}${firstWrapped[w]!}`, safeCols));
+          }
+        } else {
+          const wrapped = wrapAnsiLine(theme.bright(rawLines[r]!), contBodyWidth);
+          for (const part of wrapped) {
+            out.push(truncateAnsi(`${contPrefix}${part}`, safeCols));
+          }
+        }
+      }
+    }
+  }
+
+  const fileWidth = Math.max(1, safeCols - contWidth);
+  for (const file of item.files ?? []) {
+    const wrapped = wrapAnsiLine(theme.muted(`📎 ${sanitizeSingleLine(file)}`), fileWidth);
+    for (const part of wrapped) {
+      out.push(truncateAnsi(`${contPrefix}${part}`, safeCols));
+    }
+  }
+
+  return out;
+}
+
+/**
+ * Formats tool-call activity with per-tool elapsed durations.
+ * Streaming turns show live `⠋`/`✓` rows; committed turns show a compact tree
+ * when `<= 3` or `expanded`, and collapse `> 3` calls to a single `Ctrl+O` line.
+ */
+export function formatToolTree(
+  toolCalls: TuiToolCall[],
+  cols: number,
+  theme: TuiTheme = createTheme(),
+  opts: { expanded?: boolean; streaming?: boolean; spinnerFrame?: number; nowMs?: number } = {},
+): string[] {
+  if (toolCalls.length === 0) return [];
+  const safeCols = Math.max(1, Math.floor(cols));
+  const nowMs = opts.nowMs ?? Date.now();
+  const spinner = SPINNER_FRAMES[Math.abs(opts.spinnerFrame ?? 0) % SPINNER_FRAMES.length]!;
+  const expanded = opts.expanded === true;
+
+  if (opts.streaming === true) {
+    return toolCalls.map((tc) => {
+      const icon = tc.status === "active" ? theme.warn(spinner) : theme.success("✓");
+      const elapsed = toolElapsedMs(tc, nowMs);
+      const dur = elapsed !== null ? ` ${theme.dim(`(${formatDuration(elapsed)})`)}` : "";
+      return truncateAnsi(`${icon} ${theme.muted(sanitizeSingleLine(tc.summary))}${dur}`, safeCols);
+    });
+  }
+
+  let hasAnyDuration = false;
+  let totalMs = 0;
+  for (const tc of toolCalls) {
+    const elapsed = toolElapsedMs(tc, nowMs);
+    if (elapsed !== null) {
+      hasAnyDuration = true;
+      totalMs += elapsed;
+    }
+  }
+  const totalDurPart = hasAnyDuration ? ` (${formatDuration(totalMs)})` : "";
+
+  if (toolCalls.length > 3 && !expanded) {
+    const label = `${theme.border("╰─")} ${theme.success("✓")} ${theme.muted(`${toolCalls.length} tool calls${totalDurPart}`)} ${theme.dim("· Ctrl+O to expand")}`;
+    return [truncateAnsi(label, safeCols)];
+  }
+
+  if (toolCalls.length === 1) {
+    const tc = toolCalls[0]!;
+    const icon = tc.status === "active" ? theme.warn(spinner) : theme.success("✓");
+    const elapsed = toolElapsedMs(tc, nowMs);
+    const dur = elapsed !== null ? ` ${theme.dim(formatDuration(elapsed))}` : "";
+    return [truncateAnsi(`${theme.border("╰─")} ${icon} ${theme.muted(sanitizeSingleLine(tc.summary))}${dur}`, safeCols)];
+  }
+
+  const lines: string[] = [];
+  for (const tc of toolCalls) {
+    const icon = tc.status === "active" ? theme.warn(spinner) : theme.success("✓");
+    const elapsed = toolElapsedMs(tc, nowMs);
+    const dur = elapsed !== null ? ` ${theme.dim(formatDuration(elapsed))}` : "";
+    lines.push(truncateAnsi(`${theme.border("├─")} ${icon} ${theme.muted(sanitizeSingleLine(tc.summary))}${dur}`, safeCols));
+  }
+  const noun = toolCalls.length === 1 ? "tool call" : "tool calls";
+  lines.push(
+    truncateAnsi(
+      `${theme.border("╰─")} ${theme.muted(`${toolCalls.length} ${noun}${totalDurPart}`)} ${theme.dim("· Ctrl+O toggle")}`,
+      safeCols,
+    ),
+  );
+  return lines;
+}
+
+/**
+ * Formats an assistant turn with a sky `● ` lead-in, 2-space body indent,
+ * rendered Markdown (including pipe tables), tool tree, and attachment lines.
+ * Never emits a `Herald` label.
+ */
+export function formatAssistantBlock(
+  item: { content: string; streaming?: boolean; toolCalls?: TuiToolCall[]; files?: string[] },
+  cols: number,
+  theme: TuiTheme = createTheme(),
+  opts: { expanded?: boolean; spinnerFrame?: number; nowMs?: number } = {},
+): string[] {
+  const safeCols = Math.max(1, Math.floor(cols));
+  const out: string[] = [];
+
+  if (item.toolCalls !== undefined && item.toolCalls.length > 0) {
+    out.push(
+      ...formatToolTree(item.toolCalls, safeCols, theme, {
+        expanded: opts.expanded,
+        streaming: item.streaming,
+        spinnerFrame: opts.spinnerFrame,
+        nowMs: opts.nowMs,
+      }),
+    );
+  }
+
+  const bodyWidth = Math.max(1, safeCols - 2);
+  const safeContent = stripTerminalEscapes(item.content);
+  const mdLines = safeContent.length > 0 ? renderMarkdownLines(safeContent, bodyWidth, theme) : [];
+  let emittedLead = false;
+
+  for (const line of mdLines) {
+    if (!emittedLead && line.length > 0) {
+      out.push(`${theme.sky("●")} ${line}`);
+      emittedLead = true;
+    } else if (!emittedLead) {
+      out.push("");
+    } else {
+      out.push(line.length > 0 ? `  ${line}` : "");
+    }
+  }
+
+  for (const file of item.files ?? []) {
+    const fileLine = theme.muted(`📎 ${sanitizeSingleLine(file)}`);
+    if (!emittedLead) {
+      out.push(truncateAnsi(`${theme.sky("●")} ${fileLine}`, safeCols));
+      emittedLead = true;
+    } else {
+      out.push(truncateAnsi(`  ${fileLine}`, safeCols));
+    }
+  }
+
+  return out;
+}
+
+/**
+ * Formats system/Kanban notices and errors as compact inline strips without a
+ * `System:` header prefix.
+ */
+export function formatNoticeBlock(
+  content: string,
+  cols: number,
+  theme: TuiTheme = createTheme(),
+  kind: "system" | "error" = "system",
+): string[] {
+  const safeCols = Math.max(1, Math.floor(cols));
+  const rawLines = stripTerminalEscapes(content).replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n");
+  const out: string[] = [];
+
+  if (kind === "error") {
+    const bodyWidth = Math.max(1, safeCols - 2);
+    for (let r = 0; r < rawLines.length; r += 1) {
+      const wrapped = wrapAnsiLine(theme.error(rawLines[r]!), bodyWidth);
+      for (let w = 0; w < wrapped.length; w += 1) {
+        const prefix = r === 0 && w === 0 ? `${theme.error("✕")} ` : "  ";
+        out.push(`${prefix}${wrapped[w]!}`);
+      }
+    }
+    return out;
+  }
+
+  const first = rawLines[0] ?? "";
+  const trimmedFirst = first.trimStart();
+  let icon: string | null = null;
+  let bodyFirst = first;
+
+  if (trimmedFirst.startsWith("▶ ")) {
+    icon = theme.sky("▶");
+    bodyFirst = trimmedFirst.slice(2);
+  } else if (trimmedFirst.startsWith("✓ ") || trimmedFirst.startsWith("✅ ")) {
+    icon = theme.success("✓");
+    bodyFirst = trimmedFirst.replace(/^(?:✓|✅)\s+/, "");
+  } else if (trimmedFirst.startsWith("✕ ") || trimmedFirst.startsWith("❌ ")) {
+    icon = theme.error("✕");
+    bodyFirst = trimmedFirst.replace(/^(?:✕|❌)\s+/, "");
+  } else if (trimmedFirst.startsWith("⏸ ")) {
+    icon = theme.warn("⏸");
+    bodyFirst = trimmedFirst.slice(2);
+  } else if (trimmedFirst.startsWith("Task ")) {
+    if (/\b(done|completed|passed)\b/i.test(trimmedFirst)) icon = theme.success("✓");
+    else if (/\b(failed|cancelled|canceled|error)\b/i.test(trimmedFirst)) icon = theme.error("✕");
+    else if (/\b(blocked|waiting_approval|approval)\b/i.test(trimmedFirst)) icon = theme.warn("⏸");
+    else icon = theme.sky("▶");
+  } else if (trimmedFirst.startsWith("Quota exhausted")) {
+    icon = theme.warn("⏸");
+  } else if (trimmedFirst.startsWith("Turn failed")) {
+    icon = theme.error("✕");
+  } else if (trimmedFirst.startsWith("Recovered ")) {
+    icon = theme.sky("▶");
+  }
+
+  if (icon !== null) {
+    const bodyWidth = Math.max(1, safeCols - 2);
+    const firstWrapped = wrapAnsiLine(theme.muted(bodyFirst), bodyWidth);
+    for (let w = 0; w < firstWrapped.length; w += 1) {
+      out.push(`${w === 0 ? `${icon} ` : "  "}${firstWrapped[w]!}`);
+    }
+    for (let r = 1; r < rawLines.length; r += 1) {
+      const wrapped = wrapAnsiLine(theme.muted(rawLines[r]!), bodyWidth);
+      for (const part of wrapped) out.push(`  ${part}`);
+    }
+    return out;
+  }
+
+  for (const rawLine of rawLines) {
+    out.push(...wrapAnsiLine(theme.muted(rawLine), safeCols));
+  }
+  return out;
+}
+
+/**
+ * Renders an interactive rounded bordered approval card with a 2-row selector
+ * (`Approve once` / `Deny`). Returns `[]` when no approvals are pending.
+ */
+export function renderApprovalCard(
+  approvals: ApprovalRecord[],
+  cols: number,
+  theme: TuiTheme = createTheme(),
+  selectedIndex = 0,
+): string[] {
+  if (approvals.length === 0) return [];
+  const safeCols = Math.max(1, Math.floor(cols));
+  const newest = approvals[0]!;
+  const safeId = sanitizeSingleLine(newest.id);
+  const safeTaskId = sanitizeSingleLine(newest.taskId);
+  const scope = safeTaskId.length > 0 ? `task ${safeTaskId}` : "hub turn";
+  const extra = approvals.length > 1 ? ` (+${approvals.length - 1} more)` : "";
+  const headerTitle = `${theme.warn("⚠")} ${theme.bold(theme.warn("Approval needed"))} ${theme.dim("·")} ${theme.text(scope)}${extra.length > 0 ? theme.muted(extra) : ""}`;
+  const out: string[] = [roundedTopBorder(headerTitle, safeCols, theme)];
+
+  if (safeCols >= 4) {
+    const innerWidth = safeCols - 4;
+    const preview = stripTerminalEscapes(newest.preview).replace(/\s+/g, " ").trim();
+    const previewText = preview.length > 0 ? `${theme.muted(safeId)} ${theme.dim("·")} ${theme.text(preview)}` : theme.muted(safeId);
+    const wrappedPreview = wrapAnsiLine(previewText, innerWidth).slice(0, 3);
+    for (const line of wrappedPreview) {
+      out.push(roundedBoxLine(line, safeCols, theme));
+    }
+
+    const sel = selectedIndex === 1 ? 1 : 0;
+    const row0 =
+      sel === 0
+        ? `${theme.sky("❯")} ${theme.bold(theme.success("1. Approve once   (Enter / y)"))}`
+        : `  ${theme.muted("1. Approve once   (Enter / y)")}`;
+    const row1 =
+      sel === 1
+        ? `${theme.sky("❯")} ${theme.bold(theme.error("2. Deny           (n / Esc)"))}`
+        : `  ${theme.muted("2. Deny           (n / Esc)")}`;
+    out.push(roundedBoxLine(row0, safeCols, theme));
+    out.push(roundedBoxLine(row1, safeCols, theme));
+  }
+
+  out.push(roundedBottomBorder(safeCols, theme));
+  return out;
+}
+
+function visibleSlashWindow(
+  matches: TuiCommandEntry[],
+  selectedIndex: number,
+  maxRows: number,
+): { slice: TuiCommandEntry[]; startOffset: number; clampedSelected: number } {
+  const safeMax = Math.max(1, maxRows);
+  const clampedSelected =
+    matches.length === 0 ? 0 : ((selectedIndex % matches.length) + matches.length) % matches.length;
+  if (matches.length <= safeMax) {
+    return { slice: matches, startOffset: 0, clampedSelected };
+  }
+  let startOffset = Math.max(0, clampedSelected - safeMax + 1);
+  if (startOffset + safeMax > matches.length) {
+    startOffset = matches.length - safeMax;
+  }
+  return { slice: matches.slice(startOffset, startOffset + safeMax), startOffset, clampedSelected };
+}
+
+function buildFooterLine(
+  state: TuiState,
+  cols: number,
+  theme: TuiTheme,
+  nowMs: number,
+  approvalActive: boolean,
+): string {
+  const spinner = SPINNER_FRAMES[Math.abs(state.spinnerFrame) % SPINNER_FRAMES.length]!;
+  const parts: string[] = [];
+
+  parts.push(theme.muted(sanitizeSingleLine(state.profile)));
+  if (state.connected) {
+    parts.push(theme.success("● connected"));
+  } else if (state.reconnecting) {
+    parts.push(theme.warn("○ reconnecting"));
+  } else {
+    parts.push(theme.error("○ disconnected"));
+  }
+
+  const activeCount = state.counts.in_progress ?? 0;
+  const readyCount = state.counts.ready ?? 0;
+  parts.push(theme.muted(`${activeCount}a · ${readyCount}r`));
+
+  if (state.telegramEnabled) {
+    parts.push(theme.success("TG"));
+  }
+
+  if (state.busy) {
+    const safeTool = state.activeTool !== null ? sanitizeSingleLine(state.activeTool) : "";
+    const elapsedPart =
+      state.activeToolStartedAtMs !== null && state.activeToolStartedAtMs !== undefined
+        ? ` ${formatDuration(Math.max(0, nowMs - state.activeToolStartedAtMs))}`
+        : "";
+    const label =
+      safeTool.length > 0
+        ? truncateAnsi(`${safeTool}${elapsedPart}`, Math.max(10, Math.floor(cols / 3)))
+        : "thinking…";
+    parts.push(`${theme.warn(spinner)} ${theme.text(label)}`);
+  } else if (state.activeTasks && state.activeTasks.length > 0) {
+    const task = state.activeTasks[0]!;
+    const elapsed =
+      task.startedAt !== null
+        ? ` ${formatDuration(Math.max(0, nowMs - task.startedAt * 1000))}`
+        : "";
+    parts.push(`${theme.sky("▶")} ${theme.muted(truncateAnsi(`${sanitizeSingleLine(task.title)}${elapsed}`, 24))}`);
+  }
+
+  if (state.queuedCount > 0) parts.push(theme.warn(`q:${state.queuedCount}`));
+  if (state.attachments.length > 0) parts.push(theme.sky(`📎${state.attachments.length}`));
+
+  const left = parts.join(` ${theme.dim("·")} `);
+  const hints = approvalActive
+    ? "↑/↓ select · Enter confirm · y/n"
+    : "Shift+Enter newline · Ctrl+O tools · /help";
+  const leftWidth = visibleWidth(left);
+  if (cols >= leftWidth + hints.length + 3) {
+    return `${left}${" ".repeat(cols - leftWidth - hints.length)}${theme.dim(hints)}`;
+  }
+  return truncateAnsi(left, cols);
+}
+
+export interface DockRenderOptions {
+  slashSelectedIndex?: number;
+  slashDismissed?: boolean;
+  approvalSelectedIndex?: number;
+  expandedTools?: boolean;
+  nowMs?: number;
+}
+
+export interface DockRenderResult {
+  lines: string[];
+  /** 0-based visual row inside `lines` where the terminal cursor belongs. */
+  cursorRow: number;
+  /** 1-based terminal column for CSI `<col>G`. */
+  cursorCol: number;
+}
+
+/**
+ * Builds the live bottom dock (clamped active streaming reply → interactive
+ * approval card → interactive `/` slash palette → rounded multi-line composer
+ * frame → live telemetry footer). Never exceeds `rows`.
+ */
+export function buildDockRows(
+  state: TuiState,
+  editor: MultiLineEditor,
+  cols: number,
+  rows: number,
+  theme: TuiTheme = createTheme(),
+  opts: DockRenderOptions = {},
+): DockRenderResult {
+  const safeCols = Math.max(1, Math.floor(cols));
+  const safeRows = Math.max(1, Math.floor(rows));
+  const nowMs = opts.nowMs ?? Date.now();
+  const maxDockRows = safeRows <= 6 ? safeRows : safeRows - 2;
+  const framedComposer = safeCols >= 8 && maxDockRows >= 3;
+  const inputPrefixWidth = framedComposer ? 4 : Math.min(2, safeCols - 1); // "│ › " or "› "
+  const editorTextWidth = Math.max(1, framedComposer ? safeCols - 6 : safeCols - inputPrefixWidth);
+
+  const showFooter = maxDockRows >= (framedComposer ? 4 : 2);
+  const chromeBudget = framedComposer ? 2 : 0; // composer top + bottom border
+  const footerBudget = showFooter ? 1 : 0;
+
+  const maxEditorCap = Math.min(
+    MAX_EDITOR_ROWS,
+    Math.max(1, maxDockRows - chromeBudget - footerBudget),
+  );
+  const measured = editor.renderViewport(editorTextWidth, maxEditorCap);
+  const editorRowCount = Math.max(1, Math.min(maxEditorCap, measured.totalWrappedRows));
+  const viewport = editor.renderViewport(editorTextWidth, editorRowCount);
+
+  let remaining = Math.max(0, maxDockRows - chromeBudget - footerBudget - editorRowCount);
+
+  // Interactive `/` slash command palette (up to 6 entries)
+  const slashMatches = opts.slashDismissed === true ? [] : matchSlashCommandEntries(editor.value);
+  const slashLines: string[] = [];
+  if (slashMatches.length > 0 && remaining >= 1) {
+    const pickerMax = Math.min(MAX_SLASH_PICKER_ROWS, remaining);
+    const { slice, startOffset, clampedSelected } = visibleSlashWindow(
+      slashMatches,
+      opts.slashSelectedIndex ?? 0,
+      pickerMax,
+    );
+    const cmdColWidth = Math.max(10, ...slice.map((entry) => entry.cmd.length));
+    for (let i = 0; i < slice.length; i += 1) {
+      const entry = slice[i]!;
+      const isSelected = startOffset + i === clampedSelected;
+      const paddedCmd = entry.cmd.padEnd(cmdColWidth, " ");
+      const marker = isSelected ? theme.sky("❯") : " ";
+      const cmdStyled = isSelected ? theme.bold(theme.bright(paddedCmd)) : theme.text(paddedCmd);
+      const line = `${marker} ${cmdStyled}  ${theme.muted(entry.description)}`;
+      slashLines.push(truncateAnsi(line, safeCols));
+    }
+    remaining -= slashLines.length;
+  }
+
+  // Interactive bordered approval card
+  let approvalLines: string[] = [];
+  if (state.pendingApprovals.length > 0 && remaining >= 1) {
+    const fullCard = renderApprovalCard(
+      state.pendingApprovals,
+      safeCols,
+      theme,
+      opts.approvalSelectedIndex ?? 0,
+    );
+    if (fullCard.length <= remaining) {
+      approvalLines = fullCard;
+      remaining -= approvalLines.length;
+    } else if (remaining >= 1) {
+      const newest = state.pendingApprovals[0]!;
+      approvalLines = [
+        truncateAnsi(`${theme.warn("⚠")} ${theme.bold(theme.warn(sanitizeSingleLine(newest.id)))} ${theme.muted("· 1 Approve / 2 Deny / y / n")}`, safeCols),
+      ];
+      remaining -= approvalLines.length;
+    }
+  }
+
+  // Active streaming reply (clamped so dock never overflows viewport height)
+  const streamingLines: string[] = [];
+  if (state.streamingItem != null && remaining >= 1) {
+    const rendered = formatAssistantBlock(state.streamingItem, safeCols, theme, {
+      expanded: opts.expandedTools ?? state.expandedTools,
+      spinnerFrame: state.spinnerFrame,
+      nowMs,
+    });
+    if (rendered.length <= remaining) {
+      streamingLines.push(...rendered);
+    } else if (remaining >= 2) {
+      streamingLines.push(truncateAnsi(theme.dim("… streaming (earlier lines commit on finish)"), safeCols));
+      streamingLines.push(...rendered.slice(rendered.length - (remaining - 1)));
+    } else {
+      streamingLines.push(rendered[rendered.length - 1]!);
+    }
+  }
+
+  const lines: string[] = [...streamingLines, ...approvalLines, ...slashLines];
+  const composerFirstInputRow = lines.length + (framedComposer ? 1 : 0);
+
+  if (framedComposer) {
+    const badge = state.attachments.length > 0 ? theme.sky(`📎 ${state.attachments.length}`) : "";
+    if (badge.length > 0 && safeCols >= 12) {
+      const titleWidth = visibleWidth(badge);
+      const fillCount = Math.max(0, safeCols - 5 - titleWidth);
+      lines.push(`${theme.border("╭─")} ${badge} ${theme.border(`${"─".repeat(fillCount)}╮`)}`);
+    } else {
+      lines.push(theme.border(`╭${"─".repeat(safeCols - 2)}╮`));
+    }
+    const innerWidth = safeCols - 4;
+    for (let i = 0; i < editorRowCount; i += 1) {
+      const prompt = i === 0 ? `${theme.indigo("›")} ` : "  ";
+      const rowText = stripTerminalEscapes(viewport.rows[i] ?? "");
+      const content = truncateAnsi(`${prompt}${rowText}`, innerWidth);
+      const padded = padRightVisible(content, innerWidth);
+      lines.push(`${theme.border("│")} ${padded} ${theme.border("│")}`);
+    }
+    lines.push(theme.border(`╰${"─".repeat(safeCols - 2)}╯`));
+  } else {
+    for (let i = 0; i < editorRowCount; i += 1) {
+      const prompt = i === 0 ? `${theme.indigo("›")} ` : "  ";
+      const rowText = stripTerminalEscapes(viewport.rows[i] ?? "");
+      lines.push(truncateAnsi(`${prompt}${rowText}`, safeCols));
+    }
+  }
+
+  if (showFooter) {
+    const approvalActive =
+      state.pendingApprovals.length > 0 && editor.value.length === 0 && slashLines.length === 0;
+    lines.push(buildFooterLine(state, safeCols, theme, nowMs, approvalActive));
+  }
+
+  const cursorRow = Math.max(0, Math.min(lines.length - 1, composerFirstInputRow + viewport.cursorRow));
+  const cursorCol = Math.max(1, Math.min(safeCols, inputPrefixWidth + viewport.cursorCol + 1));
+  return { lines, cursorRow, cursorCol };
+}
+
+// ---------------------------------------------------------------------------
+// Interactive driver
+// ---------------------------------------------------------------------------
+
+interface StatusResponse {
+  profile?: unknown;
+  version?: unknown;
+  executionMode?: unknown;
+  models?: unknown;
+  telegramEnabled?: unknown;
+  projects?: unknown;
+  skillsCount?: unknown;
+  mcpCount?: unknown;
+  counts?: unknown;
+  activeTasks?: unknown;
+  pendingApprovals?: unknown;
+}
+
+interface HistoryMessage {
+  id?: number;
+  taskId?: string | null;
+  role: string;
+  source: string;
+  content: string;
+}
+
+function sortApprovalsNewestFirst(records: ApprovalRecord[]): ApprovalRecord[] {
+  return [...records].sort((a, b) => b.createdAt - a.createdAt || b.id.localeCompare(a.id));
+}
+
+function mapPendingToRecord(approval: {
+  approvalId: string;
+  taskId: string | null;
+  preview: string;
+  title: string;
+  createdAt: number;
+}): ApprovalRecord {
+  return {
+    id: approval.approvalId,
+    taskId: approval.taskId ?? "",
+    acpSessionId: null,
+    toolCallId: null,
+    preview: approval.preview || approval.title,
+    status: "pending",
+    resolvedBy: null,
+    createdAt: approval.createdAt,
+    resolvedAt: null,
+  };
+}
+
+function formatHelpText(): string {
+  const lines = [
+    "Keys:",
+    "  Enter send · Shift+Enter / Alt+Enter / Ctrl+J / \\+Enter newline",
+    "  Tab complete slash command · ↑/↓ navigate history, palette, or approval card",
+    "  Ctrl+O toggle tool call details · Alt+Y approve · Alt+N deny",
+    "  Ctrl+C clear draft / exit · Ctrl+D exit · Ctrl+L clear & reprint banner",
+    "Commands:",
+  ];
+  const cmdWidth = Math.max(...TUI_COMMAND_CATALOG.map((e) => e.cmd.length));
+  for (const entry of TUI_COMMAND_CATALOG) {
+    lines.push(`  ${entry.cmd.padEnd(cmdWidth, " ")}  ${entry.description}`);
+  }
+  return lines.join("\n");
+}
+
+function formatHistoryDivider(cols: number, theme: TuiTheme): string {
+  const label = "─── recent history ───";
+  if (cols >= visibleWidth(label)) return theme.dim(label);
+  return truncateAnsi(theme.dim("─".repeat(Math.max(1, cols))), cols);
+}
+
+/**
+ * Runs the inline scrollback Terminal TUI against the authenticated loopback
+ * daemon WS/HTTP API. Enables bracketed paste, Kitty keyboard protocol, and
+ * xterm modifyOtherKeys; never enters alt-screen or enables mouse tracking;
+ * always restores terminal state on exit, signal, or connection failure.
+ */
+export async function runTuiChat(opts: CliChatOptions): Promise<number> {
+  const host = opts.host ?? "127.0.0.1";
+  const input = (opts.input ?? process.stdin) as NodeJS.ReadStream & {
+    setRawMode?: (mode: boolean) => unknown;
+    resume?: () => unknown;
+    pause?: () => unknown;
+    unref?: () => unknown;
+    isRaw?: boolean;
+  };
+  const output = (opts.output ?? process.stdout) as NodeJS.WriteStream;
+  const authHeaders = { authorization: `Bearer ${opts.token}` };
+  const baseDelayMs = opts.reconnectBaseDelayMs ?? 500;
+  const maxReconnectAttempts = opts.maxReconnectAttempts ?? 20;
+  const theme = createTheme(detectColorDepth());
+
+  const editor = new MultiLineEditor();
+  const state: TuiState = {
+    profile: opts.profile ?? "default",
+    version: CLI_VERSION,
+    executionMode: "gated",
+    models: { hub: "", worker: "", judge: "" },
+    skillsCount: 0,
+    mcpCount: 0,
+    projects: [],
+    activeTasks: [],
+    connected: false,
+    reconnecting: false,
+    reconnectDelayMs: null,
+    telegramEnabled: false,
+    counts: {},
+    items: [],
+    pendingApprovals: [],
+    busy: false,
+    activeTool: null,
+    activeToolStartedAtMs: null,
+    spinnerFrame: 0,
+    queuedCount: 0,
+    attachments: [],
+    scrollOffset: 0,
+    expandedTools: false,
+    streamingItem: null,
+  };
+
+  let exitCode = CHAT_EXIT_OK;
+  let terminalEntered = false;
+  let rawModeEnabled = false;
+  let cleanedUp = false;
+  const shutdownAbort = new AbortController();
+  let finishedOnce = false;
+  let intentionalClose = false;
+  let firstConnectFailedMessage: string | null = null;
+
+  let dockCursorRow = 0;
+  let bannerCommitted = false;
+  let historyCommitted = false;
+  let historyFetched = false;
+  let liveItemsCommitted = false;
+  const startupEventBuffer: HubEvent[] = [];
+  let startupTimer: ReturnType<typeof setTimeout> | null = null;
+
+  let slashSelectedIndex = 0;
+  let slashDismissed = false;
+  let approvalSelectedIndex = 0;
+  let lastActiveApprovalId: string | null = null;
+
+  let lastAssistantReply: string | null = null;
+  let lastTurnToolCalls: TuiToolCall[] | null = null;
+
+  let ws: WebSocket | null = null;
+  let lastMessageId = 0;
+  const isFreshMessageId = createMessageDeduper();
+  let connectCount = 0;
+  let reconnectAttempt = 0;
+  let approvalVersion = 0;
+
+  let activeTurnId: number | null = null;
+  let activeTurnItem: Extract<TuiItem, { kind: "assistant" }> | null = null;
+  let activeTurnTrailing: string[] = [];
+  let activeTurnEnding = false;
+  let activeTurnError = "";
+  let turnErrorTimer: ReturnType<typeof setTimeout> | null = null;
+
+  let renderTimer: ReturnType<typeof setTimeout> | null = null;
+  let spinnerTimer: ReturnType<typeof setInterval> | null = null;
+  let statusTimer: ReturnType<typeof setInterval> | null = null;
+  let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+
+  let resolveFinished: () => void = () => {};
+  const finished = new Promise<void>((resolve) => {
+    resolveFinished = resolve;
+  });
+
+  const getSize = (): { cols: number; rows: number } => ({
+    cols: Math.max(1, output.columns || 80),
+    rows: Math.max(1, output.rows || 24),
+  });
+
+  const syncApprovalSelection = (): void => {
+    const activeId = state.pendingApprovals[0]?.id ?? null;
+    if (activeId !== lastActiveApprovalId) {
+      lastActiveApprovalId = activeId;
+      approvalSelectedIndex = 0;
+    }
+  };
+
+  const buildBannerData = (): BannerData => ({
+    profile: state.profile,
+    version: state.version ?? CLI_VERSION,
+    executionMode: state.executionMode ?? "gated",
+    hubModel: state.models?.hub ?? "",
+    workerModel: state.models?.worker ?? "",
+    telegramEnabled: state.telegramEnabled,
+    skillsCount: state.skillsCount ?? 0,
+    mcpCount: state.mcpCount ?? 0,
+    projectsCount: state.projects?.length ?? 0,
+    projectNames: (state.projects ?? []).map((p) => p.slug || p.name),
+    counts: state.counts,
+    activeTasks: state.activeTasks ?? [],
+  });
+
+  const moveDockTopSeq = (): string => {
+    let seq = "";
+    if (dockCursorRow > 0) {
+      const safeUp = Math.min(dockCursorRow, Math.max(0, getSize().rows - 1));
+      if (safeUp > 0) seq += `\x1b[${safeUp}A`;
+    }
+    seq += "\r\x1b[J";
+    return seq;
+  };
+
+  const renderDockFragment = (): { text: string; cursorRow: number } => {
+    const { cols, rows } = getSize();
+    const built = buildDockRows(state, editor, cols, rows, theme, {
+      slashSelectedIndex,
+      slashDismissed,
+      approvalSelectedIndex,
+      expandedTools: state.expandedTools,
+      nowMs: Date.now(),
+    });
+    const up = Math.max(0, built.lines.length - 1 - built.cursorRow);
+    let text = built.lines.join("\n");
+    if (up > 0) text += `\x1b[${up}A`;
+    text += `\x1b[${built.cursorCol}G`;
+    return { text, cursorRow: built.cursorRow };
+  };
+
+  const renderDockNow = (): void => {
+    if (cleanedUp) return;
+    const { text, cursorRow } = renderDockFragment();
+    output.write(`${SYNC_START}${CURSOR_HIDE}${moveDockTopSeq()}${text}${CURSOR_SHOW}${SYNC_END}`);
+    dockCursorRow = cursorRow;
+  };
+
+  const commitLines = (lines: string[]): void => {
+    if (cleanedUp || lines.length === 0) return;
+    const { text, cursorRow } = renderDockFragment();
+    const block = `${lines.join("\n")}\n`;
+    output.write(`${SYNC_START}${CURSOR_HIDE}${moveDockTopSeq()}${block}${text}${CURSOR_SHOW}${SYNC_END}`);
+    dockCursorRow = cursorRow;
+  };
+
+  const commitBanner = (): void => {
+    commitLines([...renderWelcomeBanner(buildBannerData(), getSize().cols, theme), ""]);
+  };
+
+  const scheduleRender = (): void => {
+    if (cleanedUp || renderTimer !== null) return;
+    renderTimer = setTimeout(() => {
+      renderTimer = null;
+      renderDockNow();
+    }, RENDER_COALESCE_MS);
+  };
+
+  const clearAndReprintBanner = (): void => {
+    if (cleanedUp) return;
+    if (turnErrorTimer !== null) {
+      clearTimeout(turnErrorTimer);
+      turnErrorTimer = null;
+    }
+    activeTurnItem = null;
+    activeTurnId = null;
+    activeTurnTrailing = [];
+    activeTurnEnding = false;
+    activeTurnError = "";
+    state.streamingItem = null;
+    state.busy = false;
+    state.activeTool = null;
+    state.activeToolStartedAtMs = null;
+    stopSpinnerTimer();
+    output.write(CLEAR_SCREEN_HOME);
+    dockCursorRow = 0;
+    commitBanner();
+  };
+
+  const redrawScreenPreservingTurn = (): void => {
+    if (cleanedUp) return;
+    output.write(CLEAR_SCREEN_HOME);
+    dockCursorRow = 0;
+    commitBanner();
+  };
+
+  const stopSpinnerTimer = (): void => {
+    if (spinnerTimer !== null) {
+      clearInterval(spinnerTimer);
+      spinnerTimer = null;
+    }
+    state.spinnerFrame = 0;
+  };
+
+  const syncSpinnerTimer = (): void => {
+    if (state.busy && !cleanedUp) {
+      if (spinnerTimer === null) {
+        spinnerTimer = setInterval(() => {
+          state.spinnerFrame = (state.spinnerFrame + 1) % SPINNER_FRAMES.length;
+          scheduleRender();
+        }, SPINNER_INTERVAL_MS);
+      }
+    } else {
+      stopSpinnerTimer();
+    }
+  };
+
+  const recordAssistantReplyIfReal = (msg: { taskId?: string | null; role: string; content: string }): void => {
+    if (msg.role !== "assistant") return;
+    if (isSystemNotice({ taskId: msg.taskId ?? null, content: msg.content })) return;
+    if (msg.content.length > 0) lastAssistantReply = msg.content;
+  };
+
+  const commitHistoryItems = (messages: HistoryMessage[]): void => {
+    if (historyCommitted || cleanedUp) return;
+    const { cols } = getSize();
+    const lines: string[] = [];
+    for (const message of messages) {
+      if (typeof message.id === "number") {
+        if (message.id > lastMessageId) lastMessageId = message.id;
+        if (!isFreshMessageId(message.id)) continue;
+      }
+      if (message.role === "user") {
+        lines.push(...formatUserBlock({ source: message.source, content: message.content }, cols, theme), "");
+      } else if (message.role === "assistant") {
+        if (isSystemNotice({ taskId: message.taskId ?? null, content: message.content })) {
+          lines.push(...formatNoticeBlock(message.content, cols, theme, "system"));
+        } else {
+          recordAssistantReplyIfReal(message);
+          lines.push(...formatAssistantBlock({ content: message.content }, cols, theme), "");
+        }
+      } else {
+        lines.push(...formatNoticeBlock(message.content, cols, theme, "system"));
+      }
+    }
+    if (lines.length > 0) {
+      historyCommitted = true;
+      commitLines([formatHistoryDivider(cols, theme), ...lines]);
+    }
+  };
+
+  const finalizeErroredTurn = (): void => {
+    if (turnErrorTimer !== null) {
+      clearTimeout(turnErrorTimer);
+      turnErrorTimer = null;
+    }
+    if (!activeTurnEnding) return;
+    const nowMs = Date.now();
+    const captured = activeTurnItem;
+    if (captured !== null) {
+      captured.streaming = false;
+      for (const tc of captured.toolCalls ?? []) {
+        if (tc.status !== "done") {
+          tc.status = "done";
+          tc.endedAtMs = tc.endedAtMs ?? nowMs;
+        }
+      }
+      if (captured.toolCalls && captured.toolCalls.length > 0) {
+        lastTurnToolCalls = captured.toolCalls.map((tc) => ({ ...tc }));
+      }
+    }
+    const text =
+      activeTurnTrailing.length > 0 ? activeTurnTrailing.join("\n\n") : activeTurnError;
+    activeTurnItem = null;
+    activeTurnId = null;
+    activeTurnTrailing = [];
+    activeTurnEnding = false;
+    activeTurnError = "";
+    state.streamingItem = null;
+    state.busy = false;
+    state.activeTool = null;
+    state.activeToolStartedAtMs = null;
+    syncSpinnerTimer();
+    if (text.length > 0) {
+      liveItemsCommitted = true;
+      commitLines(formatNoticeBlock(text, getSize().cols, theme, "error"));
+    } else {
+      scheduleRender();
+    }
+  };
+
+  const finish = (): void => {
+    if (finishedOnce) return;
+    finishedOnce = true;
+    resolveFinished();
+  };
+
+  const requestExit = (): void => {
+    if (intentionalClose) {
+      finish();
+      return;
+    }
+    intentionalClose = true;
+    if (reconnectTimer !== null) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+    try {
+      ws?.close(1000, "bye");
+    } catch {
+      // Ignore close errors during shutdown.
+    }
+    finish();
+  };
+
+  const fetchStatus = async (): Promise<void> => {
+    const versionAtStart = approvalVersion;
+    try {
+      const res = await fetch(`http://${host}:${opts.port}/api/status`, {
+        headers: authHeaders,
+        signal: shutdownAbort.signal,
+      });
+      if (!res.ok || cleanedUp) return;
+      const body = (await res.json()) as StatusResponse;
+      if (cleanedUp) return;
+      if (typeof body.profile === "string" && body.profile.length > 0) {
+        state.profile = body.profile;
+      }
+      if (typeof body.version === "string" && body.version.length > 0) {
+        state.version = body.version;
+      }
+      if (typeof body.executionMode === "string" && body.executionMode.length > 0) {
+        state.executionMode = body.executionMode;
+      }
+      if (body.models !== null && typeof body.models === "object") {
+        const m = body.models as Record<string, unknown>;
+        state.models = {
+          hub: typeof m.hub === "string" ? m.hub : "",
+          worker: typeof m.worker === "string" ? m.worker : "",
+          judge: typeof m.judge === "string" ? m.judge : "",
+        };
+      }
+      if (typeof body.telegramEnabled === "boolean") {
+        state.telegramEnabled = body.telegramEnabled;
+      }
+      if (typeof body.skillsCount === "number" && Number.isFinite(body.skillsCount)) {
+        state.skillsCount = body.skillsCount;
+      }
+      if (typeof body.mcpCount === "number" && Number.isFinite(body.mcpCount)) {
+        state.mcpCount = body.mcpCount;
+      }
+      if (Array.isArray(body.projects)) {
+        state.projects = body.projects as Array<{ slug: string; name: string; defaultBranch: string }>;
+      }
+      if (Array.isArray(body.activeTasks)) {
+        state.activeTasks = body.activeTasks as TuiActiveTask[];
+      }
+      if (body.counts !== null && typeof body.counts === "object") {
+        state.counts = body.counts as Partial<Record<TaskStatus, number>>;
+      }
+      if (versionAtStart === approvalVersion && Array.isArray(body.pendingApprovals)) {
+        state.pendingApprovals = sortApprovalsNewestFirst(body.pendingApprovals as ApprovalRecord[]);
+        syncApprovalSelection();
+      }
+      if (bannerCommitted) scheduleRender();
+    } catch {
+      // Best-effort status polling.
+    }
+  };
+
+  let pendingHistoryMessages: HistoryMessage[] = [];
+  const fetchRecentHistory = async (): Promise<void> => {
+    if (historyFetched) return;
+    historyFetched = true;
+    try {
+      const res = await fetch(`http://${host}:${opts.port}/api/messages?tail=1&limit=${INITIAL_HISTORY_LIMIT}`, {
+        headers: authHeaders,
+        signal: shutdownAbort.signal,
+      });
+      if (!res.ok || cleanedUp) return;
+      const body = (await res.json()) as { messages?: HistoryMessage[] };
+      if (cleanedUp) return;
+      const messages = Array.isArray(body.messages) ? body.messages : [];
+      if (!bannerCommitted) {
+        pendingHistoryMessages = messages;
+        return;
+      }
+      // Late response after 400ms fallback: avoid committing stale history underneath live scrollback.
+      if (!liveItemsCommitted) {
+        commitHistoryItems(messages);
+      } else {
+        for (const message of messages) {
+          if (typeof message.id === "number") {
+            if (message.id > lastMessageId) lastMessageId = message.id;
+            isFreshMessageId(message.id);
+          }
+        }
+      }
+    } catch {
+      // Best-effort history fetch.
+    }
+  };
+
+  const resolveApproval = async (allow: boolean, id: string): Promise<void> => {
+    try {
+      const res = await fetch(`http://${host}:${opts.port}/api/approvals/${encodeURIComponent(id)}`, {
+        method: "POST",
+        headers: { ...authHeaders, "content-type": "application/json" },
+        body: JSON.stringify({ allow, source: "cli" }),
+      });
+      if (cleanedUp) return;
+      const { cols } = getSize();
+      if (res.status === 401) {
+        commitLines(formatNoticeBlock("unauthorized: check daemon.token", cols, theme, "error"));
+      } else {
+        const body = (await res.json().catch(() => null)) as { ok?: boolean; reason?: string } | null;
+        if (res.ok && body?.ok === true) {
+          approvalVersion += 1;
+          state.pendingApprovals = state.pendingApprovals.filter((a) => a.id !== id);
+          syncApprovalSelection();
+          commitLines(
+            formatNoticeBlock(allow ? `✓ approved ${id}` : `✕ denied ${id}`, cols, theme, "system"),
+          );
+          void fetchStatus();
+        } else if (body?.reason === "already_resolved") {
+          approvalVersion += 1;
+          state.pendingApprovals = state.pendingApprovals.filter((a) => a.id !== id);
+          syncApprovalSelection();
+          commitLines(formatNoticeBlock("already resolved", cols, theme, "system"));
+        } else {
+          commitLines(formatNoticeBlock("unknown approval id", cols, theme, "system"));
+        }
+      }
+    } catch {
+      if (!cleanedUp) {
+        commitLines(formatNoticeBlock("approval request failed", getSize().cols, theme, "error"));
+      }
+    }
+  };
+
+  const sendFrame = (frame: unknown): boolean => {
+    if (ws === null || ws.readyState !== WebSocket.OPEN) {
+      commitLines(formatNoticeBlock("(not connected)", getSize().cols, theme, "error"));
+      return false;
+    }
+    try {
+      ws.send(JSON.stringify(frame));
+      return true;
+    } catch {
+      commitLines(formatNoticeBlock("(send failed: connection closed)", getSize().cols, theme, "error"));
+      return false;
+    }
+  };
+
+  const sendStagedMessage = (content: string): void => {
+    if (ws === null || ws.readyState !== WebSocket.OPEN) {
+      commitLines(formatNoticeBlock("(not connected)", getSize().cols, theme, "error"));
+      return;
+    }
+    const attachments = [...state.attachments];
+    if (
+      !sendFrame({
+        type: "message",
+        content,
+        ...(attachments.length > 0 ? { attachments } : {}),
+      })
+    ) {
+      return;
+    }
+    state.attachments.length = 0;
+    const files = attachments.map((a) => a.path);
+    liveItemsCommitted = true;
+    commitLines([
+      ...formatUserBlock(
+        { source: "cli", content, ...(files.length > 0 ? { files } : {}) },
+        getSize().cols,
+        theme,
+      ),
+      "",
+    ]);
+  };
+
+  const handleLocalTasks = async (): Promise<void> => {
+    try {
+      const res = await fetch(`http://${host}:${opts.port}/api/tasks`, { headers: authHeaders });
+      if (cleanedUp) return;
+      if (!res.ok) {
+        commitLines(formatNoticeBlock(`failed to load tasks (HTTP ${res.status})`, getSize().cols, theme, "error"));
+        return;
+      }
+      const body = (await res.json()) as { tasks?: TaskRecord[] };
+      const tasks = Array.isArray(body.tasks) ? body.tasks : [];
+      liveItemsCommitted = true;
+      commitLines([...renderTasksCard(tasks, getSize().cols, theme), ""]);
+    } catch {
+      if (!cleanedUp) {
+        commitLines(formatNoticeBlock("failed to load tasks", getSize().cols, theme, "error"));
+      }
+    }
+  };
+
+  const handleLocalUi = async (): Promise<void> => {
+    const baseUrl = `http://${host}:${opts.port}/`;
+    const launchUrl = `${baseUrl}#token=${encodeURIComponent(opts.token)}`;
+    let opened = false;
+    if (opts.openUrl !== undefined) {
+      try {
+        opened = await opts.openUrl(launchUrl);
+      } catch {
+        opened = false;
+      }
+    }
+    if (cleanedUp) return;
+    liveItemsCommitted = true;
+    commitLines(
+      formatNoticeBlock(
+        opened ? `✓ Opened Web UI: ${baseUrl}` : `Web UI: ${baseUrl} (could not open browser)`,
+        getSize().cols,
+        theme,
+        "system",
+      ),
+    );
+  };
+
+  const handleLocalStatus = async (): Promise<void> => {
+    await fetchStatus();
+    if (cleanedUp) return;
+    liveItemsCommitted = true;
+    commitBanner();
+  };
+
+  const handleLocalCopy = async (): Promise<void> => {
+    if (lastAssistantReply === null || lastAssistantReply.length === 0) {
+      commitLines(formatNoticeBlock("nothing to copy yet", getSize().cols, theme, "system"));
+      return;
+    }
+    let copied = false;
+    if (opts.copyText !== undefined) {
+      try {
+        copied = await opts.copyText(lastAssistantReply);
+      } catch {
+        copied = false;
+      }
+    }
+    if (cleanedUp) return;
+    liveItemsCommitted = true;
+    commitLines(
+      formatNoticeBlock(
+        copied
+          ? `✓ Copied last reply (${lastAssistantReply.length} chars)`
+          : "could not copy to clipboard",
+        getSize().cols,
+        theme,
+        copied ? "system" : "error",
+      ),
+    );
+  };
+
+  const submitDraft = async (): Promise<void> => {
+    slashDismissed = false;
+    slashSelectedIndex = 0;
+    const raw = editor.submit();
+    if (raw.length === 0) {
+      if (state.attachments.length > 0) {
+        sendStagedMessage("");
+      } else {
+        scheduleRender();
+      }
+      return;
+    }
+
+    const parsed = parseChatInput(raw);
+    switch (parsed.kind) {
+      case "empty":
+        if (state.attachments.length > 0) sendStagedMessage("");
+        break;
+      case "exit":
+        requestExit();
+        return;
+      case "approval_usage": {
+        const head = (raw.trim().split(/\s+/)[0] ?? "").toLowerCase();
+        const allow = head === "/approve" || head === "/a";
+        const targetId = state.pendingApprovals[0]?.id;
+        if (targetId !== undefined) {
+          await resolveApproval(allow, targetId);
+        } else {
+          commitLines(
+            formatNoticeBlock(
+              "no pending approvals (usage: /approve <id> | /deny <id>)",
+              getSize().cols,
+              theme,
+              "system",
+            ),
+          );
+        }
+        break;
+      }
+      case "approval":
+        await resolveApproval(parsed.allow, parsed.id);
+        break;
+      case "attach_usage":
+        commitLines(formatNoticeBlock("usage: /attach <path>", getSize().cols, theme, "system"));
+        break;
+      case "attach": {
+        try {
+          const filePath = path.resolve(parsed.path);
+          const check = checkDeliverableFile(filePath, DEFAULT_MAX_ATTACHMENT_BYTES);
+          const attachment = check.ok ? describeAttachment(filePath) : null;
+          if (attachment === null) {
+            commitLines(
+              formatNoticeBlock(
+                `${check.ok ? "not a regular file" : check.reason}: ${filePath}`,
+                getSize().cols,
+                theme,
+                "error",
+              ),
+            );
+          } else {
+            state.attachments.push(attachment);
+            commitLines(
+              formatNoticeBlock(
+                `📎 staged: ${filePath} (${attachment.mimeType}, ${formatBytes(attachment.bytes)})`,
+                getSize().cols,
+                theme,
+                "system",
+              ),
+            );
+          }
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          commitLines(formatNoticeBlock(`attach failed: ${msg}`, getSize().cols, theme, "error"));
+        }
+        break;
+      }
+      case "command": {
+        const lower = parsed.command.trim().toLowerCase();
+        if (lower === "/clear") {
+          clearAndReprintBanner();
+          break;
+        }
+        if (lower === "/help") {
+          liveItemsCommitted = true;
+          commitLines([...formatNoticeBlock(formatHelpText(), getSize().cols, theme, "system"), ""]);
+          break;
+        }
+        if (lower === "/tasks") {
+          await handleLocalTasks();
+          break;
+        }
+        if (lower === "/ui") {
+          await handleLocalUi();
+          break;
+        }
+        if (lower === "/status") {
+          await handleLocalStatus();
+          break;
+        }
+        if (lower === "/copy") {
+          await handleLocalCopy();
+          break;
+        }
+        sendFrame({ type: "command", command: parsed.command });
+        break;
+      }
+      case "message":
+        sendStagedMessage(parsed.content);
+        break;
+    }
+  };
+
+  const applyHubEvent = (event: HubEvent): void => {
+    if (activeTurnEnding && event.type !== "message" && event.type !== "turn_error") {
+      finalizeErroredTurn();
+    }
+
+    switch (event.type) {
+      case "message": {
+        const message = event.message as HistoryMessage & { id?: unknown };
+        const id = message.id;
+        if (typeof id === "number") {
+          if (id > lastMessageId) lastMessageId = id;
+          if (!isFreshMessageId(id)) return;
+        }
+        if (message.role === "user") {
+          liveItemsCommitted = true;
+          commitLines([
+            ...formatUserBlock(
+              {
+                source: message.source,
+                content: message.content,
+                ...(event.files && event.files.length > 0 ? { files: event.files } : {}),
+              },
+              getSize().cols,
+              theme,
+            ),
+            "",
+          ]);
+        } else if (activeTurnItem !== null && (activeTurnEnding || message.role === "assistant")) {
+          activeTurnTrailing.push(message.content);
+          recordAssistantReplyIfReal(message);
+        } else if (message.role === "assistant") {
+          liveItemsCommitted = true;
+          if (isSystemNotice({ taskId: message.taskId ?? null, content: message.content })) {
+            commitLines(formatNoticeBlock(message.content, getSize().cols, theme, "system"));
+            void fetchStatus();
+          } else {
+            recordAssistantReplyIfReal(message);
+            commitLines([...formatAssistantBlock({ content: message.content }, getSize().cols, theme), ""]);
+          }
+        } else {
+          liveItemsCommitted = true;
+          commitLines(formatNoticeBlock(message.content, getSize().cols, theme, "system"));
+        }
+        return;
+      }
+      case "turn_started": {
+        state.busy = true;
+        state.activeTool = null;
+        state.activeToolStartedAtMs = null;
+        activeTurnId = event.turnId;
+        activeTurnTrailing = [];
+        activeTurnEnding = false;
+        activeTurnError = "";
+        activeTurnItem = { kind: "assistant", content: "", streaming: true, toolCalls: [] };
+        state.streamingItem = activeTurnItem;
+        syncSpinnerTimer();
+        break;
+      }
+      case "turn_text_delta": {
+        if (activeTurnItem === null || event.turnId !== activeTurnId) break;
+        const nowMs = Date.now();
+        for (const tc of activeTurnItem.toolCalls ?? []) {
+          if (tc.status !== "done") {
+            tc.status = "done";
+            tc.endedAtMs = tc.endedAtMs ?? nowMs;
+          }
+        }
+        state.activeTool = null;
+        state.activeToolStartedAtMs = null;
+        activeTurnItem.content += event.text;
+        break;
+      }
+      case "turn_tool_call": {
+        const nowMs = Date.now();
+        const summary = formatToolCallSummary(event.toolCall);
+        const rawStatus = (event.toolCall.status ?? "").toLowerCase();
+        const status: "active" | "done" = DONE_TOOL_STATUSES.has(rawStatus) ? "done" : "active";
+        if (activeTurnItem !== null && event.turnId === activeTurnId) {
+          const calls = activeTurnItem.toolCalls ?? (activeTurnItem.toolCalls = []);
+          const existing =
+            event.toolCall.toolCallId.length > 0
+              ? calls.find((c) => c.id === event.toolCall.toolCallId)
+              : undefined;
+          if (existing !== undefined) {
+            if (summary.length > 0) existing.summary = summary;
+            existing.status = status;
+            if (status === "done" && existing.endedAtMs === undefined) {
+              existing.endedAtMs = nowMs;
+            }
+          } else {
+            calls.push({
+              id: event.toolCall.toolCallId,
+              summary,
+              status,
+              startedAtMs: nowMs,
+              ...(status === "done" ? { endedAtMs: nowMs } : {}),
+            });
+          }
+          if (status === "active") {
+            state.activeTool = summary;
+            state.activeToolStartedAtMs = existing?.startedAtMs ?? nowMs;
+          } else if (state.activeTool === summary) {
+            state.activeTool = null;
+            state.activeToolStartedAtMs = null;
+          }
+        } else {
+          liveItemsCommitted = true;
+          commitLines(formatNoticeBlock(`▶ ${summary}`, getSize().cols, theme, "system"));
+          return;
+        }
+        break;
+      }
+      case "turn_completed": {
+        if (activeTurnItem !== null && event.turnId !== activeTurnId) break;
+        const nowMs = Date.now();
+        const captured = activeTurnItem;
+        const capturedTrailing = activeTurnTrailing;
+        activeTurnItem = null;
+        activeTurnId = null;
+        activeTurnTrailing = [];
+        state.streamingItem = null;
+        state.busy = false;
+        state.activeTool = null;
+        state.activeToolStartedAtMs = null;
+        state.queuedCount = Math.max(0, state.queuedCount - 1);
+        syncSpinnerTimer();
+
+        if (captured !== null) {
+          captured.streaming = false;
+          for (const tc of captured.toolCalls ?? []) {
+            if (tc.status !== "done") {
+              tc.status = "done";
+              tc.endedAtMs = tc.endedAtMs ?? nowMs;
+            }
+          }
+          if (captured.toolCalls && captured.toolCalls.length > 0) {
+            lastTurnToolCalls = captured.toolCalls.map((tc) => ({ ...tc }));
+          }
+          const finalText = event.text.length > 0 ? event.text : captured.content;
+          if (finalText.length > 0) lastAssistantReply = finalText;
+          const blockLines = formatAssistantBlock(
+            {
+              content: finalText,
+              streaming: false,
+              toolCalls: captured.toolCalls,
+              files: event.files,
+            },
+            getSize().cols,
+            theme,
+            { expanded: state.expandedTools, nowMs },
+          );
+          const extraNotices: string[] = [];
+          for (const entry of capturedTrailing) {
+            if (entry === finalText) continue;
+            extraNotices.push(...formatNoticeBlock(entry, getSize().cols, theme, "system"));
+          }
+          if (blockLines.length > 0 || extraNotices.length > 0) {
+            liveItemsCommitted = true;
+            commitLines([
+              ...blockLines,
+              ...(blockLines.length > 0 ? [""] : []),
+              ...extraNotices,
+            ]);
+          }
+        }
+        void fetchStatus();
+        return;
+      }
+      case "turn_error": {
+        if (activeTurnItem === null || event.turnId !== activeTurnId || activeTurnEnding) break;
+        activeTurnEnding = true;
+        activeTurnError = event.message;
+        turnErrorTimer = setTimeout(() => {
+          turnErrorTimer = null;
+          finalizeErroredTurn();
+        }, TRAILING_GRACE_MS);
+        void fetchStatus();
+        break;
+      }
+      case "approval_needed": {
+        approvalVersion += 1;
+        const rec = mapPendingToRecord(event.approval);
+        state.pendingApprovals = [
+          rec,
+          ...state.pendingApprovals.filter((a) => a.id !== rec.id),
+        ];
+        syncApprovalSelection();
+        void fetchStatus();
+        break;
+      }
+      case "stopped": {
+        const nowMs = Date.now();
+        if (activeTurnItem !== null) {
+          activeTurnItem.streaming = false;
+          for (const tc of activeTurnItem.toolCalls ?? []) {
+            if (tc.status !== "done") {
+              tc.status = "done";
+              tc.endedAtMs = tc.endedAtMs ?? nowMs;
+            }
+          }
+        }
+        activeTurnItem = null;
+        activeTurnId = null;
+        activeTurnTrailing = [];
+        activeTurnEnding = false;
+        if (turnErrorTimer !== null) {
+          clearTimeout(turnErrorTimer);
+          turnErrorTimer = null;
+        }
+        state.streamingItem = null;
+        state.busy = false;
+        state.activeTool = null;
+        state.activeToolStartedAtMs = null;
+        state.queuedCount = 0;
+        syncSpinnerTimer();
+        liveItemsCommitted = true;
+        commitLines(formatNoticeBlock(`⏸ stopped (dropped ${event.droppedQueued} queued)`, getSize().cols, theme, "system"));
+        return;
+      }
+      case "session_reset":
+        liveItemsCommitted = true;
+        commitLines(formatNoticeBlock("↺ hub session reset", getSize().cols, theme, "system"));
+        return;
+      case "session_reaped":
+        liveItemsCommitted = true;
+        commitLines(formatNoticeBlock("(hub ACP session reaped after idle)", getSize().cols, theme, "system"));
+        return;
+      case "usage":
+        return;
+    }
+    scheduleRender();
+  };
+
+  const handleHubEvent = (event: HubEvent): void => {
+    if (!bannerCommitted) {
+      startupEventBuffer.push(event);
+      return;
+    }
+    applyHubEvent(event);
+  };
+
+  const completeStartupBanner = (): void => {
+    if (bannerCommitted || cleanedUp) return;
+    if (startupTimer !== null) {
+      clearTimeout(startupTimer);
+      startupTimer = null;
+    }
+    bannerCommitted = true;
+    commitBanner();
+    if (pendingHistoryMessages.length > 0) {
+      const batch = pendingHistoryMessages;
+      pendingHistoryMessages = [];
+      commitHistoryItems(batch);
+    }
+    if (startupEventBuffer.length > 0) {
+      const buffered = startupEventBuffer.splice(0);
+      for (const ev of buffered) applyHubEvent(ev);
+    }
+    scheduleRender();
+  };
+
+  const handleKey = (key: TuiKey): void => {
+    const slashMatches = slashDismissed ? [] : matchSlashCommandEntries(editor.value);
+    const slashOpen = slashMatches.length > 0;
+    const approvalCardInteractive =
+      state.pendingApprovals.length > 0 && editor.value.length === 0 && !slashOpen;
+
+    // 1. Interactive bordered approval card shortcuts when composer is empty.
+    if (approvalCardInteractive) {
+      const targetId = state.pendingApprovals[0]!.id;
+      if (key.type === "up" || key.type === "down") {
+        approvalSelectedIndex = approvalSelectedIndex === 0 ? 1 : 0;
+        scheduleRender();
+        return;
+      }
+      if (key.type === "enter") {
+        void resolveApproval(approvalSelectedIndex === 0, targetId);
+        return;
+      }
+      if (key.type === "escape") {
+        void resolveApproval(false, targetId);
+        return;
+      }
+      if (key.type === "text" && key.text.length === 1) {
+        if (key.text === "1" || key.text === "y" || key.text === "Y") {
+          void resolveApproval(true, targetId);
+          return;
+        }
+        if (key.text === "2" || key.text === "n" || key.text === "N") {
+          void resolveApproval(false, targetId);
+          return;
+        }
+      }
+    }
+
+    // 2. Interactive `/` slash command palette shortcuts.
+    if (slashOpen) {
+      const count = slashMatches.length;
+      if (key.type === "up") {
+        slashSelectedIndex = (slashSelectedIndex - 1 + count) % count;
+        scheduleRender();
+        return;
+      }
+      if (key.type === "down") {
+        slashSelectedIndex = (slashSelectedIndex + 1) % count;
+        scheduleRender();
+        return;
+      }
+      if (key.type === "escape") {
+        slashDismissed = true;
+        scheduleRender();
+        return;
+      }
+      if (key.type === "tab") {
+        const clamped = ((slashSelectedIndex % count) + count) % count;
+        const selected = slashMatches[clamped]!;
+        if (count === 1) {
+          editor.setValue(selected.needsArgs ? `${selected.cmd} ` : selected.cmd);
+        } else {
+          const common = longestCommonPrefix(slashMatches.map((entry) => entry.cmd));
+          if (common.length > editor.value.length) {
+            editor.setValue(common);
+          } else {
+            editor.setValue(selected.needsArgs ? `${selected.cmd} ` : selected.cmd);
+          }
+        }
+        slashSelectedIndex = 0;
+        scheduleRender();
+        return;
+      }
+      if (key.type === "enter") {
+        const clamped = ((slashSelectedIndex % count) + count) % count;
+        const selected = slashMatches[clamped]!;
+        if (selected.needsArgs) {
+          editor.setValue(`${selected.cmd} `);
+          slashSelectedIndex = 0;
+          scheduleRender();
+          return;
+        }
+        editor.setValue(selected.cmd);
+        void submitDraft().catch((err: unknown) => {
+          if (cleanedUp) return;
+          const msg = err instanceof Error ? err.message : String(err);
+          commitLines(formatNoticeBlock(msg, getSize().cols, theme, "error"));
+        });
+        return;
+      }
+    }
+
+    switch (key.type) {
+      case "paste":
+      case "text":
+        editor.insertText(key.text);
+        slashDismissed = false;
+        slashSelectedIndex = 0;
+        scheduleRender();
+        break;
+      case "newline":
+        editor.insertNewline();
+        slashDismissed = false;
+        scheduleRender();
+        break;
+      case "backspace":
+        editor.backspace();
+        slashDismissed = false;
+        slashSelectedIndex = 0;
+        scheduleRender();
+        break;
+      case "delete":
+        editor.deleteForward();
+        slashDismissed = false;
+        slashSelectedIndex = 0;
+        scheduleRender();
+        break;
+      case "left":
+        editor.moveLeft();
+        scheduleRender();
+        break;
+      case "right":
+        editor.moveRight();
+        scheduleRender();
+        break;
+      case "home":
+        editor.moveHome();
+        scheduleRender();
+        break;
+      case "end":
+        editor.moveEnd();
+        scheduleRender();
+        break;
+      case "up":
+        editor.moveUp();
+        scheduleRender();
+        break;
+      case "down":
+        editor.moveDown();
+        scheduleRender();
+        break;
+      case "tab":
+      case "page_up":
+      case "page_down":
+      case "escape":
+        break;
+      case "alt":
+        if (key.key === "y") {
+          const id = state.pendingApprovals[0]?.id;
+          if (id !== undefined) void resolveApproval(true, id);
+        } else if (key.key === "n") {
+          const id = state.pendingApprovals[0]?.id;
+          if (id !== undefined) void resolveApproval(false, id);
+        }
+        break;
+      case "ctrl":
+        if (key.key === "a") {
+          editor.moveHome();
+          scheduleRender();
+        } else if (key.key === "e") {
+          editor.moveEnd();
+          scheduleRender();
+        } else if (key.key === "k") {
+          editor.killToEnd();
+          slashDismissed = false;
+          scheduleRender();
+        } else if (key.key === "u") {
+          editor.clearLine();
+          slashDismissed = false;
+          slashSelectedIndex = 0;
+          scheduleRender();
+        } else if (key.key === "w") {
+          editor.deleteWordLeft();
+          slashDismissed = false;
+          slashSelectedIndex = 0;
+          scheduleRender();
+        } else if (key.key === "o") {
+          state.expandedTools = !state.expandedTools;
+          if (lastTurnToolCalls !== null && lastTurnToolCalls.length > 0) {
+            liveItemsCommitted = true;
+            if (state.expandedTools) {
+              commitLines([
+                ...formatToolTree(lastTurnToolCalls, getSize().cols, theme, {
+                  expanded: true,
+                  streaming: false,
+                  nowMs: Date.now(),
+                }),
+                "",
+              ]);
+            } else {
+              commitLines(
+                formatNoticeBlock("tool details collapsed (Ctrl+O to expand)", getSize().cols, theme, "system"),
+              );
+            }
+          } else {
+            scheduleRender();
+          }
+        } else if (key.key === "l") {
+          redrawScreenPreservingTurn();
+        } else if (key.key === "c") {
+          if (!editor.isEmpty) {
+            editor.clear();
+            slashDismissed = false;
+            slashSelectedIndex = 0;
+            scheduleRender();
+          } else {
+            requestExit();
+          }
+        } else if (key.key === "d") {
+          if (editor.isEmpty) requestExit();
+        }
+        break;
+      case "enter":
+        if (editor.trailingBackslashesBeforeCursor() % 2 === 1) {
+          editor.backspace();
+          editor.insertNewline();
+          slashDismissed = false;
+          scheduleRender();
+          break;
+        }
+        void submitDraft().catch((err: unknown) => {
+          if (cleanedUp) return;
+          const msg = err instanceof Error ? err.message : String(err);
+          commitLines(formatNoticeBlock(msg, getSize().cols, theme, "error"));
+        });
+        break;
+    }
+  };
+
+  const parser = createKeyParser(handleKey);
+
+  const scheduleReconnect = (): void => {
+    if (finishedOnce || intentionalClose || cleanedUp) return;
+    state.connected = false;
+    if (reconnectAttempt >= maxReconnectAttempts) {
+      state.reconnecting = false;
+      state.reconnectDelayMs = null;
+      exitCode = CHAT_EXIT_DISCONNECTED;
+      finish();
+      return;
+    }
+    const delay = nextReconnectDelayMs(reconnectAttempt, baseDelayMs);
+    reconnectAttempt += 1;
+    state.reconnecting = true;
+    state.reconnectDelayMs = delay;
+    scheduleRender();
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = null;
+      if (finishedOnce || intentionalClose || cleanedUp) return;
+      openSocket(lastMessageId);
+    }, delay);
+  };
+
+  const failFirstConnect = (): void => {
+    if (finishedOnce) return;
+    firstConnectFailedMessage = `Cannot connect to ws://${host}:${opts.port} — is \`herald daemon\` running?\n`;
+    exitCode = CHAT_EXIT_DISCONNECTED;
+    finish();
+  };
+
+  const openSocket = (after: number | null): void => {
+    connectCount += 1;
+    const isFirstConnect = connectCount === 1;
+    const wsPath = after === null ? "/ws" : `/ws?after=${after}`;
+    const sock = new WebSocket(`ws://${host}:${opts.port}${wsPath}`, { headers: authHeaders });
+    ws = sock;
+    let errored = false;
+    let opened = false;
+
+    sock.onopen = () => {
+      opened = true;
+      reconnectAttempt = 0;
+      state.connected = true;
+      state.reconnecting = false;
+      state.reconnectDelayMs = null;
+      if (isFirstConnect) {
+        startupTimer = setTimeout(() => {
+          startupTimer = null;
+          completeStartupBanner();
+        }, STARTUP_FALLBACK_MS);
+        void Promise.allSettled([fetchStatus(), fetchRecentHistory()]).then(() => {
+          completeStartupBanner();
+        });
+      } else {
+        scheduleRender();
+        void fetchStatus();
+      }
+    };
+
+    sock.onmessage = (ev: MessageEvent) => {
+      let frame: { type?: unknown; event?: unknown; result?: unknown; error?: unknown };
+      try {
+        frame = JSON.parse(typeof ev.data === "string" ? ev.data : String(ev.data)) as typeof frame;
+      } catch {
+        return;
+      }
+      if (frame.type === "event") {
+        handleHubEvent(frame.event as HubEvent);
+      } else if (frame.type === "result") {
+        const result = frame.result as HandleResult;
+        if (!result.ok && result.reason === "idle") {
+          commitLines(formatNoticeBlock("nothing to stop.", getSize().cols, theme, "system"));
+        } else if (result.ok && typeof result.queued === "number") {
+          state.queuedCount = Math.max(0, result.queued - 1);
+          scheduleRender();
+        }
+      } else if (frame.type === "error") {
+        commitLines(
+          formatNoticeBlock(
+            typeof frame.error === "string" ? frame.error : String(frame.error),
+            getSize().cols,
+            theme,
+            "error",
+          ),
+        );
+      }
+    };
+
+    sock.onerror = () => {
+      if (intentionalClose || cleanedUp || ws !== sock) return;
+      errored = true;
+      if (isFirstConnect && !opened) {
+        failFirstConnect();
+        return;
+      }
+      scheduleReconnect();
+    };
+
+    sock.onclose = () => {
+      if (ws !== sock) return;
+      if (intentionalClose) {
+        finish();
+        return;
+      }
+      if (cleanedUp || errored) return;
+      if (isFirstConnect && !opened) {
+        failFirstConnect();
+        return;
+      }
+      scheduleReconnect();
+    };
+  };
+
+  const onData = (chunk: Buffer | string): void => {
+    parser.feed(chunk);
+  };
+
+  const onInputEnd = (): void => {
+    parser.flush();
+    requestExit();
+  };
+
+  const onResize = (): void => {
+    renderDockNow();
+  };
+
+  const onSignal = (): void => {
+    requestExit();
+  };
+
+  const cleanup = (): void => {
+    if (cleanedUp) return;
+    cleanedUp = true;
+    shutdownAbort.abort();
+
+    if (startupTimer !== null) {
+      clearTimeout(startupTimer);
+      startupTimer = null;
+    }
+    if (renderTimer !== null) {
+      clearTimeout(renderTimer);
+      renderTimer = null;
+    }
+    if (statusTimer !== null) {
+      clearInterval(statusTimer);
+      statusTimer = null;
+    }
+    if (reconnectTimer !== null) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+    if (turnErrorTimer !== null) {
+      clearTimeout(turnErrorTimer);
+      turnErrorTimer = null;
+    }
+    stopSpinnerTimer();
+    parser.dispose();
+
+    input.off?.("data", onData);
+    input.off?.("end", onInputEnd);
+    input.off?.("close", onInputEnd);
+    output.off?.("resize", onResize);
+    process.off("SIGINT", onSignal);
+    process.off("SIGTERM", onSignal);
+
+    try {
+      ws?.close(1000, "closed");
+    } catch {
+      // Already closed.
+    }
+    ws = null;
+
+    if (rawModeEnabled) {
+      rawModeEnabled = false;
+      try {
+        input.setRawMode?.(false);
+      } catch {
+        // Stream may already be destroyed.
+      }
+    }
+    try {
+      input.pause?.();
+      input.unref?.();
+    } catch {
+      // Stream may already be destroyed.
+    }
+    if (terminalEntered) {
+      terminalEntered = false;
+      try {
+        let exitSeq = `${SYNC_START}${CURSOR_HIDE}${moveDockTopSeq()}`;
+        if (state.streamingItem !== null && state.streamingItem !== undefined && state.streamingItem.content.length > 0) {
+          exitSeq += `${formatAssistantBlock({ ...state.streamingItem, streaming: false }, getSize().cols, theme).join("\n")}\n`;
+        }
+        exitSeq += `${KITTY_KEYBOARD_DISABLE}${MODIFY_OTHER_KEYS_DISABLE}${BRACKETED_PASTE_DISABLE}${CURSOR_SHOW}${SYNC_END}`;
+        output.write(exitSeq);
+      } catch {
+        // Output may already be closed.
+      }
+    }
+    if (firstConnectFailedMessage !== null) {
+      try {
+        output.write(firstConnectFailedMessage);
+      } catch {
+        // Ignore write errors during shutdown.
+      }
+    }
+  };
+
+  try {
+    output.write(`${BRACKETED_PASTE_ENABLE}${KITTY_KEYBOARD_ENABLE}${MODIFY_OTHER_KEYS_ENABLE}`);
+    terminalEntered = true;
+    if (typeof input.setRawMode === "function") {
+      input.setRawMode(true);
+      rawModeEnabled = true;
+    }
+    input.resume?.();
+
+    input.on("data", onData);
+    input.on("end", onInputEnd);
+    input.on("close", onInputEnd);
+    output.on?.("resize", onResize);
+    process.on("SIGINT", onSignal);
+    process.on("SIGTERM", onSignal);
+
+    statusTimer = setInterval(() => {
+      void fetchStatus();
+    }, STATUS_POLL_INTERVAL_MS);
+
+    renderDockNow();
+    openSocket(null);
+    await finished;
+  } finally {
+    cleanup();
+  }
+
+  return exitCode;
+}

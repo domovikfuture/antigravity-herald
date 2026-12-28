@@ -1,0 +1,1228 @@
+// Unit and lifecycle tests for the inline scrollback Terminal TUI (src/channels/tui.ts).
+
+import { describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { PassThrough } from "node:stream";
+import { openDatabase } from "../src/db";
+import { appConfigSchema } from "../src/config";
+import { HubOrchestrator } from "../src/hub/orchestrator";
+import {
+  appendMessage,
+  createApprovalRecord,
+  createTask,
+  getApprovalRecord,
+  resolveApprovalRecord,
+  type ApprovalRecord,
+} from "../src/kanban/state";
+import { startWsServer, type WsServerHandle } from "../src/channels/ws-server";
+import type { AgentRunner, StartSessionResult } from "../src/acp/runner";
+import { MultiLineEditor } from "../src/channels/tui-editor";
+import { CHAT_EXIT_DISCONNECTED, CHAT_EXIT_OK, runCliChat } from "../src/channels/cli-chat";
+import { createTheme } from "../src/channels/tui-theme";
+import { runCli } from "../src/cli";
+import {
+  TUI_COMMAND_CATALOG,
+  TUI_SLASH_COMMANDS,
+  buildDockRows,
+  formatAssistantBlock,
+  formatNoticeBlock,
+  formatToolTree,
+  formatUserBlock,
+  matchSlashCommandEntries,
+  matchSlashCommands,
+  renderApprovalCard,
+  renderMarkdownLines,
+  runTuiChat,
+  stripTerminalEscapes,
+  visibleWidth,
+  wrapAnsiLine,
+  type TuiState,
+} from "../src/channels/tui";
+
+// eslint-disable-next-line no-control-regex
+const ANSI_RE = /\x1b\[[0-9;?<>=]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
+
+function stripAnsi(s: string): string {
+  return s.replace(ANSI_RE, "");
+}
+
+const plainTheme = createTheme("none");
+const trueTheme = createTheme("truecolor");
+
+function makeState(overrides: Partial<TuiState> = {}): TuiState {
+  return {
+    profile: "demo-profile",
+    version: "0.2.2",
+    executionMode: "gated",
+    models: { hub: "gemini-4-hydrogen-low", worker: "gemini-4-argon-medium", judge: "gemini-4-argon-low" },
+    skillsCount: 4,
+    projects: [{ slug: "demo", name: "demo", defaultBranch: "main" }],
+    activeTasks: [],
+    connected: true,
+    reconnecting: false,
+    reconnectDelayMs: null,
+    telegramEnabled: true,
+    counts: { in_progress: 2, ready: 3, done: 5 },
+    items: [],
+    pendingApprovals: [],
+    busy: false,
+    activeTool: null,
+    activeToolStartedAtMs: null,
+    spinnerFrame: 0,
+    queuedCount: 0,
+    attachments: [],
+    scrollOffset: 0,
+    expandedTools: false,
+    streamingItem: null,
+    ...overrides,
+  };
+}
+
+function makeApproval(overrides: Partial<ApprovalRecord> = {}): ApprovalRecord {
+  return {
+    id: "ap_999",
+    taskId: "t_42",
+    acpSessionId: null,
+    toolCallId: null,
+    preview: "rm -rf /tmp/test-output",
+    status: "pending",
+    resolvedBy: null,
+    createdAt: 1000,
+    resolvedAt: null,
+    ...overrides,
+  };
+}
+
+interface FakeTtyInput extends PassThrough {
+  isTTY: boolean;
+  isRaw: boolean;
+  rawCalls: boolean[];
+  pauseCalls: number;
+  unrefCalls: number;
+  setRawMode: (mode: boolean) => FakeTtyInput;
+  unref: () => FakeTtyInput;
+}
+
+interface FakeTtyOutput extends PassThrough {
+  isTTY: boolean;
+  columns: number;
+  rows: number;
+}
+
+function createFakeTty(cols = 80, rows = 24): {
+  input: FakeTtyInput;
+  output: FakeTtyOutput;
+  getOutput: () => string;
+} {
+  const input = new PassThrough() as FakeTtyInput;
+  input.isTTY = true;
+  input.isRaw = false;
+  input.rawCalls = [];
+  input.pauseCalls = 0;
+  input.unrefCalls = 0;
+  input.setRawMode = (mode: boolean) => {
+    input.isRaw = mode;
+    input.rawCalls.push(mode);
+    return input;
+  };
+  const origPause = input.pause.bind(input);
+  input.pause = () => {
+    input.pauseCalls += 1;
+    return origPause();
+  };
+  input.unref = () => {
+    input.unrefCalls += 1;
+    return input;
+  };
+
+  const output = new PassThrough() as FakeTtyOutput;
+  output.isTTY = true;
+  output.columns = cols;
+  output.rows = rows;
+  let captured = "";
+  output.on("data", (chunk: Buffer) => {
+    captured += chunk.toString("utf8");
+  });
+
+  return { input, output, getOutput: () => captured };
+}
+
+async function pollUntil(fn: () => boolean, timeoutMs = 3000, intervalMs = 10): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (fn()) return;
+    await new Promise((resolve) => setTimeout(resolve, intervalMs));
+  }
+  throw new Error("pollUntil: condition not met in time");
+}
+
+function makeFakeRunner(onPrompt?: (text: string) => void): AgentRunner {
+  return {
+    startSession: async (): Promise<StartSessionResult> => ({
+      sessionId: "s_tui",
+      agentCapabilities: {},
+      loadSessionSupported: true,
+      systemPromptAppendSupported: true,
+    }),
+    loadSession: async (sessionId: string): Promise<StartSessionResult> => ({
+      sessionId,
+      agentCapabilities: {},
+      loadSessionSupported: true,
+      systemPromptAppendSupported: true,
+    }),
+    sendPrompt: async (sessionId: string, text: string) => {
+      onPrompt?.(text);
+      return { sessionId, stopReason: "end_turn", text: "ack", cancelled: false };
+    },
+    cancel: async () => {},
+    closeSession: async () => {},
+    close: async () => {},
+  };
+}
+
+describe("width, wrap, escape sanitization, and markdown re-exports", () => {
+  test("visibleWidth strips ANSI and counts Cyrillic and wide emoji", () => {
+    expect(visibleWidth("\x1b[1;32mhello\x1b[0m")).toBe(5);
+    expect(visibleWidth("\x1b[38;5;214mПривет\x1b[0m")).toBe(6);
+    expect(visibleWidth("⠋ Привет 🚀")).toBe(11);
+  });
+
+  test("wrapAnsiLine preserves compound SGR across wrapped rows", () => {
+    const lines = wrapAnsiLine("\x1b[1m\x1b[36mhello world again\x1b[0m", 11);
+    expect(lines.length).toBe(2);
+    expect(lines[0]).toContain("\x1b[1m\x1b[36m");
+    expect(lines[1]).toContain("\x1b[1m\x1b[36m");
+    expect(stripAnsi(lines[0]!)).toBe("hello world");
+    expect(stripAnsi(lines[1]!)).toBe("again");
+  });
+
+  test("stripTerminalEscapes removes CSI, OSC, DCS, bare ESC, and C0/C1 controls", () => {
+    const dirty = "\x1b[?1000h\x1b[2J\x1b]52;c;abc\x07\x1b]0;title\x1b\\\x1bP1$r\x1b\\\x1b[31mhi\x1b[0m\tПривет\n🚀\x00\x7f";
+    expect(stripTerminalEscapes(dirty)).toBe("hi\tПривет\n🚀");
+  });
+
+  test("renderMarkdownLines renders framed code blocks and tables via tui-markdown", () => {
+    const md = [
+      "| Name | OK |",
+      "| --- | --- |",
+      "| a | yes |",
+    ].join("\n");
+    const lines = renderMarkdownLines(md, 40, plainTheme);
+    expect(lines[0]!.startsWith("┌")).toBe(true);
+    expect(lines.join("\n")).toContain("Name");
+    expect(lines.join("\n")).toContain("yes");
+  });
+});
+
+describe("slash command catalog and matching", () => {
+  test("TUI_COMMAND_CATALOG includes local and daemon commands with descriptions", () => {
+    expect(TUI_SLASH_COMMANDS).toEqual(TUI_COMMAND_CATALOG.map((e) => e.cmd));
+    for (const cmd of ["/tasks", "/ui", "/status", "/copy", "/new", "/stop", "/clear", "/help", "/exit"]) {
+      const entry = TUI_COMMAND_CATALOG.find((e) => e.cmd === cmd);
+      expect(entry).toBeDefined();
+      expect(entry!.description.length).toBeGreaterThan(3);
+    }
+    expect(matchSlashCommands("/ta")).toEqual(["/tasks"]);
+    expect(matchSlashCommands("/ap")).toEqual(["/approve"]);
+    expect(matchSlashCommands("/a")).toEqual(["/approve", "/a", "/attach"]);
+    expect(matchSlashCommands("/")).toEqual([...TUI_SLASH_COMMANDS]);
+    expect(matchSlashCommands("hello")).toEqual([]);
+    expect(matchSlashCommands("/tasks\nsecond")).toEqual([]);
+    expect(matchSlashCommands("/approve a_1")).toEqual([]);
+    expect(matchSlashCommandEntries("/ui")).toEqual([
+      expect.objectContaining({ cmd: "/ui", description: expect.any(String) }),
+    ]);
+  });
+});
+
+describe("block formatters (no You/Herald/System labels)", () => {
+  test("formatUserBlock renders clean › prompt for cli and [telegram] › pill without background fill or You label", () => {
+    const cliLines = formatUserBlock({ source: "cli", content: "hello world", files: ["/tmp/a.txt"] }, 40, trueTheme);
+    const cliPlain = cliLines.map(stripAnsi);
+    expect(cliPlain.join("\n")).not.toContain("You");
+    expect(cliPlain[0]!.startsWith("› ")).toBe(true);
+    expect(cliPlain[0]).toContain("hello world");
+    expect(cliPlain[1]!.startsWith("  ")).toBe(true);
+    expect(cliPlain[1]).toContain("/tmp/a.txt");
+    expect(cliLines[0]).not.toContain("\x1b[48;");
+    expect(cliLines[0]).not.toContain("▎");
+    for (const line of cliLines) {
+      expect(visibleWidth(line)).toBeLessThanOrEqual(40);
+    }
+
+    const tgLines = formatUserBlock({ source: "telegram", content: "from phone" }, 50, plainTheme);
+    expect(tgLines[0]!.startsWith("[telegram] › ")).toBe(true);
+    expect(tgLines[0]).toContain("from phone");
+    expect(tgLines.join("\n")).not.toContain("You");
+
+    const dirty = formatUserBlock({ source: "cli\x1b[31m", content: "hi\x1b]0;evil\x07" }, 40, plainTheme);
+    expect(dirty.join("\n")).not.toContain("\x1b");
+  });
+
+  test("formatAssistantBlock renders sky ● lead-in without Herald label and handles markdown", () => {
+    const lines = formatAssistantBlock(
+      { content: "First line\nSecond line\n\n- bullet", files: ["/tmp/out.png"] },
+      40,
+      trueTheme,
+    );
+    const plain = lines.map(stripAnsi);
+    expect(plain.join("\n")).not.toContain("Herald");
+    expect(plain[0]!.startsWith("● First line")).toBe(true);
+    expect(lines[0]).toContain("38;2;56;189;248");
+    expect(plain[1]).toBe("  Second line");
+    expect(plain.some((l) => l.startsWith("  • bullet"))).toBe(true);
+    expect(plain.some((l) => l.includes("/tmp/out.png"))).toBe(true);
+    for (const line of lines) {
+      expect(visibleWidth(line)).toBeLessThanOrEqual(40);
+    }
+  });
+
+  test("formatToolTree shows live elapsed timers, compact <=3 tree, >3 collapsed summary, and expanded view", () => {
+    const streaming = formatToolTree(
+      [
+        { id: "1", summary: "read file", status: "done", startedAtMs: 1000, endedAtMs: 1300 },
+        { id: "2", summary: "run tests", status: "active", startedAtMs: 1600 },
+      ],
+      60,
+      plainTheme,
+      { streaming: true, spinnerFrame: 0, nowMs: 3000 },
+    );
+    expect(streaming[0]).toContain("✓ read file (0.3s)");
+    expect(streaming[1]).toContain("⠋ run tests (1.4s)");
+
+    const twoDone = formatToolTree(
+      [
+        { id: "1", summary: "lint", status: "done", startedAtMs: 1000, endedAtMs: 1200 },
+        { id: "2", summary: "test", status: "done", startedAtMs: 1200, endedAtMs: 2500 },
+      ],
+      60,
+      plainTheme,
+      { nowMs: 3000 },
+    );
+    expect(twoDone.some((l) => l.includes("├─ ✓ lint") && l.includes("0.2s"))).toBe(true);
+    expect(twoDone.some((l) => l.includes("├─ ✓ test") && l.includes("1.3s"))).toBe(true);
+    expect(twoDone.some((l) => l.includes("╰─ 2 tool calls") && l.includes("Ctrl+O"))).toBe(true);
+
+    const four = [
+      { id: "1", summary: "step one", status: "done" as const, startedAtMs: 0, endedAtMs: 200 },
+      { id: "2", summary: "step two", status: "done" as const, startedAtMs: 200, endedAtMs: 500 },
+      { id: "3", summary: "step three", status: "done" as const, startedAtMs: 500, endedAtMs: 1000 },
+      { id: "4", summary: "step four", status: "done" as const, startedAtMs: 1000, endedAtMs: 1800 },
+    ];
+    const collapsed = formatToolTree(four, 60, plainTheme, { expanded: false, nowMs: 2000 });
+    expect(collapsed.length).toBe(1);
+    expect(collapsed[0]).toContain("╰─ ✓ 4 tool calls");
+    expect(collapsed[0]).toContain("1.8s");
+    expect(collapsed[0]).toContain("Ctrl+O to expand");
+
+    const expanded = formatToolTree(four, 60, plainTheme, { expanded: true, nowMs: 2000 });
+    expect(expanded.length).toBe(5);
+    expect(expanded.some((l) => l.includes("step one"))).toBe(true);
+    expect(expanded.some((l) => l.includes("step four"))).toBe(true);
+  });
+
+  test("formatNoticeBlock omits System: prefix and formats event strips cleanly", () => {
+    const start = formatNoticeBlock("▶ Task t_1 started", 60, plainTheme);
+    expect(start.join("\n")).not.toContain("System:");
+    expect(start[0]).toContain("▶ Task t_1 started");
+
+    const done = formatNoticeBlock("Task t_1 done", 60, plainTheme);
+    expect(done.join("\n")).not.toContain("System:");
+    expect(done[0]).toContain("✓");
+    expect(done[0]).toContain("Task t_1 done");
+
+    const paused = formatNoticeBlock("⏸ Task t_2 waiting approval", 60, plainTheme);
+    expect(paused[0]).toContain("⏸ Task t_2 waiting approval");
+
+    const err = formatNoticeBlock("boom failure", 60, plainTheme, "error");
+    expect(err[0]).toContain("✕ boom failure");
+  });
+});
+
+describe("renderApprovalCard", () => {
+  test("renders rounded bordered interactive card with selector highlight and (+N more)", () => {
+    const approvals = [
+      makeApproval({ id: "ap_42", taskId: "t_7", preview: "npm publish --tag next" }),
+      makeApproval({ id: "ap_43", taskId: "t_8", preview: "git push" }),
+    ];
+
+    const linesApprove = renderApprovalCard(approvals, 64, trueTheme, 0);
+    const plainApprove = linesApprove.map(stripAnsi);
+    expect(plainApprove[0]!.startsWith("╭─ ⚠ Approval needed · task t_7 (+1 more)")).toBe(true);
+    expect(plainApprove[0]!.endsWith("╮")).toBe(true);
+    expect(plainApprove.join("\n")).toContain("ap_42");
+    expect(plainApprove.join("\n")).toContain("npm publish --tag next");
+    expect(plainApprove.some((l) => l.includes("❯ 1. Approve once   (Enter / y)"))).toBe(true);
+    expect(plainApprove.some((l) => l.includes("  2. Deny           (n / Esc)"))).toBe(true);
+    expect(plainApprove[plainApprove.length - 1]!.startsWith("╰")).toBe(true);
+    for (const line of linesApprove) {
+      expect(visibleWidth(line)).toBeLessThanOrEqual(64);
+    }
+
+    const linesDeny = renderApprovalCard(approvals, 64, plainTheme, 1);
+    expect(linesDeny.some((l) => l.includes("  1. Approve once   (Enter / y)"))).toBe(true);
+    expect(linesDeny.some((l) => l.includes("❯ 2. Deny           (n / Esc)"))).toBe(true);
+
+    expect(renderApprovalCard([], 64, plainTheme, 0)).toEqual([]);
+  });
+
+  test("sanitizes escapes and never exceeds narrow terminal width", () => {
+    const wide = renderApprovalCard(
+      [makeApproval({ id: "ap\x1b[31m1", taskId: "", preview: "echo \x1b]0;bad\x07\nhi" })],
+      48,
+      plainTheme,
+      0,
+    );
+    expect(wide.join("\n")).not.toContain("\x1b");
+    expect(wide[0]).toContain("hub turn");
+    for (const line of wide) {
+      expect(visibleWidth(line)).toBeLessThanOrEqual(48);
+    }
+
+    const narrow = renderApprovalCard(
+      [makeApproval({ id: "ap1", taskId: "", preview: "echo hi" })],
+      28,
+      plainTheme,
+      0,
+    );
+    for (const line of narrow) {
+      expect(visibleWidth(line)).toBeLessThanOrEqual(28);
+    }
+  });
+});
+
+describe("buildDockRows", () => {
+  test("renders interactive slash palette, rounded composer, footer, and clamps long streaming replies", () => {
+    const editor = new MultiLineEditor();
+    editor.setValue("/t");
+
+    const built = buildDockRows(
+      makeState({
+        busy: true,
+        activeTool: "running tests",
+        activeToolStartedAtMs: 1000,
+        streamingItem: {
+          kind: "assistant",
+          streaming: true,
+          content: Array.from({ length: 40 }, (_, i) => `Stream line ${i + 1}`).join("\n"),
+        },
+        pendingApprovals: [makeApproval({ id: "ap_7", preview: "rm -rf /tmp/x" })],
+      }),
+      editor,
+      80,
+      20,
+      plainTheme,
+      { slashSelectedIndex: 0, slashDismissed: false, approvalSelectedIndex: 0, nowMs: 2500 },
+    );
+
+    const joined = built.lines.join("\n");
+    expect(joined).not.toContain("\x1b[?1049h");
+    expect(joined).not.toContain("\x1b[?1000h");
+    expect(joined).not.toContain("\x1b[?1006h");
+    expect(built.lines.length).toBeLessThanOrEqual(20);
+    expect(joined).toContain("… streaming (earlier lines commit on finish)");
+    expect(joined).toContain("Stream line 40");
+    expect(joined).toContain("Approval needed");
+    expect(joined).toContain("❯ /tasks");
+    expect(joined).toContain("Show Kanban board summary");
+    expect(joined).toContain("│ › /t");
+    expect(joined).toContain("demo-profile");
+    expect(joined).toContain("● connected");
+    expect(built.cursorRow).toBeGreaterThanOrEqual(0);
+    expect(built.cursorRow).toBeLessThan(built.lines.length);
+    expect(built.cursorCol).toBe(4 + 2 + 1); // "│ › " + "/t" + 1-based col
+    for (const line of built.lines) {
+      expect(visibleWidth(line)).toBeLessThanOrEqual(80);
+    }
+  });
+
+  test("handles tiny terminals (40x10) and strips untrusted escapes across dock fields", () => {
+    const payload = "\x1b[?1000h\x1b[2J\x1b]52;c;abc\x07\x1b[?1049h";
+    const editor = new MultiLineEditor();
+    editor.setValue("a".repeat(32));
+    const built = buildDockRows(
+      makeState({
+        profile: `prof${payload}`,
+        busy: true,
+        activeTool: `tool${payload}`,
+        pendingApprovals: [makeApproval({ preview: `cmd ${payload}` })],
+      }),
+      editor,
+      40,
+      10,
+      plainTheme,
+    );
+    expect(built.lines.length).toBeLessThanOrEqual(10);
+    expect(built.cursorCol).toBeGreaterThanOrEqual(1);
+    expect(built.cursorCol).toBeLessThanOrEqual(40);
+    const joined = built.lines.join("\n");
+    expect(joined).not.toContain("\x1b[?1000h");
+    expect(joined).not.toContain("\x1b[?1049h");
+    expect(joined).not.toContain("\x1b]52;c;abc\x07");
+
+    // Compact 1-line approval prompt renders even when remaining === 1 (e.g. 5-row dock).
+    const tight = buildDockRows(
+      makeState({ pendingApprovals: [makeApproval({ id: "ap_tight" })] }),
+      new MultiLineEditor(),
+      50,
+      5,
+      plainTheme,
+    );
+    expect(tight.lines.length).toBeLessThanOrEqual(5);
+    expect(tight.lines.join("\n")).toContain("ap_tight");
+    expect(tight.lines.join("\n")).toContain("1 Approve / 2 Deny");
+  });
+});
+
+describe("runTuiChat inline scrollback lifecycle", () => {
+  test("never emits alt-screen or mouse tracking, enables/restores Kitty + modifyOtherKeys + paste, handles paste/Shift+Enter/backslash/approval", async () => {
+    const db = openDatabase(":memory:");
+    const config = appConfigSchema.parse({
+      profile: "tui-test",
+      projects: [{ slug: "demo", paths: ["/tmp/demo"] }],
+    });
+    const receivedPrompts: string[] = [];
+    const dispatcher: {
+      onEvent?: (event: unknown) => void;
+      resolveApproval: (id: string, allow: boolean, source?: string) => { ok: true } | { ok: false; reason: string };
+    } = {
+      resolveApproval(id: string, allow: boolean, source = "cli") {
+        const existing = getApprovalRecord(db, id);
+        if (!existing) return { ok: false, reason: "not_found" };
+        const updated = resolveApprovalRecord(db, id, allow ? "approved" : "denied", source);
+        return updated ? { ok: true } : { ok: false, reason: "already_resolved" };
+      },
+    };
+    const orch = new HubOrchestrator({
+      db,
+      config,
+      secrets: ["tok"],
+      runnerFactory: () => makeFakeRunner((text) => receivedPrompts.push(text)),
+      cwd: "/tmp/herald-tui-tests",
+      timeouts: { acpIdleTimeoutMs: 60, approvalTimeoutMs: 5000 },
+      dispatcher: dispatcher as never,
+    });
+    const token = "tui-lifecycle-token";
+    const handle: WsServerHandle = await startWsServer({
+      port: 0,
+      token,
+      orchestrator: orch,
+      db,
+      meta: {
+        profile: "tui-test",
+        version: "0.2.2",
+        executionMode: "gated",
+        models: { hub: "gemini-4-hydrogen-low", worker: "gemini-4-argon-medium", judge: "gemini-4-argon-low" },
+        telegramEnabled: false,
+        projects: [{ slug: "demo", name: "demo", defaultBranch: "main" }],
+        getSkillsCount: () => 3,
+      },
+    });
+    const ap1 = createApprovalRecord(db, { id: "ap_card_1", taskId: null, preview: "echo first" });
+
+    const tty = createFakeTty(80, 24);
+    const runPromise = runTuiChat({
+      port: handle.port,
+      token,
+      profile: "tui-test",
+      input: tty.input as unknown as NodeJS.ReadableStream,
+      output: tty.output as unknown as NodeJS.WritableStream,
+      maxReconnectAttempts: 0,
+    });
+
+    try {
+      await pollUntil(() => stripAnsi(tty.getOutput()).includes("╦ ╦╔═╗╦═╗╔═╗╦  ╔╦╗"), 3000);
+      await pollUntil(() => stripAnsi(tty.getOutput()).includes(ap1.id), 3000);
+
+      const outBeforeExit = tty.getOutput();
+      expect(outBeforeExit).toContain("\x1b[?2004h");
+      expect(outBeforeExit).toContain("\x1b[>1u");
+      expect(outBeforeExit).toContain("\x1b[>4;2m");
+      expect(outBeforeExit).not.toContain("\x1b[?1049h");
+      expect(outBeforeExit).not.toContain("\x1b[?1000h");
+      expect(outBeforeExit).not.toContain("\x1b[?1006h");
+      expect(tty.input.rawCalls[0]).toBe(true);
+
+      // Interactive approval card: Arrow Down -> Enter denies ap_card_1.
+      tty.input.write("\x1b[B\r");
+      await pollUntil(() => getApprovalRecord(db, ap1.id)?.status === "denied", 3000);
+
+      // Second approval: new ID resets selection to 0, pressing Enter approves.
+      const task = createTask(db, { projectSlug: "demo", title: "Approval task", body: "b", workflow: "single-pass" });
+      const ap2 = createApprovalRecord(db, { id: "ap_card_2", taskId: task.id, preview: "echo second" });
+      dispatcher.onEvent?.({
+        type: "approval_needed",
+        approval: {
+          approvalId: ap2.id,
+          taskId: ap2.taskId,
+          preview: ap2.preview,
+          title: "run command",
+          createdAt: ap2.createdAt,
+        },
+      });
+      await pollUntil(() => stripAnsi(tty.getOutput()).includes(ap2.id), 3000);
+      tty.input.write("\r");
+      await pollUntil(() => getApprovalRecord(db, ap2.id)?.status === "approved", 3000);
+
+      // Third approval: "1" approves immediately; fourth: "2" denies immediately; fifth: Esc denies.
+      const ap3 = createApprovalRecord(db, { id: "ap_card_3", taskId: null, preview: "echo three" });
+      dispatcher.onEvent?.({
+        type: "approval_needed",
+        approval: { approvalId: ap3.id, taskId: null, preview: ap3.preview, title: "cmd", createdAt: ap3.createdAt },
+      });
+      await pollUntil(() => stripAnsi(tty.getOutput()).includes(ap3.id), 3000);
+      tty.input.write("1");
+      await pollUntil(() => getApprovalRecord(db, ap3.id)?.status === "approved", 3000);
+
+      const ap4 = createApprovalRecord(db, { id: "ap_card_4", taskId: null, preview: "echo four" });
+      dispatcher.onEvent?.({
+        type: "approval_needed",
+        approval: { approvalId: ap4.id, taskId: null, preview: ap4.preview, title: "cmd", createdAt: ap4.createdAt },
+      });
+      await pollUntil(() => stripAnsi(tty.getOutput()).includes(ap4.id), 3000);
+      tty.input.write("\x1b");
+      await pollUntil(() => getApprovalRecord(db, ap4.id)?.status === "denied", 3000);
+
+      // Alt+Y works even when composer already has text.
+      const ap5 = createApprovalRecord(db, { id: "ap_card_5", taskId: null, preview: "echo five" });
+      dispatcher.onEvent?.({
+        type: "approval_needed",
+        approval: { approvalId: ap5.id, taskId: null, preview: ap5.preview, title: "cmd", createdAt: ap5.createdAt },
+      });
+      await pollUntil(() => stripAnsi(tty.getOutput()).includes(ap5.id), 3000);
+      tty.input.write("draft\x1by");
+      await pollUntil(() => getApprovalRecord(db, ap5.id)?.status === "approved", 3000);
+      tty.input.write("\x03"); // clear "draft"
+
+      // Multi-line bracketed paste followed by Enter sends 1 message.
+      tty.input.write("\x1b[200~line one\nline two\x1b[201~\r");
+      await pollUntil(() => receivedPrompts.length === 1, 3000);
+      expect(receivedPrompts[0]).toBe("line one\nline two");
+
+      // Shift+Enter (Kitty CSI u) + odd backslash continuation insert newlines; even \\ submits.
+      tty.input.write("partA\x1b[13;2upartB\\\rpartC\r");
+      await pollUntil(() => receivedPrompts.length === 2, 3000);
+      expect(receivedPrompts[1]).toBe("partA\npartB\npartC");
+
+      tty.input.write("escaped\\\\\r");
+      await pollUntil(() => receivedPrompts.length === 3, 3000);
+      expect(receivedPrompts[2]).toBe("escaped\\\\");
+
+      // SIGWINCH resize safety (shrink terminal abruptly) and assert frame fits new width/rows.
+      tty.output.columns = 45;
+      tty.output.rows = 12;
+      tty.output.emit("resize");
+      await new Promise((r) => setTimeout(r, 40));
+      const resizedFrame = tty.getOutput().slice(tty.getOutput().lastIndexOf("\x1b[?2026h"));
+      const afterClear = resizedFrame.slice(resizedFrame.indexOf("\r\x1b[J") + 4);
+      const colMatch = [...afterClear.matchAll(/\x1b\[(\d+)G/g)].at(-1);
+      expect(colMatch).toBeDefined();
+      const resizedCol = Number(colMatch![1]);
+      expect(resizedCol).toBeGreaterThanOrEqual(1);
+      expect(resizedCol).toBeLessThanOrEqual(45);
+      const dockBody = afterClear.replace(/\x1b\[\d+A|\x1b\[\d+G|\x1b\[\?25h|\x1b\[\?2026l/g, "");
+      const dockLines = dockBody.split("\n");
+      expect(dockLines.length).toBeLessThanOrEqual(12);
+      for (const line of dockLines) {
+        expect(visibleWidth(line)).toBeLessThanOrEqual(45);
+      }
+
+      tty.input.write("/exit\r");
+      const code = await runPromise;
+      expect(code).toBe(CHAT_EXIT_OK);
+
+      const fullOut = tty.getOutput();
+      expect(fullOut).toContain("\x1b[<u");
+      expect(fullOut).toContain("\x1b[>4;0m");
+      expect(fullOut).toContain("\x1b[?2004l");
+      expect(fullOut).toContain("\x1b[?25h");
+      expect(fullOut).not.toContain("\x1b[?1049h");
+      expect(fullOut).not.toContain("\x1b[?1049l");
+      expect(tty.input.rawCalls[tty.input.rawCalls.length - 1]).toBe(false);
+    } finally {
+      await handle.close();
+      db.close();
+    }
+  });
+
+  test("restores keyboard protocols, paste, cursor, and rawMode on first-connect failure without alt-screen exit", async () => {
+    const probe = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("ok") });
+    const closedPort = probe.port ?? 0;
+    probe.stop(true);
+
+    const tty = createFakeTty(80, 24);
+    const code = await runTuiChat({
+      port: closedPort,
+      token: "unused-token",
+      profile: "fail-test",
+      input: tty.input as unknown as NodeJS.ReadableStream,
+      output: tty.output as unknown as NodeJS.WritableStream,
+      maxReconnectAttempts: 0,
+    });
+
+    expect(code).toBe(CHAT_EXIT_DISCONNECTED);
+    expect(tty.input.rawCalls).toContain(true);
+    expect(tty.input.rawCalls[tty.input.rawCalls.length - 1]).toBe(false);
+    const out = tty.getOutput();
+    expect(out).toContain("\x1b[<u");
+    expect(out).toContain("\x1b[>4;0m");
+    expect(out).toContain("\x1b[?2004l");
+    expect(out).toContain("\x1b[?25h");
+    expect(out).not.toContain("\x1b[?1049h");
+    expect(out).not.toContain("\x1b[?1049l");
+  });
+
+  test("startup prints banner + recent history divider + tail history and deduplicates racing live messages", async () => {
+    const db = openDatabase(":memory:");
+    const config = appConfigSchema.parse({
+      profile: "history-test",
+      projects: [{ slug: "demo", paths: ["/tmp/demo"] }],
+    });
+    const orch = new HubOrchestrator({
+      db,
+      config,
+      secrets: ["tok"],
+      runnerFactory: () => makeFakeRunner(),
+      cwd: "/tmp/herald-tui-tests",
+      timeouts: { acpIdleTimeoutMs: 60, approvalTimeoutMs: 5000 },
+    });
+    appendMessage(db, { taskId: null, role: "user", source: "telegram", content: "hist-user" });
+    appendMessage(db, { taskId: null, role: "assistant", source: "system", content: "hist-reply" });
+
+    const token = "tui-history-token";
+    const handle: WsServerHandle = await startWsServer({ port: 0, token, orchestrator: orch, db });
+    const origFetch = globalThis.fetch;
+    let releaseHistory: () => void = () => {};
+    let historyHitResolve: () => void = () => {};
+    const historyHit = new Promise<void>((r) => {
+      historyHitResolve = r;
+    });
+    const historyGate = new Promise<void>((r) => {
+      releaseHistory = r;
+    });
+    let liveMsgForReplay: { id: number; taskId: null; role: string; source: string; content: string } | null = null;
+    const fetchedUrls: string[] = [];
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes("/api/messages")) {
+        fetchedUrls.push(url);
+        const res = await origFetch(input, init);
+        const body = (await res.json()) as {
+          messages: { id: number; taskId: null; role: string; source: string; content: string }[];
+        };
+        historyHitResolve();
+        await historyGate;
+        if (liveMsgForReplay !== null) body.messages.push(liveMsgForReplay);
+        return new Response(JSON.stringify(body), {
+          status: res.status,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return origFetch(input, init);
+    }) as typeof fetch;
+
+    const tty = createFakeTty(80, 24);
+    const runPromise = runTuiChat({
+      port: handle.port,
+      token,
+      profile: "history-test",
+      input: tty.input as unknown as NodeJS.ReadableStream,
+      output: tty.output as unknown as NodeJS.WritableStream,
+      maxReconnectAttempts: 0,
+    });
+
+    try {
+      await historyHit;
+      const live = orch.postSystemMessage("live-during-fetch", { media: false });
+      liveMsgForReplay = { id: live.id, taskId: null, role: live.role, source: live.source, content: live.content };
+      releaseHistory();
+      await pollUntil(() => stripAnsi(tty.getOutput()).includes("live-during-fetch"), 3000);
+
+      const plain = stripAnsi(tty.getOutput());
+      const idxBanner = plain.indexOf("╦ ╦╔═╗");
+      const idxDivider = plain.indexOf("─── recent history ───");
+      const idxUser = plain.indexOf("hist-user");
+      const idxReply = plain.indexOf("hist-reply");
+      const idxLive = plain.indexOf("live-during-fetch");
+      expect(fetchedUrls).toEqual([`http://127.0.0.1:${handle.port}/api/messages?tail=1&limit=30`]);
+      expect(idxBanner).toBeGreaterThanOrEqual(0);
+      expect(idxDivider).toBeGreaterThan(idxBanner);
+      expect(idxUser).toBeGreaterThan(idxDivider);
+      expect(idxReply).toBeGreaterThan(idxUser);
+      expect(idxLive).toBeGreaterThan(idxReply);
+      expect(plain).not.toContain("You\n");
+      expect(plain).not.toContain("Herald\n");
+      // The live message must appear only once in committed scrollback output (before dock cursor-up).
+      expect(plain.split("live-during-fetch").length - 1).toBe(1);
+
+      tty.input.write("/exit\r");
+      await runPromise;
+    } finally {
+      globalThis.fetch = origFetch;
+      releaseHistory();
+      await handle.close();
+      db.close();
+    }
+  });
+
+  test("local commands: /tasks, /ui (no token leak), /status, /copy (skips notices), /clear, /slash picker, Ctrl+O", async () => {
+    const db = openDatabase(":memory:");
+    const config = appConfigSchema.parse({
+      profile: "local-cmd-test",
+      projects: [{ slug: "demo", paths: ["/tmp/demo"] }],
+    });
+    const orch = new HubOrchestrator({
+      db,
+      config,
+      secrets: ["tok"],
+      runnerFactory: () => ({
+        startSession: async (): Promise<StartSessionResult> => ({
+          sessionId: "s_tools",
+          agentCapabilities: {},
+          loadSessionSupported: true,
+          systemPromptAppendSupported: true,
+        }),
+        loadSession: async (sessionId: string): Promise<StartSessionResult> => ({
+          sessionId,
+          agentCapabilities: {},
+          loadSessionSupported: true,
+          systemPromptAppendSupported: true,
+        }),
+        sendPrompt: async (sessionId, _text, opts) => {
+          for (let i = 1; i <= 4; i += 1) {
+            opts?.onEvent?.({
+              type: "tool_call",
+              sessionId,
+              update: "tool_call",
+              toolCall: { toolCallId: `tc_${i}`, title: `step-${i}-detail`, status: "in_progress", paths: [] },
+            });
+            opts?.onEvent?.({
+              type: "tool_call",
+              sessionId,
+              update: "tool_call_update",
+              toolCall: { toolCallId: `tc_${i}`, title: `step-${i}-detail`, status: "completed", paths: [] },
+            });
+          }
+          return {
+            sessionId,
+            stopReason: "end_turn",
+            text: "real assistant reply",
+            cancelled: false,
+          };
+        },
+        cancel: async () => {},
+        closeSession: async () => {},
+        close: async () => {},
+      }),
+      cwd: "/tmp/herald-tui-tests",
+      timeouts: { acpIdleTimeoutMs: 60, approvalTimeoutMs: 5000 },
+    });
+
+    const task = createTask(db, { projectSlug: "demo", title: "Ship inline TUI", body: "details", workflow: "single-pass" });
+    appendMessage(db, { taskId: null, role: "assistant", source: "cli", content: "first-real-reply" });
+    appendMessage(db, { taskId: task.id, role: "assistant", source: "system", content: `▶ Task ${task.id} started` });
+    appendMessage(db, { taskId: null, role: "assistant", source: "system", content: `Task ${task.id} done` });
+
+    const token = "super+secret/token=999";
+    const handle: WsServerHandle = await startWsServer({
+      port: 0,
+      token,
+      orchestrator: orch,
+      db,
+      meta: {
+        profile: "local-cmd-test",
+        version: "0.2.2",
+        executionMode: "direct",
+        models: { hub: "gemini-4-hydrogen-low", worker: "gemini-4-argon-medium", judge: "gemini-4-argon-low" },
+        telegramEnabled: true,
+        projects: [{ slug: "demo", name: "demo", defaultBranch: "main" }],
+        getSkillsCount: () => 5,
+        mcpCount: 3,
+      },
+    });
+
+    const openedUrls: string[] = [];
+    const copiedTexts: string[] = [];
+    const tty = createFakeTty(84, 24);
+    const runPromise = runTuiChat({
+      port: handle.port,
+      token,
+      profile: "local-cmd-test",
+      input: tty.input as unknown as NodeJS.ReadableStream,
+      output: tty.output as unknown as NodeJS.WritableStream,
+      maxReconnectAttempts: 0,
+      openUrl: async (url) => {
+        openedUrls.push(url);
+        return true;
+      },
+      copyText: async (text) => {
+        copiedTexts.push(text);
+        return true;
+      },
+    });
+
+    try {
+      await pollUntil(() => stripAnsi(tty.getOutput()).includes("first-real-reply"), 3000);
+      expect(stripAnsi(tty.getOutput())).toContain("MCP 3");
+
+      // /copy must skip Kanban notices and copy "first-real-reply".
+      tty.input.write("/copy\r");
+      await pollUntil(() => copiedTexts.length === 1, 3000);
+      expect(copiedTexts).toEqual(["first-real-reply"]);
+
+      // /tasks (including trailing whitespace) opens local bordered renderTasksCard (never daemon fallback).
+      tty.input.write("/tasks \r");
+      await pollUntil(() => {
+        const plain = stripAnsi(tty.getOutput());
+        return plain.includes("╭─ ◆ Tasks") && plain.includes("Ship inline TUI");
+      }, 3000);
+      expect(stripAnsi(tty.getOutput())).not.toContain("Unknown command");
+
+      // /ui calls openUrl with encoded hash token and NEVER leaks token in output.
+      tty.input.write("/ui\r");
+      await pollUntil(() => openedUrls.length === 1, 3000);
+      expect(openedUrls).toEqual([`http://127.0.0.1:${handle.port}/#token=${encodeURIComponent(token)}`]);
+      expect(tty.getOutput()).not.toContain(token);
+      expect(tty.getOutput()).not.toContain(encodeURIComponent(token));
+
+      // Slash palette: typing /stat + Tab completes to /status, Enter reprints banner.
+      const bannersBefore = (stripAnsi(tty.getOutput()).match(/╦ ╦╔═╗/g) ?? []).length;
+      tty.input.write("/stat\t\r");
+      await pollUntil(() => (stripAnsi(tty.getOutput()).match(/╦ ╦╔═╗/g) ?? []).length > bannersBefore, 3000);
+
+      // /clear clears screen with \x1b[2J\x1b[H and reprints banner.
+      const bannersBeforeClear = (stripAnsi(tty.getOutput()).match(/╦ ╦╔═╗/g) ?? []).length;
+      tty.input.write("/clear\r");
+      await pollUntil(() => (stripAnsi(tty.getOutput()).match(/╦ ╦╔═╗/g) ?? []).length > bannersBeforeClear, 3000);
+      expect(tty.getOutput()).toContain("\x1b[2J\x1b[H");
+
+      // Esc dismisses slash palette (verify palette row appears then disappears).
+      tty.input.write("/");
+      await pollUntil(
+        () => stripAnsi(tty.getOutput().slice(tty.getOutput().lastIndexOf("\x1b[?2026h"))).includes("Show Kanban board summary"),
+        3000,
+      );
+      tty.input.write("\x1b");
+      await pollUntil(
+        () => !stripAnsi(tty.getOutput().slice(tty.getOutput().lastIndexOf("\x1b[?2026h"))).includes("Show Kanban board summary"),
+        3000,
+      );
+      tty.input.write("\x03"); // clear "/" draft
+
+      // Slash picker ↑/↓ + Enter on needsArgs command (/search) completes with trailing space instead of sending.
+      tty.input.write("/s\x1b[B\x1b[B\x1b[B\r");
+      await new Promise((r) => setTimeout(r, 40));
+      expect(stripAnsi(tty.getOutput().slice(tty.getOutput().lastIndexOf("\x1b[?2026h")))).toContain("/search ");
+      tty.input.write("\x03"); // clear "/search "
+
+      // >3 tool calls collapse initially, then Ctrl+O reprints expanded details for last turn.
+      tty.input.write("hello-tools\r");
+      await pollUntil(() => stripAnsi(tty.getOutput()).includes("4 tool calls"), 3000);
+      await pollUntil(() => stripAnsi(tty.getOutput()).includes("real assistant reply"), 3000);
+      const beforeExpand = stripAnsi(tty.getOutput());
+      expect(beforeExpand).toContain("Ctrl+O to expand");
+      tty.input.write("\x0f");
+      await pollUntil(() => stripAnsi(tty.getOutput()).includes("step-4-detail"), 3000);
+
+      tty.input.write("/exit\r");
+      expect(await runPromise).toBe(CHAT_EXIT_OK);
+    } finally {
+      await handle.close();
+      db.close();
+    }
+  });
+
+  test("/clear cancels pending turn_error grace timer and Ctrl+L preserves in-flight turn", async () => {
+    const db = openDatabase(":memory:");
+    const config = appConfigSchema.parse({
+      profile: "clear-ctrl-l-test",
+      projects: [{ slug: "demo", paths: ["/tmp/demo"] }],
+    });
+    let releaseTurn: () => void = () => {};
+    let turnStartedResolve: () => void = () => {};
+    let turnStarted = new Promise<void>((r) => {
+      turnStartedResolve = r;
+    });
+    let mode: "error" | "slow" = "error";
+    const orch = new HubOrchestrator({
+      db,
+      config,
+      secrets: ["tok"],
+      runnerFactory: () => ({
+        startSession: async (): Promise<StartSessionResult> => ({
+          sessionId: "s_err",
+          agentCapabilities: {},
+          loadSessionSupported: true,
+          systemPromptAppendSupported: true,
+        }),
+        loadSession: async (sessionId: string): Promise<StartSessionResult> => ({
+          sessionId,
+          agentCapabilities: {},
+          loadSessionSupported: true,
+          systemPromptAppendSupported: true,
+        }),
+        sendPrompt: async (sessionId, _text, opts) => {
+          if (mode === "error") throw new Error("boom-after-clear");
+          opts?.onEvent?.({ type: "text_delta", sessionId, text: "mid-turn-chunk" });
+          turnStartedResolve();
+          await new Promise<void>((resolve) => {
+            releaseTurn = resolve;
+          });
+          return { sessionId, stopReason: "end_turn", text: "survived-ctrl-l", cancelled: false };
+        },
+        cancel: async () => {},
+        closeSession: async () => {},
+        close: async () => {},
+      }),
+      cwd: "/tmp/herald-tui-tests",
+      timeouts: { acpIdleTimeoutMs: 60, approvalTimeoutMs: 5000 },
+    });
+    const token = "tui-clear-token";
+    const handle: WsServerHandle = await startWsServer({ port: 0, token, orchestrator: orch, db });
+    const tty = createFakeTty(80, 24);
+    const runPromise = runTuiChat({
+      port: handle.port,
+      token,
+      profile: "clear-ctrl-l-test",
+      input: tty.input as unknown as NodeJS.ReadableStream,
+      output: tty.output as unknown as NodeJS.WritableStream,
+      maxReconnectAttempts: 0,
+    });
+
+    try {
+      await pollUntil(() => stripAnsi(tty.getOutput()).includes("● connected"), 3000);
+      let sawTurnError = false;
+      const unsub = orch.subscribe((ev) => {
+        if (ev.type === "turn_error") sawTurnError = true;
+      });
+      try {
+        void orch.handleUserMessage("telegram", "trigger-error");
+        await pollUntil(() => sawTurnError, 2000);
+        tty.input.write("/clear\r");
+        await new Promise((resolve) => setTimeout(resolve, 120));
+        expect(stripAnsi(tty.getOutput())).not.toContain("boom-after-clear");
+      } finally {
+        unsub();
+      }
+
+      // Ctrl+L mid-turn clears/reprints banner without cancelling the in-flight turn.
+      mode = "slow";
+      turnStarted = new Promise<void>((r) => {
+        turnStartedResolve = r;
+      });
+      const bannersBeforeCtrlL = (stripAnsi(tty.getOutput()).match(/╦ ╦╔═╗/g) ?? []).length;
+      void orch.handleUserMessage("telegram", "slow-turn");
+      await turnStarted;
+      await pollUntil(() => stripAnsi(tty.getOutput()).includes("mid-turn-chunk"), 3000);
+      tty.input.write("\x0c");
+      await pollUntil(() => (stripAnsi(tty.getOutput()).match(/╦ ╦╔═╗/g) ?? []).length > bannersBeforeCtrlL, 3000);
+      releaseTurn();
+      await pollUntil(() => stripAnsi(tty.getOutput()).includes("survived-ctrl-l"), 3000);
+
+      tty.input.write("/exit\r");
+      expect(await runPromise).toBe(CHAT_EXIT_OK);
+    } finally {
+      releaseTurn();
+      await handle.close();
+      db.close();
+    }
+  });
+
+  test("startup banner prints after 400ms fallback when /api/status and /api/messages hang", async () => {
+    const db = openDatabase(":memory:");
+    const config = appConfigSchema.parse({
+      profile: "slow-start",
+      projects: [{ slug: "demo", paths: ["/tmp/demo"] }],
+    });
+    const orch = new HubOrchestrator({
+      db,
+      config,
+      secrets: ["tok"],
+      runnerFactory: () => makeFakeRunner(),
+      cwd: "/tmp/herald-tui-tests",
+      timeouts: { acpIdleTimeoutMs: 60, approvalTimeoutMs: 5000 },
+    });
+    const token = "tui-slow-token";
+    const handle: WsServerHandle = await startWsServer({ port: 0, token, orchestrator: orch, db });
+    const origFetch = globalThis.fetch;
+    let releaseAll: () => void = () => {};
+    const hold = new Promise<void>((r) => {
+      releaseAll = r;
+    });
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes("/api/status") || url.includes("/api/messages")) {
+        await hold;
+        return new Response("{}", { status: 200, headers: { "content-type": "application/json" } });
+      }
+      return origFetch(input, init);
+    }) as typeof fetch;
+
+    const tty = createFakeTty(80, 24);
+    const runPromise = runTuiChat({
+      port: handle.port,
+      token,
+      profile: "slow-start",
+      input: tty.input as unknown as NodeJS.ReadableStream,
+      output: tty.output as unknown as NodeJS.WritableStream,
+      maxReconnectAttempts: 0,
+    });
+
+    try {
+      await pollUntil(() => stripAnsi(tty.getOutput()).includes("╦ ╦╔═╗"), 1500);
+      tty.input.write("/exit\r");
+      expect(await runPromise).toBe(CHAT_EXIT_OK);
+    } finally {
+      releaseAll();
+      globalThis.fetch = origFetch;
+      await handle.close();
+      db.close();
+    }
+  });
+
+  test("preserves staged attachments and skips phantom user item when disconnected", async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "herald-tui-attach-"));
+    const filePath = join(tmpDir, "note.txt");
+    writeFileSync(filePath, "hello attachment");
+
+    const db = openDatabase(":memory:");
+    const config = appConfigSchema.parse({
+      profile: "attach-test",
+      projects: [{ slug: "demo", paths: ["/tmp/demo"] }],
+    });
+    const orch = new HubOrchestrator({
+      db,
+      config,
+      secrets: ["tok"],
+      runnerFactory: () => makeFakeRunner(),
+      cwd: "/tmp/herald-tui-tests",
+      timeouts: { acpIdleTimeoutMs: 60, approvalTimeoutMs: 5000 },
+    });
+    const token = "tui-attach-token";
+    const handle: WsServerHandle = await startWsServer({ port: 0, token, orchestrator: orch, db });
+    const tty = createFakeTty(80, 24);
+    const runPromise = runTuiChat({
+      port: handle.port,
+      token,
+      profile: "attach-test",
+      input: tty.input as unknown as NodeJS.ReadableStream,
+      output: tty.output as unknown as NodeJS.WritableStream,
+      maxReconnectAttempts: 5,
+      reconnectBaseDelayMs: 5_000,
+    });
+
+    try {
+      await pollUntil(() => stripAnsi(tty.getOutput()).includes("● connected"), 3000);
+      tty.input.write(`/attach ${filePath}\r`);
+      await pollUntil(() => stripAnsi(tty.getOutput()).includes("📎1"), 3000);
+
+      await handle.close();
+      await pollUntil(() => stripAnsi(tty.getOutput()).includes("○ reconnecting"), 3000);
+
+      tty.input.write("unsent-offline-msg\r");
+      await pollUntil(() => stripAnsi(tty.getOutput()).includes("(not connected)"), 3000);
+
+      const latestFrame = tty.getOutput().slice(tty.getOutput().lastIndexOf("\x1b[?2026h"));
+      const plain = stripAnsi(latestFrame);
+      expect(plain).toContain("📎1");
+      expect(plain).not.toContain("unsent-offline-msg");
+
+      tty.input.write("/exit\r");
+      await runPromise;
+    } finally {
+      await handle.close().catch(() => {});
+      db.close();
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test("runCliChat respects plain: true on TTY streams and cmdChat --plain=false enters inline TUI", async () => {
+    const probe = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("ok") });
+    const closedPort = probe.port ?? 0;
+    probe.stop(true);
+
+    const ttyPlain = createFakeTty(80, 24);
+    const codePlain = await runCliChat({
+      port: closedPort,
+      token: "unused-token",
+      plain: true,
+      input: ttyPlain.input as unknown as NodeJS.ReadableStream,
+      output: ttyPlain.output as unknown as NodeJS.WritableStream,
+      maxReconnectAttempts: 0,
+    });
+    expect(codePlain).toBe(CHAT_EXIT_DISCONNECTED);
+    expect(ttyPlain.getOutput()).not.toContain("\x1b[?1049h");
+    expect(ttyPlain.getOutput()).not.toContain("\x1b[>1u");
+    expect(ttyPlain.input.rawCalls.length).toBe(0);
+
+    const tmpHome = mkdtempSync(join(tmpdir(), "herald-cli-plain-false-"));
+    writeFileSync(join(tmpHome, "daemon.token"), "tok-test\n");
+    writeFileSync(
+      join(tmpHome, "config.json"),
+      JSON.stringify({
+        profile: "plain-false-test",
+        wsPort: closedPort,
+        projects: [{ slug: "demo", paths: ["/tmp/demo"] }],
+      }),
+    );
+
+    const tty = createFakeTty(80, 24);
+    const stderr = new PassThrough();
+    try {
+      const code = await runCli(["--home", tmpHome, "chat", "--plain=false"], {
+        stdin: tty.input as unknown as NodeJS.ReadableStream,
+        stdout: tty.output as unknown as NodeJS.WriteStream,
+        stderr: stderr as unknown as NodeJS.WriteStream,
+        env: {},
+        isTTY: true,
+      });
+      expect(code).toBe(CHAT_EXIT_DISCONNECTED);
+      expect(tty.getOutput()).toContain("\x1b[>1u");
+      expect(tty.getOutput()).not.toContain("\x1b[?1049h");
+    } finally {
+      rmSync(tmpHome, { recursive: true, force: true });
+    }
+  });
+
+  test("/exit disables raw mode, pauses stdin, and calls unref on input", async () => {
+    const db = openDatabase(":memory:");
+    const config = appConfigSchema.parse({
+      profile: "exit-cleanup-test",
+      projects: [{ slug: "demo", paths: ["/tmp/demo"] }],
+    });
+    const orch = new HubOrchestrator({
+      db,
+      config,
+      secrets: ["tok"],
+      runnerFactory: () => makeFakeRunner(),
+      cwd: "/tmp/herald-tui-tests",
+      timeouts: { acpIdleTimeoutMs: 60, approvalTimeoutMs: 5000 },
+    });
+    const token = "tui-exit-token";
+    const handle: WsServerHandle = await startWsServer({ port: 0, token, orchestrator: orch, db });
+    const tty = createFakeTty(80, 24);
+    const runPromise = runTuiChat({
+      port: handle.port,
+      token,
+      profile: "exit-cleanup-test",
+      input: tty.input as unknown as NodeJS.ReadableStream,
+      output: tty.output as unknown as NodeJS.WritableStream,
+      maxReconnectAttempts: 0,
+    });
+
+    try {
+      await pollUntil(() => stripAnsi(tty.getOutput()).includes("● connected"), 3000);
+      tty.input.write("/exit\r");
+      expect(await runPromise).toBe(CHAT_EXIT_OK);
+      expect(tty.input.isRaw).toBe(false);
+      expect(tty.input.pauseCalls).toBeGreaterThan(0);
+      expect(tty.input.isPaused()).toBe(true);
+      expect(tty.input.unrefCalls).toBeGreaterThan(0);
+    } finally {
+      await handle.close();
+      db.close();
+    }
+  });
+});

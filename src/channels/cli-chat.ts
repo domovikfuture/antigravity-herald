@@ -6,6 +6,8 @@
 
 import * as readline from "node:readline";
 import * as path from "node:path";
+import { PassThrough } from "node:stream";
+import { StringDecoder } from "node:string_decoder";
 import type { HandleResult, HubEvent } from "../hub/orchestrator";
 import {
   DEFAULT_MAX_ATTACHMENT_BYTES,
@@ -14,6 +16,7 @@ import {
   describeAttachment,
   formatBytes,
 } from "../media";
+import { runTuiChat } from "./tui";
 
 // ---------------------------------------------------------------------------
 // Input parsing
@@ -48,10 +51,219 @@ export const CHAT_SLASH_COMMANDS: ReadonlySet<string> = new Set<string>([
   ...ATTACH_COMMANDS,
 ]);
 
+/** Terminal escape sequences for bracketed paste mode (xterm / iTerm2 / Terminal.app). */
+export const BRACKETED_PASTE_ENABLE = "\x1b[?2004h";
+export const BRACKETED_PASTE_DISABLE = "\x1b[?2004l";
+export const PASTE_START = "\x1b[200~";
+export const PASTE_END = "\x1b[201~";
+
+/**
+ * Returns the length of the longest suffix of `text` that matches a proper
+ * prefix of `marker` (0..marker.length - 1). Used to hold partial escape
+ * sequences across stream chunk boundaries.
+ */
+export function trailingPrefixLength(text: string, marker: string): number {
+  const maxLen = Math.min(text.length, marker.length - 1);
+  for (let len = maxLen; len > 0; len -= 1) {
+    if (marker.startsWith(text.slice(text.length - len))) return len;
+  }
+  return 0;
+}
+
+export interface BracketedPasteStream {
+  stream: PassThrough;
+  dispose(): void;
+}
+
+/**
+ * Wraps a readable input stream so bracketed paste blocks
+ * (`\x1b[200~ ... \x1b[201~`) are captured and delivered through `onPaste`
+ * instead of being split on every newline by `readline`. Non-paste bytes pass
+ * straight through to `stream`, preserving normal TTY editing and history.
+ */
+export function createBracketedPasteStream(
+  source: NodeJS.ReadableStream,
+  onPaste: (text: string) => void,
+  options: { escapeFlushMs?: number } = {},
+): BracketedPasteStream {
+  const escapeFlushMs = options.escapeFlushMs ?? 25;
+  const stream = new PassThrough();
+  const decoder = new StringDecoder("utf8");
+
+  // Proxy TTY metadata/controls so readline keeps full line-editing on a TTY.
+  const srcAny = source as unknown as {
+    isTTY?: boolean;
+    isRaw?: boolean;
+    setRawMode?: (mode: boolean) => unknown;
+    ref?: () => unknown;
+    unref?: () => unknown;
+  };
+  const dstAny = stream as unknown as {
+    isTTY?: boolean;
+    isRaw?: boolean;
+    setRawMode?: (mode: boolean) => unknown;
+    ref?: () => unknown;
+    unref?: () => unknown;
+  };
+  if (srcAny.isTTY !== undefined) dstAny.isTTY = srcAny.isTTY;
+  if (srcAny.isTTY) {
+    Object.defineProperty(dstAny, "isRaw", {
+      configurable: true,
+      get: () => srcAny.isRaw,
+    });
+  }
+  if (typeof srcAny.setRawMode === "function") {
+    dstAny.setRawMode = (mode: boolean) => srcAny.setRawMode!(mode);
+  }
+  if (typeof srcAny.ref === "function") {
+    dstAny.ref = () => srcAny.ref!();
+  }
+  if (typeof srcAny.unref === "function") {
+    dstAny.unref = () => srcAny.unref!();
+  }
+
+  let inPaste = false;
+  let pasteBuf = "";
+  let tail = "";
+  let disposed = false;
+  let flushTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const clearFlushTimer = (): void => {
+    if (flushTimer !== null) {
+      clearTimeout(flushTimer);
+      flushTimer = null;
+    }
+  };
+
+  const scheduleEscapeFlush = (): void => {
+    clearFlushTimer();
+    flushTimer = setTimeout(() => {
+      flushTimer = null;
+      if (disposed || inPaste || tail.length === 0) return;
+      const pending = tail;
+      tail = "";
+      stream.write(pending);
+    }, escapeFlushMs);
+  };
+
+  const feed = (chunk: string): void => {
+    if (chunk.length === 0) return;
+    let data = tail + chunk;
+    tail = "";
+    clearFlushTimer();
+
+    while (data.length > 0) {
+      if (!inPaste) {
+        const startIdx = data.indexOf(PASTE_START);
+        if (startIdx >= 0) {
+          if (startIdx > 0) stream.write(data.slice(0, startIdx));
+          inPaste = true;
+          pasteBuf = "";
+          data = data.slice(startIdx + PASTE_START.length);
+          continue;
+        }
+        const hold = trailingPrefixLength(data, PASTE_START);
+        if (hold > 0) {
+          const safe = data.slice(0, data.length - hold);
+          if (safe.length > 0) stream.write(safe);
+          tail = data.slice(data.length - hold);
+          scheduleEscapeFlush();
+        } else {
+          stream.write(data);
+        }
+        return;
+      }
+
+      const endIdx = data.indexOf(PASTE_END);
+      if (endIdx >= 0) {
+        pasteBuf += data.slice(0, endIdx);
+        const normalized = pasteBuf.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+        inPaste = false;
+        pasteBuf = "";
+        data = data.slice(endIdx + PASTE_END.length);
+        onPaste(normalized);
+        continue;
+      }
+      const hold = trailingPrefixLength(data, PASTE_END);
+      if (hold > 0) {
+        pasteBuf += data.slice(0, data.length - hold);
+        tail = data.slice(data.length - hold);
+      } else {
+        pasteBuf += data;
+      }
+      return;
+    }
+  };
+
+  const onData = (chunk: Buffer | string): void => {
+    if (disposed) return;
+    const text = typeof chunk === "string" ? chunk : decoder.write(chunk);
+    feed(text);
+  };
+
+  const onEnd = (): void => {
+    if (disposed) return;
+    clearFlushTimer();
+    const rest = decoder.end();
+    if (rest.length > 0) feed(rest);
+    if (inPaste) {
+      const normalized = (pasteBuf + tail).replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+      inPaste = false;
+      pasteBuf = "";
+      tail = "";
+      if (normalized.length > 0) onPaste(normalized);
+    } else if (tail.length > 0) {
+      const pending = tail;
+      tail = "";
+      stream.write(pending);
+    }
+    dispose();
+    stream.end();
+  };
+
+  const dispose = (): void => {
+    if (disposed) return;
+    disposed = true;
+    clearFlushTimer();
+    source.off("data", onData);
+    source.off("end", onEnd);
+    source.off("close", onEnd);
+  };
+
+  source.on("data", onData);
+  source.on("end", onEnd);
+  source.on("close", onEnd);
+
+  return { stream, dispose };
+}
+
+/**
+ * Extracts and clears the active readline input buffer cleanly in Bun on both
+ * TTY (`rl.line`/`rl.cursor`) and non-TTY (`_line_buffer`) interfaces.
+ */
+function takeCurrentReadlineLine(iface: readline.Interface): string {
+  const anyRl = iface as unknown as {
+    terminal?: boolean;
+    line: string;
+    cursor: number;
+    _line_buffer?: string;
+  };
+  if (anyRl.terminal === true) {
+    const current = anyRl.line ?? "";
+    anyRl.line = "";
+    anyRl.cursor = 0;
+    return current;
+  }
+  const current = anyRl._line_buffer ?? "";
+  anyRl._line_buffer = "";
+  return current;
+}
+
 /** Classifies one REPL input line. */
 export function parseChatInput(line: string): ChatInput {
   const text = line.trim();
   if (text.length === 0) return { kind: "empty" };
+  if (text.includes("\n")) return { kind: "message", content: text };
   if (EXIT_COMMANDS.has(text.toLowerCase())) return { kind: "exit" };
 
   const tokens = text.split(/\s+/);
@@ -89,10 +301,31 @@ interface RenderTurnState {
   trailing: string[];
   /** Set once an assistant `message` was rendered for this turn. */
   renderedAssistant: boolean;
+  /** Tool call IDs already printed during this turn (dedups ACP tool_call_update spam). */
+  seenToolCalls: Set<string>;
+  /** True right after a tool-call line, so the next assistant text starts cleanly on a new line. */
+  lastWasToolCall: boolean;
   /** Set on turn_error: keep buffering trailing system messages briefly. */
   ending: boolean;
   errorMessage: string;
   finalizeTimer: ReturnType<typeof setTimeout> | null;
+}
+
+/** Maximum characters shown for one tool-call status line in `herald chat`. */
+export const TOOL_CALL_SUMMARY_MAX_CHARS = 100;
+
+/**
+ * Formats a tool call as a single compact status line (newlines and repeated
+ * whitespace collapsed, truncated with `…` past `maxChars`).
+ */
+export function formatToolCallSummary(
+  toolCall: { toolCallId: string; title?: string | null; name?: string | null },
+  maxChars = TOOL_CALL_SUMMARY_MAX_CHARS,
+): string {
+  const raw = toolCall.title ?? toolCall.name ?? toolCall.toolCallId;
+  const oneLine = raw.replace(/\s+/g, " ").trim();
+  if (oneLine.length <= maxChars) return oneLine;
+  return `${oneLine.slice(0, Math.max(1, maxChars - 1)).trimEnd()}…`;
 }
 
 /** Grace period after turn_error for the trailing system message frame(s). */
@@ -172,6 +405,8 @@ export function createChatRenderer(write: (text: string) => void): ChatRenderer 
             streamed: "",
             trailing: [],
             renderedAssistant: false,
+            seenToolCalls: new Set(),
+            lastWasToolCall: false,
             ending: false,
             errorMessage: "",
             finalizeTimer: null,
@@ -180,12 +415,25 @@ export function createChatRenderer(write: (text: string) => void): ChatRenderer 
         }
         case "turn_text_delta": {
           if (turn === null || event.turnId !== turn.turnId) break;
+          if (turn.lastWasToolCall) {
+            if (!event.text.startsWith("\n")) write("\n");
+            turn.lastWasToolCall = false;
+          }
           write(event.text);
           turn.streamed += event.text;
           break;
         }
         case "turn_tool_call": {
-          write(`🔧 ${event.toolCall.title ?? event.toolCall.name ?? event.toolCall.toolCallId}\n`);
+          const id = event.toolCall.toolCallId;
+          if (turn !== null && event.turnId === turn.turnId) {
+            if (id.length > 0 && turn.seenToolCalls.has(id)) break;
+            if (id.length > 0) turn.seenToolCalls.add(id);
+            if (turn.streamed.length > 0 && !turn.streamed.endsWith("\n") && !turn.lastWasToolCall) {
+              write("\n");
+            }
+            turn.lastWasToolCall = true;
+          }
+          write(`🔧 ${formatToolCallSummary(event.toolCall)}\n`);
           break;
         }
         case "turn_completed": {
@@ -273,6 +521,10 @@ export interface CliChatOptions {
   token: string;
   /** Loopback only in practice; default "127.0.0.1". */
   host?: string;
+  /** Profile label shown in the TUI header; refreshed from `/api/status`. */
+  profile?: string;
+  /** Forces the plain line-based REPL even on interactive TTY streams (`--plain`). */
+  plain?: boolean;
   /** Default process.stdin. */
   input?: NodeJS.ReadableStream;
   /** Default process.stdout. */
@@ -281,6 +533,10 @@ export interface CliChatOptions {
   maxReconnectAttempts?: number;
   /** Base delay for the exponential reconnect backoff; default 500 ms. */
   reconnectBaseDelayMs?: number;
+  /** Injectable URL opener for the TUI `/ui` command. */
+  openUrl?: (url: string) => Promise<boolean>;
+  /** Injectable clipboard writer for the TUI `/copy` command. */
+  copyText?: (text: string) => Promise<boolean>;
 }
 
 /** Exit codes returned by runCliChat. */
@@ -295,8 +551,13 @@ export const CHAT_EXIT_DISCONNECTED = 1;
  * the failure through its process exit code.
  */
 export async function runCliChat(opts: CliChatOptions): Promise<number> {
-  const host = opts.host ?? "127.0.0.1";
+  const input = opts.input ?? process.stdin;
   const output = opts.output ?? process.stdout;
+  if (!opts.plain && Boolean((input as NodeJS.ReadStream).isTTY) && Boolean((output as NodeJS.WriteStream).isTTY)) {
+    return runTuiChat(opts);
+  }
+  const host = opts.host ?? "127.0.0.1";
+  const isTtyOutput = Boolean((output as NodeJS.WriteStream).isTTY);
   const authHeaders = { authorization: `Bearer ${opts.token}` };
   const baseDelayMs = opts.reconnectBaseDelayMs ?? 500;
   const maxReconnectAttempts = opts.maxReconnectAttempts ?? 20;
@@ -308,17 +569,26 @@ export async function runCliChat(opts: CliChatOptions): Promise<number> {
   write(`Connecting to ws://${host}:${opts.port} …\n`);
 
   let rl: readline.Interface | null = null;
+  let pasteFilter: BracketedPasteStream | null = null;
+  let pasteModeEnabled = false;
+  let pendingDraft: string | null = null;
+  let promptVisible = false;
   let wroteSincePrompt = false;
   const renderer = createChatRenderer((text) => {
+    if (isTtyOutput && promptVisible) {
+      output.write("\r\x1b[2K");
+      promptVisible = false;
+    }
     output.write(text);
     if (text.endsWith("\n")) wroteSincePrompt = true;
   });
-  /** Re-print the prompt after async output only when nothing is buffered. */
+  /** Re-print the prompt after async output cleanly without mangling typed text. */
   const maybePrompt = (): void => {
-    if (rl !== null && rl.line.length === 0 && wroteSincePrompt) {
-      rl.prompt(true);
-      wroteSincePrompt = false;
-    }
+    if (rl === null || !wroteSincePrompt) return;
+    if (!isTtyOutput && rl.line.length > 0) return;
+    rl.prompt(true);
+    promptVisible = true;
+    wroteSincePrompt = false;
   };
 
   let resolveFinished: () => void = () => {};
@@ -327,23 +597,66 @@ export async function runCliChat(opts: CliChatOptions): Promise<number> {
   });
   let finishedOnce = false;
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  const shutdownAbort = new AbortController();
   const finish = (): void => {
     if (finishedOnce) return;
     finishedOnce = true;
+    shutdownAbort.abort();
     if (reconnectTimer !== null) {
       clearTimeout(reconnectTimer);
       reconnectTimer = null;
     }
+    if (pasteModeEnabled) {
+      pasteModeEnabled = false;
+      output.write(BRACKETED_PASTE_DISABLE);
+    }
+    pasteFilter?.dispose();
+    pasteFilter = null;
     try {
       rl?.close();
     } catch {
       // Already closed.
     }
     rl = null;
+    const readable = input as { pause?: () => unknown; unref?: () => unknown };
+    try {
+      readable.pause?.();
+      readable.unref?.();
+    } catch {
+      // Stream may already be destroyed.
+    }
     resolveFinished();
   };
 
   let handleLine: (line: string) => Promise<void> = async () => {};
+
+  const handlePaste = (rawText: string): void => {
+    const stripped = rawText.replace(/\n+$/, "");
+    if (stripped.length === 0) return;
+    if (!stripped.includes("\n")) {
+      // Single-line paste (even with a trailing newline): insert inline without submitting.
+      pasteFilter?.stream.write(stripped);
+      return;
+    }
+    const prefix = rl !== null ? takeCurrentReadlineLine(rl) : "";
+    const chunk = prefix.length > 0 ? `${prefix}${stripped}` : stripped;
+    pendingDraft = pendingDraft === null ? chunk : `${pendingDraft}\n${chunk}`;
+    const lineCount = stripped.split("\n").length;
+    if (isTtyOutput && prefix.length > 0) {
+      write("\n");
+      promptVisible = false;
+    } else if (isTtyOutput && promptVisible) {
+      output.write("\r\x1b[2K");
+      promptVisible = false;
+    }
+    write(`[pasted ${lineCount} lines — press Enter to send, Ctrl+C to clear]\n`);
+    if (rl !== null) {
+      rl.setPrompt("... ");
+      rl.prompt();
+      promptVisible = true;
+      wroteSincePrompt = false;
+    }
+  };
 
   /** Files staged with /attach, sent with the next message and then cleared. */
   const pendingAttachments: Attachment[] = [];
@@ -365,17 +678,33 @@ export async function runCliChat(opts: CliChatOptions): Promise<number> {
     if (rl !== null) return;
     const input = opts.input ?? process.stdin;
     const rlOutput = opts.output ?? process.stdout;
+    pasteFilter = createBracketedPasteStream(input as NodeJS.ReadableStream, handlePaste);
+    if (isTtyOutput) {
+      output.write(BRACKETED_PASTE_ENABLE);
+      pasteModeEnabled = true;
+    }
     const created = readline.createInterface({
-      input: input as NodeJS.ReadableStream,
+      input: pasteFilter.stream as NodeJS.ReadableStream,
       output: rlOutput as NodeJS.WritableStream,
       prompt: "> ",
     });
     rl = created;
     created.prompt();
+    promptVisible = true;
     created.on("line", (line: string) => {
       void handleLine(line);
     });
     created.on("SIGINT", () => {
+      if (pendingDraft !== null) {
+        pendingDraft = null;
+        takeCurrentReadlineLine(created);
+        created.setPrompt("> ");
+        write("\n(draft cleared)\n");
+        created.prompt();
+        promptVisible = true;
+        wroteSincePrompt = false;
+        return;
+      }
       intentionalClose = true;
       ws?.close(1000, "interrupted");
     });
@@ -390,7 +719,10 @@ export async function runCliChat(opts: CliChatOptions): Promise<number> {
     if (historyFetched) return;
     historyFetched = true;
     try {
-      const res = await fetch(`http://${host}:${opts.port}/api/messages?limit=20`, { headers: authHeaders });
+      const res = await fetch(`http://${host}:${opts.port}/api/messages?limit=20`, {
+        headers: authHeaders,
+        signal: shutdownAbort.signal,
+      });
       if (res.ok) {
         const body = (await res.json()) as {
           messages?: { id?: number; role: string; source: string; content: string }[];
@@ -516,6 +848,31 @@ export async function runCliChat(opts: CliChatOptions): Promise<number> {
   openSocket(null);
 
   handleLine = async (line: string): Promise<void> => {
+    if (rl !== null) promptVisible = false;
+    // Manual multi-line continuation via a single trailing backslash.
+    if (line.endsWith("\\") && !line.endsWith("\\\\")) {
+      const piece = line.slice(0, -1);
+      pendingDraft = pendingDraft === null ? piece : `${pendingDraft}\n${piece}`;
+      if (rl !== null) {
+        rl.setPrompt("... ");
+        rl.prompt();
+        promptVisible = true;
+        wroteSincePrompt = false;
+      }
+      return;
+    }
+    if (pendingDraft !== null) {
+      const combined = line.length > 0 ? `${pendingDraft}\n${line}` : pendingDraft;
+      pendingDraft = null;
+      if (rl !== null) rl.setPrompt("> ");
+      const trimmed = combined.trim();
+      if (trimmed.length > 0) {
+        sendStagedMessage(trimmed);
+      } else {
+        maybePrompt();
+      }
+      return;
+    }
     const parsed = parseChatInput(line);
     switch (parsed.kind) {
       case "empty": {

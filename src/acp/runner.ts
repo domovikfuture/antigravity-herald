@@ -25,6 +25,7 @@ import type { GuardrailsConfig } from "../config";
 import { formatBytes, guessMime, MAX_IMAGE_PROMPT_BYTES } from "../media";
 import { redactSecrets } from "../redact";
 import { buildSafeAcpEnv } from "./env";
+import { filterMcpServersByCapabilities } from "./mcp";
 import {
   evaluatePermissionRequest,
   extractPaths,
@@ -324,6 +325,8 @@ export interface StartSessionOptions {
    * runner-level default for this session only.
    */
   model?: string;
+  /** Resolved ACP MCP servers to attach to the session (filtered by agent capabilities). */
+  mcpServers?: acp.McpServer[];
 }
 
 /** Result of startSession / loadSession. */
@@ -351,7 +354,7 @@ export interface AgentRunner {
   loadSession(
     sessionId: string,
     cwd: string,
-    opts?: { systemPromptAppend?: string; model?: string },
+    opts?: { systemPromptAppend?: string; model?: string; mcpServers?: acp.McpServer[] },
   ): Promise<StartSessionResult>;
   sendPrompt(sessionId: string, prompt: string | PromptBlock[], opts?: SendPromptOptions): Promise<AcpTurnResult>;
   cancel(sessionId: string): Promise<void>;
@@ -398,6 +401,8 @@ export interface AgyAcpRunnerOptions {
   stderrTailBytes?: number;
   /** Diagnostics label; default "agy-acp". */
   name?: string;
+  /** Optional callback for redacted non-fatal warnings (e.g. skipped MCP servers). */
+  onWarning?: (msg: string) => void;
 }
 
 // ---------------------------------------------------------------------------
@@ -616,8 +621,13 @@ export class AgyAcpRunner implements AgentRunner {
     this.assertOpen();
     const agent = await this.ensureConnection();
     const capabilities = this.agentCapabilities ?? {};
+    const mcpServers = filterMcpServersByCapabilities(
+      opts.mcpServers ?? [],
+      capabilities,
+      (msg) => this.emitWarning(msg),
+    );
     const appendSupported = this.systemPromptAppendSupported();
-    const params: acp.NewSessionRequest = { cwd: opts.cwd, mcpServers: [] };
+    const params: acp.NewSessionRequest = { cwd: opts.cwd, mcpServers };
     if (opts.additionalDirectories !== undefined && opts.additionalDirectories.length > 0) {
       params.additionalDirectories = [...opts.additionalDirectories];
     }
@@ -649,7 +659,7 @@ export class AgyAcpRunner implements AgentRunner {
   async loadSession(
     sessionId: string,
     cwd: string,
-    opts: { systemPromptAppend?: string; model?: string } = {},
+    opts: { systemPromptAppend?: string; model?: string; mcpServers?: acp.McpServer[] } = {},
   ): Promise<StartSessionResult> {
     this.assertOpen();
     const agent = await this.ensureConnection();
@@ -657,8 +667,13 @@ export class AgyAcpRunner implements AgentRunner {
     if (capabilities.loadSession !== true) {
       throw new AcpError("Agent does not support session/load");
     }
+    const mcpServers = filterMcpServersByCapabilities(
+      opts.mcpServers ?? [],
+      capabilities,
+      (msg) => this.emitWarning(msg),
+    );
     const appendSupported = this.systemPromptAppendSupported();
-    const params: acp.LoadSessionRequest = { sessionId, cwd, mcpServers: [] };
+    const params: acp.LoadSessionRequest = { sessionId, cwd, mcpServers };
     // Only pass the append text when explicitly requested: re-sending a
     // different append stacks system-prompt fragments on the agent side.
     if (opts.systemPromptAppend !== undefined && appendSupported) {
@@ -1469,6 +1484,17 @@ export class AgyAcpRunner implements AgentRunner {
   /** Redacts configured secret values from any surfaced string. */
   private redact(text: string): string {
     return redactSecrets(text, this.secrets);
+  }
+
+  /** Emits a redacted non-fatal warning to options.onWarning, swallowing listener errors. */
+  private emitWarning(msg: string): void {
+    const handler = this.options.onWarning;
+    if (!handler) return;
+    try {
+      handler(this.redact(msg));
+    } catch {
+      // A broken warning listener must never break session setup.
+    }
   }
 
   /** Emits a turn event to the consumer, swallowing listener exceptions. */

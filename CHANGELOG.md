@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] — 2026-12-28
+
+Inline scrollback Terminal TUI, embedded local Web UI, MCP server management, and Kanban lifecycle fixes.
+
+### Added
+
+- **Inline scrollback Terminal TUI** (`herald chat`): Arctic Slate & Indigo inline scrollback workspace on TTYs (`src/channels/tui.ts`, `src/channels/tui-editor.ts`, `src/channels/tui-theme.ts`, `src/channels/tui-banner.ts`, `src/channels/tui-markdown.ts`) with a synchronized bottom live dock (zero alternate screen and zero mouse tracking, preserving native trackpad scrolling and text selection), Hermes-style welcome banner (with 24-bit/256/16-color and `NO_COLOR` fallback), multi-line composer (`Shift+Enter` via Kitty keyboard protocol and xterm `modifyOtherKeys`, `Alt+Enter`, `Ctrl+J`, and `\`+`Enter` continuation for macOS Terminal.app, plus bracketed paste and `Ctrl+A`/`E`/`K`/`U`/`W` line editing), interactive `/` slash palette (`↑/↓`, `Tab`, `Enter`, `Esc`), local commands (`/tasks`, `/ui`, `/status`, `/copy`, `/clear`, `/help`), `Ctrl+O` tool call details toggle with elapsed durations, interactive bordered Approval Card (`↑/↓` + `Enter`, `1`/`y`, `2`/`n`/`Esc`, plus `Alt+Y`/`Alt+N`), and ANSI sanitization.
+- **Embedded local Web UI v2** (`herald ui [--no-open]`): zero-dependency, offline-ready Arctic Slate & Indigo single-page Chat + Kanban workspace served by `herald daemon` at `GET /` (`src/channels/web-ui.ts`), featuring a collapsible Hermes-style overview card, clean message layout without `You`/`Herald` labels, Markdown pipe table rendering, interactive `/` command popover (7 daemon commands + `/help`), `waiting_approval` tasks grouped under Needs Attention, instant debounced Kanban board sync, and a ticking active worker timer — plus the `herald ui` launcher checking `GET /health`, opening the browser with `#token=…` (scrubbed into `sessionStorage`), and falling back cleanly with `--no-open`.
+- **`GET /api/status` metadata**: returns `skillsCount`, `activeTasks` (`id`, `title`, `projectSlug`, `startedAt`), and `mcpCount` for live TUI and Web UI status displays (`src/channels/ws-server.ts`).
+- **MCP server management** (`mcpServers`, `projects[].mcpServers`, `herald mcp`, `herald doctor` `mcp` check): Zod-validated `stdio` / `http` / `sse` MCP server configuration with single-pass `${ENV_VAR}` expansion strictly from `.env` (hub secrets `TELEGRAM_BOT_TOKEN` and `DAEMON_TOKEN` blocked), role scoping (`hub`, `worker`, `judge`), project-level overrides merged by `name`, capability-gated attachment on ACP `session/new` and `session/load`, CLI commands (`herald mcp list|add|remove|enable|disable`), status API counts, and `herald doctor` diagnostics (`mcpCapabilities` extraction from the live ACP handshake, `stdio` command checks, transport capability warnings, and secret-free `${VAR}` status checks).
+
+### Changed
+
+- `herald chat` now launches the inline scrollback TUI on interactive TTYs and keeps the legacy readline REPL behind `--plain` (and automatically when stdin/stdout is not a TTY).
+
+### Fixed
+
+- `herald chat` now enables bracketed paste mode on TTYs, buffers multi-line pastes (and single trailing `\` line continuations) until Enter instead of splitting them into separate messages on every newline, allows clearing a pending draft with `Ctrl+C`, and clears/redraws the prompt cleanly when asynchronous output arrives. Multi-line messages whose first line starts with `/` are no longer misclassified as slash commands.
+- `herald chat` now deduplicates repeated `turn_tool_call` updates by `toolCallId` within a turn and collapses each `🔧` line to a single compact summary (≤ 100 chars), separated cleanly from the assistant reply.
+- Kanban task lifecycle notices (`started`, `done`, `failed`, `timeout`, `blocked`, `recovered`) now broadcast through the hub chat to terminal chat and Web UI clients in addition to Telegram, with deduplicated Telegram delivery on `blocked`.
+- Kanban worker and judge ACP runner processes are now always closed in a `finally` block after each task finishes or fails, preventing completed `agy acp --stdio` and MCP child processes from accumulating under `herald daemon`.
+- `herald chat` (both inline scrollback TUI and `--plain` readline REPL) now pauses and unrefs `stdin` and aborts in-flight HTTP requests on exit (`/exit`, `/quit`, `/q`, `Ctrl+C`, `Ctrl+D`), fixing a hang on real TTYs where Bun's event loop stayed open after closing the WebSocket.
+
 ## [0.2.2] — 2026-12-28
 
 Include agy and herald bin directories in launchd/systemd service PATH.

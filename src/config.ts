@@ -114,6 +114,86 @@ const guardrailsSchema = z
 export type SkillsRepoMode = "off" | "read" | "write";
 const skillsRepoModeSchema = z.enum(["off", "read", "write"]);
 
+export const MCP_ROLES = ["hub", "worker", "judge"] as const;
+export type McpRole = (typeof MCP_ROLES)[number];
+
+const MCP_NAME_RE = /^[a-z0-9][a-z0-9._-]*$/;
+
+const mcpRoleSchema = z.enum(MCP_ROLES);
+
+const mcpCommandSchema = z
+  .string()
+  .min(1)
+  .refine((value) => value.trim().length > 0, { message: "must not be blank" })
+  .refine((value) => !value.includes("\0"), { message: "must not contain null bytes" });
+
+const mcpHttpUrlSchema = z
+  .string()
+  .min(1)
+  .refine(
+    (value) => {
+      try {
+        const parsed = new URL(value);
+        return parsed.protocol === "http:" || parsed.protocol === "https:";
+      } catch {
+        return false;
+      }
+    },
+    { message: "must be a valid http:// or https:// URL" },
+  );
+
+const mcpServerBase = {
+  name: z.string().regex(MCP_NAME_RE, {
+    message: "must match /^[a-z0-9][a-z0-9._-]*$/",
+  }),
+  enabled: z.boolean().default(true),
+  roles: z.array(mcpRoleSchema).min(1).default(["hub", "worker"]),
+};
+
+export const mcpServerConfigSchema = z.discriminatedUnion("type", [
+  z.object({
+    ...mcpServerBase,
+    type: z.literal("stdio"),
+    command: mcpCommandSchema,
+    args: z.array(z.string()).default([]),
+    env: z.record(z.string(), z.string()).default({}),
+  }),
+  z.object({
+    ...mcpServerBase,
+    type: z.literal("http"),
+    url: mcpHttpUrlSchema,
+    headers: z.record(z.string(), z.string()).default({}),
+  }),
+  z.object({
+    ...mcpServerBase,
+    type: z.literal("sse"),
+    url: mcpHttpUrlSchema,
+    headers: z.record(z.string(), z.string()).default({}),
+  }),
+]);
+
+export type McpServerConfig = z.infer<typeof mcpServerConfigSchema>;
+
+function refineUniqueMcpNames(
+  servers: ReadonlyArray<{ name: string }>,
+  ctx: z.RefinementCtx,
+): void {
+  const seen = new Set<string>();
+  for (let i = 0; i < servers.length; i++) {
+    const name = servers[i]!.name;
+    if (seen.has(name)) {
+      ctx.addIssue({
+        code: "custom",
+        path: [i, "name"],
+        message: `duplicate MCP server name "${name}"`,
+      });
+    }
+    seen.add(name);
+  }
+}
+
+const mcpServerListSchema = z.array(mcpServerConfigSchema).superRefine(refineUniqueMcpNames);
+
 const projectSchema = z
   .object({
     slug: z.string().min(1),
@@ -122,6 +202,7 @@ const projectSchema = z
     defaultBranch: z.string().default("main"),
     workflowFile: z.string().optional(),
     skillsRepo: skillsRepoModeSchema.default("read"),
+    mcpServers: mcpServerListSchema.optional(),
   })
   .transform((project) => ({ ...project, name: project.name ?? project.slug }));
 
@@ -209,6 +290,7 @@ export const appConfigSchema = z.object({
   memory: memorySchema,
   projects: z.array(projectSchema).default([]),
   cronJobs: z.array(cronJobSchema).default([]),
+  mcpServers: mcpServerListSchema.default([]),
 });
 
 export type AppConfig = z.infer<typeof appConfigSchema>;

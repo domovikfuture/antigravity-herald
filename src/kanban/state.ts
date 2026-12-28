@@ -543,6 +543,30 @@ export function listMessagesSince(db: Database, afterId: number, limit?: number)
   return rows.map(mapMessageRow);
 }
 
+/** Lists the most recent `limit` messages in ascending id order (default limit 100). */
+export function listRecentMessages(db: Database, limit?: number): StoredMessage[] {
+  if (limit !== undefined && (!Number.isInteger(limit) || limit < 1)) {
+    throw new Error(`Invalid message limit: ${String(limit)}`);
+  }
+  const effectiveLimit = limit ?? 100;
+  const rows = db
+    .query<MessageRow, [number]>(
+      "SELECT * FROM (SELECT * FROM messages ORDER BY id DESC LIMIT ?) ORDER BY id ASC",
+    )
+    .all(effectiveLimit);
+  return rows.map(mapMessageRow);
+}
+
+/** Returns the latest system assistant message persisted for `taskId`, or null when absent. */
+export function getLatestTaskSystemMessage(db: Database, taskId: string): StoredMessage | null {
+  const row = db
+    .query<MessageRow, [string]>(
+      "SELECT * FROM messages WHERE task_id = ? AND role = 'assistant' AND source = 'system' ORDER BY id DESC LIMIT 1",
+    )
+    .get(taskId);
+  return row ? mapMessageRow(row) : null;
+}
+
 /** Lists audit events for a task in ascending id order. */
 export function listTaskEvents(db: Database, taskId: string): TaskEventRecord[] {
   const rows = db
@@ -770,4 +794,12 @@ export function resolveApprovalRecord(
     return getApprovalRecord(db, id);
   });
   return tx();
+}
+
+/** Lists all pending approvals in ascending creation order (`id` tiebreaker). */
+export function listPendingApprovals(db: Database): ApprovalRecord[] {
+  const rows = db
+    .query<ApprovalRow, []>("SELECT * FROM approvals WHERE status = 'pending' ORDER BY created_at ASC, id ASC")
+    .all();
+  return rows.map(mapApprovalRow);
 }

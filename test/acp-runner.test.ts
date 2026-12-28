@@ -2,6 +2,7 @@ import { afterAll, afterEach, describe, expect, test } from "bun:test";
 import { chmodSync, readFileSync, mkdtempSync, rmSync, truncateSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type * as acp from "@agentclientprotocol/sdk";
 import { buildSafeAcpEnv } from "../src/acp/env";
 import type { GuardrailsConfig } from "../src/config";
 import {
@@ -185,6 +186,118 @@ describe("AgyAcpRunner session lifecycle", () => {
     }
     expect(caught).toBeInstanceOf(AcpError);
     expect((caught as AcpError).code).toBe(-32002);
+  }, 20_000);
+});
+
+// ---------------------------------------------------------------------------
+// MCP server wire plumbing
+// ---------------------------------------------------------------------------
+
+describe("AgyAcpRunner mcpServers capability gating", () => {
+  test("defaults mcpServers to [] on both session/new and session/load when omitted", async () => {
+    const { runner, root, logFile } = makeTestScope();
+    const created = await runner.startSession({ cwd: root });
+    await runner.loadSession(created.sessionId, root);
+
+    const lines = readLogLines(logFile);
+    const sessionNew = lines.find((line) => line.method === "session/new");
+    const sessionLoad = lines.find((line) => line.method === "session/load");
+    expect(sessionNew?.params.mcpServers).toEqual([]);
+    expect(sessionLoad?.params.mcpServers).toEqual([]);
+  }, 20_000);
+
+  test("passes stdio and http servers on session/new and strips sse with a redacted warning", async () => {
+    const warnings: string[] = [];
+    const headerSecret = "super-secret-sse-header-token";
+    const urlSecret = "super-secret-sse-url-token";
+    const stdioSecret = "super-secret-stdio-env-token";
+    const sseUrl = `https://sse.example.com/events?token=${urlSecret}`;
+    const { runner, root, logFile } = makeTestScope({
+      secretValues: [headerSecret, urlSecret, stdioSecret],
+      onWarning: (msg: string) => warnings.push(msg),
+    });
+
+    const stdioServer: acp.McpServer = {
+      name: "local-fs",
+      command: "node",
+      args: ["server.js"],
+      env: [{ name: "API_TOKEN", value: stdioSecret }],
+    };
+    const httpServer: acp.McpServer = {
+      type: "http",
+      name: "remote-http",
+      url: "https://http.example.com/mcp",
+      headers: [{ name: "Authorization", value: "Bearer http-token" }],
+    };
+    const sseServer: acp.McpServer = {
+      type: "sse",
+      name: "legacy-sse",
+      url: sseUrl,
+      headers: [{ name: "Authorization", value: `Bearer ${headerSecret}` }],
+    };
+
+    await runner.startSession({
+      cwd: root,
+      mcpServers: [stdioServer, httpServer, sseServer],
+    });
+
+    const sessionNew = readLogLines(logFile).find((line) => line.method === "session/new");
+    expect(sessionNew?.params.mcpServers).toEqual([stdioServer, httpServer]);
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain("legacy-sse");
+    expect(warnings[0]).toContain("sse");
+    expect(warnings[0]).not.toContain(headerSecret);
+    expect(warnings[0]).not.toContain(urlSecret);
+    expect(warnings[0]).not.toContain(stdioSecret);
+    expect(warnings[0]).not.toContain(sseUrl);
+    expect(warnings[0]).not.toContain("Authorization");
+  }, 20_000);
+
+  test("passes stdio and http servers on session/load and strips sse with a redacted warning", async () => {
+    const warnings: string[] = [];
+    const headerSecret = "load-secret-sse-header-token";
+    const urlSecret = "load-secret-sse-url-token";
+    const sseUrl = `https://sse.example.com/stream?key=${urlSecret}`;
+    const { runner, root, logFile } = makeTestScope({
+      secretValues: [headerSecret, urlSecret],
+      onWarning: (msg: string) => warnings.push(msg),
+    });
+
+    const created = await runner.startSession({ cwd: root });
+    expect(warnings).toHaveLength(0);
+
+    const stdioServer: acp.McpServer = {
+      name: "local-tools",
+      command: "npx",
+      args: ["-y", "example-mcp"],
+      env: [],
+    };
+    const httpServer: acp.McpServer = {
+      type: "http",
+      name: "docs-http",
+      url: "https://docs.example.com/mcp",
+      headers: [],
+    };
+    const sseServer: acp.McpServer = {
+      type: "sse",
+      name: "events-sse",
+      url: sseUrl,
+      headers: [{ name: "X-Api-Key", value: headerSecret }],
+    };
+
+    await runner.loadSession(created.sessionId, root, {
+      mcpServers: [stdioServer, httpServer, sseServer],
+    });
+
+    const sessionLoad = readLogLines(logFile).find((line) => line.method === "session/load");
+    expect(sessionLoad?.params.mcpServers).toEqual([stdioServer, httpServer]);
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain("events-sse");
+    expect(warnings[0]).toContain("sse");
+    expect(warnings[0]).not.toContain(headerSecret);
+    expect(warnings[0]).not.toContain(urlSecret);
+    expect(warnings[0]).not.toContain(sseUrl);
+    expect(warnings[0]).not.toContain("X-Api-Key");
   }, 20_000);
 });
 

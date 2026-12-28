@@ -5,6 +5,7 @@
 // commands print compact JSON to stdout; human errors go to stderr as
 // `error: ...` and are reflected in the exit code.
 
+import { spawn } from "node:child_process";
 import { chmodSync, closeSync, copyFileSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, readSync, statSync, writeFileSync, type Dirent } from "node:fs";
 import * as readline from "node:readline";
 import * as path from "node:path";
@@ -15,8 +16,12 @@ import {
   ensureUserDirs,
   loadConfig,
   loadSecrets,
+  MCP_ROLES,
+  mcpServerConfigSchema,
   readDaemonToken,
   type AppConfig,
+  type McpRole,
+  type McpServerConfig,
   type ProjectConfig,
 } from "./config";
 import { openDatabase, withSqliteRetry } from "./db";
@@ -38,7 +43,8 @@ import { CronConfigError, readCronState, type CronChatSink } from "./cron/schedu
 import { buildCronJob, jobKind } from "./cron/manager";
 import { mutateConfig } from "./config-store";
 import { AgyAcpRunner, type AgentRunner } from "./acp/runner";
-import { resolveNode24BinDir } from "./acp/env";
+import { HUB_SECRET_ENV_KEYS, resolveNode24BinDir } from "./acp/env";
+import { formatMcpVarStatus, mergeMcpServers } from "./acp/mcp";
 import { runAgyUsage } from "./acp/usage";
 import { redactSecrets, secretValuesOf } from "./redact";
 import { errorMessage } from "./util";
@@ -304,6 +310,10 @@ export interface CliIO {
   runSystemctl?: SystemctlRunner;
   /** Injectable `agy <args>` runner for the `usage` command. */
   runUsage?: (args: string[]) => Promise<LaunchctlResult>;
+  /** Injectable URL opener for `herald ui` and TUI `/ui`; default spawns `open` (macOS) or `xdg-open` (Linux). */
+  openUrl?: (url: string) => Promise<boolean>;
+  /** Injectable clipboard writer for TUI `/copy`; default spawns `pbcopy` (macOS) or `wl-copy`/`xclip` (Linux). */
+  copyText?: (text: string) => Promise<boolean>;
   now?: () => number;
   /** uid for launchd gui-domain targets; defaultCliIO fills it from process.getuid. */
   uid?: number;
@@ -399,8 +409,13 @@ export function helpText(): string {
     "      or the event/message timeline of one task with --task.",
     "  daemon [--home <dir>]",
     "      Run the herald daemon (unified chat, kanban dispatcher, cron, ws server).",
-    "  chat [--home <dir>]",
-    "      Connect the interactive terminal chat to the running daemon.",
+    "  chat [--home <dir>] [--plain]",
+    "      Connect the interactive terminal chat to the running daemon (inline scrollback TUI on a TTY;",
+    "      --plain for the legacy readline REPL).",
+    "  ui [--no-open]",
+    "      Open the local Web UI served by the running daemon in your default browser.",
+    "      Passes the token via URL hash fragment (never printed); --no-open prints the",
+    "      base URL and daemon.token path instead.",
     "  task create --project <slug> --title <t> [--body <b>] [--workflow gated|single-pass]",
     "              [--priority <n>] [--depends-on <a,b>]...",
     "  task list [--status <s>] [--project <slug>]",
@@ -427,6 +442,16 @@ export function helpText(): string {
     "      Job definitions with kind (prompt|monitor|script), paused flag, last run, status and next run.",
     "  cron run <id>",
     "      Trigger one cron job immediately (same code path as the scheduler).",
+    "  mcp list [--project <slug>] [--json]",
+    "  mcp add <name> --transport stdio --command <cmd> [--arg <a>]... [--env KEY=VAL]...",
+    "          [--role hub|worker|judge]... [--project <slug>] [--disabled]",
+    '  mcp add <name> --transport http|sse --url <url> [--header "Name: Value"]...',
+    "          [--role hub|worker|judge]... [--project <slug>] [--disabled]",
+    "  mcp remove <name> [--project <slug>]",
+    "  mcp enable|disable <name> [--project <slug>]",
+    "      Manage profile- and project-level MCP servers in config.json (atomic rewrite;",
+    "      use ${ENV_VAR} placeholders from .env, never literal secrets). Mutations refuse",
+    "      under HERALD_ROLE=worker|judge|reflector|curator.",
     "  memory show [--file soul|user|memory] [--project <slug>]",
     "      Print soul.md (persona), user.md and memory.md with their size and limit; --file picks one.",
     "      One line per existing project facts file follows; --project <slug> prints that project's file.",
@@ -909,12 +934,132 @@ function requireDaemonToken(io: CliIO, home: string): string | null {
   return token;
 }
 
-async function cmdChat(io: CliIO, home: string): Promise<number> {
+async function cmdChat(io: CliIO, flags: Record<string, string[]>, home: string): Promise<number> {
   const token = requireDaemonToken(io, home);
   if (token === null) return 1;
   const { config } = loadConfig(home); // a broken config surfaces through runCli's `error:` line
+  const plainFlag = flags.plain?.at(-1);
+  const plain = plainFlag !== undefined && plainFlag !== "false";
+  const platform = io.platform ?? process.platform;
   // The chat client reports "daemon unreachable" through its exit code.
-  return runCliChat({ port: config.wsPort, token, host: "127.0.0.1", input: io.stdin, output: io.stdout });
+  return runCliChat({
+    port: config.wsPort,
+    token,
+    host: "127.0.0.1",
+    input: io.stdin,
+    output: io.stdout,
+    profile: config.profile,
+    plain,
+    openUrl: io.openUrl ?? ((url: string) => defaultOpenUrl(url, platform)),
+    copyText: io.copyText ?? ((text: string) => defaultCopyText(text, platform)),
+  });
+}
+
+// ---------------------------------------------------------------------------
+// ui
+// ---------------------------------------------------------------------------
+
+/**
+ * Opens a local URL in the default browser via `open` (macOS) or `xdg-open`
+ * (Linux) using an argv array with no shell interpolation. Returns `false` on
+ * unsupported platforms, spawn errors, or non-zero exits.
+ */
+export function defaultOpenUrl(url: string, platform: string): Promise<boolean> {
+  const cmd = platform === "darwin" ? "open" : platform === "linux" ? "xdg-open" : null;
+  if (cmd === null) return Promise.resolve(false);
+  return new Promise<boolean>((resolve) => {
+    let settled = false;
+    const done = (ok: boolean): void => {
+      if (settled) return;
+      settled = true;
+      resolve(ok);
+    };
+    try {
+      const child = spawn(cmd, [url], { stdio: "ignore", shell: false });
+      child.once("error", () => done(false));
+      child.once("close", (code) => done(code === 0));
+    } catch {
+      done(false);
+    }
+  });
+}
+
+function runClipboardCommand(cmd: string, args: string[], text: string): Promise<boolean> {
+  return new Promise<boolean>((resolve) => {
+    let settled = false;
+    const done = (ok: boolean): void => {
+      if (settled) return;
+      settled = true;
+      resolve(ok);
+    };
+    try {
+      const child = spawn(cmd, args, { stdio: ["pipe", "ignore", "ignore"], shell: false });
+      child.once("error", () => done(false));
+      child.once("close", (code) => done(code === 0));
+      child.stdin.once("error", () => done(false));
+      child.stdin.end(text, "utf8");
+    } catch {
+      done(false);
+    }
+  });
+}
+
+/**
+ * Copies plain text to the OS clipboard using argv-only `spawn(..., { shell: false })`:
+ * `pbcopy` on macOS, `wl-copy` then `xclip -selection clipboard` on Linux.
+ */
+export async function defaultCopyText(text: string, platform: string): Promise<boolean> {
+  if (platform === "darwin") {
+    return runClipboardCommand("pbcopy", [], text);
+  }
+  if (platform === "linux") {
+    if (await runClipboardCommand("wl-copy", [], text)) return true;
+    return runClipboardCommand("xclip", ["-selection", "clipboard"], text);
+  }
+  return false;
+}
+
+async function cmdUi(io: CliIO, flags: Record<string, string[]>, home: string): Promise<number> {
+  const { config } = loadConfig(home);
+  const baseUrl = `http://127.0.0.1:${config.wsPort}/`;
+  const healthUrl = `${baseUrl}health`;
+  const doFetch = io.fetch ?? fetch;
+  try {
+    const response = await doFetch(healthUrl, { signal: AbortSignal.timeout(3_000) });
+    if (!response.ok) {
+      io.stderr.write("error: daemon is not running (try: herald service start)\n");
+      return 1;
+    }
+  } catch {
+    io.stderr.write("error: daemon is not running (try: herald service start)\n");
+    return 1;
+  }
+
+  const token = requireDaemonToken(io, home);
+  if (token === null) return 1;
+
+  const tokenPath = path.join(home, "daemon.token");
+  const noOpenFlag = flags["no-open"]?.at(-1);
+  const noOpen = noOpenFlag !== undefined && noOpenFlag !== "false";
+
+  if (noOpen) {
+    io.stdout.write(`Web UI: ${baseUrl}\n(paste token from ${tokenPath})\n`);
+    return 0;
+  }
+
+  const launchUrl = `${baseUrl}#token=${encodeURIComponent(token)}`;
+  const openUrl = io.openUrl ?? ((url: string) => defaultOpenUrl(url, io.platform ?? process.platform));
+  let opened = false;
+  try {
+    opened = await openUrl(launchUrl);
+  } catch {
+    opened = false;
+  }
+  io.stdout.write(`Web UI: ${baseUrl}\n`);
+  if (!opened) {
+    io.stdout.write(`(could not open browser; paste token from ${tokenPath})\n`);
+  }
+  return 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -2047,6 +2192,352 @@ async function reloadDaemonCron(io: CliIO, wsPort: number, home: string): Promis
   }
   const count = payload?.count;
   io.stderr.write(`daemon reloaded (${typeof count === "number" ? `${count} job(s)` : "ok"})\n`);
+  return 0;
+}
+
+// ---------------------------------------------------------------------------
+// mcp commands
+// ---------------------------------------------------------------------------
+
+const MCP_SUBCOMMANDS = ["list", "add", "remove", "enable", "disable"] as const;
+const MCP_MUTATING_SUBS: ReadonlySet<string> = new Set(["add", "remove", "enable", "disable"]);
+const MCP_TRANSPORTS = ["stdio", "http", "sse"] as const;
+const MCP_RESTART_NOTE = "note: restart the daemon (herald service restart) for changes to take effect\n";
+const MCP_SECRET_LIKE_KEY_RE = /TOKEN|SECRET|KEY|PASSWORD|AUTH/i;
+const MCP_ENV_PLACEHOLDER_RE = /\$\{[A-Za-z_][A-Za-z0-9_]*\}/;
+
+function parseMcpEnvEntry(raw: string): { key: string; value: string } | null {
+  const eq = raw.indexOf("=");
+  if (eq <= 0) return null;
+  const key = raw.slice(0, eq).trim();
+  if (key.length === 0 || /\s/.test(key)) return null;
+  return { key, value: raw.slice(eq + 1) };
+}
+
+function parseMcpHeaderEntry(raw: string): { name: string; value: string } | null {
+  const colon = raw.indexOf(":");
+  const eq = raw.indexOf("=");
+  const candidates = [colon, eq].filter((idx) => idx >= 0);
+  if (candidates.length === 0) return null;
+  const sep = Math.min(...candidates);
+  if (sep <= 0) return null;
+  const name = raw.slice(0, sep).trim();
+  if (name.length === 0 || /\s/.test(name)) return null;
+  return { name, value: raw.slice(sep + 1).trim() };
+}
+
+function resolveMcpProject(
+  config: AppConfig,
+  flags: Record<string, string[]>,
+  io: CliIO,
+): ProjectConfig | undefined | null {
+  if (flags.project === undefined) return undefined;
+  const slug = flags.project[0]?.trim() ?? "";
+  const project = config.projects.find((candidate) => candidate.slug === slug);
+  if (slug.length === 0 || project === undefined) {
+    const known = config.projects.map((candidate) => candidate.slug).join(", ");
+    io.stderr.write(
+      `error: unknown project "${slug}" (known projects: ${known.length > 0 ? known : "(none configured)"})\n`,
+    );
+    return null;
+  }
+  return project;
+}
+
+function rawProjectsList(root: Record<string, unknown>): Record<string, unknown>[] {
+  return Array.isArray(root.projects) ? (root.projects as Record<string, unknown>[]) : [];
+}
+
+function rawMcpContainer(root: Record<string, unknown>, projectSlug: string | undefined): Record<string, unknown> {
+  if (projectSlug === undefined) return root;
+  const project = rawProjectsList(root).find((entry) => entry.slug === projectSlug);
+  if (project === undefined) {
+    throw new ConfigError(`unknown project "${projectSlug}"`);
+  }
+  return project;
+}
+
+function getRawMcpServers(container: Record<string, unknown>): Record<string, unknown>[] {
+  if (container.mcpServers === undefined) return [];
+  if (!Array.isArray(container.mcpServers)) {
+    throw new ConfigError("mcpServers must be an array");
+  }
+  return container.mcpServers as Record<string, unknown>[];
+}
+
+function collectLiteralSecretWarnings(entries: Record<string, string>): string[] {
+  const warnings: string[] = [];
+  for (const [key, value] of Object.entries(entries)) {
+    if (MCP_SECRET_LIKE_KEY_RE.test(key) && value.trim().length > 0 && !MCP_ENV_PLACEHOLDER_RE.test(value)) {
+      warnings.push(
+        `warning: "${key}" looks secret-like but uses a literal value; prefer \${ENV_VAR} stored in .env`,
+      );
+    }
+  }
+  return warnings;
+}
+
+function formatMcpListLine(
+  entry: {
+    name: string;
+    type: McpServerConfig["type"];
+    enabled: boolean;
+    roles: McpRole[];
+    source: "profile" | "project";
+    command?: string;
+    url?: string;
+    vars: Array<{ name: string; status: "set" | "missing" | "blocked" }>;
+  },
+  showSource: boolean,
+): string {
+  const target = entry.type === "stdio" ? (entry.command ?? "") : (entry.url ?? "");
+  const varsText = entry.vars.length > 0 ? entry.vars.map((v) => `${v.name}=${v.status}`).join(", ") : "-";
+  const scopeTag = showSource ? `\t[${entry.source}]` : "";
+  return `${entry.name}\t${entry.type}\t${entry.enabled ? "enabled" : "disabled"}\troles=${entry.roles.join(",")}${scopeTag}\t${target}\t${varsText}`;
+}
+
+async function cmdMcp(
+  io: CliIO,
+  flags: Record<string, string[]>,
+  positionals: string[],
+  home: string,
+): Promise<number> {
+  const sub = positionals[1];
+  if (sub === undefined || !(MCP_SUBCOMMANDS as readonly string[]).includes(sub)) {
+    io.stderr.write(
+      `error: unknown mcp subcommand "${sub ?? ""}" (expected ${MCP_SUBCOMMANDS.join("|")})\n`,
+    );
+    return 1;
+  }
+  if (MCP_MUTATING_SUBS.has(sub) && isHubRole(io.env)) {
+    io.stderr.write(`error: mcp mutations are reserved for the hub session (HERALD_ROLE=${currentRole(io.env)})\n`);
+    return 1;
+  }
+
+  const { config, secrets } = loadConfig(home);
+  const project = resolveMcpProject(config, flags, io);
+  if (project === null) return 1;
+
+  if (sub === "list") {
+    const redactionValues = secretValuesOf(secrets);
+    const projectNames = new Set((project?.mcpServers ?? []).map((server) => server.name));
+    const effective = project ? mergeMcpServers(config.mcpServers, project.mcpServers) : config.mcpServers;
+    const entries = effective.map((server) => {
+      const source: "profile" | "project" = projectNames.has(server.name) ? "project" : "profile";
+      const vars = formatMcpVarStatus(server, secrets);
+      if (server.type === "stdio") {
+        return {
+          name: server.name,
+          type: server.type,
+          enabled: server.enabled,
+          roles: server.roles,
+          source,
+          command: redactSecrets(server.command, redactionValues),
+          args: server.args.map((arg) => redactSecrets(arg, redactionValues)),
+          envKeys: Object.keys(server.env),
+          vars,
+        };
+      }
+      return {
+        name: server.name,
+        type: server.type,
+        enabled: server.enabled,
+        roles: server.roles,
+        source,
+        url: redactSecrets(server.url, redactionValues),
+        headerNames: Object.keys(server.headers),
+        vars,
+      };
+    });
+    if (flags.json !== undefined) {
+      printJson(io.stdout, { project: project?.slug ?? null, servers: entries });
+      return 0;
+    }
+    if (entries.length === 0) {
+      io.stdout.write("No MCP servers configured.\n");
+      return 0;
+    }
+    for (const entry of entries) {
+      io.stdout.write(`${formatMcpListLine(entry, project !== undefined)}\n`);
+    }
+    return 0;
+  }
+
+  const name = positionals[2]?.trim() ?? "";
+  if (name.length === 0) {
+    io.stderr.write(`error: missing MCP server name (usage: herald mcp ${sub} <name>)\n`);
+    return 1;
+  }
+  if (positionals[3] !== undefined) {
+    io.stderr.write(`error: unexpected argument "${positionals[3]}"\n`);
+    return 1;
+  }
+
+  const projectSlug = project?.slug;
+  const scopeSuffix = projectSlug !== undefined ? ` in project "${projectSlug}"` : "";
+
+  if (sub === "add") {
+    const transport = flagValue(flags, "transport", true);
+    if (transport === undefined || !(MCP_TRANSPORTS as readonly string[]).includes(transport)) {
+      io.stderr.write(
+        `error: invalid or missing --transport "${transport ?? ""}" (expected ${MCP_TRANSPORTS.join("|")})\n`,
+      );
+      return 1;
+    }
+
+    const rawRoles = collectList(flags, "role");
+    if (flags.role !== undefined && rawRoles.length === 0) {
+      io.stderr.write(`error: invalid --role (expected ${MCP_ROLES.join("|")})\n`);
+      return 1;
+    }
+    const roles: McpRole[] = rawRoles.length === 0 ? ["hub", "worker"] : ([...new Set(rawRoles)] as McpRole[]);
+    for (const role of roles) {
+      if (!(MCP_ROLES as readonly string[]).includes(role)) {
+        io.stderr.write(`error: invalid --role "${role}" (expected ${MCP_ROLES.join("|")})\n`);
+        return 1;
+      }
+    }
+
+    const disabledFlag = flags.disabled?.at(-1);
+    const enabled = !(disabledFlag !== undefined && disabledFlag !== "false");
+    const warnings: string[] = [];
+    let candidate: Record<string, unknown>;
+
+    if (transport === "stdio") {
+      if (flags.url !== undefined || flags.header !== undefined) {
+        io.stderr.write("error: --url and --header are only valid with --transport http|sse\n");
+        return 1;
+      }
+      const command = flagValue(flags, "command");
+      if (command === undefined || command.trim().length === 0) {
+        io.stderr.write("error: --command <cmd> is required with --transport stdio\n");
+        return 1;
+      }
+      const env: Record<string, string> = {};
+      for (const raw of flags.env ?? []) {
+        const parsedEnv = parseMcpEnvEntry(raw);
+        if (parsedEnv === null) {
+          io.stderr.write("error: invalid --env value (expected KEY=VALUE)\n");
+          return 1;
+        }
+        env[parsedEnv.key] = parsedEnv.value;
+      }
+      if (!path.isAbsolute(command)) {
+        warnings.push(`warning: stdio command "${command}" is not an absolute path; ACP prefers absolute paths`);
+      }
+      warnings.push(...collectLiteralSecretWarnings(env));
+      candidate = { name, type: "stdio", command, args: flags.arg ?? [], env, roles, enabled };
+    } else {
+      if (flags.command !== undefined || flags.arg !== undefined || flags.env !== undefined) {
+        io.stderr.write("error: --command, --arg, and --env are only valid with --transport stdio\n");
+        return 1;
+      }
+      const url = flagValue(flags, "url", true);
+      if (url === undefined || url.length === 0) {
+        io.stderr.write(`error: --url <url> is required with --transport ${transport}\n`);
+        return 1;
+      }
+      const headers: Record<string, string> = {};
+      for (const raw of flags.header ?? []) {
+        const parsedHeader = parseMcpHeaderEntry(raw);
+        if (parsedHeader === null) {
+          io.stderr.write('error: invalid --header value (expected "Name: Value" or "Name=Value")\n');
+          return 1;
+        }
+        headers[parsedHeader.name] = parsedHeader.value;
+      }
+      if (transport === "sse") {
+        warnings.push('warning: transport "sse" is deprecated and not advertised by agy acp; prefer --transport http');
+      }
+      warnings.push(...collectLiteralSecretWarnings(headers));
+      candidate = { name, type: transport, url, headers, roles, enabled };
+    }
+
+    const parsedServer = mcpServerConfigSchema.safeParse(candidate);
+    if (!parsedServer.success) {
+      const detail = parsedServer.error.issues
+        .map((issue) => `${issue.path.join(".") || "(server)"}: ${issue.message}`)
+        .join("; ");
+      io.stderr.write(`error: invalid MCP server config: ${detail}\n`);
+      return 1;
+    }
+    const server = parsedServer.data;
+
+    const blockedVars = new Set(
+      formatMcpVarStatus(server, {})
+        .filter((entry) => entry.status === "blocked")
+        .map((entry) => entry.name),
+    );
+    if (server.type === "stdio") {
+      for (const blockedKey of HUB_SECRET_ENV_KEYS) {
+        if (server.command.includes(`\${${blockedKey}}`)) blockedVars.add(blockedKey);
+      }
+    }
+    if (blockedVars.size > 0) {
+      io.stderr.write(
+        `error: blocked hub secret placeholder(s): ${[...blockedVars].map((key) => `\${${key}}`).join(", ")} (forbidden: ${HUB_SECRET_ENV_KEYS.join(", ")})\n`,
+      );
+      return 1;
+    }
+
+    mutateConfig(home, (root) => {
+      const container = rawMcpContainer(root, projectSlug);
+      const list = getRawMcpServers(container);
+      if (list.some((entry) => entry.name === server.name)) {
+        throw new ConfigError(`MCP server "${server.name}" already exists${scopeSuffix}`);
+      }
+      container.mcpServers = [...list, server];
+    });
+
+    for (const warning of warnings) {
+      io.stderr.write(`${warning}\n`);
+    }
+    io.stdout.write(
+      `added mcp server "${server.name}" (${server.type}, ${server.enabled ? "enabled" : "disabled"}, roles=${server.roles.join(",")}${projectSlug !== undefined ? `, project=${projectSlug}` : ""})\n`,
+    );
+    io.stderr.write(MCP_RESTART_NOTE);
+    return 0;
+  }
+
+  if (sub === "remove") {
+    mutateConfig(home, (root) => {
+      const container = rawMcpContainer(root, projectSlug);
+      const list = getRawMcpServers(container);
+      if (!list.some((entry) => entry.name === name)) {
+        throw new ConfigError(`MCP server "${name}" not found${scopeSuffix}`);
+      }
+      container.mcpServers = list.filter((entry) => entry.name !== name);
+    });
+    io.stdout.write(`removed mcp server "${name}"${projectSlug !== undefined ? ` (project=${projectSlug})` : ""}\n`);
+    io.stderr.write(MCP_RESTART_NOTE);
+    return 0;
+  }
+
+  const nextEnabled = sub === "enable";
+  mutateConfig(home, (root) => {
+    const container = rawMcpContainer(root, projectSlug);
+    const list = getRawMcpServers(container);
+    const target = list.find((entry) => entry.name === name);
+    if (target !== undefined) {
+      target.enabled = nextEnabled;
+      container.mcpServers = list;
+      return;
+    }
+    if (projectSlug !== undefined) {
+      const profileEntry = getRawMcpServers(root).find((entry) => entry.name === name);
+      if (profileEntry !== undefined) {
+        const override = structuredClone(profileEntry);
+        override.enabled = nextEnabled;
+        container.mcpServers = [...list, override];
+        return;
+      }
+    }
+    throw new ConfigError(`MCP server "${name}" not found${scopeSuffix}`);
+  });
+  io.stdout.write(
+    `${nextEnabled ? "enabled" : "disabled"} mcp server "${name}"${projectSlug !== undefined ? ` (project=${projectSlug})` : ""}\n`,
+  );
+  io.stderr.write(MCP_RESTART_NOTE);
   return 0;
 }
 
@@ -3692,6 +4183,13 @@ export const VALUE_FLAGS: ReadonlySet<string> = new Set([
   "entry",
   "limit",
   "since",
+  "transport",
+  "command",
+  "arg",
+  "env",
+  "url",
+  "header",
+  "role",
 ]);
 
 /**
@@ -3735,13 +4233,17 @@ export async function runCli(argv: string[], io: CliIO): Promise<number> {
         await runDaemon({ homeDir: home });
         return 0;
       case "chat":
-        return await cmdChat(io, home);
+        return await cmdChat(io, flags, home);
+      case "ui":
+        return await cmdUi(io, flags, home);
       case "task":
         return await cmdTask(io, flags, parsed.positionals, home);
       case "project":
         return cmdProject(io, flags, parsed.positionals, home);
       case "cron":
         return await cmdCron(io, parsed.flags, parsed.positionals, home);
+      case "mcp":
+        return await cmdMcp(io, parsed.flags, parsed.positionals, home);
       case "send":
         return await cmdSend(io, flags, parsed.positionals, home);
       case "skill":

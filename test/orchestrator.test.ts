@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import type { Database } from "bun:sqlite";
+import type * as acp from "@agentclientprotocol/sdk";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -137,7 +138,7 @@ function hangUntilAborted(opts?: SendPromptOptions): Promise<AcpTurnResult> {
 
 class FakeRunner implements AgentRunner {
   readonly startCalls: StartSessionOptions[] = [];
-  readonly loadCalls: { sessionId: string; cwd: string; opts?: { systemPromptAppend?: string } }[] = [];
+  readonly loadCalls: { sessionId: string; cwd: string; opts?: { systemPromptAppend?: string; mcpServers?: acp.McpServer[] } }[] = [];
   readonly prompts: { sessionId: string; prompt: string | PromptBlock[]; opts?: SendPromptOptions }[] = [];
   readonly decisions: ("allow" | "deny")[] = [];
   readonly cancelCalls: string[] = [];
@@ -158,7 +159,7 @@ class FakeRunner implements AgentRunner {
   async loadSession(
     sessionId: string,
     cwd: string,
-    opts?: { systemPromptAppend?: string },
+    opts?: { systemPromptAppend?: string; mcpServers?: acp.McpServer[] },
   ): Promise<StartSessionResult> {
     this.loadCalls.push({ sessionId, cwd, opts });
     return startResult(sessionId, { promptCapabilities: this.promptCapabilities });
@@ -1669,6 +1670,50 @@ describe("media: attachments and MEDIA: directives", () => {
   }, 5000);
 });
 
+describe("postSystemMessage / publishMessage", () => {
+  test("postSystemMessage excludeSource skips matching listeners while delivering to others and unscoped listeners", () => {
+    const h = makeHarness([]);
+    const cliSeen: HubEvent[] = [];
+    const telSeen: HubEvent[] = [];
+    const unscopedSeen: HubEvent[] = [];
+    h.orch.subscribe((event) => cliSeen.push(event), { source: "cli" });
+    h.orch.subscribe((event) => telSeen.push(event), { source: "telegram" });
+    h.orch.subscribe((event) => unscopedSeen.push(event));
+
+    h.orch.postSystemMessage(`Blocked token=${SECRET}`, { excludeSource: "telegram" });
+    expect(messageEvents(cliSeen).map((m) => m.content)).toEqual(["Blocked token=[REDACTED]"]);
+    expect(messageEvents(unscopedSeen).map((m) => m.content)).toEqual(["Blocked token=[REDACTED]"]);
+    expect(messageEvents(telSeen)).toHaveLength(0);
+
+    // Without excludeSource, every listener receives the message.
+    h.orch.postSystemMessage("Broadcast notice");
+    expect(messageEvents(cliSeen).map((m) => m.content)).toEqual(["Blocked token=[REDACTED]", "Broadcast notice"]);
+    expect(messageEvents(unscopedSeen).map((m) => m.content)).toEqual(["Blocked token=[REDACTED]", "Broadcast notice"]);
+    expect(messageEvents(telSeen).map((m) => m.content)).toEqual(["Broadcast notice"]);
+  });
+
+  test("publishMessage emits an already-persisted message without inserting a second DB row", () => {
+    const h = makeHarness([]);
+    const cliSeen: HubEvent[] = [];
+    const telSeen: HubEvent[] = [];
+    h.orch.subscribe((event) => cliSeen.push(event), { source: "cli" });
+    h.orch.subscribe((event) => telSeen.push(event), { source: "telegram" });
+
+    const persisted = appendMessage(h.db, { taskId: null, role: "assistant", source: "system", content: "Already saved" });
+    const countBefore = (h.db.query("SELECT COUNT(*) as n FROM messages").get() as { n: number }).n;
+
+    h.orch.publishMessage(persisted);
+    expect(messageEvents(cliSeen).map((m) => m.id)).toEqual([persisted.id]);
+    expect(messageEvents(telSeen).map((m) => m.id)).toEqual([persisted.id]);
+    expect((h.db.query("SELECT COUNT(*) as n FROM messages").get() as { n: number }).n).toBe(countBefore);
+
+    h.orch.publishMessage(persisted, "telegram");
+    expect(messageEvents(cliSeen).map((m) => m.id)).toEqual([persisted.id, persisted.id]);
+    expect(messageEvents(telSeen).map((m) => m.id)).toEqual([persisted.id]);
+    expect((h.db.query("SELECT COUNT(*) as n FROM messages").get() as { n: number }).n).toBe(countBefore);
+  });
+});
+
 describe("ws server POST /api/notice (chat-ops spec §4.2)", () => {
   test("GET is 405 with auth and 401 without", async () => {
     const h = makeHarness([]);
@@ -2220,5 +2265,40 @@ describe("/search (chat-ops spec §8)", () => {
     expect(memory).toBeGreaterThan(-1);
     expect(search).toBe(memory + renderMemoryProtocolLine(bin).length + 1); // the very next line
     expect(prompt.indexOf("\n\nRules:")).toBeGreaterThan(search);
+  });
+});
+
+describe("HubOrchestrator MCP server wiring", () => {
+  test("passes mcpServers to both startSession and loadSession (and omits when undefined)", async () => {
+    const hubServers: acp.McpServer[] = [
+      { name: "hub-stdio", command: "npx", args: ["-y", "hub-mcp"], env: [{ name: "API_KEY", value: "val" }] },
+    ];
+    const h = makeHarness([{ text: "one" }, { text: "two" }, { text: "three" }], {
+      mcpServers: hubServers,
+      timeouts: { acpIdleTimeoutMs: 60, approvalTimeoutMs: 200 },
+    });
+
+    await h.orch.handleUserMessage("cli", "first");
+    await h.orch.idle();
+    expect(h.runner.startCalls).toHaveLength(1);
+    expect(h.runner.startCalls[0]!.mcpServers).toEqual(hubServers);
+
+    await pollUntil(() => h.events.some((event) => event.type === "session_reaped"));
+    await h.orch.handleUserMessage("cli", "second");
+    await h.orch.idle();
+    expect(h.runner.loadCalls).toHaveLength(1);
+    expect(h.runner.loadCalls[0]!.opts?.mcpServers).toEqual(hubServers);
+
+    await h.orch.handleCommand("cli", "/new");
+    await h.orch.handleUserMessage("cli", "third");
+    await h.orch.idle();
+    expect(h.runner.startCalls).toHaveLength(2);
+    expect(h.runner.startCalls[1]!.mcpServers).toEqual(hubServers);
+
+    const plain = makeHarness([{ text: "plain" }]);
+    await plain.orch.handleUserMessage("cli", "hello");
+    await plain.orch.idle();
+    expect(plain.runner.startCalls).toHaveLength(1);
+    expect("mcpServers" in plain.runner.startCalls[0]!).toBe(false);
   });
 });

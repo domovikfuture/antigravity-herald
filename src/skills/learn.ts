@@ -18,7 +18,7 @@ import type { Database } from "bun:sqlite";
 import { z } from "zod";
 import type { AppConfig } from "../config";
 import { isQuotaTurnText, type AgentRunner } from "../acp/runner";
-import { appendMessage, insertTaskEvent } from "../kanban/state";
+import { appendMessage, insertTaskEvent, type StoredMessage } from "../kanban/state";
 import {
   applyLessons,
   formatSkillMd,
@@ -85,8 +85,8 @@ export interface ReflectionDeps {
   secrets?: string[];
   /** Unix seconds; default Date.now()/1000. */
   now?: () => number;
-  /** Telegram / broadcast hook; exceptions are swallowed. */
-  notify?: (text: string) => void;
+  /** Telegram / broadcast hook; persisted message is passed when available; exceptions are swallowed. */
+  notify?: (text: string, message?: StoredMessage) => void;
   /** External abort (daemon teardown). */
   signal?: AbortSignal;
   /** Test override for skills.reflectorTimeoutSec * 1000. */
@@ -792,16 +792,18 @@ export async function reflectOnTask(deps: ReflectionDeps, input: ReflectionInput
   };
   const announce = (content: string): void => {
     const safe = red(content);
+    let stored: StoredMessage | undefined;
+    if (!external?.aborted) {
+      try {
+        stored = appendMessage(deps.db, { taskId: input.taskId, role: "system", source: "system", content: safe }, now());
+      } catch {
+        // Closed database (teardown).
+      }
+    }
     try {
-      deps.notify?.(safe);
+      deps.notify?.(safe, stored);
     } catch {
       // Broken broadcast hooks must not break the reflection.
-    }
-    if (external?.aborted) return;
-    try {
-      appendMessage(deps.db, { taskId: input.taskId, role: "system", source: "system", content: safe }, now());
-    } catch {
-      // Closed database (teardown).
     }
   };
 

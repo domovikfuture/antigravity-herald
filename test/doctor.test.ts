@@ -7,6 +7,7 @@ import { appendFileSync, chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  defaultAcpHandshake,
   defaultQuickCheck,
   describeLaunchdState,
   describeSystemdState,
@@ -119,7 +120,7 @@ describe("pure helpers", () => {
 });
 
 describe("runDoctor", () => {
-  test("healthy install: fifteen checks in a fixed order, all ok, no secrets in the report", async () => {
+  test("healthy install: sixteen checks in a fixed order, all ok, no secrets in the report", async () => {
     const home = makeHome({}, `TELEGRAM_BOT_TOKEN=${TOKEN}\n`);
     writeFileSync(join(home, "daemon.token"), DAEMON_TOKEN, { mode: 0o600 });
     const db = openDatabase(join(home, "hub.db"));
@@ -150,6 +151,7 @@ describe("runDoctor", () => {
       "telegram",
       "sqlite",
       "launchd",
+      "mcp",
     ]);
     for (const check of result.checks) {
       expect([check.status, check.id]).toEqual(["ok", check.id]);
@@ -160,10 +162,11 @@ describe("runDoctor", () => {
     expect(byId(result, "telegram").summary).toContain("@hub_bot (id 42)");
     expect(byId(result, "launchd").summary).toContain("pid 4321");
     expect(byId(result, "sqlite").summary).toContain("integrity OK");
+    expect(byId(result, "mcp").summary).toBe("no MCP servers configured");
     const text = formatDoctorReport(result);
     expect(text).toContain("herald doctor — no blocking issues");
     expect(text).toContain("[ok  ] Bun runtime: Bun 1.4.0");
-    expect(text).toContain("15 check(s): 15 ok, 0 warning(s), 0 failed, 0 skipped");
+    expect(text).toContain("16 check(s): 16 ok, 0 warning(s), 0 failed, 0 skipped");
     expect(text).not.toContain(TOKEN);
     expect(text).not.toContain(DAEMON_TOKEN);
   });
@@ -219,7 +222,7 @@ describe("runDoctor", () => {
         },
       }),
     );
-    expect(result.checks).toHaveLength(15);
+    expect(result.checks).toHaveLength(16);
     expect(byId(result, "agy-acp").status).toBe("fail");
     expect(byId(result, "agy-acp").detail).toContain("ECONNREFUSED");
   });
@@ -627,8 +630,16 @@ describe("runDoctor", () => {
     expect(JSON.stringify(result)).not.toContain(DAEMON_TOKEN);
   });
 
-  test("default handshake path against the mock ACP server (initialize + session/new + close)", async () => {
+  test("default handshake path against the mock ACP server (initialize + session/new + close) extracts mcpCapabilities", async () => {
     const home = makeHome();
+    const handshake = await defaultAcpHandshake({
+      cwd: home,
+      secretValues: [],
+      command: [process.execPath, "run", join(import.meta.dir, "fixtures", "mock-acp-server.ts")],
+    });
+    expect(handshake.ok).toBe(true);
+    expect(handshake.mcpCapabilities).toEqual({ http: true });
+
     const result = await runDoctor(
       baseOptions(home, {
         runAcpHandshake: undefined,
@@ -655,7 +666,7 @@ describe("runDoctor", () => {
     expect(text).toMatch(/\[WARN\] launchd service: launchd agent not installed/);
     expect(text).toMatch(/\[FAIL\] agy CLI: /);
     expect(text).toMatch(/\[skip\] agy acp handshake: skipped/);
-    expect(text).toMatch(/15 check\(s\): 11 ok, 1 warning\(s\), 2 failed, 1 skipped/);
+    expect(text).toMatch(/16 check\(s\): 12 ok, 1 warning\(s\), 2 failed, 1 skipped/);
     expect(text).toMatch(/fix: Run `herald service install`/);
   });
 
@@ -722,6 +733,7 @@ describe("runDoctor", () => {
       "telegram",
       "sqlite",
       "systemd",
+      "mcp",
     ]);
     const check = byId(result, "systemd");
     expect(check.label).toBe("systemd service");
@@ -809,7 +821,7 @@ describe("runDoctor", () => {
     );
     const text = formatDoctorReport(result);
     expect(text).toMatch(/\[WARN\] systemd service: systemd user unit not installed/);
-    expect(text).toContain("15 check(s): 13 ok, 1 warning(s), 0 failed, 1 skipped");
+    expect(text).toContain("16 check(s): 14 ok, 1 warning(s), 0 failed, 1 skipped");
     expect(text).not.toContain("launchd service");
   });
 
@@ -1079,6 +1091,364 @@ describe("skills check", () => {
     expect(check.fix).toContain(`edit ${join(dir, "SKILL.md")}: keep only name and description in the frontmatter`);
     expect(check.fix).toContain(`edit ${join(dir, "SKILL.md")}: start the description with "Use when "`);
     expect(check.summary).toContain("2 active");
+  });
+});
+
+describe("mcp check (Task 5)", () => {
+  function makeExecutable(name: string): string {
+    const dir = mkdtempSync(join(tmpdir(), "herald-doctor-mcpbin-"));
+    tempDirs.push(dir);
+    const binPath = join(dir, name);
+    writeFileSync(binPath, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    chmodSync(binPath, 0o755);
+    return binPath;
+  }
+
+  test("invalid config.json -> skip", async () => {
+    const home = makeHome();
+    writeFileSync(join(home, "config.json"), "{ not json");
+    const check = byId(await runDoctor(baseOptions(home)), "mcp");
+    expect(check.id).toBe("mcp");
+    expect(check.status).toBe("skip");
+    expect(check.summary).toBe("skipped: config.json invalid");
+  });
+
+  test("no MCP servers configured -> ok", async () => {
+    const home = makeHome();
+    const check = byId(await runDoctor(baseOptions(home)), "mcp");
+    expect(check.status).toBe("ok");
+    expect(check.summary).toBe("no MCP servers configured");
+    expect(check.fix).toBeUndefined();
+  });
+
+  test("disabled servers only -> ok without validating missing binary or vars", async () => {
+    const home = makeHome({
+      mcpServers: [
+        {
+          name: "off-server",
+          type: "stdio",
+          command: "/does/not/exist/mcp",
+          env: { API_KEY: "${MISSING_OFF_KEY}" },
+          enabled: false,
+        },
+      ],
+    });
+    const result = await runDoctor(baseOptions(home));
+    const check = byId(result, "mcp");
+    expect(check.status).toBe("ok");
+    expect(check.summary).toBe("1 MCP server(s) configured, all disabled");
+    expect(check.fix).toBeUndefined();
+  });
+
+  test("valid stdio (absolute executable) and http (when capability advertised) -> ok, zero secret values leaked", async () => {
+    const bin = makeExecutable("mcp-server");
+    const apiSecret = "super_secret_mcp_value_xyz_987";
+    const home = makeHome(
+      {
+        mcpServers: [
+          {
+            name: "fs",
+            type: "stdio",
+            command: bin,
+            args: ["--root", tmpdir()],
+            env: { MCP_API_KEY: "${MCP_API_KEY}" },
+          },
+          {
+            name: "remote",
+            type: "http",
+            url: "https://example.com/mcp",
+            headers: { Authorization: "Bearer ${MCP_API_KEY}" },
+          },
+        ],
+      },
+      `MCP_API_KEY=${apiSecret}\n`,
+    );
+    const result = await runDoctor(
+      baseOptions(home, {
+        runAcpHandshake: async () => ({
+          ok: true,
+          loadSession: true,
+          systemPromptAppend: true,
+          mcpCapabilities: { http: true },
+        }),
+      }),
+    );
+    const check = byId(result, "mcp");
+    expect(check.status).toBe("ok");
+    expect(check.summary).toContain("2 enabled");
+    expect(check.detail).toContain("MCP_API_KEY=set");
+    expect(check.fix).toBeUndefined();
+    expect(result.ok).toBe(true);
+    expect(JSON.stringify(result)).not.toContain(apiSecret);
+  });
+
+  test("missing or non-executable absolute stdio binary -> warn with actionable fix", async () => {
+    const missingBin = join(tmpdir(), "herald-doctor-missing-mcp-bin");
+    const nonExecDir = mkdtempSync(join(tmpdir(), "herald-doctor-noexec-"));
+    tempDirs.push(nonExecDir);
+    const nonExecBin = join(nonExecDir, "mcp-noexec");
+    writeFileSync(nonExecBin, "#!/bin/sh\n", { mode: 0o644 });
+    chmodSync(nonExecBin, 0o644);
+
+    const home = makeHome({
+      mcpServers: [
+        { name: "gone", type: "stdio", command: missingBin },
+        { name: "noexec", type: "stdio", command: nonExecBin },
+      ],
+    });
+    const result = await runDoctor(baseOptions(home));
+    const check = byId(result, "mcp");
+    expect(check.status).toBe("warn");
+    expect(check.detail).toContain(missingBin);
+    expect(check.detail).toContain("not found");
+    expect(check.detail).toContain(nonExecBin);
+    expect(check.detail).toContain("not executable");
+    expect(check.fix).toContain(`chmod +x ${nonExecBin}`);
+    expect(result.ok).toBe(true);
+  });
+
+  test("bare stdio command warns that ACP prefers absolute paths (both found on PATH and missing)", async () => {
+    const bin = makeExecutable("bare-mcp");
+    const binDir = join(bin, "..");
+    const home = makeHome({
+      mcpServers: [
+        { name: "found-bare", type: "stdio", command: "bare-mcp" },
+        { name: "missing-bare", type: "stdio", command: "no-such-mcp-binary" },
+      ],
+    });
+    const result = await runDoctor(baseOptions(home, { env: { HOME: home, PATH: binDir } }));
+    const check = byId(result, "mcp");
+    expect(check.status).toBe("warn");
+    expect(check.detail).toContain("found-bare");
+    expect(check.detail).toContain("absolute path");
+    expect(check.detail).toContain(bin);
+    expect(check.detail).toContain("missing-bare");
+    expect(check.detail).toContain("not found on PATH");
+    expect(check.fix).toContain(bin);
+    expect(result.ok).toBe(true);
+  });
+
+  test("missing ${VAR} and blocked hub secret placeholders -> warn without leaking any secret value", async () => {
+    const bin = makeExecutable("mcp-vars");
+    const home = makeHome(
+      {
+        mcpServers: [
+          {
+            name: "missing-var",
+            type: "stdio",
+            command: bin,
+            env: { TOKEN: "${MISSING_MCP_TOKEN}" },
+          },
+          {
+            name: "blocked-var",
+            type: "http",
+            url: "https://example.com/mcp",
+            headers: {
+              Authorization: "Bearer ${TELEGRAM_BOT_TOKEN}",
+              "X-Daemon": "${DAEMON_TOKEN}",
+            },
+          },
+        ],
+      },
+      `TELEGRAM_BOT_TOKEN=${TOKEN}\n`,
+    );
+    writeFileSync(join(home, "daemon.token"), DAEMON_TOKEN, { mode: 0o600 });
+    const result = await runDoctor(
+      baseOptions(home, {
+        runAcpHandshake: async () => ({
+          ok: true,
+          mcpCapabilities: { http: true },
+        }),
+      }),
+    );
+    const check = byId(result, "mcp");
+    expect(check.status).toBe("warn");
+    expect(check.detail).toContain("MISSING_MCP_TOKEN");
+    expect(check.detail).toContain("missing");
+    expect(check.detail).toContain("TELEGRAM_BOT_TOKEN");
+    expect(check.detail).toContain("DAEMON_TOKEN");
+    expect(check.detail).toContain("blocked");
+    expect(check.fix).toContain("MISSING_MCP_TOKEN");
+    expect(check.fix).toContain(".env");
+    expect(JSON.stringify(result)).not.toContain(TOKEN);
+    expect(JSON.stringify(result)).not.toContain(DAEMON_TOKEN);
+    expect(result.ok).toBe(true);
+  });
+
+  test("http capability mismatch warns when handshake defines mcpCapabilities without http: true, skips warning when undefined", async () => {
+    const home = makeHome({
+      mcpServers: [{ name: "web", type: "http", url: "https://example.com/mcp" }],
+    });
+    const unsupported = await runDoctor(
+      baseOptions(home, {
+        runAcpHandshake: async () => ({
+          ok: true,
+          mcpCapabilities: { http: false },
+        }),
+      }),
+    );
+    expect(byId(unsupported, "mcp").status).toBe("warn");
+    expect(byId(unsupported, "mcp").detail).toContain("http");
+
+    const emptyCaps = await runDoctor(
+      baseOptions(home, {
+        runAcpHandshake: async () => ({
+          ok: true,
+          mcpCapabilities: {},
+        }),
+      }),
+    );
+    expect(byId(emptyCaps, "mcp").status).toBe("warn");
+    expect(byId(emptyCaps, "mcp").detail).toContain("http");
+
+    const omitted = await runDoctor(
+      baseOptions(home, {
+        runAcpHandshake: async () => ({ ok: true }),
+      }),
+    );
+    expect(byId(omitted, "mcp").status).toBe("ok");
+  });
+
+  test("sse warns unless handshake advertises mcpCapabilities.sse === true", async () => {
+    const home = makeHome({
+      mcpServers: [{ name: "stream", type: "sse", url: "https://example.com/sse" }],
+    });
+    const httpOnly = await runDoctor(
+      baseOptions(home, {
+        runAcpHandshake: async () => ({
+          ok: true,
+          mcpCapabilities: { http: true },
+        }),
+      }),
+    );
+    expect(byId(httpOnly, "mcp").status).toBe("warn");
+    expect(byId(httpOnly, "mcp").detail).toContain("sse");
+    expect(byId(httpOnly, "mcp").detail).toContain("not advertised by the ACP agent");
+
+    const noCaps = await runDoctor(
+      baseOptions(home, {
+        runAcpHandshake: async () => ({ ok: true }),
+      }),
+    );
+    expect(byId(noCaps, "mcp").status).toBe("warn");
+    expect(byId(noCaps, "mcp").detail).toContain("sse");
+    expect(byId(noCaps, "mcp").detail).toContain("handshake capabilities unavailable");
+
+    const advertised = await runDoctor(
+      baseOptions(home, {
+        runAcpHandshake: async () => ({
+          ok: true,
+          mcpCapabilities: { http: true, sse: true },
+        }),
+      }),
+    );
+    expect(byId(advertised, "mcp").status).toBe("ok");
+  });
+
+  test("project overrides: project-only servers validated, disabled profile + enabled project validated, identical clone not double-reported", async () => {
+    const missingProfileBin = join(tmpdir(), "herald-doctor-mcp-shared-missing");
+    const missingProjectBin = join(tmpdir(), "herald-doctor-mcp-proj-missing");
+    const home = makeHome({
+      mcpServers: [
+        { name: "shared", type: "stdio", command: missingProfileBin },
+        { name: "revived", type: "stdio", command: missingProjectBin, enabled: false },
+      ],
+      projects: [
+        {
+          slug: "demo",
+          paths: [tmpdir()],
+          mcpServers: [
+            // Exact clone of profile "shared" (e.g. from enable override) — must not double-report.
+            { name: "shared", type: "stdio", command: missingProfileBin },
+            // Enables profile-disabled "revived" — must be checked.
+            { name: "revived", type: "stdio", command: missingProjectBin, enabled: true },
+            // Project-only server — must be checked.
+            { name: "proj-only", type: "sse", url: "https://example.com/sse" },
+          ],
+        },
+      ],
+    });
+    const result = await runDoctor(
+      baseOptions(home, {
+        runAcpHandshake: async () => ({ ok: true, mcpCapabilities: { http: true } }),
+      }),
+    );
+    const check = byId(result, "mcp");
+    expect(check.status).toBe("warn");
+    const sharedHits = (check.detail ?? "").split("\n").filter((line) => line.includes(missingProfileBin));
+    expect(sharedHits).toHaveLength(1);
+    expect(check.detail).toContain("revived (project demo)");
+    expect(check.detail).toContain("proj-only (project demo)");
+  });
+
+  test("non-identical override sharing an issue with profile never prints a false `: ok` line", async () => {
+    const bin = makeExecutable("mcp-dedupe");
+    const home = makeHome({
+      mcpServers: [
+        {
+          name: "shared",
+          type: "stdio",
+          command: bin,
+          args: ["--profile"],
+          env: { API_KEY: "${MISSING_SHARED_KEY}" },
+        },
+      ],
+      projects: [
+        {
+          slug: "demo",
+          paths: [tmpdir()],
+          mcpServers: [
+            {
+              name: "shared",
+              type: "stdio",
+              command: bin,
+              args: ["--project"],
+              env: { API_KEY: "${MISSING_SHARED_KEY}" },
+            },
+          ],
+        },
+      ],
+    });
+    const check = byId(await runDoctor(baseOptions(home)), "mcp");
+    expect(check.status).toBe("warn");
+    expect(check.detail).not.toContain("shared (project demo) (stdio): ok");
+    expect(check.detail).toContain("shared (project demo) (stdio): same issue(s) reported above");
+    const missingHits = (check.detail ?? "")
+      .split("\n")
+      .filter((line) => line.includes("missing env var MISSING_SHARED_KEY"));
+    expect(missingHits).toHaveLength(1);
+    expect(check.summary).toContain("1 issue(s)");
+  });
+
+  test("defaultAcpHandshake returns mcpCapabilities: {} when agentCapabilities omits mcpCapabilities", async () => {
+    const fakeRunner = {
+      startSession: async () => ({
+        sessionId: "s_1",
+        agentCapabilities: {},
+        loadSessionSupported: true,
+        systemPromptAppendSupported: false,
+        models: undefined,
+      }),
+      closeSession: async () => {},
+      close: async () => {},
+      stderrTail: "",
+    };
+    const result = await defaultAcpHandshake(
+      { cwd: tmpdir(), secretValues: [] },
+      () => fakeRunner as unknown as import("../src/acp/runner").AgyAcpRunner,
+    );
+    expect(result.ok).toBe(true);
+    expect(result.mcpCapabilities).toEqual({});
+
+    // Verify checkMcp flags http mismatch when handshake reports empty mcpCapabilities.
+    const home = makeHome({
+      mcpServers: [{ name: "web", type: "http", url: "https://example.com/mcp" }],
+    });
+    const doctorResult = await runDoctor(
+      baseOptions(home, { runAcpHandshake: async () => result }),
+    );
+    expect(byId(doctorResult, "mcp").status).toBe("warn");
+    expect(byId(doctorResult, "mcp").detail).toContain("agent did not advertise http MCP capability");
   });
 });
 

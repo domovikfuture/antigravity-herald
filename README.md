@@ -9,7 +9,7 @@ A Hermes-style personal agent hub for the Antigravity CLI — a Kanban of coding
 
 One `herald daemon` process per OS user gives you:
 
-- **One unified conversation** — the terminal (`herald chat`) and a Telegram DM are two synchronized views of the same chat session with your agent.
+- **One unified conversation** — the terminal (`herald chat`), the local Web UI (`herald ui`), and a Telegram DM are synchronized views of the same chat session with your agent.
 - **A SQLite Kanban queue with `git worktree` isolation** — queue a task from chat (`herald task create ...`), the daemon checks out an isolated worktree, runs the worker agent, and reports back in chat.
 - **Deterministic ACP permission guardrails** — safe reads are auto-allowed, dangerous patterns are denied, and anything in between pauses for an `Approve once` / `Deny` click in Telegram or the terminal. `--dangerously-skip-permissions` is never used.
 - **Two execution modes** — `gated` (worker → read-only judge → deterministic finalizer such as "push + open PR") or `single-pass` (the worker codes, verifies, self-reviews and completes the git handoff in one session, saving quota).
@@ -43,6 +43,7 @@ The agent talks to the daemon through `agy acp --stdio` ([Agent Client Protocol]
 - [Custom workflows and `finalizerCommand`](#custom-workflows-and-finalizercommand)
 - [Skills](#skills)
 - [Cron jobs](#cron-jobs)
+- [MCP servers](#mcp-servers)
 - [Files and photos](#files-and-photos)
 - [Event hooks](#event-hooks)
 - [Memory and persona](#memory-and-persona)
@@ -74,6 +75,7 @@ bun -e 'import("./src/acp/env.ts").then(m => console.log(m.resolveNode24BinDir()
 
 ```bash
 brew tap domovikfuture/tap
+brew trust domovikfuture/tap  # required by newer Homebrew for third-party taps
 brew install herald
 herald --version              # {"name":"antigravity-herald","version":"<version>"}
 ```
@@ -110,7 +112,7 @@ git clone https://github.com/domovikfuture/antigravity-herald.git
 cd antigravity-herald
 bun install
 bun link                      # exposes the `herald` binary on your PATH
-herald --version              # prints {"name":"antigravity-herald","version":"0.2.2"} (version from package.json)
+herald --version              # prints {"name":"antigravity-herald","version":"0.3.0"} (version from package.json)
 ```
 
 Alternatively run it without linking: `bun run src/cli.ts <command>`.
@@ -143,8 +145,9 @@ herald service install
 herald service status
 herald doctor                 # Bun, Node 24, agy acp handshake, config, .env perms, Telegram, hub.db, launchd (systemd on Linux)
 
-# 4. Talk to it
+# 4. Talk to it (inline scrollback TUI, or open the local Web UI in a browser)
 herald chat
+herald ui
 
 # 5. Queue a coding task from the terminal (or just ask in chat)
 herald task create --project backend --title "Add /health endpoint" --body "GET /health returns 200 {status: ok}"
@@ -198,10 +201,11 @@ All state-changing and listing commands print JSON to stdout; errors go to stder
 | Command | Description |
 | --- | --- |
 | `herald init [--non-interactive] [--force] [--profile <name>] [--mode gated\|single-pass] [--ws-port <n>] [--telegram-user <id>]... [--project <slug>=<path>]... [--template personal-direct\|work-pr-gated\|none]` | Create `~/.herald/` (dirs, 0600 `.env`, random `daemon.token`) and a valid `config.json`. Refuses to overwrite an existing `config.json` unless `--force`. `--template` seeds the config from `examples/<name>.config.json` (your flags win; without `--project` the template's example projects are kept) and copies `examples/workflows/*.md` into `workflows/`. The interactive wizard asks for the template last. Every `init` also seeds the example skills from `examples/skills/` into `skills/` when that directory holds no skill yet, and writes `soul.md`, `user.md` and `memory.md` as commented templates (a file that already exists is never touched; see [Memory and persona](#memory-and-persona)). |
-| `herald doctor [--json]` | Health check with actionable fixes: Bun >= 1.4, Node >= 24 resolution, `agy` on PATH, a live `agy acp --stdio` initialize + session/new handshake, `config.json` validation (**fails** on zero projects because the daemon refuses to start without one, warns on missing project paths, warns on a cron job whose `project` is no longer configured), `.env`/`daemon.token` mode 0600, the `hooks/` directory (ownership, permissions, event names), the persona and memory files (absent / comments-only / over their `memory.*MaxChars` limits, plus every project facts file: unreadable / over `memory.projectMaxChars`), Telegram `getMe` when a token is set, `hub.db` `PRAGMA quick_check`, and the login service state — the launchd agent on macOS, the systemd user unit on Linux (`not-installed` / `stopped` / `running` / `loaded-not-running`). Exit 1 only when a check fails; warnings exit 0. Never prints secrets. |
+| `herald doctor [--json]` | Health check with actionable fixes: Bun >= 1.4, Node >= 24 resolution, `agy` on PATH, a live `agy acp --stdio` initialize + session/new handshake, `config.json` validation (**fails** on zero projects because the daemon refuses to start without one, warns on missing project paths, warns on a cron job whose `project` is no longer configured), `.env`/`daemon.token` mode 0600, the `hooks/` directory (ownership, permissions, event names), the persona and memory files (absent / comments-only / over their `memory.*MaxChars` limits, plus every project facts file: unreadable / over `memory.projectMaxChars`), Telegram `getMe` when a token is set, `hub.db` `PRAGMA quick_check`, the login service state — the launchd agent on macOS, the systemd user unit on Linux (`not-installed` / `stopped` / `running` / `loaded-not-running`) — and enabled `mcpServers` (`stdio` binaries, bare command warnings, `http`/`sse` checks against the handshake's advertised MCP transport capabilities, `${ENV_VAR}` placeholder status). Exit 1 only when a check fails; warnings exit 0. Never prints secrets. |
 | `herald logs [--task <id>] [--lines <n>] [--json]` | Without `--task`: tail of `logs/daemon.log` and `logs/daemon.err.log` (default 100 lines). With `--task`: the task's event and chat-message timeline from `hub.db`. Every line is secret-redacted. |
 | `herald daemon` | Run the daemon in the foreground (what launchd starts). Refuses to start with zero projects (`at least one project is required — run "herald project add ..."`). |
-| `herald chat` | Interactive terminal client connected to the running daemon; exits `1` when the daemon cannot be reached. Daemon-side slash commands: `/new`, `/stop`, `/usage`, `/tasks`, `/skills`, `/loop`, `/search`; client-side: `/approve <approval-id>`, `/deny <approval-id>` (aliases `/a`, `/d`), `/attach <path>` and `/exit` (`/quit`, `/q`). |
+| `herald chat [--plain]` | Interactive terminal client connected to the running daemon; exits `1` when the daemon cannot be reached. On a TTY it opens the inline scrollback TUI (`--plain` or non-TTY uses the legacy readline REPL). Daemon-side slash commands: `/new`, `/stop`, `/usage`, `/tasks`, `/skills`, `/loop`, `/search`; client-side: `/tasks`, `/ui`, `/status`, `/copy`, `/approve <approval-id>`, `/deny <approval-id>` (aliases `/a`, `/d`), `/attach <path>`, `/clear`, `/help` (TUI) and `/exit` (`/quit`, `/q`). |
+| `herald ui [--no-open]` | Open the self-contained local Web UI served by the running daemon (`http://127.0.0.1:<wsPort>/`) in your default browser. Checks `GET /health` first (exits `1` if the daemon is down) and passes `daemon.token` via the URL hash fragment (`#token=…`, never printed). With `--no-open`, skips launching the browser and prints the base URL and `<home>/daemon.token` path hint. |
 | `herald task create --project <slug> --title "<t>" [--body "<b>"] [--workflow gated\|single-pass] [--priority <n>] [--depends-on <id,id>]` | Queue a task. The project slug must exist in `config.json`. |
 | `herald task list [--status <s>] [--project <slug>]` | List tasks (JSON array). |
 | `herald task show <id>` | One task with its event log. |
@@ -216,6 +220,11 @@ All state-changing and listing commands print JSON to stdout; errors go to stder
 | `herald cron remove <id>` \| `herald cron pause <id>` \| `herald cron resume <id>` | Remove a job or toggle its `paused` flag — same atomic rewrite and best-effort reload. `pause` keeps the job (and its `cron_state` history) listed but unscheduled; `resume` schedules it again and persists its next run. |
 | `herald cron list` | Job definitions with their `kind` (`prompt` \| `monitor` \| `script`), `paused` flag, `project` (when set), last run, status and next run. |
 | `herald cron run <id>` | Trigger one cron job immediately (same code path as the scheduler). A `paused` job answers `skipped`. |
+| `herald mcp list [--project <slug>] [--json]` | List configured MCP servers (effective merged view when `--project` is passed), showing transport, enabled state, roles, target command/URL, and `${VAR}` placeholder status (`set` / `missing` / `blocked`) without secret values. |
+| `herald mcp add <name> --transport stdio --command <cmd> [--arg <a>]... [--env KEY=VAL]... [--role hub\|worker\|judge]... [--project <slug>] [--disabled]` | Add a `stdio` MCP server to `config.json` (profile-level, or under `projects[].mcpServers` with `--project`). Default roles: `hub`, `worker`. Warns on non-absolute commands and secret-like literal values; rejects blocked hub secret placeholders (`${TELEGRAM_BOT_TOKEN}`, `${DAEMON_TOKEN}`). Refused under `HERALD_ROLE=worker\|judge\|reflector\|curator`. |
+| `herald mcp add <name> --transport http\|sse --url <url> [--header "Name: Value"]... [--role hub\|worker\|judge]... [--project <slug>] [--disabled]` | Add an `http` or `sse` MCP server (`http://` or `https://` URL). Accepts `"Name: Value"` or `"Name=Value"` headers. Warns on `sse` (not advertised by `agy acp --stdio` by default). Refused under `HERALD_ROLE=worker\|judge\|reflector\|curator`. |
+| `herald mcp remove <name> [--project <slug>]` | Remove an MCP server definition from profile or project `mcpServers` in `config.json` (atomic rewrite). Restart the daemon for changes to take effect. |
+| `herald mcp enable\|disable <name> [--project <slug>]` | Toggle `enabled` on an MCP server (with `--project`, creates a project-level override cloning the profile entry when overriding a profile server). Restart the daemon for changes to take effect. |
 | `herald memory show [--file soul\|user\|memory] [--project <slug>]` | Print `soul.md` (persona), `user.md` and `memory.md` — each with a header line `<file>  <chars>/<limit> chars (memory.<key>)` and its state (`comments only`, `over the limit`), then the file text; `--file` prints one file. Comments (`<!-- … -->`) never count. One line per **existing** project facts file (`projects/<slug>/memory.md  <chars>/<limit> chars (memory.projectMaxChars)`) follows; `--project <slug>` prints that project's file alone. |
 | `herald memory add "<fact>" [--to user\|memory] [--project <slug>]` | Append `- <fact>` as a new entry to `user.md` or `memory.md` (default: `memory.md`), or with `--project <slug>` to `~/.herald/projects/<slug>/memory.md` — the project's facts file, created from a commented template (0600, directories made) by the first fact; rewritten atomically. Refuses an empty fact, an exact duplicate (`error: already saved: …`) and an entry that would push the file over its limit — `memory.*MaxChars`, `memory.projectMaxChars` for a project file — (`error: adding it would make … exceed its limit (…)`, exit 1, file untouched); a file that cannot be read is refused too (`error: cannot read …`), never replaced. Prints `saved to <file> (<chars>/<limit> chars)`. `--file` picks a file for `show` and `path` only: on the write verbs — `add`, `patch` and `remove` — it is a usage error (`error: --file cannot be combined with <verb>`, exit 1, nothing written); the file is picked with `--to`. Refused under `HERALD_ROLE=worker\|judge\|reflector\|curator`. |
 | `herald memory patch "<old>" --with "<new>" [--to user\|memory] [--project <slug>]` | Correct one entry of `user.md` or `memory.md` (default: `memory.md`, or the project's facts file with `--project`) in place: the one entry line whose visible text contains `<old>` is rewritten as `- <new>` (a closed inline comment on that line is dropped, one that continues on the next lines stays; comment blocks, blank lines and every other entry stay), atomically. Exit 1 with the file untouched when no entry contains `<old>` (`error: no entry containing "<old>" in <file>`), when two or more do (`error: ambiguous: <n> entries contain "<old>" — name a longer span`), when `<new>` is already an entry (`error: already saved: <new>`), when the result would exceed the file's limit (`error: patching it would make … exceed its limit (…)`) or when `--with` is missing. Prints `patched <file>: "<old>" → "<new>" (<chars>/<limit> chars)`. Refused under a hub role like `add`, and `--file` is a usage error here as on every write verb. |
@@ -249,6 +258,41 @@ All state-changing and listing commands print JSON to stdout; errors go to stder
 | `herald service install\|uninstall\|start\|stop\|restart\|status\|print [--init launchd\|systemd]` | Manage the login service for this profile — the macOS launchd agent or the Linux systemd user unit, the platform's own by default (see below); `print` renders the plist or unit `install` would write without writing anything. |
 
 Every `memory` verb takes `--project <slug>` to work on that project's facts file instead of the global ones (see [Project facts](#memory-and-persona)): the slug must be configured (`config.json` → `projects[].slug`), otherwise `error: unknown project "<slug>" (configured: a, b)`, exit 1. `--project` stands alone — with `--file` or `--to` it is a usage error — and the role guard covers it: workers, judges, the reflector and the curator never write facts. The two exceptions name a project their own way: `memory export --project <slug>` adds that project's facts file to the export, and `memory import` takes `--to project:<slug>` (a plain `--project` is a usage error there, so a project import never lands in `memory.md` by mistake).
+
+### Terminal TUI and local Web UI
+
+On an interactive TTY, `herald chat` launches an **inline scrollback TUI** (zero alternate screen, zero mouse tracking) with a synchronized bottom live dock — keeping native trackpad/mouse-wheel scrolling and native text selection in your terminal scrollback. Pass `--plain` (or pipe stdin/stdout) to use the legacy readline REPL instead.
+
+- **Arctic Slate & Indigo theme & Hermes-style welcome banner**: starts with a two-column Hermes-style banner showing the `herald` wordmark, version/profile/mode, hub and worker models, loaded skills count, projects, Telegram status, and active worker summary. Colors adapt automatically to 24-bit truecolor, 256-color, or 16-color terminals, and drop to plain monochrome when `NO_COLOR` is set or `TERM=dumb`.
+- **Multi-line composer**: supports `Shift+Enter` (via Kitty keyboard protocol and xterm `modifyOtherKeys`), `Alt+Enter`, `Ctrl+J`, and `\`+`Enter` line continuation (for macOS Terminal.app and terminals that do not distinguish `Shift+Enter`), plus bracketed paste without auto-sending each line.
+- **Tool call tree & `Ctrl+O`**: tool calls render with status icons and per-tool elapsed durations; turns with more than 3 tool calls collapse to a summary line and `Ctrl+O` toggles full tool call details.
+- **Interactive bordered Approval Card**: when a permission prompt is pending and the composer is empty, a rounded bordered approval card appears in the dock — choose with `↑`/`↓` + `Enter`, or press `1`/`y` to approve once and `2`/`n`/`Esc` to deny (`Alt+Y` / `Alt+N` also work as secondary shortcuts).
+- **Interactive `/` slash palette**: typing `/` opens a live command palette with descriptions (`↑`/`↓` to select, `Tab` to autocomplete, `Enter` to run or fill arguments, `Esc` to dismiss).
+
+| Key | Action |
+| --- | --- |
+| `Enter` | Send the draft (or confirm the active approval card / `/` palette entry) |
+| `Shift+Enter`, `Alt+Enter`, `Ctrl+J`, `\`+`Enter` | Insert a newline in the multi-line editor (`\`+`Enter` works in macOS Terminal.app) |
+| Bracketed paste | Inserted into the draft without auto-sending each line |
+| `Tab` | Autocomplete slash commands in the `/` palette |
+| `↑` / `↓` | Navigate the approval card, `/` palette, line cursor, or input history |
+| `1` / `y`, `2` / `n` / `Esc` | Approve once (`1`/`y`) or deny (`2`/`n`/`Esc`) when the approval card is active (`Esc` also dismisses the `/` palette) |
+| `Alt+Y` / `Alt+N` | Secondary shortcuts to approve once / deny the active permission prompt |
+| `Ctrl+O` | Expand or collapse tool call details and elapsed durations |
+| `Ctrl+A` / `Ctrl+E` | Jump to start / end of line |
+| `Ctrl+K` / `Ctrl+U` / `Ctrl+W` | Kill to end of line / clear line / delete previous word |
+| `Ctrl+L` | Clear screen and reprint the banner (preserving active turn output) |
+| `Ctrl+C` | Clear the current draft; press again on an empty draft to exit |
+| `Ctrl+D` | Exit when the draft is empty |
+
+TUI slash commands include all daemon commands (`/new`, `/stop`, `/usage`, `/tasks`, `/skills`, `/loop`, `/search`) and local client commands (`/tasks` instant Kanban summary, `/ui` open the Web UI in your browser, `/status` live daemon & board banner, `/copy` copy the last assistant reply to the clipboard, `/clear` clear screen & reprint banner, `/approve` / `/a`, `/deny` / `/d`, `/attach`, `/help`, `/exit` / `/quit` / `/q`).
+
+`herald ui [--no-open]` opens the embedded, zero-dependency local Web UI served offline by `herald daemon` at `http://127.0.0.1:<wsPort>/` (Chat + Kanban workspace with live WebSocket streaming and permission approvals):
+
+- Checks `GET http://127.0.0.1:<wsPort>/health` first; if the daemon is unreachable or unhealthy, exits `1` with `error: daemon is not running (try: herald service start)`.
+- Opens the browser with the bearer token in the URL hash fragment (`#token=…`) via `open` (macOS) or `xdg-open` (Linux). The token is never printed to stdout or stderr, and the page scrubs `#token=` from the address bar immediately into `sessionStorage`.
+- With `--no-open` (or when no browser opener is available), prints `Web UI: http://127.0.0.1:<wsPort>/` and the `<home>/daemon.token` path so you can paste the token on the unlock screen manually.
+- **Web UI v2 workspace**: Arctic Slate & Indigo styling with a collapsible Hermes-style overview card (models, skills count, projects, Telegram state, and live active worker status), clean message bubbles without `You`/`Herald` labels, full Markdown pipe table rendering, an interactive `/` command popover covering the 7 daemon commands plus `/help`, `waiting_approval` tasks grouped under **Needs Attention**, instant debounced Kanban board sync on WebSocket task/approval events, and a ticking active worker elapsed timer.
 
 ## Running as a service (launchd, systemd)
 
@@ -356,6 +400,8 @@ Each OS user has exactly one `~/.herald/` and one daemon; `runtime.maxInProgress
 | `guardrails.denyPatterns` | `--no-verify`, force-push | Regexes that are always denied. |
 | `projects[]` | `[]` | `slug`, `name`, `paths` (absolute; `~` is not expanded), `defaultBranch` (`main`), `workflowFile` (absolute path, optional). |
 | `projects[].skillsRepo` | `"read"` | Repo-tier skills gate per project: `off` ignores `<repo>/.agents/skills/`, `read` loads them, `write` (arriving in a later release) additionally lets workers add skills there. |
+| `projects[].mcpServers[]` | omitted | Optional project-scoped MCP server overrides/additions merged by `name` over top-level `mcpServers[]` (including `enabled: false` to disable a profile server for one project). See [MCP servers](#mcp-servers). |
+| `mcpServers[]` | `[]` | Profile-level MCP servers attached to ACP sessions (`session/new` and `session/load`) filtered by role (`hub`, `worker`, `judge`) and advertised agent capabilities. See [MCP servers](#mcp-servers). |
 | `skills.enabled` | `true` | Master switch for the whole skills feature (index injection, `/skills`, the `skill` commands, the doctor `skills` check). |
 | `skills.curator` | `{ enabled: true, intervalHours: 24, minIdleMinutes: 10, staleAfterDays: 30, archiveAfterDays: 90, consolidate: true, consolidateMinSkills: 4 }` | The skills curator (see [Curator](#curator)): sweep cadence, the idle window it waits for, the stale / archive thresholds, and whether overlapping agent skills are merged by `models.curator` (`gemini-4-hydrogen-low`). |
 | `cronJobs[]` | `[]` | See [Cron jobs](#cron-jobs). |
@@ -622,6 +668,53 @@ stop with /loop stop loop-check-the-deploy-channel-1
 
 A loop job is an ordinary `cronJobs[]` entry `{ "id": "loop-<slug>-<n>", "intervalSec": <N>, "prompt": "<text>" }` — the slug comes from the first words of the text, `<n>` is the first free number — so `herald cron pause|resume|remove` and `cron list` see it too. Each run is a fresh session: the text must be self-contained.
 
+## MCP servers
+
+Configure [Model Context Protocol](https://modelcontextprotocol.io) servers in `~/.herald/config.json` under `mcpServers[]` (profile-level) or `projects[].mcpServers[]` (project-level overrides merged by `name`). herald passes the resolved servers to `agy acp --stdio` on `session/new` and `session/load`, gated by role and by the agent's advertised `mcpCapabilities`.
+
+```jsonc
+// ~/.herald/config.json
+{
+  "mcpServers": [
+    {
+      "name": "filesystem",
+      "type": "stdio",
+      "command": "/usr/local/bin/mcp-server-filesystem",
+      "args": ["/path/to/allowed/dir"],
+      "env": { "MCP_API_KEY": "${MCP_API_KEY}" },
+      "roles": ["hub", "worker"],
+      "enabled": true
+    },
+    {
+      "name": "docs",
+      "type": "http",
+      "url": "https://example.com/mcp",
+      "headers": { "Authorization": "Bearer ${DOCS_MCP_TOKEN}" },
+      "roles": ["hub", "worker", "judge"],
+      "enabled": true
+    }
+  ]
+}
+```
+
+- **Secrets via `${ENV_VAR}` only:** placeholders in `stdio` `args`/`env` and `http`/`sse` `url`/`headers` expand strictly from `~/.herald/.env` (never `process.env`), in a single pass so resolved values are never re-expanded. Hub secret keys (`TELEGRAM_BOT_TOKEN`, `DAEMON_TOKEN`) are always blocked, and `stdio.command` is never expanded. Any server with missing or blocked variables is skipped at session start with a redacted warning.
+- **Role scoping:** each server declares `roles` (subset of `["hub", "worker", "judge"]`, default `["hub", "worker"]`), so read-only `judge` sessions only receive servers explicitly allowed for them.
+- **Project overrides:** entries in `projects[].mcpServers[]` replace matching profile entries in place by `name` (set `"enabled": false` to disable a server for one project) and append new project-only servers.
+- **Transports & capabilities:** `stdio` is part of the ACP baseline and always kept; `http` and `sse` are forwarded only when the agent advertises `mcpCapabilities.http` / `mcpCapabilities.sse` (`agy acp --stdio` typically advertises `http` + `stdio` only).
+- **CLI management:**
+
+  ```sh
+  herald mcp list [--project <slug>] [--json]
+  herald mcp add docs --transport http --url https://example.com/mcp --header 'Authorization: Bearer ${DOCS_MCP_TOKEN}' --role hub --role worker
+  herald mcp add fs --transport stdio --command /usr/local/bin/mcp-server-filesystem --arg /path/to/dir --env API_KEY='${MCP_API_KEY}'
+  herald mcp disable docs --project my-repo
+  herald mcp enable docs --project my-repo
+  herald mcp remove docs
+  ```
+
+  Changes rewrite `config.json` atomically; restart the daemon (`herald service restart`) to apply them. Mutations are refused under `HERALD_ROLE=worker|judge|reflector|curator`.
+- **Diagnostics:** `herald doctor` (`mcp` check) checks enabled servers for missing/non-executable `stdio` binaries, warns on bare (non-absolute) `stdio` commands, flags `http`/`sse` capability mismatches against the live ACP handshake, and reports `missing` or `blocked` `${VAR}` placeholders without ever printing resolved secret values.
+
 ## Files and photos
 
 The hub can hand files to you in chat, and you can hand files to the agent.
@@ -759,7 +852,7 @@ The index is maintained by the database itself: the migration that introduces it
 
 ## Security notes
 
-- The HTTP/WS server binds to `127.0.0.1` only and requires `Authorization: Bearer <daemon.token>`; the token is generated by `init` with mode `0600`.
+- The HTTP/WS server binds to `127.0.0.1` only and requires `Authorization: Bearer <daemon.token>`; the token is generated by `init` with mode `0600`. `herald ui` passes it only via URL hash fragment (`#token=…`, never printed to stdout/stderr), and the Web UI scrubs it from the address bar into `sessionStorage`.
 - `agy acp --stdio` (and every `git`, `launchctl`, finalizer, monitor-command and script-command child) is spawned with a sanitized environment (`buildSafeAcpEnv`): a copy of the daemon's environment with the hub secret keys (`TELEGRAM_BOT_TOKEN`, `DAEMON_TOKEN`) removed and `PATH` prefixed by the resolved Node `>= 24` bin directory — nothing from `~/.herald/.env` is ever exported into a child process.
 - Secret values (`TELEGRAM_BOT_TOKEN`, `DAEMON_TOKEN`, anything in `.env`) are replaced by `[REDACTED]` in logs, chat messages, approval prompts and error outputs.
 - Permission policy is enforced through ACP `session/request_permission`: `denyPatterns` are refused outright, `requireApprovalPatterns` pause for a human decision in both Telegram and the terminal, safe reads inside the workspace are auto-allowed. The first answer to a prompt resolves it; duplicate clicks are rejected.
@@ -778,7 +871,7 @@ bun x tsc --noEmit       # strict typecheck
 
 CI (`.github/workflows/ci.yml`) runs these gates on every push; `.github/workflows/release.yml` runs them again on every `v*` tag before it builds the release archives, publishes the npm package and updates the Homebrew tap (see *Publishing a release*).
 
-Layout: `src/cli.ts` (entry point, argument parsing, every command), `src/config.ts` (Zod config + `.env` loader), `src/db.ts` (SQLite WAL schema), `src/kanban/` (state machine, worktrees, worker pipelines, dispatcher), `src/acp/` (env resolver, permission policy, `AgyAcpRunner`, `agy usage` spawn), `src/hub/` (system prompt, unified chat orchestrator), `src/channels/` (WS server, Telegram bot, terminal chat), `src/cron/scheduler.ts`, `src/hooks.ts` (lifecycle event hooks), `src/service/launchd.ts`, `src/doctor.ts`, `src/daemon.ts` (wiring), `src/redact.ts` (secret redaction), `src/util.ts`.
+Layout: `src/cli.ts` (entry point, argument parsing, every command), `src/config.ts` (Zod config + `.env` loader), `src/db.ts` (SQLite WAL schema), `src/kanban/` (state machine, worktrees, worker pipelines, dispatcher), `src/acp/` (env resolver, permission policy, `AgyAcpRunner`, `agy usage` spawn), `src/hub/` (system prompt, unified chat orchestrator), `src/channels/` (WS server, Telegram bot, terminal chat/TUI, embedded Web UI), `src/cron/scheduler.ts`, `src/hooks.ts` (lifecycle event hooks), `src/service/launchd.ts`, `src/doctor.ts`, `src/daemon.ts` (wiring), `src/redact.ts` (secret redaction), `src/util.ts`.
 
 Commit messages follow `feat:` / `fix:` / `chore:` / `test:`; never commit with `--no-verify` and never force-push.
 

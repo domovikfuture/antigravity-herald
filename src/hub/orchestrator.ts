@@ -3,6 +3,7 @@
 // idle reaping of the ACP process, and /new /stop /usage /tasks /skills commands.
 
 import type { Database } from "bun:sqlite";
+import type * as acp from "@agentclientprotocol/sdk";
 import type { AppConfig } from "../config";
 import { getHubState, setHubState } from "../db";
 import { redactSecrets, redactSecretsDeep } from "../redact";
@@ -81,6 +82,8 @@ export interface HubDeps {
   runnerFactory: () => AgentRunner;
   /** Hub session cwd; default process.cwd(). */
   cwd?: string;
+  /** Role-scoped MCP servers attached to hub startSession/loadSession calls. */
+  mcpServers?: acp.McpServer[];
   /** Binary name/path used in the system prompt's CLI examples. */
   cliBinPath?: string;
   /** User workflow texts (workflows/*.md) appended to the hub system prompt. */
@@ -322,8 +325,11 @@ export class HubOrchestrator {
     return this.approvals;
   }
 
-  private emit(event: HubEvent): void {
+  private emit(event: HubEvent, excludeSource?: HubSource): void {
     for (const entry of [...this.listeners]) {
+      if (excludeSource !== undefined && entry.source === excludeSource) {
+        continue;
+      }
       if (
         event.type === "message" &&
         entry.source !== null &&
@@ -372,11 +378,19 @@ export class HubOrchestrator {
   }
 
   /**
+   * Emits an already-persisted message to hub listeners without writing a
+   * second row to SQLite.
+   */
+  publishMessage(message: StoredMessage, excludeSource?: HubSource): void {
+    this.emit({ type: "message", message }, excludeSource);
+  }
+
+  /**
    * Persists a system/assistant message. `media: true` (spec §3.2) honours
    * `MEDIA:` directives — ONLY for cron prompt-job output; script output,
    * `herald send` and task notices must call without it.
    */
-  postSystemMessage(text: string, options?: { media?: boolean }): StoredMessage {
+  postSystemMessage(text: string, options?: { media?: boolean; excludeSource?: HubSource }): StoredMessage {
     const safe = redactSecrets(text, this.secrets);
     const { text: body, files } =
       options?.media === true
@@ -388,9 +402,9 @@ export class HubOrchestrator {
       this.now(),
     );
     if (files.length > 0) {
-      this.emit({ type: "message", message, files });
+      this.emit({ type: "message", message, files }, options?.excludeSource);
     } else {
-      this.emit({ type: "message", message });
+      this.emit({ type: "message", message }, options?.excludeSource);
     }
     return message;
   }
@@ -674,9 +688,10 @@ export class HubOrchestrator {
       skillsIndex: this.deps.skillsIndex?.(),
       memory,
     });
+    const mcpOpt = this.deps.mcpServers !== undefined ? { mcpServers: this.deps.mcpServers } : {};
     if (saved !== null) {
       try {
-        const loaded = await runner.loadSession(saved, this.cwd, { systemPromptAppend });
+        const loaded = await runner.loadSession(saved, this.cwd, { systemPromptAppend, ...mcpOpt });
         this.sessionSupportsImages = loaded.agentCapabilities.promptCapabilities?.image === true;
         this.currentSessionId = saved;
         return { runner, sessionId: saved };
@@ -688,6 +703,7 @@ export class HubOrchestrator {
       cwd: this.cwd,
       systemPromptAppend,
       additionalDirectories: this.deps.config.projects.flatMap((project) => project.paths),
+      ...mcpOpt,
     });
     this.sessionSupportsImages = started.agentCapabilities.promptCapabilities?.image === true;
     setHubState(this.db, SESSION_STATE_KEY, redactSecrets(started.sessionId, this.secrets));
