@@ -559,8 +559,48 @@ export const WEB_UI_SCRIPT_WORKSPACE = String.raw`
         return '<span class="' + cls + '"><span class="status-dot ' + dot + '" aria-hidden="true"></span>' + escapeHtml(status.replace(/_/g, " ")) + "</span>";
       }
 
+      function renderWavesBar() {
+        var bar = byId("waves-bar");
+        if (!bar) return;
+        var map = Object.create(null);
+        var order = [];
+        for (var i = 0; i < state.tasks.length; i += 1) {
+          var t = state.tasks[i];
+          if (!t.waveId) continue;
+          if (!map[t.waveId]) {
+            map[t.waveId] = { id: t.waveId, total: 0, done: 0, failed: 0, cancelled: 0 };
+            order.push(t.waveId);
+          }
+          map[t.waveId].total += 1;
+          if (t.status === "done") map[t.waveId].done += 1;
+          else if (t.status === "failed") map[t.waveId].failed += 1;
+          else if (t.status === "cancelled") map[t.waveId].cancelled += 1;
+        }
+        if (order.length === 0) {
+          bar.hidden = true;
+          bar.innerHTML = "";
+          return;
+        }
+        bar.hidden = false;
+        bar.innerHTML = order.map(function (id) {
+          var w = map[id];
+          var terminal = w.done + w.failed + w.cancelled;
+          var finished = terminal === w.total;
+          var pct = w.total > 0 ? Math.round((w.done / w.total) * 100) : 0;
+          return (
+            '<div class="wave-pill-row">' +
+              '<span class="badge badge-mono">wave:' + escapeHtml(w.id) + "</span>" +
+              '<div class="wave-progress-track"><div class="wave-progress-fill" style="width:' + pct + '%"></div></div>' +
+              '<span class="mono muted">' + w.done + "/" + w.total + " done</span>" +
+              (finished ? '<span class="badge badge-ok">finished</span>' : '<button type="button" class="btn btn-xs btn-danger" data-cancel-wave="' + escapeHtml(w.id) + '">Cancel wave</button>') +
+            "</div>"
+          );
+        }).join("");
+      }
+
       function renderKanban() {
         renderProjectFilters();
+        renderWavesBar();
         var board = byId("kanban-board");
         var countEl = byId("kanban-count");
         if (!board) return;

@@ -401,6 +401,83 @@ export function buildDaemonWsApi(deps: BuildDaemonWsApiDeps): WsApiDeps {
     }
   };
 
+  const parseIntervalSec = (raw: string): number | null => {
+    const m = /^(\d+)\s*([smhd])$/i.exec(raw.trim());
+    if (!m) return null;
+    const n = Number.parseInt(m[1]!, 10);
+    if (!Number.isFinite(n) || n < 1) return null;
+    const unit = m[2]!.toLowerCase();
+    return unit === "s" ? n : unit === "m" ? n * 60 : unit === "h" ? n * 3600 : n * 86400;
+  };
+
+  const addCronJob = async (input: {
+    id: string;
+    schedule: string;
+    kind: "prompt" | "script";
+    text: string;
+    projectSlug?: string;
+  }): Promise<{ ok: true; jobs: CronApiJob[]; reload: CronReloadResult } | { ok: false; error: string }> => {
+    try {
+      const id = input.id.trim();
+      if (!/^[a-z0-9][a-z0-9._-]*$/.test(id)) {
+        throw new ConfigError(`invalid cron id "${id}" (expected [a-z0-9][a-z0-9._-]*)`);
+      }
+      const schedule = input.schedule.trim();
+      const intervalSec = parseIntervalSec(schedule);
+      const isCron = schedule.split(/\s+/).length === 5;
+      if (intervalSec === null && !isCron) {
+        throw new ConfigError(`invalid schedule "${schedule}" (use e.g. "30m", "2h", or a 5-field cron expression)`);
+      }
+      const text = input.text.trim();
+      if (!text) throw new ConfigError("job command/prompt text is required");
+      mutateConfig(homeDir, (root) => {
+        const jobs = Array.isArray(root.cronJobs)
+          ? [...(root.cronJobs as Array<Record<string, unknown>>)]
+          : [];
+        if (jobs.some((j) => j && typeof j === "object" && j.id === id)) {
+          throw new ConfigError(`cron job "${id}" already exists`);
+        }
+        const entry: Record<string, unknown> = { id };
+        if (intervalSec !== null) entry.intervalSec = intervalSec;
+        else entry.cron = schedule;
+        if (input.kind === "script") {
+          entry.scriptCommand = text;
+          entry.deliver = "failure";
+        } else {
+          entry.prompt = text;
+        }
+        if (input.projectSlug) entry.project = input.projectSlug;
+        jobs.push(entry);
+        root.cronJobs = jobs;
+      });
+      const reload = deps.reloadCron();
+      if (!reload.ok) return { ok: false, error: reload.error };
+      return { ok: true, jobs: listCronJobs(), reload };
+    } catch (err) {
+      return { ok: false, error: describeConfigError(err) };
+    }
+  };
+
+  const removeCronJob = async (
+    id: string,
+  ): Promise<{ ok: true; jobs: CronApiJob[]; reload: CronReloadResult } | { ok: false; error: string }> => {
+    try {
+      mutateConfig(homeDir, (root) => {
+        const jobs = Array.isArray(root.cronJobs)
+          ? (root.cronJobs as Array<Record<string, unknown>>)
+          : [];
+        const next = jobs.filter((j) => !(j && typeof j === "object" && j.id === id));
+        if (next.length === jobs.length) throw new ConfigError(`cron job "${id}" not found`);
+        root.cronJobs = next;
+      });
+      const reload = deps.reloadCron();
+      if (!reload.ok) return { ok: false, error: reload.error };
+      return { ok: true, jobs: listCronJobs(), reload };
+    } catch (err) {
+      return { ok: false, error: describeConfigError(err) };
+    }
+  };
+
   const setCronJobPaused = (
     id: string,
     paused: boolean,
@@ -892,6 +969,7 @@ export function buildDaemonWsApi(deps: BuildDaemonWsApiDeps): WsApiDeps {
           const existing = existsSync(memPath) ? readFileSync(memPath, "utf8") : "";
           const toAdd = report.suggestedFacts.filter((fact) => !existing.includes(fact));
           if (toAdd.length > 0) {
+            mkdirSync(path.dirname(memPath), { recursive: true });
             const prefix = existing.length > 0 && !existing.endsWith("\n") ? "\n" : "";
             const nextContent = `${existing}${prefix}${toAdd.map((f) => `- ${f}`).join("\n")}\n`;
             writeMemoryFileAtomic(memPath, nextContent);
@@ -924,6 +1002,8 @@ export function buildDaemonWsApi(deps: BuildDaemonWsApiDeps): WsApiDeps {
     mutatePermissionRule,
     toggleMcpServer,
     listCronJobs,
+    addCronJob,
+    removeCronJob,
     runCronJob,
     setCronJobPaused,
     listMemory,

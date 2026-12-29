@@ -179,6 +179,14 @@ export interface WsApiDeps {
   mutatePermissionRule?: (op: "add" | "remove", input: PermissionRuleMutationInput) => { ok: true; config: ConfigApiSnapshot; reload: ConfigReloadResult } | { ok: false; error: string };
   toggleMcpServer?: (name: string, enabled: boolean, projectSlug?: string) => { ok: true; config: ConfigApiSnapshot; reload: ConfigReloadResult } | { ok: false; error: string };
   listCronJobs?: () => CronApiJob[];
+  addCronJob?: (input: {
+    id: string;
+    schedule: string;
+    kind: "prompt" | "script";
+    text: string;
+    projectSlug?: string;
+  }) => Promise<{ ok: true; jobs: CronApiJob[]; reload: CronReloadResult } | { ok: false; error: string }>;
+  removeCronJob?: (id: string) => Promise<{ ok: true; jobs: CronApiJob[]; reload: CronReloadResult } | { ok: false; error: string }>;
   runCronJob?: (id: string) => Promise<{ ok: true; status: string; detail?: string } | { ok: false; error: string }>;
   setCronJobPaused?: (id: string, paused: boolean) => { ok: true; jobs: CronApiJob[]; reload: CronReloadResult } | { ok: false; error: string };
   listMemory?: () => MemoryFileItem[];
@@ -647,9 +655,44 @@ export async function handleExtendedApiRoute(ctx: ExtendedApiContext): Promise<R
   // ------------------------------------------------------- /api/cron
   if (pathname === "/api/cron") {
     if (!isAuthorized(req)) return unauthorized();
-    if (req.method !== "GET") return methodNotAllowed();
-    if (!api?.listCronJobs) return unavailable("cron");
-    return json(200, { jobs: api.listCronJobs() });
+    if (req.method === "GET") {
+      if (!api?.listCronJobs) return unavailable("cron");
+      return json(200, { jobs: api.listCronJobs() });
+    }
+    if (req.method === "POST") {
+      if (!api?.addCronJob) return unavailable("cron");
+      const parsed = await readJson(req, maxBodyBytes);
+      if (!parsed.ok) return json(parsed.status, { error: parsed.error });
+      const raw = parsed.body as Record<string, unknown> | null;
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+        return json(400, { error: "invalid_body" });
+      }
+      const id = typeof raw.id === "string" ? raw.id.trim() : "";
+      const schedule = typeof raw.schedule === "string" ? raw.schedule.trim() : "";
+      const kind = raw.kind === "script" ? "script" : raw.kind === "prompt" ? "prompt" : null;
+      const text = typeof raw.text === "string" ? raw.text.trim() : "";
+      const projectSlug =
+        typeof raw.projectSlug === "string" && raw.projectSlug.trim().length > 0
+          ? raw.projectSlug.trim()
+          : undefined;
+      if (!id || !schedule || !kind || !text) {
+        return json(400, { error: "id_schedule_kind_and_text_required" });
+      }
+      const res = await api.addCronJob({ id, schedule, kind, text, projectSlug });
+      return json(res.ok ? 201 : 400, res);
+    }
+    return methodNotAllowed();
+  }
+
+  const cronDeleteMatch = /^\/api\/cron\/([^/]+)$/.exec(pathname);
+  if (cronDeleteMatch !== null) {
+    if (!isAuthorized(req)) return unauthorized();
+    if (req.method !== "DELETE") return methodNotAllowed();
+    if (!api?.removeCronJob) return unavailable("cron");
+    const id = decodeSegment(cronDeleteMatch[1]!);
+    if (!id) return json(400, { error: "invalid_id" });
+    const res = await api.removeCronJob(id);
+    return json(res.ok ? 200 : 400, res);
   }
 
   const cronActionMatch = /^\/api\/cron\/([^/]+)\/(run|pause|resume)$/.exec(pathname);

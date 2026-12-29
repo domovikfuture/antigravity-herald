@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.0] — 2026-12-29
+
+60-second first impression (`herald demo`, `herald quickstart`, `herald doctor --fix`, `herald uninstall`) and Web UI 1.0 polish (Wave progress bar and in-UI Cron job creation/deletion).
+
+### Added
+
+- **Offline demo mode (`herald demo`)** (`src/demo.ts`, `src/cli.ts`): boots an ephemeral local Workbench Web UI backed by an isolated temp SQLite database, realistic seeded chat/wave/approval/blocked/quota/memory/skills/cron data, and an offline mock ACP runner (zero credentials, Telegram, or repositories needed). Cleans up automatically on exit.
+- **One-step `herald quickstart`** (`src/cli.ts`): initializes `~/.herald`, detects the current git repository, auto-populates `worktreeSetup` and deduplicated project facts via `inspectProjectRepo()`, installs the background service, and opens the Web UI.
+- **`herald doctor --fix` & `herald uninstall`** (`src/cli.ts`): `--fix` creates missing directories and tightens private file permissions (`0600`/`0700`) before running diagnostics; `uninstall` cleanly removes the `launchd`/`systemd` service and requires `--yes` with `--purge` before deleting `<home>`.
+- **Wave progress bar in Web UI** (`src/channels/web-ui/markup.ts`, `styles.ts`, `script-workspace.ts`, `script-studio.ts`): renders `#waves-bar` above the Kanban board showing `done/total` progress and a **Cancel wave** button (`POST /api/waves/:id/cancel`) whenever wave tasks exist.
+- **Cron creation & deletion in Web UI & API** (`src/channels/ws-api.ts`, `src/daemon-api.ts`, `src/channels/web-ui/markup.ts`, `script-studio.ts`): adds `POST /api/cron` and `DELETE /api/cron/:id` plus the `#add-cron-form` (`prompt` or `script` jobs) and **Delete** buttons in **Settings & Cron**.
+
+### Fixed
+
+- Ensure `<home>/projects/<slug>` directory exists before atomic `memory.md` writes during `herald quickstart` and `onboardProject` (`src/cli.ts`, `src/daemon-api.ts`).
+
 ## [0.7.0] — 2026-12-29
 
 Deterministic project auto-onboarding, task waves with dependency DAG validation & completion rollups, and the `/intake` wave-planning command.

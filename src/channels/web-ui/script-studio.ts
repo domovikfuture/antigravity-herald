@@ -396,6 +396,7 @@ export const WEB_UI_SCRIPT_STUDIO = String.raw`
                     '<td style="text-align:right"><div class="panel-actions">' +
                       '<button type="button" class="btn btn-xs" data-cron-id="' + escapeHtml(job.id) + '" data-cron-action="run">Run now</button>' +
                       '<button type="button" class="btn btn-xs" data-cron-id="' + escapeHtml(job.id) + '" data-cron-action="' + (job.paused ? "resume" : "pause") + '">' + (job.paused ? "Resume" : "Pause") + "</button>" +
+                      '<button type="button" class="btn btn-xs btn-danger" data-cron-remove="' + escapeHtml(job.id) + '">Delete</button>' +
                     "</div></td>" +
                   "</tr>"
                 );
@@ -1189,6 +1190,49 @@ export const WEB_UI_SCRIPT_STUDIO = String.raw`
               .catch(function () { toast("Failed to save project setup.", "error"); });
           });
         }
+        var wavesBarEl = byId("waves-bar");
+        if (wavesBarEl) {
+          wavesBarEl.addEventListener("click", function (e) {
+            var btn = e.target.closest("[data-cancel-wave]");
+            if (!btn) return;
+            var waveId = btn.getAttribute("data-cancel-wave");
+            apiFetch("/api/waves/" + encodeURIComponent(waveId) + "/cancel", { method: "POST" })
+              .then(function (r) { return r.json().then(function (b) { return { ok: r.ok, body: b }; }); })
+              .then(function (res) {
+                if (!res.ok) { toast((res.body && res.body.error) || "Could not cancel wave.", "error"); return; }
+                toast("Wave " + waveId + " cancelled.", "ok");
+                refreshTasks();
+                refreshStatus();
+              })
+              .catch(function () { toast("Failed to cancel wave.", "error"); });
+          });
+        }
+        var addCronForm = byId("add-cron-form");
+        if (addCronForm) {
+          addCronForm.addEventListener("submit", function (e) {
+            e.preventDefault();
+            var id = byId("cron-add-id").value.trim();
+            var schedule = byId("cron-add-schedule").value.trim();
+            var kind = byId("cron-add-kind").value;
+            var text = byId("cron-add-text").value.trim();
+            if (!id || !schedule || !text) return;
+            apiFetch("/api/cron", {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({ id: id, schedule: schedule, kind: kind, text: text })
+            })
+              .then(function (r) { return r.json().then(function (b) { return { ok: r.ok, body: b }; }); })
+              .then(function (res) {
+                if (!res.ok || !res.body.ok) { toast((res.body && res.body.error) || "Could not add cron job.", "error"); return; }
+                byId("cron-add-id").value = "";
+                byId("cron-add-schedule").value = "";
+                byId("cron-add-text").value = "";
+                toast("Cron job added.", "ok");
+                loadSettingsData();
+              })
+              .catch(function () { toast("Could not add cron job.", "error"); });
+          });
+        }
         var addProjectForm = byId("add-project-form");
         if (addProjectForm) {
           addProjectForm.addEventListener("submit", function (e) {
@@ -1351,6 +1395,18 @@ export const WEB_UI_SCRIPT_STUDIO = String.raw`
               .then(function (b) {
                 if (!b || !b.ok) { toast((b && b.error) || "Cron action failed.", "error"); return; }
                 toast(act === "run" ? ("Job ran (" + b.status + ").") : ("Job " + act + "d."), "ok");
+                loadSettingsData();
+              });
+            return;
+          }
+          var cronDel = e.target.closest("[data-cron-remove]");
+          if (cronDel) {
+            var delId = cronDel.getAttribute("data-cron-remove");
+            apiFetch("/api/cron/" + encodeURIComponent(delId), { method: "DELETE" })
+              .then(function (r) { return r.json(); })
+              .then(function (b) {
+                if (!b || !b.ok) { toast((b && b.error) || "Could not delete job.", "error"); return; }
+                toast("Job deleted.", "ok");
                 loadSettingsData();
               });
           }

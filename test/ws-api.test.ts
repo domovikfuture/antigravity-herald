@@ -470,6 +470,17 @@ describe("v0.5.0 Control Plane APIs & Audit CLI", () => {
       expect(cronResume.status).toBe(200);
       expect(liveConfig.cronJobs[0]?.paused).toBeFalsy();
 
+      const cronAdd = await fetch(`${server.url}/api/cron`, {
+        method: "POST",
+        headers: jsonAuth,
+        body: JSON.stringify({ id: "ui-job", schedule: "30m", kind: "script", text: "echo hi" }),
+      });
+      expect(cronAdd.status).toBe(201);
+      expect(liveConfig.cronJobs.some((j) => j.id === "ui-job")).toBe(true);
+      const cronDel = await fetch(`${server.url}/api/cron/ui-job`, { method: "DELETE", headers: auth });
+      expect(cronDel.status).toBe(200);
+      expect(liveConfig.cronJobs.some((j) => j.id === "ui-job")).toBe(false);
+
       // 7. GET/PUT /api/memory (with char budget enforcement)
       const memList = await fetch(`${server.url}/api/memory`, { headers: auth });
       expect(memList.status).toBe(200);

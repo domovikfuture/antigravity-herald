@@ -140,6 +140,8 @@ export const WEB_UI_MARKUP = `
             <input id="kanban-search" class="text-input kanban-search" type="search" placeholder="Filter tasks..." aria-label="Filter tasks" />
           </div>
 
+          <div id="waves-bar" class="waves-bar" hidden></div>
+
           <div id="kanban-board" class="kanban-board"></div>
         </section>
       </main>
@@ -332,6 +334,16 @@ export const WEB_UI_MARKUP = `
               <span id="cron-total-badge" class="badge badge-mono">0</span>
             </div>
             <div id="cron-table-wrap" class="table-wrap"></div>
+            <form id="add-cron-form" class="inline-form" style="margin-top:8px">
+              <input id="cron-add-id" class="text-input mono" style="width:130px" placeholder="job-id" required />
+              <input id="cron-add-schedule" class="text-input mono" style="width:130px" placeholder="30m or 0 9 * * *" required />
+              <select id="cron-add-kind" class="select-input" style="width:105px">
+                <option value="prompt">prompt</option>
+                <option value="script">script</option>
+              </select>
+              <input id="cron-add-text" class="text-input mono" style="flex:1;min-width:180px" placeholder="Instruction or shell command" required />
+              <button type="submit" class="btn btn-sm">+ Add job</button>
+            </form>
           </div>
         </div>
       </section>

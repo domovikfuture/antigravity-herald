@@ -1351,6 +1351,33 @@ export const WEB_UI_STYLES = `
     }
 
     /* Kanban */
+    .waves-bar {
+      padding: var(--space-2) var(--space-4);
+      background: var(--panel);
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .wave-pill-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 12px;
+    }
+    .wave-progress-track {
+      flex: 1;
+      height: 6px;
+      border-radius: 999px;
+      background: var(--bg-subtle);
+      overflow: hidden;
+      min-width: 60px;
+    }
+    .wave-progress-fill {
+      height: 100%;
+      background: var(--accent);
+      border-radius: 999px;
+    }
     .kanban-controls {
       padding: var(--space-2) var(--space-4);
       background: var(--panel);

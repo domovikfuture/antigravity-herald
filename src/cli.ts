@@ -6,7 +6,7 @@
 // `error: ...` and are reflected in the exit code.
 
 import { spawn } from "node:child_process";
-import { chmodSync, closeSync, copyFileSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, readSync, statSync, writeFileSync, type Dirent } from "node:fs";
+import { chmodSync, closeSync, copyFileSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, readSync, rmSync, statSync, writeFileSync, type Dirent } from "node:fs";
 import * as readline from "node:readline";
 import * as path from "node:path";
 import {
@@ -31,6 +31,7 @@ import {
 import { openDatabase, withSqliteRetry } from "./db";
 import { checkForUpdate } from "./update-check";
 import { inspectProjectRepo } from "./project-onboard";
+import { startDemoServer } from "./demo";
 import { formatSearchHit, loadFactDocuments, SearchError, searchFacts, searchHub, type SearchHit } from "./search";
 import {
   appendMessage,
@@ -414,11 +415,19 @@ export function helpText(): string {
     "      soul.md, user.md, memory.md as commented templates) and copy the example skills into skills/.",
     "      --template seeds config.json from examples/<name>.config.json (your flags win) and",
     "      copies the example workflow files into workflows/.",
-    "  doctor [--json]",
+    "  doctor [--json] [--fix]",
     "      Check Bun, Node >= 24, the agy CLI + live `agy acp` handshake, config.json,",
     "      .env/daemon.token permissions, Telegram getMe, hub.db integrity, configured models,",
     "      MCP servers, and the launchd service (the systemd user unit on Linux); prints",
-    "      actionable fixes. Exit 1 when any check fails.",
+    "      actionable fixes. --fix creates missing directories and tightens private file",
+    "      permissions. Exit 1 when any check fails.",
+    "  demo [--port <n>] [--no-open]",
+    "      Start an ephemeral offline demo Workbench with mock ACP data (no tokens or repos needed).",
+    "  quickstart [--project-path <dir>] [--no-service] [--no-open] [--force]",
+    "      One-step setup: initialize ~/.herald, detect and register the current repo with",
+    "      worktreeSetup & facts, install the background service, and open the Web UI.",
+    "  uninstall [--purge] [--yes]",
+    "      Remove the background service (launchd/systemd). Pass --purge --yes to also delete <home>.",
     "  update",
     "      Check npm for a newer antigravity-herald release and print upgrade commands.",
     "  reload",
@@ -1872,19 +1881,200 @@ async function cmdLogs(io: CliIO, flags: Record<string, string[]>, home: string)
   return 0;
 }
 
-/** `herald doctor [--json]`: prints the health report; exit 1 when any check fails. */
+/** `herald doctor [--json] [--fix]`: prints the health report; exit 1 when any check fails. */
 async function cmdDoctor(io: CliIO, flags: Record<string, string[]>, home: string): Promise<number> {
+  const fix = flags.fix !== undefined;
+  if (fix) {
+    ensureUserDirs(home);
+    if (flags.json === undefined) {
+      io.stdout.write("Fixed permissions and workspace directories.\n");
+    }
+  }
   const result = await runDoctor({
     homeDir: home,
     env: io.env,
     ...(io.doctorDeps ?? {}),
   });
   if (flags.json !== undefined) {
-    printJson(io.stdout, result);
+    printJson(io.stdout, fix ? { ...result, fixed: true } : result);
   } else {
     io.stdout.write(formatDoctorReport(result));
   }
   return result.ok ? 0 : 1;
+}
+
+async function cmdDemo(io: CliIO, flags: Record<string, string[]>): Promise<number> {
+  const portRaw = flags.port?.[0];
+  let port = 0;
+  if (portRaw !== undefined) {
+    const parsed = Number.parseInt(portRaw, 10);
+    if (!/^\d+$/.test(portRaw) || parsed < 0 || parsed > 65535) {
+      io.stderr.write(`error: invalid --port "${portRaw}"\n`);
+      return 1;
+    }
+    port = parsed;
+  }
+  const demo = await startDemoServer({ port });
+  const noOpen = flags["no-open"]?.at(-1) !== undefined && flags["no-open"]?.at(-1) !== "false";
+  if (!noOpen) {
+    const openUrl = io.openUrl ?? ((url: string) => defaultOpenUrl(url, io.platform ?? process.platform));
+    try {
+      await openUrl(demo.openUrl);
+    } catch {
+      // Browser open failure is non-fatal.
+    }
+  }
+  io.stdout.write(
+    [
+      `Herald demo ready (offline mock ACP, ephemeral temp DB):`,
+      `  URL: ${demo.openUrl}`,
+      `  Press Ctrl+C to stop.`,
+      "",
+    ].join("\n"),
+  );
+  await new Promise<void>((resolve) => {
+    const stop = () => {
+      process.off("SIGINT", stop);
+      process.off("SIGTERM", stop);
+      resolve();
+    };
+    process.on("SIGINT", stop);
+    process.on("SIGTERM", stop);
+  });
+  await demo.close();
+  return 0;
+}
+
+async function cmdQuickstart(io: CliIO, flags: Record<string, string[]>, home: string): Promise<number> {
+  ensureUserDirs(home);
+  const rawTarget = flags["project-path"]?.[0]?.trim() || io.cwd || process.cwd();
+  const resolvedTarget = path.resolve(rawTarget);
+  if (!existsSync(resolvedTarget) || !statSync(resolvedTarget).isDirectory()) {
+    io.stderr.write(`error: project directory does not exist: ${resolvedTarget}\n`);
+    return 1;
+  }
+  let repoDir = resolvedTarget;
+  try {
+    const proc = Bun.spawnSync(["git", "rev-parse", "--show-toplevel"], {
+      cwd: resolvedTarget,
+      stdout: "pipe",
+      stderr: "ignore",
+    });
+    const top = proc.stdout.toString().trim();
+    if (proc.exitCode === 0 && top.length > 0 && existsSync(top)) {
+      repoDir = top;
+    }
+  } catch {
+    // Non-git directory is allowed cleanly.
+  }
+  const baseSlug = path
+    .basename(repoDir)
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, "-")
+    .replace(/^[^a-z0-9]+|[^a-z0-9]+$/g, "");
+  const slug = baseSlug && baseSlug !== "general" ? baseSlug : "my-project";
+  const report = await inspectProjectRepo(repoDir);
+  const configPath = path.join(home, "config.json");
+  const force = flags.force !== undefined;
+  if (!existsSync(configPath) || force) {
+    const starter = appConfigSchema.parse({
+      profile: "default",
+      execution: { mode: "gated" },
+      projects: [
+        {
+          slug,
+          name: slug,
+          paths: [repoDir],
+          defaultBranch: report.defaultBranch,
+          worktreeSetup: report.suggestedWorktreeSetup,
+        },
+      ],
+    });
+    writeFileSync(configPath, `${JSON.stringify(starter, null, 2)}\n`, { mode: 0o600 });
+  } else {
+    mutateConfig(home, (root) => {
+      const projects = Array.isArray(root.projects)
+        ? [...(root.projects as Array<Record<string, unknown>>)]
+        : [];
+      const existing = projects.find((p) => p?.slug === slug);
+      if (!existing) {
+        projects.push({
+          slug,
+          name: slug,
+          paths: [repoDir],
+          defaultBranch: report.defaultBranch,
+          worktreeSetup: report.suggestedWorktreeSetup,
+        });
+        root.projects = projects;
+      } else if (!existing.worktreeSetup) {
+        existing.worktreeSetup = report.suggestedWorktreeSetup;
+        root.projects = projects;
+      }
+    });
+  }
+  let addedFacts = 0;
+  if (report.suggestedFacts.length > 0) {
+    const memPath = projectMemoryPath(home, slug);
+    const existing = existsSync(memPath) ? readFileSync(memPath, "utf8") : "";
+    const toAdd = report.suggestedFacts.filter((f) => !existing.includes(f));
+    if (toAdd.length > 0) {
+      mkdirSync(path.dirname(memPath), { recursive: true });
+      const prefix = existing.length > 0 && !existing.endsWith("\n") ? "\n" : "";
+      writeMemoryFileAtomic(memPath, `${existing}${prefix}${toAdd.map((f) => `- ${f}`).join("\n")}\n`);
+      addedFacts = toAdd.length;
+    }
+  }
+  io.stdout.write(
+    [
+      `Quickstart complete:`,
+      `  home:           ${home}`,
+      `  project:        ${slug} (${repoDir})`,
+      `  defaultBranch:  ${report.defaultBranch}`,
+      `  packageManager: ${report.packageManager}`,
+      `  symlinkFiles:   ${report.suggestedWorktreeSetup.symlinkFiles.join(", ") || "(none)"}`,
+      `  setupCommand:   ${report.suggestedWorktreeSetup.setupCommand || "(none)"}`,
+      `  facts added:    ${addedFacts}`,
+      "",
+    ].join("\n"),
+  );
+  const noService = flags["no-service"] !== undefined;
+  if (!noService) {
+    try {
+      await cmdService(io, flags, ["service", "install"], home);
+    } catch {
+      io.stdout.write("note: could not install background service automatically; run `herald daemon`.\n");
+    }
+  }
+  const noOpen = flags["no-open"] !== undefined;
+  if (!noService && !noOpen) {
+    try {
+      await cmdUi(io, flags, home);
+    } catch {
+      // Non-fatal if daemon hasn't finished booting.
+    }
+  }
+  return 0;
+}
+
+async function cmdUninstall(io: CliIO, flags: Record<string, string[]>, home: string): Promise<number> {
+  const purge = flags.purge !== undefined;
+  const yes = flags.yes !== undefined;
+  if (purge && !yes) {
+    io.stderr.write(`error: pass --yes with --purge to delete ${home}\n`);
+    return 1;
+  }
+  try {
+    await cmdService(io, flags, ["service", "uninstall"], home);
+  } catch {
+    // Service may not be installed; continue cleanly.
+  }
+  if (purge && yes) {
+    rmSync(home, { recursive: true, force: true });
+    io.stdout.write(`Uninstalled service and deleted ${home}\n`);
+  } else {
+    io.stdout.write(`Background service removed.\nTo also delete your local data, run: rm -rf "${home}"\n`);
+  }
+  return 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -4869,6 +5059,12 @@ export async function runCli(argv: string[], io: CliIO): Promise<number> {
         return await cmdInit(io, flags, home);
       case "doctor":
         return await cmdDoctor(io, flags, home);
+      case "demo":
+        return await cmdDemo(io, flags);
+      case "quickstart":
+        return await cmdQuickstart(io, flags, home);
+      case "uninstall":
+        return await cmdUninstall(io, flags, home);
       case "update": {
         const res = await checkForUpdate({ currentVersion: CLI_VERSION, fetch: io.fetch, force: true });
         if (res === null) {

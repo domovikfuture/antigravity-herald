@@ -2346,5 +2346,11 @@ describe("Embedded Local Web UI", () => {
     expect(html).toContain("data-project-onboard");
     expect(html).toContain("wave:");
     expect(html).toContain('"/intake"');
+
+    // 10. v0.8.0 controls: Wave progress bar, Cancel wave, + Add cron job & Delete
+    expect(html).toContain('id="waves-bar"');
+    expect(html).toContain("data-cancel-wave");
+    expect(html).toContain('id="add-cron-form"');
+    expect(html).toContain("data-cron-remove");
   });
 });
