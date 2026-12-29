@@ -21,12 +21,28 @@ describe("static product website (GitHub Pages)", () => {
     }
   });
 
-  test("index.html resolves every local src/href, includes OpenGraph tags, and has zero external CDN scripts/styles", () => {
+  test("index.html resolves every local src/href, includes OpenGraph + JSON-LD, interactive sections, and zero external CDNs", () => {
     const html = readFileSync(path.join(SITE_DIR, "index.html"), "utf8");
     expect(html).toContain('property="og:title"');
     expect(html).toContain('property="og:image"');
     expect(html).toContain('rel="canonical"');
     expect(html).not.toMatch(/\/Users\/(?!your-user)[A-Za-z0-9._-]+/);
+
+    for (const id of [
+      'id="hero-sim"',
+      'id="guardrails-input"',
+      'id="voice-demo"',
+      'id="mcp-explorer"',
+      'id="showcase-img"',
+    ]) {
+      expect(html).toContain(id);
+    }
+
+    const ldMatch = html.match(/<script type="application\/ld\+json">([\s\S]*?)<\/script>/);
+    expect(ldMatch).not.toBeNull();
+    const ldJson = JSON.parse(ldMatch![1]!);
+    expect(ldJson["@type"]).toBe("SoftwareApplication");
+    expect(ldJson.name).toBe("herald");
 
     // No external scripts or stylesheets
     const extScript = /<script[^>]+src="https?:\/\//i.test(html);
@@ -42,8 +58,17 @@ describe("static product website (GitHub Pages)", () => {
     }
   });
 
-  test("app.js parses cleanly with zero syntax errors", () => {
+  test("styles.css has zero bare ease-in transitions and respects reduced motion", () => {
+    const css = readFileSync(path.join(SITE_DIR, "styles.css"), "utf8");
+    expect(css).not.toMatch(/\bease-in\b(?!-out)/);
+    expect(css).toContain("prefers-reduced-motion: reduce");
+    expect(css).toContain('data-theme="light"');
+  });
+
+  test("app.js parses cleanly, avoids innerHTML, and has zero external CDN URLs", () => {
     const js = readFileSync(path.join(SITE_DIR, "app.js"), "utf8");
     expect(() => new Function(js)).not.toThrow();
+    expect(js).not.toContain("innerHTML");
+    expect(js).not.toMatch(/https?:\/\/(?!127\.0\.0\.1|www\.w3\.org\/2000\/svg)/);
   });
 });

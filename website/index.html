@@ -4,10 +4,10 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>herald — Local-first orchestrator for Antigravity ACP agents</title>
-  <meta name="description" content="Run Antigravity ACP coding agents in parallel inside isolated git worktrees with an independent read-only judge, Telegram & voice control, MCP server mode, and an embedded mobile PWA." />
+  <meta name="description" content="Run Antigravity ACP coding agents in parallel inside isolated git worktrees with an independent read-only judge, human-approved guardrails, local voice control, MCP server mode, and an embedded mobile PWA." />
   <link rel="canonical" href="https://domovikfuture.github.io/antigravity-herald/" />
   <link rel="icon" type="image/svg+xml" href="assets/icon.svg" />
-  <meta name="theme-color" content="#0f1218" />
+  <meta name="theme-color" content="#0b0e14" />
 
   <meta property="og:type" content="website" />
   <meta property="og:title" content="herald — Local-first orchestrator for Antigravity ACP agents" />
@@ -20,20 +20,39 @@
   <meta name="twitter:description" content="Parallel git worktrees, independent judge, local voice everywhere, MCP server mode, and mobile PWA. MIT licensed." />
   <meta name="twitter:image" content="https://domovikfuture.github.io/antigravity-herald/assets/og-card.png" />
 
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "SoftwareApplication",
+    "name": "herald",
+    "alternateName": "antigravity-herald",
+    "applicationCategory": "DeveloperApplication",
+    "operatingSystem": "macOS, Linux",
+    "license": "https://opensource.org/licenses/MIT",
+    "url": "https://domovikfuture.github.io/antigravity-herald/",
+    "downloadUrl": "https://www.npmjs.com/package/antigravity-herald",
+    "softwareVersion": "0.9.4",
+    "description": "Local-first daemon, Kanban workbench, Telegram bot, and stdio MCP server orchestrating Antigravity ACP coding agents in parallel inside isolated git worktrees."
+  }
+  </script>
+
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
+  <div class="scroll-progress" id="scroll-progress" aria-hidden="true"></div>
+
   <header class="topbar">
     <div class="container topbar-inner">
       <a class="brand" href="#top" aria-label="herald home">
-        <img class="brand-mark" src="assets/icon.svg" alt="" width="20" height="20" />
+        <img class="brand-mark" src="assets/icon.svg" alt="" width="22" height="22" />
         <span>herald</span>
+        <span class="brand-pill mono">v0.9.4</span>
       </a>
       <nav class="nav-links" aria-label="Primary">
+        <a href="#hero-sim">Live Demo</a>
+        <a href="#interactive">Interactive</a>
         <a href="#workbench">Workbench</a>
-        <a href="#how-it-works">How it works</a>
-        <a href="#features">Features</a>
-        <a href="#mcp">MCP Server</a>
+        <a href="#how-it-works">Workflow</a>
         <a href="#compare">Compare</a>
         <a href="#install">Install</a>
       </nav>
@@ -45,44 +64,266 @@
   </header>
 
   <main id="top">
-    <section class="hero">
-      <div class="container">
-        <div class="hero-badge-row">
-          <a class="badge badge-accent mono" href="https://github.com/domovikfuture/antigravity-herald/releases" target="_blank" rel="noopener noreferrer">
-            <span class="dot" aria-hidden="true"></span>
-            <span id="version-badge">v0.9.3</span> · MIT · macOS &amp; Linux
-          </a>
-        </div>
-
-        <h1>Run Antigravity agents in parallel, locally.</h1>
-        <p class="hero-sub">
-          A local-first daemon, Kanban workbench, Telegram bot, and stdio MCP server backed by
-          <code class="mono">agy acp --stdio</code>. Isolated git worktrees, independent review, and
-          zero cloud lock-in.
-        </p>
-
-        <div class="hero-cta-row">
-          <div class="cmd-bar">
-            <span class="cmd-prompt">$</span>
-            <code id="hero-cmd">brew install domovikfuture/tap/herald &amp;&amp; herald demo</code>
-            <button type="button" class="copy-btn" data-copy-target="hero-cmd">Copy</button>
+    <!-- Asymmetric Split Hero -->
+    <section class="hero" id="hero">
+      <div class="hero-backdrop" aria-hidden="true"></div>
+      <div class="container hero-grid">
+        <div class="hero-copy">
+          <div class="hero-badge-row">
+            <a class="badge badge-accent mono" href="https://github.com/domovikfuture/antigravity-herald/releases/tag/v0.9.4" target="_blank" rel="noopener noreferrer">
+              <span class="dot" aria-hidden="true"></span>
+              <span id="version-badge">v0.9.4</span> · MIT · macOS &amp; Linux
+            </a>
           </div>
-          <a class="btn hero-github-btn" href="https://github.com/domovikfuture/antigravity-herald" target="_blank" rel="noopener noreferrer">
-            View source
-          </a>
+
+          <h1>Run coding agents in parallel. Keep every repo local.</h1>
+          <p class="hero-sub">
+            A local-first daemon, Kanban workbench, Telegram bot, and stdio MCP server backed by
+            <code class="mono">agy acp --stdio</code>. Isolated git worktrees, an independent
+            read-only judge, and zero cloud lock-in.
+          </p>
+
+          <div class="hero-cta-row">
+            <div class="cmd-bar">
+              <span class="cmd-prompt">$</span>
+              <code id="hero-cmd">brew install domovikfuture/tap/herald &amp;&amp; herald demo</code>
+              <button type="button" class="copy-btn" data-copy-target="hero-cmd">Copy</button>
+            </div>
+            <a class="btn hero-github-btn" href="https://github.com/domovikfuture/antigravity-herald" target="_blank" rel="noopener noreferrer">
+              View source
+            </a>
+          </div>
+
+          <div class="trust-strip">
+            <span class="trust-item"><strong>2,048+</strong> tests passing</span>
+            <span class="trust-item">SQLite + WAL on disk</span>
+            <span class="trust-item">No tokens for <code>herald demo</code></span>
+            <span class="trust-item">Zero telemetry</span>
+          </div>
         </div>
 
-        <div class="trust-strip">
-          <span>100% local SQLite + WAL</span>
-          <span>No tokens needed for <code>herald demo</code></span>
-          <span>Verified on macOS &amp; Linux</span>
-          <span>Zero external telemetry</span>
+        <!-- Live Interactive Hero Simulator -->
+        <div class="hero-sim-wrap">
+          <div class="sim-window" id="hero-sim" role="region" aria-label="Interactive Herald simulator">
+            <div class="sim-chrome">
+              <div class="window-dots" aria-hidden="true"><span></span><span></span><span></span></div>
+              <span class="mono sim-title" id="sim-status-pill">wave:live · 3 worktrees</span>
+              <button type="button" class="sim-replay-btn mono" id="sim-replay">Replay</button>
+            </div>
+
+            <div class="sim-scenarios" role="tablist" aria-label="Simulator scenarios">
+              <button type="button" class="sim-tab active" role="tab" aria-selected="true" data-sim-scenario="wave">Parallel Wave</button>
+              <button type="button" class="sim-tab" role="tab" aria-selected="false" data-sim-scenario="approval">Rebase + Approval</button>
+              <button type="button" class="sim-tab" role="tab" aria-selected="false" data-sim-scenario="voice">Voice → Wave</button>
+            </div>
+
+            <div class="sim-dag-panel">
+              <div class="sim-panel-label mono">
+                <span id="sim-dag-title">DAG · dependency graph</span>
+                <span id="sim-dag-meta">maxInProgress = 2</span>
+              </div>
+              <svg id="sim-dag-svg" class="sim-dag-svg" viewBox="0 0 480 128" role="img" aria-label="Simulated task dependency graph"></svg>
+            </div>
+
+            <div class="sim-approval-card" id="sim-approval-card" hidden>
+              <div class="sim-approval-head">
+                <span class="badge-warn mono">HUMAN APPROVAL REQUIRED</span>
+                <span class="mono sim-approval-reason">feature-branch force-push</span>
+              </div>
+              <code class="sim-approval-cmd mono" id="sim-approval-cmd">git push --force-with-lease origin feat/oauth</code>
+              <p class="sim-approval-note">Auto mode never delegates force-push to the AI supervisor. <code>main</code>/<code>master</code> stay hard-denied.</p>
+              <div class="sim-approval-actions">
+                <button type="button" class="btn btn-sm btn-ok" id="sim-approve-btn">Approve once</button>
+                <button type="button" class="btn btn-sm btn-danger" id="sim-deny-btn">Deny</button>
+              </div>
+            </div>
+
+            <div class="sim-log-panel">
+              <div class="sim-panel-label mono">
+                <span>stream · worker / judge</span>
+                <span id="sim-progress-label">0 / 4 steps</span>
+              </div>
+              <div class="sim-log mono" id="sim-log" aria-live="polite"></div>
+            </div>
+          </div>
         </div>
       </div>
     </section>
 
-    <section id="workbench" class="section section-tight">
+    <!-- Interactive 12-Column Bento -->
+    <section id="interactive" class="section">
       <div class="container">
+        <div class="section-head">
+          <span class="section-kicker">Try it right here</span>
+          <h2>Inspect how Herald protects, listens, and integrates</h2>
+          <p>Every widget below runs the same guardrail regexes, JSON-RPC shapes, and architecture shipped in <code>v0.9.4</code> — right in your browser, offline.</p>
+        </div>
+
+        <div class="bento-grid">
+          <!-- Guardrails Sandbox (7 cols) -->
+          <article class="bento-card bento-7" id="guardrails-sandbox">
+            <div class="bento-head">
+              <div>
+                <span class="bento-tag mono">v0.9.3 Guardrails Engine</span>
+                <h3>Guardrails Sandbox</h3>
+              </div>
+              <div class="mode-switch" role="group" aria-label="Guardrail mode">
+                <button type="button" class="mode-btn active" data-guard-mode="auto" aria-pressed="true">auto</button>
+                <button type="button" class="mode-btn" data-guard-mode="workspace" aria-pressed="false">workspace</button>
+              </div>
+            </div>
+            <p class="bento-desc">Test any shell command against the exact default rules: <code>main</code>/<code>master</code> force-push and <code>--no-verify</code> are hard-denied; feature-branch force-push always asks a human.</p>
+
+            <div class="sandbox-input-row">
+              <span class="cmd-prompt mono">$</span>
+              <input id="guardrails-input" class="sandbox-input mono" type="text" maxlength="512" value="git push --force-with-lease origin feat/oauth" spellcheck="false" autocomplete="off" aria-label="Shell command to evaluate" />
+            </div>
+
+            <div class="preset-row" aria-label="Example commands">
+              <button type="button" class="preset-chip mono" data-guard-preset="git push --force origin main">force main</button>
+              <button type="button" class="preset-chip mono" data-guard-preset="git push --force-with-lease origin feat/oauth">lease feat</button>
+              <button type="button" class="preset-chip mono" data-guard-preset="git push origin +main">+main</button>
+              <button type="button" class="preset-chip mono" data-guard-preset="git -C . push -uf origin master">-C -uf master</button>
+              <button type="button" class="preset-chip mono" data-guard-preset="git commit --no-verify -m wip">--no-verify</button>
+              <button type="button" class="preset-chip mono" data-guard-preset="rm -rf /tmp/old">rm -rf /</button>
+              <button type="button" class="preset-chip mono" data-guard-preset="bun test">bun test</button>
+            </div>
+
+            <div class="verdict-box" id="guardrails-verdict" data-decision="ask" aria-live="polite">
+              <div class="verdict-top">
+                <span class="verdict-pill mono" id="verdict-pill">HUMAN APPROVAL</span>
+                <span class="verdict-meta mono" id="verdict-supervisor">Supervisor: blocked (hard floor)</span>
+              </div>
+              <p class="verdict-reason" id="verdict-reason"></p>
+              <code class="verdict-rule mono" id="verdict-rule"></code>
+            </div>
+          </article>
+
+          <!-- Voice -> Wave Visualizer (5 cols) -->
+          <article class="bento-card bento-5" id="voice-demo">
+            <div class="bento-head">
+              <div>
+                <span class="bento-tag mono">Local STT · Zero Cloud</span>
+                <h3>Voice → Wave</h3>
+              </div>
+              <button type="button" class="btn btn-sm btn-primary" id="voice-play-btn">Play sample</button>
+            </div>
+            <p class="bento-desc">Dictate a task in Telegram, Web UI, or TUI (<code>Ctrl+R</code>). Local <code>mlx_whisper</code> or <code>whisper.cpp</code> transcribes it offline and Herald queues a dependency wave.</p>
+
+            <div class="waveform" id="waveform" aria-hidden="true">
+              <span></span><span></span><span></span><span></span>
+              <span></span><span></span><span></span><span></span>
+              <span></span><span></span><span></span><span></span>
+              <span></span><span></span><span></span><span></span>
+            </div>
+
+            <div class="voice-transcript" id="voice-transcript">
+              <span class="mono voice-stage" id="voice-stage">Ready · mlx_whisper (local)</span>
+              <p id="voice-text">“Fix the flaky CI browser image, update the stale e2e spec, and open a PR after review.”</p>
+            </div>
+
+            <div class="voice-wave-cards" id="voice-wave-cards">
+              <div class="mini-task" data-vstep="1">
+                <span class="mini-dot"></span>
+                <span class="mini-title">Update CI unit-test image</span>
+                <span class="mono mini-tag">t_a1</span>
+              </div>
+              <div class="mini-task" data-vstep="2">
+                <span class="mini-dot"></span>
+                <span class="mini-title">Replace retired country spec</span>
+                <span class="mono mini-tag">t_b2</span>
+              </div>
+              <div class="mini-task" data-vstep="3">
+                <span class="mini-dot"></span>
+                <span class="mini-title">Judge review + Open PR ↗</span>
+                <span class="mono mini-tag">dep: a1,b2</span>
+              </div>
+            </div>
+          </article>
+
+          <!-- MCP Tool Explorer (6 cols) -->
+          <article class="bento-card bento-6" id="mcp-explorer">
+            <div class="bento-head">
+              <div>
+                <span class="bento-tag mono">herald mcp serve · stdio</span>
+                <h3>MCP Tool Explorer</h3>
+              </div>
+              <button type="button" class="copy-btn" data-copy-target="mcp-json-out">Copy JSON</button>
+            </div>
+            <p class="bento-desc">Connect Antigravity, Claude Code, Cursor, Codex, or Windsurf to Herald’s 10 stdio MCP tools. Click a tool to inspect its JSON-RPC exchange.</p>
+
+            <div class="mcp-tool-list" role="tablist" aria-label="MCP tools">
+              <button type="button" class="mcp-tool active mono" role="tab" aria-selected="true" data-mcp-tool="task_create">task_create</button>
+              <button type="button" class="mcp-tool mono" role="tab" aria-selected="false" data-mcp-tool="wave_create">wave_create</button>
+              <button type="button" class="mcp-tool mono" role="tab" aria-selected="false" data-mcp-tool="task_list">task_list</button>
+              <button type="button" class="mcp-tool mono" role="tab" aria-selected="false" data-mcp-tool="memory_search">memory_search</button>
+              <button type="button" class="mcp-tool mono" role="tab" aria-selected="false" data-mcp-tool="usage_get">usage_get</button>
+            </div>
+
+            <pre class="mcp-pre mono"><code id="mcp-json-out"></code></pre>
+          </article>
+
+          <!-- macOS Herald.app TCC & Worktree GC (6 cols) -->
+          <article class="bento-card bento-6" id="tcc-gc-card">
+            <div class="bento-head">
+              <div>
+                <span class="bento-tag mono">macOS Stability &amp; Disk Hygiene</span>
+                <h3>Persistent TCC &amp; Worktree GC</h3>
+              </div>
+              <button type="button" class="btn btn-sm" id="prune-demo-btn">Simulate prune</button>
+            </div>
+            <p class="bento-desc">Upgrading Homebrew no longer resets macOS folder permissions: launchd runs a tiny static <code>Herald.app</code> wrapper whose CDHash never changes, spawning <code>/opt/homebrew/bin/herald</code>.</p>
+
+            <svg class="arch-svg" viewBox="0 0 520 96" role="img" aria-label="macOS launchd to Herald.app to Homebrew herald symlink architecture">
+              <rect x="6" y="16" width="128" height="64" rx="8" class="arch-box" />
+              <text x="70" y="42" text-anchor="middle" class="arch-title">launchd</text>
+              <text x="70" y="60" text-anchor="middle" class="arch-sub">gui/uid agent</text>
+
+              <line x1="134" y1="48" x2="178" y2="48" class="arch-edge" />
+              <polygon points="178,48 170,43 170,53" class="arch-arrow" />
+
+              <rect x="180" y="10" width="160" height="76" rx="8" class="arch-box arch-box-accent" />
+              <text x="260" y="36" text-anchor="middle" class="arch-title">Herald.app</text>
+              <text x="260" y="53" text-anchor="middle" class="arch-sub">static CDHash · TCC</text>
+              <text x="260" y="69" text-anchor="middle" class="arch-sub">posix_spawn + sigmask</text>
+
+              <line x1="340" y1="48" x2="384" y2="48" class="arch-edge" />
+              <polygon points="384,48 376,43 376,53" class="arch-arrow" />
+
+              <rect x="386" y="16" width="128" height="64" rx="8" class="arch-box" />
+              <text x="450" y="42" text-anchor="middle" class="arch-title">herald bin</text>
+              <text x="450" y="60" text-anchor="middle" class="arch-sub">/opt/homebrew/bin</text>
+            </svg>
+
+            <div class="gc-panel" id="gc-panel">
+              <div class="gc-row">
+                <span class="mono gc-label">.worktrees/t_82ab (done · 52h)</span>
+                <span class="mono gc-size" id="gc-s1">1.8 GB</span>
+              </div>
+              <div class="gc-row">
+                <span class="mono gc-label">.worktrees/t_19ef (done · 61h)</span>
+                <span class="mono gc-size" id="gc-s2">2.4 GB</span>
+              </div>
+              <div class="gc-row">
+                <span class="mono gc-label">.worktrees/t_74cd (in_progress)</span>
+                <span class="mono gc-size gc-keep">active · kept</span>
+              </div>
+              <div class="gc-summary mono" id="gc-summary">4.2 GB reclaimable · diff snapshots saved in SQLite before removal</div>
+            </div>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- Real Workbench Screenshots -->
+    <section id="workbench" class="section section-alt">
+      <div class="container">
+        <div class="section-head">
+          <span class="section-kicker">Real Workbench UI</span>
+          <h2>Not mockups — captured directly from <code>herald demo</code></h2>
+          <p>Switch between dark/light themes, inspect a stepped judge execution timeline, or click any frame to zoom in.</p>
+        </div>
+
         <div class="seg-tabs" role="tablist" aria-label="Workbench screenshots">
           <button type="button" class="seg-tab active" role="tab" aria-selected="true" data-shot-tab="dark">Workspace (Dark)</button>
           <button type="button" class="seg-tab" role="tab" aria-selected="false" data-shot-tab="light">Workspace (Light)</button>
@@ -93,7 +334,7 @@
         <div class="window-frame">
           <div class="window-chrome">
             <div class="window-dots" aria-hidden="true"><span></span><span></span><span></span></div>
-            <span id="showcase-path">http://127.0.0.1:47310 · dark</span>
+            <span class="mono" id="showcase-path">http://127.0.0.1:47310 · dark</span>
             <span>Click image to zoom</span>
           </div>
           <button type="button" id="showcase-zoom" class="showcase-img-btn" aria-label="Zoom screenshot">
@@ -106,6 +347,7 @@
       </div>
     </section>
 
+    <!-- Scroll-Driven 5-Step Pipeline -->
     <section id="how-it-works" class="section">
       <div class="container">
         <div class="section-head">
@@ -114,189 +356,106 @@
           <p>Queue work from whichever surface you have open. Herald handles isolation, review, PR linking, and cleanup.</p>
         </div>
 
-        <div class="pipeline-grid">
-          <article class="pipeline-step">
-            <div class="step-num">01</div>
-            <h3>Trigger anywhere</h3>
-            <p>Send text or voice from the TUI, Web UI, Telegram, or delegate straight from your IDE via <code class="mono">herald mcp serve</code>.</p>
-          </article>
-          <article class="pipeline-step">
-            <div class="step-num">02</div>
-            <h3>Plan a wave</h3>
-            <p>Run <code class="mono">/intake</code> to turn a goal into an atomic DAG of tasks with explicit dependencies and complexity tiers.</p>
-          </article>
-          <article class="pipeline-step">
-            <div class="step-num">03</div>
-            <h3>Isolated worktree</h3>
-            <p>Each task runs on its own branch inside <code class="mono">.worktrees/</code> with automatic env symlinks and one-time setup commands.</p>
-          </article>
-          <article class="pipeline-step">
-            <div class="step-num">04</div>
-            <h3>Independent judge</h3>
-            <p>In gated mode, a read-only reviewer inspects the diff and sends blocking issues back to the worker before passing.</p>
-          </article>
-          <article class="pipeline-step">
-            <div class="step-num">05</div>
-            <h3>PR &amp; auto cleanup</h3>
-            <p>Herald attaches the PR link to the card, notifies you on completion, snapshots the diff, and prunes merged worktrees.</p>
-          </article>
-        </div>
-      </div>
-    </section>
-
-    <section id="features" class="section">
-      <div class="container">
-        <div class="section-head">
-          <span class="section-kicker">Capabilities</span>
-          <h2>Built for unattended engineering runs</h2>
-          <p>Every feature runs locally on your machine with strict loopback auth, secret redaction, and predictable SQLite state.</p>
-        </div>
-
-        <div class="features-grid">
-          <article class="feature-card">
-            <span class="feature-tag">git worktrees</span>
-            <h3>Isolated branches + safe GC</h3>
-            <p>Parallel tasks never clobber your checkout. Completed clean worktrees auto-prune after your retention window while keeping redacted diff snapshots readable in SQLite.</p>
-          </article>
-
-          <article class="feature-card">
-            <span class="feature-tag">guardrails</span>
-            <h3>Read-only judge &amp; AI supervisor</h3>
-            <p>Choose <code class="mono">auto</code>, <code class="mono">workspace</code>, <code class="mono">supervised-shell</code>, or <code class="mono">strict</code>. Approve once, for the session, or permanently from TUI, Web UI, or Telegram.</p>
-          </article>
-
-          <article class="feature-card">
-            <span class="feature-tag">dag waves</span>
-            <h3>Visual wave dependency graphs</h3>
-            <p>Inspect live multi-repo wave progress as an inline clickable SVG DAG above the Kanban board and trace every worker/judge round in the Execution timeline.</p>
-          </article>
-
-          <article class="feature-card">
-            <span class="feature-tag">local stt</span>
-            <h3>Voice input everywhere</h3>
-            <p>Dictate tasks in Telegram, Web UI (<strong>Mic</strong>), or TUI (<code class="mono">Ctrl+R</code> / <code class="mono">/voice</code>). Auto-detects <code class="mono">mlx_whisper</code>, <code class="mono">whisper-cli</code>, <code class="mono">whisper</code>, or your own command.</p>
-          </article>
-
-          <article class="feature-card">
-            <span class="feature-tag">analytics</span>
-            <h3>Operational metrics &amp; PR links</h3>
-            <p>Track completed tasks, judge first-pass rate, median duration, and top approval triggers so you can tighten rules instead of guessing. Click straight from card to PR.</p>
-          </article>
-
-          <article class="feature-card">
-            <span class="feature-tag">mobile pwa</span>
-            <h3>Phone access over Tailscale</h3>
-            <p>Install the embedded Web UI to your home screen with zero cloud relay. Its service worker strictly bypasses <code class="mono">/api/*</code> and <code class="mono">/ws</code> so tokens are never cached.</p>
-          </article>
-        </div>
-      </div>
-    </section>
-
-    <section id="mcp" class="section">
-      <div class="container">
-        <div class="split-grid">
-          <div>
-            <div class="section-head" style="margin-bottom: 16px;">
-              <span class="section-kicker">MCP Server</span>
-              <h2>Keep your editor. Delegate the queue.</h2>
-              <p>
-                Connect Cursor, Claude Code, Antigravity, or Windsurf to <code class="mono">herald mcp serve</code>.
-                It speaks newline-delimited JSON-RPC 2.0 over stdio and proxies directly to your running local daemon.
-              </p>
-            </div>
-            <div class="pill-list" aria-label="Exposed MCP tools">
-              <span class="tool-pill">herald_list_projects</span>
-              <span class="tool-pill">herald_list_tasks</span>
-              <span class="tool-pill">herald_get_task</span>
-              <span class="tool-pill">herald_create_task</span>
-              <span class="tool-pill">herald_create_wave</span>
-              <span class="tool-pill">herald_list_waves</span>
-              <span class="tool-pill">herald_cancel_task</span>
-              <span class="tool-pill">herald_unblock_task</span>
-              <span class="tool-pill">herald_search_memory</span>
-              <span class="tool-pill">herald_get_usage</span>
-            </div>
-          </div>
-
-          <div class="code-card">
-            <div class="code-card-head">
-              <span>mcp.json</span>
-              <button type="button" class="copy-btn" data-copy-target="mcp-snippet">Copy</button>
-            </div>
-            <pre><code id="mcp-snippet">{
-  "mcpServers": {
-    "herald": {
-      "command": "herald",
-      "args": ["mcp", "serve"]
-    }
-  }
-}</code></pre>
+        <div class="pipeline-rail-wrap">
+          <div class="pipeline-rail" aria-hidden="true"><div class="pipeline-rail-fill" id="pipeline-rail-fill"></div></div>
+          <div class="pipeline-grid" id="pipeline-grid">
+            <article class="pipeline-step active" data-pipe-step="0">
+              <div class="step-num mono">01</div>
+              <h3>Trigger anywhere</h3>
+              <p>Terminal TUI, Workbench Web UI, Telegram voice/text, cron schedule, or an IDE calling <code>herald mcp serve</code>.</p>
+            </article>
+            <article class="pipeline-step" data-pipe-step="1">
+              <div class="step-num mono">02</div>
+              <h3>Isolate worktree</h3>
+              <p>Each task gets a dedicated branch and git worktree under <code>.worktrees/</code> so concurrent runs never collide.</p>
+            </article>
+            <article class="pipeline-step" data-pipe-step="2">
+              <div class="step-num mono">03</div>
+              <h3>Worker + guardrails</h3>
+              <p>Policy evaluates every tool call with optional read-only AI supervisor and hard human-approval floors.</p>
+            </article>
+            <article class="pipeline-step" data-pipe-step="3">
+              <div class="step-num mono">04</div>
+              <h3>Independent judge</h3>
+              <p>A separate read-only session inspects the diff and tests, posting a structured verdict before anything ships.</p>
+            </article>
+            <article class="pipeline-step" data-pipe-step="4">
+              <div class="step-num mono">05</div>
+              <h3>PR &amp; auto-prune</h3>
+              <p>Diff snapshots stay in SQLite, PR URLs attach to Kanban cards, and stale worktrees are safely pruned.</p>
+            </article>
           </div>
         </div>
       </div>
     </section>
 
-    <section id="compare" class="section">
+    <!-- Comparison -->
+    <section id="compare" class="section section-alt">
       <div class="container">
         <div class="section-head">
           <span class="section-kicker">Comparison</span>
-          <h2>Why herald?</h2>
-          <p>An honest breakdown of where a local orchestrator fits next to plain CLIs, IDE chats, and cloud runners.</p>
+          <h2>Why herald instead of another terminal tab?</h2>
+          <p>Single-session CLIs are great when you watch every turn. Herald orchestrates background work safely while you focus elsewhere.</p>
         </div>
 
         <div class="table-wrap">
-          <table>
+          <table class="compare-table">
             <thead>
               <tr>
                 <th>Capability</th>
-                <th>Plain CLI (<code>agy</code>)</th>
-                <th>IDE Agent Chat</th>
-                <th>Cloud Background Agent</th>
-                <th class="herald-col">herald</th>
+                <th>Single CLI tab</th>
+                <th>Cloud agent SaaS</th>
+                <th class="col-herald">herald</th>
               </tr>
             </thead>
             <tbody>
               <tr>
-                <td>Runs unattended in background</td>
-                <td class="no">No</td>
-                <td class="mid">While open</td>
-                <td class="yes">Yes</td>
-                <td class="herald-col yes">Yes (launchd / systemd)</td>
+                <td>Runs 100% locally on your repos &amp; tokens</td>
+                <td><span class="ok-mark">Yes</span></td>
+                <td><span class="no-mark">No</span></td>
+                <td class="col-herald"><span class="ok-mark">Yes</span></td>
               </tr>
               <tr>
-                <td>Isolated git worktree per task + GC</td>
-                <td class="no">Manual</td>
-                <td class="mid">Usually single</td>
-                <td class="yes">Remote VM</td>
-                <td class="herald-col yes">Automatic + saved diffs</td>
+                <td>Parallel tasks in isolated git worktrees</td>
+                <td><span class="no-mark">Manual</span></td>
+                <td><span class="ok-mark">Yes</span></td>
+                <td class="col-herald"><span class="ok-mark">Automatic</span></td>
               </tr>
               <tr>
                 <td>Independent read-only judge loop</td>
-                <td class="no">No</td>
-                <td class="no">No</td>
-                <td class="mid">Varies</td>
-                <td class="herald-col yes">Built-in</td>
+                <td><span class="no-mark">No</span></td>
+                <td><span class="warn-mark">Varies</span></td>
+                <td class="col-herald"><span class="ok-mark">Built in</span></td>
               </tr>
               <tr>
-                <td>Telegram, Voice &amp; Mobile PWA</td>
-                <td class="no">No</td>
-                <td class="no">No</td>
-                <td class="mid">Web only</td>
-                <td class="herald-col yes">Yes (local STT + Tailscale)</td>
+                <td>Dependency DAG waves + live SVG graph</td>
+                <td><span class="no-mark">No</span></td>
+                <td><span class="warn-mark">Limited</span></td>
+                <td class="col-herald"><span class="ok-mark">Built in</span></td>
               </tr>
               <tr>
-                <td>Code &amp; history stay on your machine</td>
-                <td class="yes">Yes</td>
-                <td class="yes">Yes</td>
-                <td class="no">No</td>
-                <td class="herald-col yes">100% local SQLite</td>
+                <td>Feature-branch force-push gated by human approval</td>
+                <td><span class="warn-mark">Manual</span></td>
+                <td><span class="warn-mark">Varies</span></td>
+                <td class="col-herald"><span class="ok-mark">Hard floor</span></td>
               </tr>
               <tr>
-                <td>Custom ACP backends (experimental)</td>
-                <td class="no">No</td>
-                <td class="no">No</td>
-                <td class="no">No</td>
-                <td class="herald-col mid">Via <code>acp.command</code></td>
+                <td>Local voice input (Telegram, Web UI, TUI)</td>
+                <td><span class="no-mark">No</span></td>
+                <td><span class="no-mark">Cloud STT</span></td>
+                <td class="col-herald"><span class="ok-mark">Offline Whisper</span></td>
+              </tr>
+              <tr>
+                <td>Stdio MCP server for any IDE agent</td>
+                <td><span class="no-mark">No</span></td>
+                <td><span class="warn-mark">Remote API</span></td>
+                <td class="col-herald"><span class="ok-mark">10 tools</span></td>
+              </tr>
+              <tr>
+                <td>Zero-token offline demo &amp; MIT license</td>
+                <td><span class="no-mark">No</span></td>
+                <td><span class="no-mark">No</span></td>
+                <td class="col-herald"><span class="ok-mark">herald demo</span></td>
               </tr>
             </tbody>
           </table>
@@ -304,56 +463,56 @@
       </div>
     </section>
 
+    <!-- Install -->
     <section id="install" class="section">
       <div class="container">
         <div class="section-head">
-          <span class="section-kicker">Quickstart</span>
-          <h2>Try it in 10 seconds</h2>
-          <p>Launch an offline interactive Workbench with zero keys or repositories, then switch to your real repos when ready.</p>
+          <span class="section-kicker">Get started</span>
+          <h2>Up and running in 30 seconds</h2>
+          <p>Try the interactive demo first with zero tokens, or connect your local repositories via Homebrew, npm, or source.</p>
         </div>
 
-        <div class="seg-tabs" role="tablist" aria-label="Install methods">
-          <button type="button" class="seg-tab active" role="tab" aria-selected="true" data-install-tab="brew">Homebrew</button>
-          <button type="button" class="seg-tab" role="tab" aria-selected="false" data-install-tab="npm">npm / Bun</button>
-          <button type="button" class="seg-tab" role="tab" aria-selected="false" data-install-tab="binary">Standalone Binary</button>
+        <div class="seg-tabs install-tabs" role="tablist" aria-label="Install methods">
+          <button type="button" class="seg-tab active" role="tab" aria-selected="true" data-install-tab="brew">Homebrew (macOS)</button>
+          <button type="button" class="seg-tab" role="tab" aria-selected="false" data-install-tab="npm">npm (macOS &amp; Linux)</button>
+          <button type="button" class="seg-tab" role="tab" aria-selected="false" data-install-tab="source">From source</button>
+          <button type="button" class="seg-tab" role="tab" aria-selected="false" data-install-tab="mcp">MCP client</button>
         </div>
 
-        <div class="code-card" data-install-panel="brew">
-          <div class="code-card-head">
-            <span>macOS &amp; Linux (Homebrew — no Bun required)</span>
-            <button type="button" class="copy-btn" data-copy-target="install-brew">Copy</button>
+        <div class="install-box">
+          <div data-install-panel="brew">
+            <div class="code-head"><span>Homebrew + interactive demo</span><button type="button" class="copy-btn" data-copy-target="cmd-brew">Copy</button></div>
+            <pre class="mono" id="cmd-brew">brew install domovikfuture/tap/herald
+herald demo          # offline workbench, zero tokens
+herald quickstart    # register current repo + LaunchAgent
+herald doctor --fix  # verify health, guardrails &amp; macOS TCC</pre>
           </div>
-          <pre><code id="install-brew">brew install domovikfuture/tap/herald
-herald demo          # offline interactive Workbench (no tokens needed)
-herald quickstart    # initialize ~/.herald, detect repo, start service</code></pre>
-        </div>
-
-        <div class="code-card" data-install-panel="npm" hidden>
-          <div class="code-card-head">
-            <span>npm / Bun (requires Bun &gt;= 1.4)</span>
-            <button type="button" class="copy-btn" data-copy-target="install-npm">Copy</button>
+          <div data-install-panel="npm" hidden>
+            <div class="code-head"><span>npm global install (requires Bun &gt;= 1.4)</span><button type="button" class="copy-btn" data-copy-target="cmd-npm">Copy</button></div>
+            <pre class="mono" id="cmd-npm">npm install -g antigravity-herald
+herald demo          # offline workbench, zero tokens
+herald quickstart    # register current repo + background service
+herald ui            # open the local Workbench</pre>
           </div>
-          <pre><code id="install-npm">npm install -g antigravity-herald
-herald demo          # offline interactive Workbench
-herald quickstart    # initialize ~/.herald, detect repo, start service</code></pre>
-        </div>
-
-        <div class="code-card" data-install-panel="binary" hidden>
-          <div class="code-card-head">
-            <span>GitHub Releases (darwin-arm64 / x64, linux-arm64 / x64)</span>
-            <button type="button" class="copy-btn" data-copy-target="install-bin">Copy</button>
+          <div data-install-panel="source" hidden>
+            <div class="code-head"><span>Clone &amp; run locally</span><button type="button" class="copy-btn" data-copy-target="cmd-src">Copy</button></div>
+            <pre class="mono" id="cmd-src">git clone https://github.com/domovikfuture/antigravity-herald.git
+cd antigravity-herald
+bun install
+bun test &amp;&amp; bun x tsc --noEmit
+bun run src/cli.ts demo</pre>
           </div>
-          <pre><code id="install-bin"># Download the archive for your OS/arch from Releases:
-# https://github.com/domovikfuture/antigravity-herald/releases/latest
-# On macOS (ad-hoc signed), clear quarantine if Gatekeeper blocks it:
-xattr -dr com.apple.quarantine ./herald
-./herald demo</code></pre>
-        </div>
-
-        <div class="install-note">
-          <strong>Runtime notes:</strong> <code class="mono">herald demo</code> runs offline with mock data and zero credentials.
-          Real task execution uses <code class="mono">agy acp --stdio</code> (requires <code class="mono">agy</code> CLI and Node &gt;= 24).
-          Custom non-agy ACP backends can be configured via <code class="mono">acp.command</code> (experimental).
+          <div data-install-panel="mcp" hidden>
+            <div class="code-head"><span>Add to mcp_config.json / claude_desktop_config.json</span><button type="button" class="copy-btn" data-copy-target="cmd-mcp">Copy</button></div>
+            <pre class="mono" id="cmd-mcp">{
+  "mcpServers": {
+    "herald": {
+      "command": "herald",
+      "args": ["mcp", "serve"]
+    }
+  }
+}</pre>
+          </div>
         </div>
       </div>
     </section>
@@ -361,23 +520,23 @@ xattr -dr com.apple.quarantine ./herald
 
   <footer class="footer">
     <div class="container footer-inner">
-      <a class="brand" href="#top">
-        <img class="brand-mark" src="assets/icon.svg" alt="" width="18" height="18" />
-        <span>herald</span>
-      </a>
+      <div class="footer-brand">
+        <img src="assets/icon.svg" alt="" width="18" height="18" />
+        <span><strong>herald</strong> · MIT License · Local-first by design</span>
+      </div>
       <div class="footer-links">
         <a href="https://github.com/domovikfuture/antigravity-herald" target="_blank" rel="noopener noreferrer">GitHub</a>
+        <a href="https://www.npmjs.com/package/antigravity-herald" target="_blank" rel="noopener noreferrer">npm</a>
         <a href="https://github.com/domovikfuture/antigravity-herald/releases" target="_blank" rel="noopener noreferrer">Releases</a>
-        <a href="https://github.com/domovikfuture/antigravity-herald/blob/main/CHANGELOG.md" target="_blank" rel="noopener noreferrer">Changelog</a>
         <a href="https://github.com/domovikfuture/antigravity-herald/blob/main/SECURITY.md" target="_blank" rel="noopener noreferrer">Security</a>
         <a href="https://github.com/domovikfuture/antigravity-herald/blob/main/CONTRIBUTING.md" target="_blank" rel="noopener noreferrer">Contributing</a>
-        <span>MIT License</span>
       </div>
     </div>
   </footer>
 
-  <div id="lightbox" class="lightbox" role="dialog" aria-modal="true" aria-label="Zoomed screenshot" hidden>
-    <img id="lightbox-img" src="" alt="" />
+  <div class="lightbox" id="lightbox" hidden role="dialog" aria-modal="true" aria-label="Screenshot zoom">
+    <button type="button" class="lightbox-close" id="lightbox-close" aria-label="Close zoom">Close</button>
+    <img id="lightbox-img" src="assets/workbench-dark.png" alt="" />
   </div>
 
   <script src="app.js"></script>

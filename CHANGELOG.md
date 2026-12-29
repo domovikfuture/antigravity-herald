@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.4] — 2026-12-29
+
+Interactive product website redesign with a live SVG Wave DAG simulator, Guardrails Sandbox, Voice → Wave demo, MCP Tool Explorer, macOS `Herald.app` architecture & Worktree GC visualizer, and updated example config guardrails.
+
+### Changed
+
+- **Interactive product website (`website/index.html`, `website/styles.css`, `website/app.js`)**: redesigned the static zero-CDN GitHub Pages landing page with an asymmetric split hero featuring a live 3-scenario simulator (`Parallel Wave`, `Rebase + Approval` with working **Approve once** / **Deny** controls, `Voice → Wave`), a 12-column interactive Bento grid (Guardrails Sandbox matching `v0.9.3` default regexes and `AUTO_REQUIRE_HUMAN_PATTERNS`, animated local `mlx_whisper` Voice → Wave demo, MCP Tool Explorer for 5 stdio JSON-RPC tools, inline SVG `launchd → Herald.app → /opt/homebrew/bin/herald` diagram + Worktree GC simulator), single-clock scroll-driven progress hairline and 5-step pipeline rail, JSON-LD `SoftwareApplication` metadata, accessible lightbox focus handling, and full mobile (`390px`) + light/dark + `prefers-reduced-motion` support.
+- **Example config guardrails (`examples/personal-direct.config.json`, `examples/work-pr-gated.config.json`)**: updated `denyPatterns` and `requireApprovalPatterns` to match the `v0.9.3` defaults so `herald init --template ... && herald doctor` reports zero guardrail warnings.
+- **Website tests (`test/website.test.ts`)**: added assertions for interactive section IDs, valid JSON-LD, zero bare `ease-in`, reduced-motion & light theme CSS, no `innerHTML` sinks, and zero external CDN URLs.
+
 ## [0.9.3] — 2026-12-29
 
 Human-approved feature-branch force-push guardrails (with hard-denied `main`/`master` protection), upgrade-safe macOS LaunchAgent resolution with a persistent `Herald.app` TCC-stable launcher, `herald doctor --fix` auto-migration, and npm `homepage` pointing to the GitHub Pages site.
