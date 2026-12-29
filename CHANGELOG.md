@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.1] — 2026-12-29
+
+macOS desktop notifications, retry with feedback & Follow-up task creation, Web UI project & `worktreeSetup` management, chat noise filter, and non-blocking update check.
+
+### Added
+
+- **macOS desktop notifications** (`src/channels/desktop-notify.ts`, `src/config.ts`, `src/daemon.ts`, `src/channels/ws-api.ts`, `src/daemon-api.ts`, `src/channels/web-ui/*`): sends native macOS notifications via `osascript` `on run argv` (zero AppleScript interpolation, 15s per-key dedup, silent no-op on non-macOS or when `HERALD_DISABLE_DESKTOP_NOTIFY=1`) for approvals, blocks, completions, and failures. Controlled by `notifications.desktop` (default `true`) and `#setting-desktop-notify` in **Settings & Cron**.
+- **Retry with feedback & Follow-up tasks** (`src/kanban/state.ts`, `src/channels/ws-server.ts`, `src/cli.ts`, `src/channels/web-ui/*`): adds optional `feedback` to `retryTask()`, `POST /api/tasks/:id/retry`, and `herald task retry <id> --feedback "..."` (appended to task instructions and recorded in the `retried` event). Adds `#retry-feedback-form` (with draft/focus preservation) and a **Follow-up** button in the Task Detail Drawer that pre-fills a linked new task.
+- **Projects & `worktreeSetup` management in Web UI** (`src/channels/ws-api.ts`, `src/daemon-api.ts`, `src/channels/web-ui/*`): adds `POST /api/projects` and `PATCH /api/projects/:slug/setup` (rejecting `"general"`, duplicate slugs, missing directories, absolute paths, and `..` traversal) plus the **Projects & worktree setup** card in **Settings & Cron**.
+- **Chat noise filter** (`src/channels/web-ui/markup.ts`, `src/channels/web-ui/script-core.ts`, `src/channels/web-ui/script-workspace.ts`, `src/channels/web-ui/script-studio.ts`): adds `All | Chat | Events` segmented filter (`#chat-filter-seg`, persisted in `localStorage`) to hide or isolate system notice chips in the Web UI transcript.
+- **Non-blocking update check** (`src/update-check.ts`, `src/daemon.ts`, `src/channels/ws-server.ts`, `src/cli.ts`, `src/channels/tui.ts`, `src/channels/web-ui/*`): checks npm for newer `antigravity-herald` releases once per 24h (cached in SQLite `hub_state`), adds `herald update` CLI command, and surfaces subtle update badges in the Web UI topbar and TUI `/status` when a newer version is available.
+
 ## [0.6.0] — 2026-12-29
 
 Autonomous workers (`worktreeSetup`, `complexWorker` routing, `workerFallback`), quota-budget guard (`runtime.quotaFloorPct`), warm AI supervisor pooling (`WarmSupervisorPool`), general non-git tasks (`projectSlug: "general"`), manual task completion (`herald task complete` + Web UI **Mark done**), and TUI queued-message visibility.

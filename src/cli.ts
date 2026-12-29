@@ -29,6 +29,7 @@ import {
   type ProjectConfig,
 } from "./config";
 import { openDatabase, withSqliteRetry } from "./db";
+import { checkForUpdate } from "./update-check";
 import { formatSearchHit, loadFactDocuments, SearchError, searchFacts, searchHub, type SearchHit } from "./search";
 import {
   appendMessage,
@@ -412,6 +413,8 @@ export function helpText(): string {
     "      .env/daemon.token permissions, Telegram getMe, hub.db integrity, configured models,",
     "      MCP servers, and the launchd service (the systemd user unit on Linux); prints",
     "      actionable fixes. Exit 1 when any check fails.",
+    "  update",
+    "      Check npm for a newer antigravity-herald release and print upgrade commands.",
     "  reload",
     "      Ask the running daemon to atomically reload config.json (models, projects, MCP",
     "      servers, and cron jobs) without restarting. Prints the JSON response; exit 1 if",
@@ -433,7 +436,7 @@ export function helpText(): string {
     "  task list [--status <s>] [--project <slug>]",
     "  task show <id>",
     "  task complete|done <id> [--summary <text>]   manually mark a task done",
-    "  task retry <id>          failed|cancelled|blocked|done -> ready (previous run cleared)",
+    "  task retry <id> [--feedback <text>]  failed|cancelled|blocked|done -> ready (previous run cleared)",
     "  task cancel <id>          todo|ready|in_progress|waiting_approval|blocked -> cancelled",
     "  task block <id> --question <q>",
     "  task unblock <id> --answer <a>",
@@ -1345,7 +1348,8 @@ async function cmdTask(
           return 1;
         }
         // The daemon may hold the write lock: retry SQLITE_BUSY with backoff.
-        const transition = () => (sub === "retry" ? retryTask(db, id, "cli") : cancelTask(db, id, "cli"));
+        const feedback = sub === "retry" ? flags.feedback?.[0]?.trim() || undefined : undefined;
+        const transition = () => (sub === "retry" ? retryTask(db, id, "cli", undefined, feedback) : cancelTask(db, id, "cli"));
         try {
           const task = await withSqliteRetry(transition);
           printJson(io.stdout, {
@@ -4672,6 +4676,27 @@ export async function runCli(argv: string[], io: CliIO): Promise<number> {
         return await cmdInit(io, flags, home);
       case "doctor":
         return await cmdDoctor(io, flags, home);
+      case "update": {
+        const res = await checkForUpdate({ currentVersion: CLI_VERSION, fetch: io.fetch, force: true });
+        if (res === null) {
+          io.stderr.write("error: could not reach npm registry to check for updates\n");
+          return 1;
+        }
+        if (res.updateAvailable) {
+          io.stdout.write(
+            [
+              `Update available: v${res.current} -> v${res.latest}`,
+              "  Homebrew: brew update && brew upgrade herald",
+              "  npm:      npm install -g antigravity-herald@latest",
+              "  Then restart your daemon: herald service install",
+              "",
+            ].join("\n"),
+          );
+        } else {
+          io.stdout.write(`herald is up to date (v${res.current})\n`);
+        }
+        return 0;
+      }
       case "reload":
         return await cmdReload(io, home);
       case "logs":

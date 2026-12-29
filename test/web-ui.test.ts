@@ -2331,5 +2331,14 @@ describe("Embedded Local Web UI", () => {
     expect(html).toContain('data-task-action="complete"');
     expect(html).toContain("Mark done");
     expect(html).toContain("badge-warn");
+
+    // 8. v0.6.1 controls: desktop notify, chat noise filter, projects/worktreeSetup, retry feedback, Follow-up, update badge
+    expect(html).toContain('id="setting-desktop-notify"');
+    expect(html).toContain('id="chat-filter-seg"');
+    expect(html).toContain('id="projects-list-wrap"');
+    expect(html).toContain('id="add-project-form"');
+    expect(html).toContain('id="retry-feedback-form"');
+    expect(html).toContain('id="drawer-followup-btn"');
+    expect(html).toContain('id="update-badge"');
   });
 });

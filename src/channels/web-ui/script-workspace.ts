@@ -27,6 +27,16 @@ export const WEB_UI_SCRIPT_WORKSPACE = String.raw`
           skills.hidden = sc === 0;
           skills.textContent = sc + (sc === 1 ? " skill" : " skills");
         }
+        var upd = byId("update-badge");
+        if (upd && st) {
+          if (st.updateAvailable && st.updateAvailable.latest) {
+            upd.hidden = false;
+            upd.textContent = "Update v" + st.updateAvailable.latest;
+            upd.setAttribute("data-latest-version", st.updateAvailable.latest);
+          } else {
+            upd.hidden = true;
+          }
+        }
         var worker = byId("badge-worker");
         if (worker) {
           var active = (st && Array.isArray(st.activeTasks) && st.activeTasks.length > 0) ? st.activeTasks[0] : null;
@@ -378,11 +388,20 @@ export const WEB_UI_SCRIPT_WORKSPACE = String.raw`
           updateScrollButton();
           return;
         }
+        var filter = state.chatFilter || "all";
         var html = state.messages.map(function (m, idx) {
+          if (filter !== "all") {
+            var isEvent = Boolean(m.isError || m.role === "system" || (m.role === "assistant" && isSystemNotice(m)));
+            if (filter === "chat" && isEvent) return "";
+            if (filter === "events" && !isEvent) return "";
+          }
           return renderMessageHtml(m, idx);
         }).join("");
-        if (state.streaming) {
+        if (state.streaming && filter !== "events") {
           html += '<article id="streaming-bubble" class="msg msg-assistant">' + renderStreamingBubbleInner() + "</article>";
+        }
+        if (!html && filter !== "all") {
+          html = '<div class="empty-state"><div class="muted" style="text-align:center">No ' + escapeHtml(filter) + ' items yet.</div></div>';
         }
         el.innerHTML = html;
         if (shouldStick) el.scrollTop = el.scrollHeight;
@@ -762,11 +781,17 @@ export const WEB_UI_SCRIPT_WORKSPACE = String.raw`
         var drawerBody = byId("drawer-body");
         var prevTaskId = drawerBody ? drawerBody.getAttribute("data-task-id") : null;
         var prevInput = byId("unblock-answer");
+        var prevRetry = byId("retry-feedback-input");
         var hadFocus = Boolean(prevInput && document.activeElement === prevInput);
-        var selStart = hadFocus ? prevInput.selectionStart : null;
-        var selEnd = hadFocus ? prevInput.selectionEnd : null;
+        var hadRetryFocus = Boolean(prevRetry && document.activeElement === prevRetry);
+        var activeEl = hadFocus ? prevInput : (hadRetryFocus ? prevRetry : null);
+        var selStart = activeEl ? activeEl.selectionStart : null;
+        var selEnd = activeEl ? activeEl.selectionEnd : null;
         if (prevInput && prevTaskId === t.id) {
           state.unblockDrafts[t.id] = prevInput.value;
+        }
+        if (prevRetry && prevTaskId === t.id) {
+          state.retryFeedbackDrafts[t.id] = prevRetry.value;
         }
 
         byId("drawer-title").textContent = t.title || t.id;
@@ -777,9 +802,9 @@ export const WEB_UI_SCRIPT_WORKSPACE = String.raw`
           '<span class="badge">' + escapeHtml(t.workflow) + "</span>" +
           (t.complexity === "complex" ? '<span class="badge badge-warn">complex</span>' : "");
 
-        // Preserve the unblock form DOM completely while the user is actively typing
+        // Preserve active textarea DOM completely while the user is actively typing
         // so background refreshes never wipe input, lose IME composition, or blur focus.
-        if (hadFocus && t.status === "blocked" && drawerBody && prevTaskId === t.id) {
+        if (((hadFocus && t.status === "blocked") || (hadRetryFocus && RETRYABLE[t.status])) && drawerBody && prevTaskId === t.id) {
           var diffEl = byId("drawer-diff-container");
           if (diffEl) diffEl.innerHTML = renderDiffSectionInnerHtml(state.drawerDiff);
           var actEl = byId("drawer-activity-container");
@@ -797,6 +822,7 @@ export const WEB_UI_SCRIPT_WORKSPACE = String.raw`
           actions.push('<button type="button" class="btn btn-sm" data-task-action="complete" data-task-id="' + escapeHtml(t.id) + '">Mark done</button>');
           actions.push('<button type="button" class="btn btn-danger btn-sm" data-task-action="cancel" data-task-id="' + escapeHtml(t.id) + '">Cancel task</button>');
         }
+        actions.push('<button type="button" class="btn btn-sm" id="drawer-followup-btn">Follow-up</button>');
 
         var metricsHtml = metrics
           ? '<div class="overview-grid">' +
@@ -815,6 +841,14 @@ export const WEB_UI_SCRIPT_WORKSPACE = String.raw`
             "</form>"
           : "";
 
+        var retryFeedbackHtml = RETRYABLE[t.status]
+          ? '<form id="retry-feedback-form" class="card">' +
+              '<label class="field-label" for="retry-feedback-input">Retry with feedback (appended to instructions)</label>' +
+              '<textarea id="retry-feedback-input" class="textarea-input" rows="2" placeholder="What should the worker change on retry?"></textarea>' +
+              '<div style="display:flex;justify-content:flex-end"><button type="submit" class="btn btn-sm">Retry with feedback</button></div>' +
+            "</form>"
+          : "";
+
         var eventsHtml = events.length === 0
           ? '<div class="muted">No events recorded yet.</div>'
           : '<div class="table-wrap"><table class="data-table"><thead><tr><th>Time</th><th>Event</th><th>Details</th></tr></thead><tbody>' +
@@ -829,6 +863,7 @@ export const WEB_UI_SCRIPT_WORKSPACE = String.raw`
             (actions.length ? '<div class="panel-actions">' + actions.join("") + "</div>" : "") +
             metricsHtml +
             unblockHtml +
+            retryFeedbackHtml +
             (t.body ? '<div class="drawer-section"><h3 class="drawer-section-title">Instructions</h3><div class="card"><div class="msg-body">' + renderMarkdown(t.body) + "</div></div></div>" : "") +
             (t.resultSummary ? '<div class="drawer-section"><h3 class="drawer-section-title">Result</h3><div class="card"><div class="msg-body">' + renderMarkdown(t.resultSummary) + "</div></div></div>" : "") +
             (t.errorText ? '<div class="drawer-section"><h3 class="drawer-section-title">Error</h3><div class="notice-chip notice-error">' + escapeHtml(t.errorText) + "</div></div>" : "") +
@@ -844,6 +879,17 @@ export const WEB_UI_SCRIPT_WORKSPACE = String.raw`
               nextInput.focus();
               if (typeof selStart === "number" && typeof selEnd === "number" && typeof nextInput.setSelectionRange === "function") {
                 try { nextInput.setSelectionRange(selStart, selEnd); } catch (_) {}
+              }
+            }
+          }
+          var nextRetry = byId("retry-feedback-input");
+          if (nextRetry) {
+            var rDraft = state.retryFeedbackDrafts && state.retryFeedbackDrafts[t.id];
+            if (typeof rDraft === "string" && rDraft.length > 0) nextRetry.value = rDraft;
+            if (hadRetryFocus && typeof nextRetry.focus === "function") {
+              nextRetry.focus();
+              if (typeof selStart === "number" && typeof selEnd === "number" && typeof nextRetry.setSelectionRange === "function") {
+                try { nextRetry.setSelectionRange(selStart, selEnd); } catch (_) {}
               }
             }
           }
@@ -913,12 +959,15 @@ export const WEB_UI_SCRIPT_WORKSPACE = String.raw`
         }
         var complexityEl = byId("new-task-complexity");
         if (complexityEl) complexityEl.value = "normal";
+        if (select && prefill && prefill.projectSlug) {
+          select.value = prefill.projectSlug;
+        }
         var titleEl = byId("new-task-title");
         var bodyEl = byId("new-task-body");
         if (titleEl) titleEl.value = (prefill && prefill.title) || "";
         if (bodyEl) bodyEl.value = (prefill && prefill.body) || "";
         var depEl = byId("new-task-depends");
-        if (depEl) depEl.value = "";
+        if (depEl) depEl.value = (prefill && prefill.dependsOn) || "";
         wrap.hidden = false;
         if (backdrop) backdrop.hidden = false;
         if (titleEl) titleEl.focus();
@@ -1502,6 +1551,7 @@ export const WEB_UI_SCRIPT_WORKSPACE = String.raw`
         state.expandedTools = Object.create(null);
         state.expandedToolGroups = Object.create(null);
         state.unblockDrafts = Object.create(null);
+        state.retryFeedbackDrafts = Object.create(null);
         state.projectFilter = "all";
         state.streaming = null;
         state.activeTurnTrailing = [];

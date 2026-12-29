@@ -18,6 +18,7 @@ import {
   listTasks,
   pickNextReadyTask,
   recoverInterruptedTasks,
+  retryTask,
   scheduleQuotaRetry,
   unblockTask,
 } from "../src/kanban/state";
@@ -593,6 +594,18 @@ describe("createTask validation", () => {
     expect(mixed.status).toBe("todo");
     completeTask(db, openParent.id, "ok", 140);
     expect(getTask(db, mixed.id)?.status).toBe("ready");
+    db.close();
+  });
+
+  test("retryTask with feedback appends feedback to body and records it in retried event", () => {
+    const db = openDatabase(":memory:");
+    const task = makeTask(db, "Needs retry", 100);
+    completeTask(db, task.id, "first pass", 110);
+    const retried = retryTask(db, task.id, "cli", 120, "Fix mobile padding");
+    expect(retried.status).toBe("ready");
+    expect(retried.body).toContain("---\nRetry feedback:\nFix mobile padding");
+    const ev = listTaskEvents(db, task.id).find((e) => e.kind === "retried");
+    expect(ev?.payload).toEqual({ from: "done", source: "cli", feedback: "Fix mobile padding" });
     db.close();
   });
 });

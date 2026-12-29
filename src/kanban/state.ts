@@ -418,18 +418,34 @@ function cancelPendingApprovals(db: Database, taskId: string, source: string, no
  * previous run's session, error, result and timestamps. Logs a `retried`
  * event carrying the previous status.
  */
-export function retryTask(db: Database, id: string, source: MessageSource = "cli", nowSec?: number): TaskRecord {
+export function retryTask(
+  db: Database,
+  id: string,
+  source: MessageSource = "cli",
+  nowSec?: number,
+  feedback?: string,
+): TaskRecord {
   const now = nowSec ?? defaultNowSec();
+  const trimmedFeedback = feedback?.trim() ?? "";
   const tx = db.transaction(() => {
     const task = loadForTransition(db, id);
     if (!RETRYABLE_STATUSES.has(task.status)) {
       throw new Error(`Task ${task.id} is ${task.status} and cannot be retried (expected failed|cancelled|blocked|done)`);
     }
-    db.run(
-      "UPDATE tasks SET status = 'ready', acp_session_id = NULL, retry_after = NULL, result_summary = NULL, error_text = NULL, started_at = NULL, completed_at = NULL, updated_at = ? WHERE id = ?",
-      [now, id],
-    );
-    insertTaskEvent(db, id, "retried", { from: task.status, source }, now);
+    if (trimmedFeedback.length > 0) {
+      const nextBody = `${task.body}${task.body.length > 0 ? "\n\n" : ""}---\nRetry feedback:\n${trimmedFeedback}`;
+      db.run(
+        "UPDATE tasks SET status = 'ready', body = ?, acp_session_id = NULL, retry_after = NULL, result_summary = NULL, error_text = NULL, started_at = NULL, completed_at = NULL, updated_at = ? WHERE id = ?",
+        [nextBody, now, id],
+      );
+      insertTaskEvent(db, id, "retried", { from: task.status, source, feedback: trimmedFeedback }, now);
+    } else {
+      db.run(
+        "UPDATE tasks SET status = 'ready', acp_session_id = NULL, retry_after = NULL, result_summary = NULL, error_text = NULL, started_at = NULL, completed_at = NULL, updated_at = ? WHERE id = ?",
+        [now, id],
+      );
+      insertTaskEvent(db, id, "retried", { from: task.status, source }, now);
+    }
   });
   tx();
   return getTask(db, id) as TaskRecord;

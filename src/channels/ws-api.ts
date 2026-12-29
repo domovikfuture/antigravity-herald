@@ -14,6 +14,7 @@ import {
   type AppConfig,
   type GuardrailsMode,
   type McpPermissionDecision,
+  type WorktreeSetupConfig,
 } from "../config";
 
 export type ModelRole = keyof AppConfig["models"];
@@ -36,6 +37,7 @@ export interface ConfigApiSnapshot {
   runtime?: { maxInProgress: number; quotaFloorPct?: number };
   models: AppConfig["models"];
   availableModels: string[];
+  notifications?: { desktop: boolean };
   guardrails: AppConfig["guardrails"];
   projects: Array<{
     slug: string;
@@ -43,6 +45,7 @@ export interface ConfigApiSnapshot {
     defaultBranch: string;
     paths: string[];
     guardrails?: AppConfig["projects"][number]["guardrails"];
+    worktreeSetup?: WorktreeSetupConfig;
   }>;
   mcpServers: Array<{
     name: string;
@@ -61,6 +64,7 @@ export interface ConfigPatchInput {
   maxInProgress?: number;
   quotaFloorPct?: number;
   workerFallback?: string[];
+  desktopNotifications?: boolean;
   guardrailsMode?: GuardrailsMode;
   projectSlug?: string;
   models?: Partial<Record<ModelRole, string>>;
@@ -140,6 +144,17 @@ export interface LogTailItem {
 export interface WsApiDeps {
   getConfigSnapshot?: () => ConfigApiSnapshot;
   patchConfig?: (patch: ConfigPatchInput) => Promise<{ ok: true; config: ConfigApiSnapshot; reload: ConfigReloadResult; liveModelApplied?: boolean } | { ok: false; error: string }>;
+  addProject?: (input: {
+    slug: string;
+    path: string;
+    name?: string;
+    defaultBranch?: string;
+    worktreeSetup?: WorktreeSetupConfig;
+  }) => Promise<{ ok: true; config: ConfigApiSnapshot; reload: ConfigReloadResult } | { ok: false; error: string }>;
+  updateProjectSetup?: (
+    slug: string,
+    setup: WorktreeSetupConfig | null,
+  ) => Promise<{ ok: true; config: ConfigApiSnapshot; reload: ConfigReloadResult } | { ok: false; error: string }>;
   mutatePermissionRule?: (op: "add" | "remove", input: PermissionRuleMutationInput) => { ok: true; config: ConfigApiSnapshot; reload: ConfigReloadResult } | { ok: false; error: string };
   toggleMcpServer?: (name: string, enabled: boolean, projectSlug?: string) => { ok: true; config: ConfigApiSnapshot; reload: ConfigReloadResult } | { ok: false; error: string };
   listCronJobs?: () => CronApiJob[];
@@ -405,6 +420,12 @@ export async function handleExtendedApiRoute(ctx: ExtendedApiContext): Promise<R
         }
         patch.workerFallback = raw.workerFallback.map((item) => item.trim());
       }
+      if (raw.desktopNotifications !== undefined) {
+        if (typeof raw.desktopNotifications !== "boolean") {
+          return json(400, { error: "invalid_desktop_notifications" });
+        }
+        patch.desktopNotifications = raw.desktopNotifications;
+      }
       if (raw.guardrailsMode !== undefined) {
         if (typeof raw.guardrailsMode !== "string" || !(GUARDRAILS_MODES as readonly string[]).includes(raw.guardrailsMode)) {
           return json(400, { error: "invalid_guardrails_mode" });
@@ -433,6 +454,80 @@ export async function handleExtendedApiRoute(ctx: ExtendedApiContext): Promise<R
       return json(res.ok ? 200 : 400, res);
     }
     return methodNotAllowed();
+  }
+
+  // ------------------------------------------------------- /api/projects
+  if (pathname === "/api/projects") {
+    if (!isAuthorized(req)) return unauthorized();
+    if (req.method !== "POST") return methodNotAllowed();
+    if (!api?.addProject) return unavailable("projects");
+    const parsed = await readJson(req, maxBodyBytes);
+    if (!parsed.ok) return json(parsed.status, { error: parsed.error });
+    const raw = parsed.body as Record<string, unknown> | null;
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      return json(400, { error: "invalid_body" });
+    }
+    const slug = typeof raw.slug === "string" ? raw.slug.trim() : "";
+    const projectPath = typeof raw.path === "string" ? raw.path.trim() : "";
+    const name = typeof raw.name === "string" && raw.name.trim().length > 0 ? raw.name.trim() : undefined;
+    const defaultBranch =
+      typeof raw.defaultBranch === "string" && raw.defaultBranch.trim().length > 0
+        ? raw.defaultBranch.trim()
+        : undefined;
+    if (slug.length === 0 || projectPath.length === 0) {
+      return json(400, { error: "slug_and_path_required" });
+    }
+    const res = await api.addProject({ slug, path: projectPath, name, defaultBranch });
+    return json(res.ok ? 201 : 400, res);
+  }
+
+  const projectSetupMatch = /^\/api\/projects\/([^/]+)\/setup$/.exec(pathname);
+  if (projectSetupMatch !== null) {
+    if (!isAuthorized(req)) return unauthorized();
+    if (req.method !== "PATCH") return methodNotAllowed();
+    if (!api?.updateProjectSetup) return unavailable("projects");
+    const slug = decodeURIComponent(projectSetupMatch[1]!).trim();
+    const parsed = await readJson(req, maxBodyBytes);
+    if (!parsed.ok) return json(parsed.status, { error: parsed.error });
+    const raw = parsed.body as Record<string, unknown> | null;
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      return json(400, { error: "invalid_body" });
+    }
+    const symlinkFilesRaw = raw.symlinkFiles;
+    let symlinkFiles: string[] = [];
+    if (symlinkFilesRaw !== undefined) {
+      if (
+        !Array.isArray(symlinkFilesRaw) ||
+        !symlinkFilesRaw.every((item): item is string => typeof item === "string")
+      ) {
+        return json(400, { error: "invalid_symlink_files" });
+      }
+      symlinkFiles = symlinkFilesRaw.map((item) => item.trim()).filter((item) => item.length > 0);
+    }
+    const setupCommand =
+      raw.setupCommand === undefined
+        ? ""
+        : typeof raw.setupCommand === "string"
+          ? raw.setupCommand.trim()
+          : null;
+    if (setupCommand === null) return json(400, { error: "invalid_setup_command" });
+    let timeoutSec = 300;
+    if (raw.timeoutSec !== undefined) {
+      if (
+        typeof raw.timeoutSec !== "number" ||
+        !Number.isInteger(raw.timeoutSec) ||
+        raw.timeoutSec < 1
+      ) {
+        return json(400, { error: "invalid_timeout_sec" });
+      }
+      timeoutSec = raw.timeoutSec;
+    }
+    const setup: WorktreeSetupConfig | null =
+      symlinkFiles.length === 0 && setupCommand.length === 0
+        ? null
+        : { symlinkFiles, setupCommand, timeoutSec };
+    const res = await api.updateProjectSetup(slug, setup);
+    return json(res.ok ? 200 : 400, res);
   }
 
   // ------------------------------------------------------- /api/permissions/rules

@@ -341,11 +341,18 @@ const memorySchema = z
   })
   .prefault({});
 
+const notificationsSchema = z
+  .object({
+    desktop: z.boolean().default(true),
+  })
+  .prefault({});
+
 export const appConfigSchema = z.object({
   profile: z.string().default("default"),
   wsPort: z.number().int().min(1).max(65535).default(47310),
   acp: acpSchema,
   telegram: telegramSchema,
+  notifications: notificationsSchema,
   models: modelsSchema,
   runtime: runtimeSchema,
   execution: executionSchema,

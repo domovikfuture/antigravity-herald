@@ -217,6 +217,45 @@ export const WEB_UI_SCRIPT_STUDIO = String.raw`
           var floorVal = cfg.runtime && typeof cfg.runtime.quotaFloorPct === "number" ? cfg.runtime.quotaFloorPct : 0;
           quotaFloorEl.value = String(floorVal);
         }
+        var notifyEl = byId("setting-desktop-notify");
+        if (notifyEl) {
+          notifyEl.checked = !(cfg.notifications && cfg.notifications.desktop === false);
+        }
+
+        // Projects & worktreeSetup list
+        var projWrap = byId("projects-list-wrap");
+        var projBadge = byId("projects-total-badge");
+        var cfgProjects = Array.isArray(cfg.projects) ? cfg.projects : [];
+        if (projBadge) projBadge.textContent = String(cfgProjects.length);
+        if (projWrap) {
+          if (cfgProjects.length === 0) {
+            projWrap.innerHTML = '<div class="muted" style="font-size:12px">No git projects configured yet. Add one below.</div>';
+          } else {
+            projWrap.innerHTML = cfgProjects.map(function (p) {
+              var ws = p.worktreeSetup || { symlinkFiles: [], setupCommand: "" };
+              var symlinks = Array.isArray(ws.symlinkFiles) ? ws.symlinkFiles.join(", ") : "";
+              var cmd = ws.setupCommand || "";
+              return (
+                '<form class="card" data-project-setup-form="' + escapeHtml(p.slug) + '" style="padding:10px;gap:8px">' +
+                  '<div class="card-head">' +
+                    '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">' +
+                      '<strong class="mono">' + escapeHtml(p.slug) + "</strong>" +
+                      '<span class="badge badge-mono">' + escapeHtml(p.defaultBranch || "main") + "</span>" +
+                      '<span class="muted mono" style="font-size:11px">' + escapeHtml((p.paths && p.paths[0]) || "") + "</span>" +
+                    "</div>" +
+                    '<button type="submit" class="btn btn-xs btn-primary">Save setup</button>' +
+                  "</div>" +
+                  '<div class="form-grid">' +
+                    '<div><label class="field-label">Symlink files (comma-separated relative paths)</label>' +
+                      '<input class="text-input mono" data-setup-symlinks value="' + escapeHtml(symlinks) + '" placeholder=".env, .env.local" /></div>' +
+                    '<div><label class="field-label">One-time setup command</label>' +
+                      '<input class="text-input mono" data-setup-command value="' + escapeHtml(cmd) + '" placeholder="npm ci --prefer-offline" /></div>' +
+                  "</div>" +
+                "</form>"
+              );
+            }).join("");
+          }
+        }
 
         var grid = byId("model-roles-grid");
         if (grid) {
@@ -962,12 +1001,26 @@ export const WEB_UI_SCRIPT_STUDIO = String.raw`
         byId("drawer-body").addEventListener("click", function (e) {
           var diffBtn = e.target.closest("#drawer-diff-refresh");
           if (diffBtn && state.drawerTaskId) { loadTaskDiff(state.drawerTaskId); return; }
+          var followBtn = e.target.closest("#drawer-followup-btn");
+          if (followBtn && state.drawerDetail && state.drawerDetail.task) {
+            var ft = state.drawerDetail.task;
+            closeDrawer();
+            openNewTaskModal({
+              projectSlug: ft.projectSlug,
+              title: "Follow-up: " + (ft.title || ft.id),
+              body: "Follow-up to " + ft.id + " (" + (ft.title || "") + "):\n",
+              dependsOn: ft.status === "done" ? "" : ft.id,
+            });
+            return;
+          }
           var ta = e.target.closest("[data-task-action]");
           if (ta) runTaskAction(ta.getAttribute("data-task-id"), ta.getAttribute("data-task-action"));
         });
         byId("drawer-body").addEventListener("input", function (e) {
           if (e.target && e.target.id === "unblock-answer" && state.drawerTaskId) {
             state.unblockDrafts[state.drawerTaskId] = e.target.value;
+          } else if (e.target && e.target.id === "retry-feedback-input" && state.drawerTaskId) {
+            state.retryFeedbackDrafts[state.drawerTaskId] = e.target.value;
           }
         });
         byId("drawer-body").addEventListener("submit", function (e) {
@@ -980,6 +1033,13 @@ export const WEB_UI_SCRIPT_STUDIO = String.raw`
                 if (ok && state.unblockDrafts) delete state.unblockDrafts[taskId];
               });
             }
+          } else if (e.target && e.target.id === "retry-feedback-form" && state.drawerTaskId) {
+            e.preventDefault();
+            var rTaskId = state.drawerTaskId;
+            var fb = byId("retry-feedback-input").value.trim();
+            runTaskAction(rTaskId, "retry", fb ? { feedback: fb } : undefined).then(function (ok) {
+              if (ok && state.retryFeedbackDrafts) delete state.retryFeedbackDrafts[rTaskId];
+            });
           }
         });
 
@@ -1054,6 +1114,84 @@ export const WEB_UI_SCRIPT_STUDIO = String.raw`
         });
 
         // Settings events
+        var updateBadgeBtn = byId("update-badge");
+        if (updateBadgeBtn) {
+          updateBadgeBtn.addEventListener("click", function () {
+            var latest = updateBadgeBtn.getAttribute("data-latest-version") || "";
+            toast("Update v" + latest + ": brew update && brew upgrade herald (or npm i -g antigravity-herald@latest)", "ok");
+          });
+        }
+        var chatFilterSeg = byId("chat-filter-seg");
+        if (chatFilterSeg) {
+          var syncChatFilterBtns = function () {
+            var fBtns = chatFilterSeg.querySelectorAll("[data-chat-filter]");
+            for (var fi = 0; fi < fBtns.length; fi += 1) {
+              fBtns[fi].classList.toggle("active", fBtns[fi].getAttribute("data-chat-filter") === (state.chatFilter || "all"));
+            }
+          };
+          syncChatFilterBtns();
+          chatFilterSeg.addEventListener("click", function (e) {
+            var fBtn = e.target.closest("[data-chat-filter]");
+            if (!fBtn) return;
+            var next = fBtn.getAttribute("data-chat-filter") || "all";
+            state.chatFilter = next;
+            try { localStorage.setItem("herald.chatFilter", next); } catch (_) {}
+            syncChatFilterBtns();
+            renderTranscript(true);
+          });
+        }
+        var projectsListWrap = byId("projects-list-wrap");
+        if (projectsListWrap) {
+          projectsListWrap.addEventListener("submit", function (e) {
+            var form = e.target.closest("[data-project-setup-form]");
+            if (!form) return;
+            e.preventDefault();
+            var slug = form.getAttribute("data-project-setup-form");
+            var symRaw = form.querySelector("[data-setup-symlinks]").value;
+            var cmdRaw = form.querySelector("[data-setup-command]").value.trim();
+            var symlinkFiles = symRaw ? symRaw.split(",").map(function (s) { return s.trim(); }).filter(Boolean) : [];
+            apiFetch("/api/projects/" + encodeURIComponent(slug) + "/setup", {
+              method: "PATCH",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({ symlinkFiles: symlinkFiles, setupCommand: cmdRaw })
+            })
+              .then(function (r) { return r.json().then(function (b) { return { ok: r.ok, body: b }; }); })
+              .then(function (res) {
+                if (!res.ok || !res.body.ok) { toast((res.body && res.body.error) || "Failed to save project setup.", "error"); return; }
+                state.configData = res.body.config;
+                renderSettingsView();
+                toast("Project setup saved.", "ok");
+              })
+              .catch(function () { toast("Failed to save project setup.", "error"); });
+          });
+        }
+        var addProjectForm = byId("add-project-form");
+        if (addProjectForm) {
+          addProjectForm.addEventListener("submit", function (e) {
+            e.preventDefault();
+            var slug = byId("add-project-slug").value.trim();
+            var projPath = byId("add-project-path").value.trim();
+            var branch = byId("add-project-branch").value.trim() || "main";
+            if (!slug || !projPath) return;
+            apiFetch("/api/projects", {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({ slug: slug, path: projPath, defaultBranch: branch })
+            })
+              .then(function (r) { return r.json().then(function (b) { return { ok: r.ok, body: b }; }); })
+              .then(function (res) {
+                if (!res.ok || !res.body.ok) { toast((res.body && res.body.error) || "Could not add project.", "error"); return; }
+                byId("add-project-slug").value = "";
+                byId("add-project-path").value = "";
+                byId("add-project-branch").value = "";
+                state.configData = res.body.config;
+                renderSettingsView();
+                refreshStatus();
+                toast("Project added.", "ok");
+              })
+              .catch(function () { toast("Could not add project.", "error"); });
+          });
+        }
         byId("settings-refresh-btn").addEventListener("click", loadSettingsData);
         byId("reload-config-btn").addEventListener("click", reloadDaemonConfig);
         byId("settings-quota-btn").addEventListener("click", function () { fetchAndRenderUsage(false); });
@@ -1072,10 +1210,12 @@ export const WEB_UI_SCRIPT_STUDIO = String.raw`
           var floorEl = byId("setting-quota-floor");
           var rawFloor = floorEl ? Number(floorEl.value) : 0;
           var quotaFloorPct = isFinite(rawFloor) ? Math.max(0, Math.min(95, Math.round(rawFloor))) : 0;
+          var notifyEl = byId("setting-desktop-notify");
+          var desktopNotifications = notifyEl ? Boolean(notifyEl.checked) : true;
           apiFetch("/api/config", {
             method: "PATCH",
             headers: { "content-type": "application/json" },
-            body: JSON.stringify({ executionMode: executionMode, maxInProgress: maxInProgress, quotaFloorPct: quotaFloorPct, models: models })
+            body: JSON.stringify({ executionMode: executionMode, maxInProgress: maxInProgress, quotaFloorPct: quotaFloorPct, desktopNotifications: desktopNotifications, models: models })
           })
             .then(function (r) { return r.json().then(function (b) { return { ok: r.ok, body: b }; }); })
             .then(function (res) {

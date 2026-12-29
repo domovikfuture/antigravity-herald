@@ -23,6 +23,8 @@ import { fetchParsedUsage, type ParsedUsageSnapshot } from "./acp/usage";
 import { HubOrchestrator, type HubSource } from "./hub/orchestrator";
 import type { HubWorkflowText } from "./hub/prompt";
 import { TelegramChannel } from "./channels/telegram";
+import { DesktopNotifier } from "./channels/desktop-notify";
+import { checkForUpdate, type UpdateCheckResult } from "./update-check";
 import { startWsServer, type ConfigReloadResult, type CronReloadResult, type WsServerHandle } from "./channels/ws-server";
 import { buildDaemonWsApi } from "./daemon-api";
 import {
@@ -927,6 +929,21 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
     log,
   });
 
+  const desktopNotifier = new DesktopNotifier({
+    isEnabled: () => liveConfig.notifications.desktop && process.env.HERALD_DISABLE_DESKTOP_NOTIFY !== "1",
+  });
+  let cachedUpdate: UpdateCheckResult | null = null;
+  if (process.env.HERALD_DISABLE_UPDATE_CHECK !== "1") {
+    void checkForUpdate({ currentVersion: CLI_VERSION, db })
+      .then((res) => {
+        if (res && res.updateAvailable) {
+          cachedUpdate = res;
+          log(`update available: v${res.current} -> v${res.latest}`);
+        }
+      })
+      .catch(() => {});
+  }
+
   dispatcher.onEvent = (event: DispatcherEvent) => {
     if (event.type === "recovered") {
       fire("task_recovered", buildTaskRecoveredPayload(event.tasks));
@@ -938,8 +955,25 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
       fire("task_finished", buildTaskFinishedPayload(event.task, event.outcome));
       if (event.outcome && !Array.isArray(event.outcome)) {
         const outcome = event.outcome as { kind?: string };
-        if (outcome.kind === "blocked") {
+        if (outcome.kind === "done") {
+          void desktopNotifier.notify(
+            `done:${event.task.id}`,
+            `Herald · Done (${event.task.projectSlug})`,
+            event.task.title,
+          );
+        } else if (outcome.kind === "failed") {
+          void desktopNotifier.notify(
+            `failed:${event.task.id}`,
+            `Herald · Failed (${event.task.projectSlug})`,
+            event.task.title,
+          );
+        } else if (outcome.kind === "blocked") {
           const question = event.task.resultSummary;
+          void desktopNotifier.notify(
+            `blocked:${event.task.id}`,
+            `Herald · Blocked (${event.task.projectSlug})`,
+            `${event.task.title}: ${question ?? "needs input"}`,
+          );
           void telegram?.sendTaskQuestion(event.task.id, question ?? "");
           const blockedMsg =
             question !== null && typeof orchestratorRef?.publishMessage === "function"
@@ -1192,6 +1226,11 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
   orchestrator.subscribe((event) => {
     if (event.type === "approval_needed") {
       fire("approval_needed", buildApprovalNeededPayload(event.approval));
+      void desktopNotifier.notify(
+        `approval:${event.approval.approvalId}`,
+        "Herald · Approval needed",
+        event.approval.title || event.approval.preview,
+      );
     }
   });
 
@@ -1328,6 +1367,10 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
       getSkillsCount: () => listActiveHubSkills().length,
       getSkills: () =>
         listActiveHubSkills().map((s) => ({ name: s.name, description: s.description, scope: s.scope })),
+      updateAvailable:
+        cachedUpdate && cachedUpdate.updateAvailable
+          ? { current: cachedUpdate.current, latest: cachedUpdate.latest }
+          : null,
     });
     const getUsage = async (opts?: { force?: boolean }): Promise<ParsedUsageSnapshot> => {
       if (!opts?.force && cachedUsage !== null) {

@@ -110,6 +110,7 @@ export interface TuiState {
   executionMode?: string;
   maxInProgress?: number;
   quotaFloorPct?: number;
+  updateAvailable?: { current: string; latest: string } | null;
   models?: { hub: string; worker: string; judge: string };
   skillsCount?: number;
   skills?: Array<{ name: string; description: string; scope: string }>;
@@ -958,6 +959,7 @@ interface StatusResponse {
   executionMode?: unknown;
   maxInProgress?: unknown;
   quotaFloorPct?: unknown;
+  updateAvailable?: unknown;
   models?: unknown;
   telegramEnabled?: unknown;
   projects?: unknown;
@@ -1430,6 +1432,14 @@ export async function runTuiChat(opts: CliChatOptions): Promise<number> {
       }
       if (typeof body.quotaFloorPct === "number" && Number.isInteger(body.quotaFloorPct) && body.quotaFloorPct >= 0 && body.quotaFloorPct <= 95) {
         state.quotaFloorPct = body.quotaFloorPct;
+      }
+      if (body.updateAvailable !== null && typeof body.updateAvailable === "object") {
+        const u = body.updateAvailable as { current?: unknown; latest?: unknown };
+        if (typeof u.current === "string" && typeof u.latest === "string" && u.latest.length > 0) {
+          state.updateAvailable = { current: u.current, latest: u.latest };
+        }
+      } else if (body.updateAvailable === null) {
+        state.updateAvailable = null;
       }
       if (Array.isArray(body.skills)) {
         state.skills = body.skills.filter(
@@ -2172,6 +2182,16 @@ export async function runTuiChat(opts: CliChatOptions): Promise<number> {
       commitLines(
         formatNoticeBlock(
           `quota floor active: ${state.quotaFloorPct}% (dispatcher pauses below ${state.quotaFloorPct}% remaining Gemini quota)`,
+          getSize().cols,
+          theme,
+          "system",
+        ),
+      );
+    }
+    if (state.updateAvailable) {
+      commitLines(
+        formatNoticeBlock(
+          `update available: v${state.updateAvailable.current} -> v${state.updateAvailable.latest} · run: herald update`,
           getSize().cols,
           theme,
           "system",

@@ -112,7 +112,7 @@ git clone https://github.com/domovikfuture/antigravity-herald.git
 cd antigravity-herald
 bun install
 bun link                      # exposes the `herald` binary on your PATH
-herald --version              # prints {"name":"antigravity-herald","version":"0.6.0"} (version from package.json)
+herald --version              # prints {"name":"antigravity-herald","version":"0.6.1"} (version from package.json)
 ```
 
 Alternatively run it without linking: `bun run src/cli.ts <command>`.
@@ -211,7 +211,7 @@ All state-changing and listing commands print JSON to stdout; errors go to stder
 | `herald task list [--status <s>] [--project <slug>]` | List tasks (JSON array). |
 | `herald task show <id>` | One task with its event log. |
 | `herald task complete\|done <id> [--summary "<text>"]` | Manually mark any non-terminal task `done`, cancel its pending approvals, and promote ready dependents. |
-| `herald task retry <id>` | Move a `failed`, `cancelled`, `blocked` or `done` task back to `ready`, clearing the previous session/error/result; the dispatcher picks it up on its next tick. |
+| `herald task retry <id> [--feedback "<text>"]` | Move a `failed`, `cancelled`, `blocked` or `done` task back to `ready`, clearing the previous session/error/result; optional `--feedback` is appended to instructions and logged on the `retried` event. |
 | `herald task cancel <id>` | Move a `todo`/`ready`/`in_progress`/`waiting_approval`/`blocked` task to `cancelled` and cancel its pending approvals. A worker already running it stops at the end of its current turn. |
 | `herald task block <id> --question "<q>"` | Mark a task `blocked` with a question; the worker session is released and the question is posted to chat. |
 | `herald task unblock <id> --answer "<a>"` | Answer a blocked task; it returns to `ready` and resumes. |
@@ -386,6 +386,7 @@ Each OS user has exactly one `~/.herald/` and one daemon; `runtime.maxInProgress
 | `telegram.maxAttachmentBytes` | `20000000` | Largest file the hub may deliver (20 MB); a value above the Bot API ceiling of `49000000` is rejected at load. Applies to `MEDIA:` delivery and files staged with `/attach`. |
 | `telegram.maxInboundBytes` | `20000000` | Largest photo/document the bot downloads from Telegram; larger files are answered with a `⚠️ … too large` line and no attachment. |
 | `telegram.longMessages` | `"chunk"` | Over-long finals and notices (more than 4000 characters after HTML escaping): `"chunk"` splits them into messages, `"document"` sends one `.md` document with a short caption instead. Approval prompts are never converted. |
+| `notifications.desktop` | `true` | Send native macOS desktop notifications (`osascript` via argv) for approvals, blocks, completions, and failures (no-op on non-macOS or with `HERALD_DISABLE_DESKTOP_NOTIFY=1`). |
 | `models.hub` / `worker` / `complexWorker` / `judge` | `gemini-4-hydrogen-low` / `-medium` / `-high` / `-medium` | `agy` model per role, applied per session through ACP `session/set_config_option` (`model` + `thought_level`; a `-low/-medium/-high/-xhigh` suffix maps to the agent's thought level). `complex` tasks route to `complexWorker` (falling back to `worker`). The agent rejects an unknown id with `-32602`, which fails the session instead of silently running on another model. |
 | `models.workerFallback` | `[]` | Ordered fallback worker model ids tried once each via `setModel()` when a worker hits a quota error before entering quota backoff. |
 | `runtime.maxInProgress` | `1` | Parallel worker sessions. |

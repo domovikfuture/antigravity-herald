@@ -89,6 +89,15 @@ export const WEB_UI_SCRIPT_CORE = String.raw`
         diffReqId: 0,
         drawerFocusUnblock: false,
         unblockDrafts: Object.create(null),
+        retryFeedbackDrafts: Object.create(null),
+        chatFilter: (function () {
+          try {
+            var saved = localStorage.getItem("herald.chatFilter");
+            return (saved === "chat" || saved === "events") ? saved : "all";
+          } catch (_) {
+            return "all";
+          }
+        })(),
         usageLoading: false,
         usageData: null,
         configData: null,

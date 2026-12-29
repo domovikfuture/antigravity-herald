@@ -2,13 +2,14 @@
 // TUI v3 interactive pickers, Memory & Skills Studio, Settings/Permissions/MCP/
 // Cron management, Global Search, Doctor diagnostics, and redacted Logs.
 
-import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
 import * as path from "node:path";
 import type { Database } from "bun:sqlite";
 import {
   ConfigError,
   type AppConfig,
   type McpPermissionDecision,
+  type WorktreeSetupConfig,
 } from "./config";
 import { mutateConfig } from "./config-store";
 import { formatMcpVarStatus, mergeMcpServers } from "./acp/mcp";
@@ -144,6 +145,7 @@ export function buildDaemonWsApi(deps: BuildDaemonWsApiDeps): WsApiDeps {
       },
       models: { ...cfg.models },
       availableModels: orchestrator.getAvailableModels?.() ?? [],
+      notifications: { desktop: cfg.notifications.desktop },
       guardrails: {
         ...cfg.guardrails,
         autoAllowSafeTools: [...cfg.guardrails.autoAllowSafeTools],
@@ -159,6 +161,15 @@ export function buildDaemonWsApi(deps: BuildDaemonWsApiDeps): WsApiDeps {
         defaultBranch: p.defaultBranch,
         paths: [...p.paths],
         ...(p.guardrails !== undefined ? { guardrails: p.guardrails } : {}),
+        ...(p.worktreeSetup !== undefined
+          ? {
+              worktreeSetup: {
+                symlinkFiles: [...p.worktreeSetup.symlinkFiles],
+                setupCommand: p.worktreeSetup.setupCommand ?? "",
+                timeoutSec: p.worktreeSetup.timeoutSec,
+              },
+            }
+          : {}),
       })),
       mcpServers,
       skillsEnabled: cfg.skills.enabled,
@@ -206,6 +217,14 @@ export function buildDaemonWsApi(deps: BuildDaemonWsApiDeps): WsApiDeps {
               : {};
           models.workerFallback = patch.workerFallback;
           root.models = models;
+        }
+        if (patch.desktopNotifications !== undefined) {
+          const notifications =
+            root.notifications !== null && typeof root.notifications === "object" && !Array.isArray(root.notifications)
+              ? { ...(root.notifications as Record<string, unknown>) }
+              : {};
+          notifications.desktop = patch.desktopNotifications;
+          root.notifications = notifications;
         }
         if (patch.guardrailsMode !== undefined) {
           const container = rawGuardrailsContainer(root, patch.projectSlug);
@@ -746,9 +765,106 @@ export function buildDaemonWsApi(deps: BuildDaemonWsApiDeps): WsApiDeps {
 
   const getLogs = (lines: number) => readDaemonLogs(homeDir, lines, deps.getSecretValues());
 
+  const validateSymlinkFiles = (files: readonly string[]): void => {
+    for (const rel of files) {
+      if (path.isAbsolute(rel)) {
+        throw new ConfigError(`worktreeSetup.symlinkFiles entry must be relative: ${rel}`);
+      }
+      const norm = path.posix.normalize(rel.replace(/\\/g, "/"));
+      if (norm === ".." || norm.startsWith("../") || norm === ".") {
+        throw new ConfigError(`worktreeSetup.symlinkFiles entry escapes workspace: ${rel}`);
+      }
+    }
+  };
+
+  const addProject = async (input: {
+    slug: string;
+    path: string;
+    name?: string;
+    defaultBranch?: string;
+    worktreeSetup?: WorktreeSetupConfig;
+  }): Promise<{ ok: true; config: ConfigApiSnapshot; reload: ConfigReloadResult } | { ok: false; error: string }> => {
+    try {
+      const slug = input.slug.trim();
+      if (!/^[a-z0-9][a-z0-9._-]*$/.test(slug)) {
+        throw new ConfigError(`invalid project slug "${slug}" (expected [a-z0-9][a-z0-9._-]*)`);
+      }
+      if (slug === "general") {
+        throw new ConfigError('slug "general" is reserved for non-git tasks');
+      }
+      const targetPath = input.path.trim();
+      if (!path.isAbsolute(targetPath)) {
+        throw new ConfigError("project path must be absolute");
+      }
+      if (!existsSync(targetPath) || !statSync(targetPath).isDirectory()) {
+        throw new ConfigError(`project directory does not exist: ${targetPath}`);
+      }
+      if (input.worktreeSetup) {
+        validateSymlinkFiles(input.worktreeSetup.symlinkFiles);
+      }
+      mutateConfig(homeDir, (root) => {
+        const projects = Array.isArray(root.projects)
+          ? [...(root.projects as Array<Record<string, unknown>>)]
+          : [];
+        if (projects.some((p) => p?.slug === slug)) {
+          throw new ConfigError(`project "${slug}" already exists`);
+        }
+        const entry: Record<string, unknown> = {
+          slug,
+          name: input.name?.trim() || slug,
+          paths: [targetPath],
+          defaultBranch: input.defaultBranch?.trim() || "main",
+        };
+        if (input.worktreeSetup) {
+          entry.worktreeSetup = input.worktreeSetup;
+        }
+        projects.push(entry);
+        root.projects = projects;
+      });
+      const reload = deps.reloadConfig();
+      if (!reload.ok) return { ok: false, error: reload.error };
+      return { ok: true, config: getConfigSnapshot(), reload };
+    } catch (err) {
+      return { ok: false, error: describeConfigError(err) };
+    }
+  };
+
+  const updateProjectSetup = async (
+    slug: string,
+    setup: WorktreeSetupConfig | null,
+  ): Promise<{ ok: true; config: ConfigApiSnapshot; reload: ConfigReloadResult } | { ok: false; error: string }> => {
+    try {
+      if (setup !== null) {
+        validateSymlinkFiles(setup.symlinkFiles);
+      }
+      mutateConfig(homeDir, (root) => {
+        const projects = Array.isArray(root.projects)
+          ? (root.projects as Array<Record<string, unknown>>)
+          : [];
+        const idx = projects.findIndex((p) => p?.slug === slug);
+        if (idx === -1) throw new ConfigError(`unknown project "${slug}"`);
+        const next = { ...projects[idx]! };
+        if (setup === null) {
+          delete next.worktreeSetup;
+        } else {
+          next.worktreeSetup = setup;
+        }
+        projects[idx] = next;
+        root.projects = projects;
+      });
+      const reload = deps.reloadConfig();
+      if (!reload.ok) return { ok: false, error: reload.error };
+      return { ok: true, config: getConfigSnapshot(), reload };
+    } catch (err) {
+      return { ok: false, error: describeConfigError(err) };
+    }
+  };
+
   return {
     getConfigSnapshot,
     patchConfig,
+    addProject,
+    updateProjectSetup,
     mutatePermissionRule,
     toggleMcpServer,
     listCronJobs,

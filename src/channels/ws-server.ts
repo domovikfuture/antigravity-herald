@@ -84,6 +84,7 @@ export interface WsServerMeta {
   getSkillsCount?: () => number;
   skills?: Array<{ name: string; description: string; scope: string }>;
   getSkills?: () => Array<{ name: string; description: string; scope: string }>;
+  updateAvailable?: { current: string; latest: string } | null;
 }
 
 /** All valid Kanban task statuses, shared with query validation and status counts. */
@@ -467,7 +468,9 @@ export async function startWsServer(opts: WsServerOptions): Promise<WsServerHand
       version: meta.version,
       executionMode: meta.executionMode,
       ...(meta.maxInProgress !== undefined ? { maxInProgress: meta.maxInProgress } : {}),
+      ...(meta.quotaFloorPct !== undefined ? { quotaFloorPct: meta.quotaFloorPct } : {}),
       ...(meta.guardrailsMode !== undefined ? { guardrailsMode: meta.guardrailsMode } : {}),
+      ...(meta.updateAvailable ? { updateAvailable: meta.updateAvailable } : {}),
       models: meta.models,
       availableModels: meta.availableModels ?? orchestrator.getAvailableModels?.() ?? [],
       telegramEnabled: meta.telegramEnabled,
@@ -625,7 +628,24 @@ export async function startWsServer(opts: WsServerOptions): Promise<WsServerHand
     if (!getTask(db, taskId)) return notFound();
     try {
       if (action === "retry") {
-        const task = retryTask(db, taskId, "cli");
+        let feedback: string | undefined;
+        const rawText = await req.text();
+        if (rawText.trim().length > 0) {
+          let bodyObj: unknown;
+          try {
+            bodyObj = JSON.parse(rawText);
+          } catch {
+            return json(400, { error: "invalid_json" });
+          }
+          if (bodyObj !== null && typeof bodyObj === "object" && !Array.isArray(bodyObj)) {
+            const rawFeedback = (bodyObj as { feedback?: unknown }).feedback;
+            if (rawFeedback !== undefined) {
+              if (typeof rawFeedback !== "string") return json(400, { error: "invalid_feedback" });
+              feedback = rawFeedback.trim() || undefined;
+            }
+          }
+        }
+        const task = retryTask(db, taskId, "cli", undefined, feedback);
         wakeDispatcher();
         return json(200, { task });
       }

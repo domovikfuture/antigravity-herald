@@ -323,6 +323,73 @@ describe("v0.5.0 Control Plane APIs & Audit CLI", () => {
       const depAfter = await fetch(`${server.url}/api/tasks/${encodeURIComponent(depTask.id)}`, { headers: auth });
       expect(((await depAfter.json()) as { task: { status: string } }).task.status).toBe("ready");
 
+      // 2c. v0.6.1: desktopNotifications, retry with feedback, POST /api/projects, PATCH /api/projects/:slug/setup
+      const notifPatch = await fetch(`${server.url}/api/config`, {
+        method: "PATCH",
+        headers: jsonAuth,
+        body: JSON.stringify({ desktopNotifications: false }),
+      });
+      expect(notifPatch.status).toBe(200);
+      expect(((await notifPatch.json()) as { config: { notifications: { desktop: boolean } } }).config.notifications.desktop).toBe(false);
+
+      const badNotif = await fetch(`${server.url}/api/config`, {
+        method: "PATCH",
+        headers: jsonAuth,
+        body: JSON.stringify({ desktopNotifications: "yes" }),
+      });
+      expect(badNotif.status).toBe(400);
+
+      const retryRes = await fetch(`${server.url}/api/tasks/${encodeURIComponent(generalTask.id)}/retry`, {
+        method: "POST",
+        headers: jsonAuth,
+        body: JSON.stringify({ feedback: "Also check mobile footer" }),
+      });
+      expect(retryRes.status).toBe(200);
+      const retried = ((await retryRes.json()) as { task: { status: string; body: string } }).task;
+      expect(retried.status).toBe("ready");
+      expect(retried.body).toContain("Retry feedback:\nAlso check mobile footer");
+
+      const badProj = await fetch(`${server.url}/api/projects`, {
+        method: "POST",
+        headers: jsonAuth,
+        body: JSON.stringify({ slug: "general", path: projectDir }),
+      });
+      expect(badProj.status).toBe(400);
+
+      const newProjDir = mkdtempSync(join(tmpdir(), "herald-proj-add-"));
+      try {
+        const addProj = await fetch(`${server.url}/api/projects`, {
+          method: "POST",
+          headers: jsonAuth,
+          body: JSON.stringify({ slug: "web-app", path: newProjDir, defaultBranch: "master" }),
+        });
+        expect(addProj.status).toBe(201);
+        const addedCfg = ((await addProj.json()) as { config: { projects: Array<{ slug: string; defaultBranch: string }> } }).config;
+        expect(addedCfg.projects.some((p) => p.slug === "web-app" && p.defaultBranch === "master")).toBe(true);
+
+        const badSetup = await fetch(`${server.url}/api/projects/web-app/setup`, {
+          method: "PATCH",
+          headers: jsonAuth,
+          body: JSON.stringify({ symlinkFiles: ["../secret.env"], setupCommand: "" }),
+        });
+        expect(badSetup.status).toBe(400);
+
+        const okSetup = await fetch(`${server.url}/api/projects/web-app/setup`, {
+          method: "PATCH",
+          headers: jsonAuth,
+          body: JSON.stringify({ symlinkFiles: [".env.local"], setupCommand: "npm ci" }),
+        });
+        expect(okSetup.status).toBe(200);
+        const setupCfg = ((await okSetup.json()) as {
+          config: { projects: Array<{ slug: string; worktreeSetup?: { symlinkFiles: string[]; setupCommand: string } }> };
+        }).config;
+        const webApp = setupCfg.projects.find((p) => p.slug === "web-app");
+        expect(webApp?.worktreeSetup?.symlinkFiles).toEqual([".env.local"]);
+        expect(webApp?.worktreeSetup?.setupCommand).toBe("npm ci");
+      } finally {
+        rmSync(newProjDir, { recursive: true, force: true });
+      }
+
       // 3. POST / DELETE /api/permissions/rules
       const addRule = await fetch(`${server.url}/api/permissions/rules`, {
         method: "POST",
@@ -372,7 +439,7 @@ describe("v0.5.0 Control Plane APIs & Audit CLI", () => {
       const memList = await fetch(`${server.url}/api/memory`, { headers: auth });
       expect(memList.status).toBe(200);
       const memFiles = ((await memList.json()) as { files: Array<{ target: string }> }).files;
-      expect(memFiles.map((f) => f.target)).toEqual(["soul", "user", "memory", "project:alpha"]);
+      expect(memFiles.map((f) => f.target)).toEqual(["soul", "user", "memory", "project:alpha", "project:web-app"]);
 
       const memPut = await fetch(`${server.url}/api/memory`, {
         method: "PUT",

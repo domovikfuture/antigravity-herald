@@ -57,6 +57,7 @@ export const WEB_UI_MARKUP = `
           <button type="button" class="seg-btn" data-view-tab="chat">Chat</button>
           <button type="button" class="seg-btn" data-view-tab="kanban">Kanban</button>
         </div>
+        <button type="button" id="update-badge" class="badge badge-info" hidden title="Update available"></button>
         <button type="button" id="quota-quick-btn" class="btn btn-sm" title="Check Antigravity quota">Quota</button>
         <button type="button" id="palette-open-btn" class="btn btn-sm" title="Search and quick actions">
           <span>Search</span>
@@ -79,6 +80,11 @@ export const WEB_UI_MARKUP = `
               <span id="badge-skills" class="badge badge-mono" hidden>0 skills</span>
             </div>
             <div class="panel-actions">
+              <div id="chat-filter-seg" class="seg-nav" role="group" aria-label="Chat filter">
+                <button type="button" class="seg-btn active" data-chat-filter="all">All</button>
+                <button type="button" class="seg-btn" data-chat-filter="chat">Chat</button>
+                <button type="button" class="seg-btn" data-chat-filter="events">Events</button>
+              </div>
               <button type="button" id="overview-toggle-btn" class="btn btn-sm" aria-pressed="false">Overview</button>
               <button type="button" class="btn btn-sm" data-quick-cmd="/new">New chat</button>
             </div>
@@ -245,6 +251,10 @@ export const WEB_UI_MARKUP = `
                 </div>
               </div>
               <div class="form-grid" id="model-roles-grid"></div>
+              <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;">
+                <input id="setting-desktop-notify" type="checkbox" checked />
+                <span>macOS desktop notifications for approvals, blocks, and completions</span>
+              </label>
               <p class="field-help">Leave a model blank to use the active ACP agent default.</p>
             </form>
 
@@ -280,6 +290,21 @@ export const WEB_UI_MARKUP = `
                 </form>
               </div>
             </div>
+          </div>
+
+          <!-- Projects & Worktree Setup -->
+          <div class="card">
+            <div class="card-head">
+              <h2 class="card-title">Projects &amp; worktree setup</h2>
+              <span id="projects-total-badge" class="badge badge-mono">0</span>
+            </div>
+            <div id="projects-list-wrap" style="display:flex;flex-direction:column;gap:10px"></div>
+            <form id="add-project-form" class="inline-form" style="margin-top:6px">
+              <input id="add-project-slug" class="text-input mono" style="width:140px" placeholder="slug" required />
+              <input id="add-project-path" class="text-input mono" style="flex:1;min-width:200px" placeholder="/absolute/path/to/repo" required />
+              <input id="add-project-branch" class="text-input mono" style="width:110px" placeholder="main" />
+              <button type="submit" class="btn btn-sm">Add project</button>
+            </form>
           </div>
 
           <!-- AI Supervisor & Approval Audit Log -->
