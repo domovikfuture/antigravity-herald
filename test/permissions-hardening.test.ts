@@ -460,4 +460,31 @@ describe("extractRelativeCommandTargets / resolveCommandTarget", () => {
       }),
     ).toEqual(["/etc/passwd"]);
   });
+
+  test("v0.5.3 path scan ignores herald task prose flags and benign nvm PATH exports (fail-closed)", () => {
+    // 1. Prose flags on `herald task block` do not trigger false-positive paths.
+    expect(
+      extractPaths(shell('herald task block t_123 --question "Repo missing in ~/Desktop/Работа/ — please clone"')),
+    ).toEqual([]);
+    expect(
+      evaluatePermissionRequest(
+        shell('herald task block t_123 --question "Repo missing in ~/Desktop/Работа/ — please clone"'),
+        guardrails,
+        CTX,
+      ),
+    ).toMatchObject({ decision: "allow" });
+
+    // 2. Command substitution inside prose flags is STILL scanned.
+    expect(
+      extractPaths(shell('herald task block t_123 --question "$(cat /etc/passwd)"')),
+    ).toContain("/etc/passwd");
+
+    // 3. Benign nvm PATH export is skipped, while real ~/.nvm file reads are STILL caught.
+    expect(
+      extractPaths(shell('export PATH="$HOME/.nvm/versions/node/v24.22.2/bin:$PATH" && node -v')),
+    ).toEqual([]);
+    expect(
+      extractPaths(shell("cat ~/.nvm/versions/node/v24.22.2/bin/node")),
+    ).toEqual(["~/.nvm/versions/node/v24.22.2/bin/node"]);
+  });
 });

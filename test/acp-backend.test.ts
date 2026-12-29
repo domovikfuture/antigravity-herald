@@ -513,4 +513,84 @@ rl.on("line", (line) => {
     await expect(typoRunner.startSession({ cwd: dir })).rejects.toThrow(/Unknown model ID/);
     expect(Date.now() - t0).toBeLessThan(2_000);
   }, 20_000);
+
+  test("retries transient Authentication required on session/new and fails after exhausting retries", async () => {
+    const dir = makeTempDir("herald-cold-auth-");
+    const transientAuthScript = join(dir, "transient-auth.ts");
+    writeFileSync(
+      transientAuthScript,
+      `
+import readline from "node:readline";
+let attempts = 0;
+function send(msg) { process.stdout.write(JSON.stringify(msg) + "\\n"); }
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  const trimmed = line.trim();
+  if (!trimmed) return;
+  const msg = JSON.parse(trimmed);
+  if (msg.id === undefined) return;
+  if (msg.method === "initialize") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentCapabilities: {}, agentInfo: { name: "cold-auth", version: "1.6.5" } } });
+    return;
+  }
+  if (msg.method === "session/new") {
+    attempts += 1;
+    if (attempts === 1) {
+      send({ jsonrpc: "2.0", id: msg.id, error: { code: -32000, message: "Authentication required" } });
+      return;
+    }
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "auth-ok-1" } });
+    return;
+  }
+  send({ jsonrpc: "2.0", id: msg.id, error: { code: -32601, message: "unsupported" } });
+});
+`,
+      "utf8",
+    );
+    const runner = new AgyAcpRunner({
+      command: [process.execPath, "run", transientAuthScript],
+      guardrails: baseGuardrails,
+      cwd: dir,
+      authRetryDelaysMs: [10, 20],
+      env: buildSafeAcpEnv(),
+    });
+    runners.push(runner);
+    const started = await runner.startSession({ cwd: dir });
+    expect(started.sessionId).toBe("auth-ok-1");
+
+    const alwaysFailScript = join(dir, "always-auth-fail.ts");
+    writeFileSync(
+      alwaysFailScript,
+      `
+import readline from "node:readline";
+function send(msg) { process.stdout.write(JSON.stringify(msg) + "\\n"); }
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  const trimmed = line.trim();
+  if (!trimmed) return;
+  const msg = JSON.parse(trimmed);
+  if (msg.id === undefined) return;
+  if (msg.method === "initialize") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentCapabilities: {}, agentInfo: { name: "fail-auth", version: "1.6.5" } } });
+    return;
+  }
+  if (msg.method === "session/new") {
+    send({ jsonrpc: "2.0", id: msg.id, error: { code: -32000, message: "Authentication required" } });
+    return;
+  }
+  send({ jsonrpc: "2.0", id: msg.id, error: { code: -32601, message: "unsupported" } });
+});
+`,
+      "utf8",
+    );
+    const failRunner = new AgyAcpRunner({
+      command: [process.execPath, "run", alwaysFailScript],
+      guardrails: baseGuardrails,
+      cwd: dir,
+      authRetryDelaysMs: [5, 5],
+      env: buildSafeAcpEnv(),
+    });
+    runners.push(failRunner);
+    await expect(failRunner.startSession({ cwd: dir })).rejects.toThrow(/Authentication required/);
+  }, 20_000);
 });

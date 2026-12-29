@@ -35,7 +35,7 @@ import {
 import { createCronControl } from "./cron/manager";
 import { KanbanDispatcher } from "./kanban/dispatcher";
 import type { DispatcherEvent } from "./kanban/dispatcher";
-import { getLatestTaskSystemMessage, listTaskEvents, type StoredMessage, type TaskRecord } from "./kanban/state";
+import { failTask, getLatestTaskSystemMessage, listTaskEvents, type StoredMessage, type TaskRecord } from "./kanban/state";
 import { runTaskPipeline, type ApprovalResolvedEvent } from "./kanban/worker";
 import { getTaskDiffSnapshot, type TaskDiffSnapshot } from "./kanban/worktree";
 import { redactSecrets, secretValuesOf } from "./redact";
@@ -76,7 +76,7 @@ export interface DaemonDeps {
 }
 
 export const defaultDaemonDeps: DaemonDeps = {
-  log: (message) => console.log(message),
+  log: (message) => console.log(`${new Date().toISOString()} ${message}`),
   startWsServer,
   Bot,
   TelegramChannel,
@@ -675,12 +675,29 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
     config: liveConfig,
     secrets: liveSecretValues,
     pipeline: async (task, opts) => {
-      const cfg = liveConfig;
-      const secs = liveSecrets;
-      const secVals = liveSecretValues;
-      const project =
-        cfg.projects.find((candidate) => candidate.slug === task.projectSlug) ??
-        cfg.projects[0]!;
+      let cfg = liveConfig;
+      let secs = liveSecrets;
+      let secVals = liveSecretValues;
+      let project = cfg.projects.find((candidate) => candidate.slug === task.projectSlug);
+      if (project === undefined) {
+        const reloaded = reloadConfig();
+        if (reloaded.ok) {
+          cfg = liveConfig;
+          secs = liveSecrets;
+          secVals = liveSecretValues;
+          project = cfg.projects.find((candidate) => candidate.slug === task.projectSlug);
+        }
+      }
+      if (project === undefined) {
+        const reason = `Unknown project slug "${task.projectSlug}" (not found in config.json even after reload)`;
+        try {
+          failTask(db, task.id, redactSecrets(reason, secVals), Math.floor(Date.now() / 1000));
+        } catch {
+          // Best-effort state transition if task was already cancelled/failed.
+        }
+        postNotice(`✕ Task ${task.id} failed: ${reason}`);
+        return { kind: "failed", reason };
+      }
       const projectGuardrails = mergeGuardrails(cfg.guardrails, project.guardrails);
       const workerMcpServers = resolveMcpServersForRole({
         config: cfg,

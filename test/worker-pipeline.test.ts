@@ -1130,6 +1130,8 @@ describe("runTaskPipeline approvals", () => {
       .all(task.id);
     expect(messages.some((m) => m.content.startsWith("Approval needed for run shell"))).toBe(true);
     expect(messages.some((m) => m.content.includes(SECRET))).toBe(false);
+    expect(messages.some((m) => m.content.includes("herald task approve"))).toBe(true);
+    expect(messages.some((m) => m.content.includes(record.preview))).toBe(false);
 
     expect(h.broker.resolve(list[0]!.approvalId, true, "cli")).toEqual({
       ok: true,

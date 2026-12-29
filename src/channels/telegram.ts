@@ -288,6 +288,7 @@ export class TelegramChannel {
 
   private activeTurn: ActiveTurn | null = null;
   private knownChatId: number | null = null;
+  private warnedNoChatId = false;
   private running = false;
   private unsubscribe: (() => void) | null = null;
   private queueTail: Promise<unknown> = Promise.resolve();
@@ -297,7 +298,7 @@ export class TelegramChannel {
     this.bot = deps.bot;
     this.db = deps.db;
     this.secrets = [...deps.secrets, deps.bot.token];
-    this.log = deps.log ?? ((message) => console.error(message));
+    this.log = deps.log ?? ((message) => console.error(`${new Date().toISOString()} ${message}`));
     this.now = deps.now ?? (() => Math.floor(Date.now() / 1000));
     this.editThrottleMs = deps.editThrottleMs ?? DEFAULT_EDIT_THROTTLE_MS;
     this.sleep = deps.sleep ?? ((ms: number) => new Promise((resolve) => setTimeout(resolve, ms)));
@@ -580,13 +581,21 @@ export class TelegramChannel {
    * .md document instead (spec §3.3); approval prompts and task questions
    * never go through here, so they always keep splitMessage chunking.
    */
+  private logNoChatIdOnce(): void {
+    if (this.warnedNoChatId) return;
+    this.warnedNoChatId = true;
+    this.log(
+      "telegram: no chat id bound yet; send /start to your bot to receive notifications (suppressing repeat drop warnings until bound)",
+    );
+  }
+
   private async deliverChunkedText(
     text: string,
     options?: { replyToMessageId?: number },
   ): Promise<boolean> {
     const chatId = this.resolveChatId();
     if (chatId === null) {
-      this.log("telegram: no chat id known; dropping outbound text");
+      this.logNoChatIdOnce();
       return false;
     }
     const safe = redactSecrets(text, this.secrets);
@@ -609,7 +618,7 @@ export class TelegramChannel {
   private async deliverApprovalPrompt(approval: HubApprovalPending): Promise<boolean> {
     const chatId = this.resolveChatId();
     if (chatId === null) {
-      this.log(`telegram: no chat id known; dropping approval prompt ${approval.approvalId}`);
+      this.logNoChatIdOnce();
       return false;
     }
     const id = approval.approvalId;
@@ -662,7 +671,7 @@ export class TelegramChannel {
   private async deliverTaskQuestion(taskId: string, question: string): Promise<boolean> {
     const chatId = this.resolveChatId();
     if (chatId === null) {
-      this.log(`telegram: no chat id known; dropping question for ${taskId}`);
+      this.logNoChatIdOnce();
       return false;
     }
     const safe = redactSecrets(`❓ Task ${taskId} is blocked\n\n${question}`, this.secrets);
@@ -935,6 +944,7 @@ export class TelegramChannel {
   private maybeLearnChatId(chatId: number): void {
     if (this.resolveChatId() !== null) return;
     this.knownChatId = chatId;
+    this.warnedNoChatId = false;
     setHubState(this.db, CHAT_ID_STATE_KEY, String(chatId));
   }
 

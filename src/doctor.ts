@@ -963,8 +963,27 @@ async function checkTelegram(
     result = { ok: false, unauthorized: false, error: err instanceof Error ? err.name : "error" };
   }
   if (result.ok) {
+    let summary = `getMe OK: @${result.username} (id ${result.id})`;
+    const dbPath = path.join(opts.homeDir, "hub.db");
+    if (existsSync(dbPath)) {
+      try {
+        const probeDb = new Database(dbPath, { readonly: true });
+        try {
+          const row = probeDb
+            .query<{ value: string }, [string]>("SELECT value FROM hub_state WHERE key = ?")
+            .get("telegram_chat_id");
+          if (!row || !row.value || row.value.trim().length === 0) {
+            summary += "; awaiting /start in Telegram to bind chat";
+          }
+        } finally {
+          probeDb.close();
+        }
+      } catch {
+        // Best-effort check only; do not fail Telegram doctor check on DB read issues.
+      }
+    }
     return {
-      check: { id: "telegram", label: "Telegram bot", status: "ok", summary: `getMe OK: @${result.username} (id ${result.id})` },
+      check: { id: "telegram", label: "Telegram bot", status: "ok", summary },
       token,
     };
   }

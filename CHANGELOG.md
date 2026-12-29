@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.3] — 2026-12-29
+
+Fix silent `projects[0]` fallback, `herald task` prose & nvm `PATH` false-positive approvals, Telegram unbound-chat log spam, missing daemon log timestamps, noisy approval chat notices, and cold-wake `Authentication required` failures.
+
+### Fixed
+
+- **Eliminate silent `projects[0]` fallback** (`src/daemon.ts`): when a task references a `projectSlug` not yet in memory, the daemon automatically calls `reloadConfig()` once; if the slug is still missing, it fails the task explicitly (`Unknown project slug "..."`) instead of silently creating a worktree inside `projects[0]`.
+- **Ignore prose flags on `herald task` & benign nvm `PATH` exports** (`src/acp/permissions.ts`, `src/kanban/worker.ts`): strips quoted `--question`/`--summary`/`--answer`/`--note`/`--title`/`--body` values on `herald task ...` commands (only when free of `$(` and backticks) and benign `export PATH="$HOME/.nvm/versions/node/.../bin:$PATH"` prefixes during path extraction only (`denyPatterns`/`requireApprovalPatterns` still inspect raw commands), plus documents in worker instructions that Node >= 24 is already on `PATH`.
+- **Deduplicate unbound Telegram chat warnings** (`src/channels/telegram.ts`, `src/doctor.ts`): logs the missing `chat_id` warning once until `/start` binds a chat (instead of flooding `daemon.err.log` on every outbound message), resets once bound, and notes `; awaiting /start in Telegram to bind chat` in `herald doctor`.
+- **ISO timestamps in daemon logs** (`src/daemon.ts`, `src/channels/telegram.ts`): prefixes default daemon stdout and Telegram stderr fallback log lines with ISO-8601 UTC timestamps.
+- **Compact `Approval needed` chat transcript notices** (`src/kanban/worker.ts`): posts a concise single-line `Approval needed for <shortTitle>` notice into chat history instead of dumping the full 2000-character raw JSON preview (full details remain in Approval Cards and the `approvals` table).
+- **Transient `Authentication required` retry** (`src/acp/runner.ts`): retries `session/new` and `session/load` with short backoff (`[1500, 3000]` ms) on transient wake-time `Authentication required` errors before failing.
+
 ## [0.5.2] — 2026-12-29
 
 Instant SWR `/usage` quota card with startup pre-warm & live Refresh, active skills as first-class `/`-commands with autocomplete, `maxInProgress` parallel task controls in Web UI & TUI, readable Chat pane UX overhaul, `↑`/`↓` prompt history, `Ctrl+O` & Cyrillic/Kitty key fixes, and cold-start model retry.

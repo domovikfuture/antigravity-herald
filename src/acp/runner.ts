@@ -255,6 +255,15 @@ function isTransientUnknownModelError(err: unknown): boolean {
   return /unknown\s+model\s+id/i.test(message);
 }
 
+/**
+ * Whether an error from `session/new` or `session/load` is a transient
+ * "Authentication required" error that can occur right after wake/cold boot.
+ */
+function isTransientAuthError(err: unknown): boolean {
+  const message = err instanceof Error ? err.message : String(err);
+  return /authentication\s+required/i.test(message);
+}
+
 /** Extracts advertised `model` option values from ACP `configOptions`. */
 function extractConfigOptionModelValues(configOptions: unknown): string[] {
   if (!Array.isArray(configOptions)) return [];
@@ -544,6 +553,8 @@ export interface AgyAcpRunnerOptions {
   connectionCloseGraceMs?: number;
   /** Backoff delays (ms) for retrying cold-start `Unknown model ID` errors on session start/load. */
   modelApplyRetryDelaysMs?: readonly number[];
+  /** Backoff delays (ms) for retrying transient `Authentication required` errors on session start/load. */
+  authRetryDelaysMs?: readonly number[];
   /** Default 8192-byte stderr ring buffer. */
   stderrTailBytes?: number;
   /** Diagnostics label; default "agy-acp". */
@@ -788,7 +799,9 @@ export class AgyAcpRunner implements AgentRunner {
       params._meta = { antigravity: { systemPrompt: { append: opts.systemPromptAppend } } };
     }
     try {
-      const response = await agent.request(acp.methods.agent.session.new, params);
+      const response = await this.requestSessionWithAuthRetry(() =>
+        agent.request(acp.methods.agent.session.new, params),
+      );
       // The real agent reports `models`/`configOptions` on session/new but
       // ignores `_meta.antigravity.model`; the hub model is applied through
       // session/set_config_option, whose response carries the new state.
@@ -811,6 +824,24 @@ export class AgyAcpRunner implements AgentRunner {
       };
     } catch (err) {
       throw this.wrapAgentError(err);
+    }
+  }
+
+  private async requestSessionWithAuthRetry<T>(fn: () => Promise<T>): Promise<T> {
+    const delays = this.options.authRetryDelaysMs ?? [1_500, 3_000];
+    let attempt = 0;
+    while (true) {
+      try {
+        return await fn();
+      } catch (err) {
+        if (attempt >= delays.length || !isTransientAuthError(err)) {
+          throw err;
+        }
+        const delayMs = delays[attempt] ?? 1_500;
+        attempt += 1;
+        const stillOpen = await this.sleepWhileOpen(delayMs);
+        if (!stillOpen) throw err;
+      }
     }
   }
 
@@ -842,7 +873,9 @@ export class AgyAcpRunner implements AgentRunner {
       // NOTE: the real agent replays the stored conversation as
       // `session/update` notifications BEFORE answering session/load. No turn
       // is registered at this point, so handleSessionUpdate drops them.
-      const response = (await agent.request(acp.methods.agent.session.load, params)) as acp.LoadSessionResponse & {
+      const response = (await this.requestSessionWithAuthRetry(() =>
+        agent.request(acp.methods.agent.session.load, params),
+      )) as acp.LoadSessionResponse & {
         models?: unknown;
         configOptions?: unknown;
         modes?: unknown;

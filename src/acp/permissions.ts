@@ -306,6 +306,33 @@ function isMidRelativePathSegment(scanText: string, matchIndex: number): boolean
 }
 
 /**
+ * Blanks out quoted prose flag values on internal `herald task ...` commands
+ * (e.g. `--question "... ~/Desktop/foo ..."`), ONLY when the quoted value
+ * contains no command substitution (`$(` or backticks).
+ */
+const HERALD_TASK_PROSE_FLAG_RE =
+  /(herald\s+task\s+(?:block|comment|status|show|list|unblock|create|add)\b[^;&|\n]*?)(--(?:question|summary|answer|note|title|body)(?:=|\s+))("(?:\\.|[^"])*"|'[^']*')/gi;
+
+function stripHeraldTaskProseFlags(cmd: string): string {
+  return cmd.replace(HERALD_TASK_PROSE_FLAG_RE, (full, prefix: string, flag: string, quoted: string) => {
+    if (quoted.includes("$(") || quoted.includes("`")) return full;
+    return `${prefix}${flag}""`;
+  });
+}
+
+/**
+ * Blanks out benign `export PATH="$HOME/.nvm/versions/node/<ver>/bin:$PATH"`
+ * (or `~/.nvm/...`) prefixes that contain no command substitution, redirects,
+ * or chaining operators inside the quotes.
+ */
+const NVM_PATH_EXPORT_RE =
+  /(^|[;&|]\s*)export\s+PATH=(["'])(?:\$HOME|\$\{HOME\}|~)\/\.nvm\/versions\/node\/v?[0-9A-Za-z._-]+\/bin:\$(?:PATH|\{PATH\})\2(?=\s*(?:$|[;&|]))/g;
+
+function stripNvmPathExport(cmd: string): string {
+  return cmd.replace(NVM_PATH_EXPORT_RE, "$1");
+}
+
+/**
  * Strips non-path UI labels (for shell tools) or source-code/content/query
  * fields (for non-shell tools) before scanning `rawInput` for paths. Never
  * used by `buildHaystack()`, so deny/ask patterns still inspect everything.
@@ -319,7 +346,15 @@ function sanitizeRawInputForPathScan(input: PermissionEvalInput): unknown {
   if (isShellLikeTool(input)) {
     const out: Record<string, unknown> = {};
     for (const [key, value] of Object.entries(record)) {
-      if (!SHELL_LABEL_KEYS.has(key)) out[key] = value;
+      if (SHELL_LABEL_KEYS.has(key)) continue;
+      if (
+        typeof value === "string" &&
+        (key === "command" || key === "CommandLine" || key === "cmd" || key === "script")
+      ) {
+        out[key] = stripNvmPathExport(stripHeraldTaskProseFlags(value));
+      } else {
+        out[key] = value;
+      }
     }
     return out;
   }

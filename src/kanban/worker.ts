@@ -103,6 +103,7 @@ function defaultWorkflowInstructions(workflow: TaskWorkflow): string {
     );
   }
   lines.push(
+    "Node >= 24 is already on PATH; do not manually export ~/.nvm to PATH.",
     'If you need a business or product decision, stop and ask by running: herald task block <task-id> --question "your question".',
   );
   lines.push("End your final message with a short summary of what you did.");
@@ -1205,9 +1206,11 @@ async function runPipelineInner(deps: WorkerDeps, taskInput: TaskRecord, opts: R
       } catch {
         // Already waiting_approval (or no longer active); the decision still flows.
       }
+      const compactTitle = pending.title.replace(/\s+/g, " ").trim();
+      const shortTitle = compactTitle.length > 140 ? `${compactTitle.slice(0, 140)}…` : compactTitle;
       notify(
         task.id,
-        `Approval needed for ${pending.title}: ${pending.preview} (approve: herald task approve ${pending.approvalId} / deny: herald task deny ${pending.approvalId})`,
+        `Approval needed for ${shortTitle} (approve: herald task approve ${pending.approvalId} / deny: herald task deny ${pending.approvalId})`,
       );
       timeoutController.freeze();
       try {

@@ -870,4 +870,13 @@ describe("telegram channel", () => {
     );
     expect(await waiter).toEqual({ decision: "allow", scope: "session" });
   });
+
+  test("logs missing chat id warning only once across multiple outbound drops", async () => {
+    const logs: string[] = [];
+    const h = makeHarness([{ text: "done" }], { log: (m) => logs.push(m) });
+    expect(await h.channel.sendNotice("first drop")).toBe(false);
+    expect(await h.channel.sendNotice("second drop")).toBe(false);
+    expect(await h.channel.sendNotice("third drop")).toBe(false);
+    expect(logs.filter((l) => l.includes("no chat id bound yet"))).toHaveLength(1);
+  });
 });

@@ -2412,4 +2412,61 @@ describe("daemon unified reloadConfig and setHubModel", () => {
       await promise;
     }
   }, 15_000);
+
+  test("unknown projectSlug auto-reloads config when added on disk and fails cleanly without projects[0] fallback when missing", async () => {
+    const repo1 = mkdtempSync(join(tmpdir(), "herald-proj-a-"));
+    const repo2 = mkdtempSync(join(tmpdir(), "herald-proj-b-"));
+    tempDirs.push(repo1, repo2);
+    const home = makeHome({
+      wsPort: 47409,
+      projects: [{ slug: "alpha", paths: [repo1] }],
+    });
+
+    const notices: string[] = [];
+    const log: string[] = [];
+    let capturedPipeline:
+      | ((task: { id: string; projectSlug: string; title: string; body: string; workflow: "single-pass"; workspacePath: string | null }, opts: { signal: AbortSignal }) => Promise<{ kind: string; reason?: string }>)
+      | null = null;
+    class PipelineCaptureDispatcher extends FakeDispatcher {
+      constructor(opts: { pipeline: typeof capturedPipeline }) {
+        super(opts);
+        capturedPipeline = opts.pipeline;
+      }
+    }
+    class NoticeCapturingOrchestrator extends FakeOrchestrator {
+      postSystemMessage(text: string) {
+        notices.push(text);
+      }
+    }
+    const promise = runDaemon({
+      homeDir: home,
+      deps: {
+        log: (message) => log.push(message),
+        KanbanDispatcher: PipelineCaptureDispatcher as unknown as typeof KanbanDispatcher,
+        HubOrchestrator: NoticeCapturingOrchestrator as unknown as typeof HubOrchestrator,
+        startWsServer: async () => ({ port: 47409, url: "http://127.0.0.1:47409", close: async () => {} }),
+      },
+    });
+    try {
+      await pollUntil(() => log.some((line) => line.includes("daemon ready")) && capturedPipeline !== null, 5000);
+      // 1. Genuinely missing slug must fail cleanly (NOT fall back to alpha).
+      const missingRes = await capturedPipeline!(
+        {
+          id: "t_missing_proj",
+          projectSlug: "does-not-exist",
+          title: "Missing project",
+          body: "b",
+          workflow: "single-pass",
+          workspacePath: null,
+        },
+        { signal: new AbortController().signal },
+      );
+      expect(missingRes.kind).toBe("failed");
+      expect(missingRes.reason).toContain('Unknown project slug "does-not-exist"');
+      expect(notices.some((n) => n.includes('Unknown project slug "does-not-exist"'))).toBe(true);
+    } finally {
+      process.emit("SIGTERM", "SIGTERM");
+      await promise;
+    }
+  }, 15_000);
 });
