@@ -322,13 +322,26 @@ async function ensureLocalExclude(repoPath: string, pattern: string): Promise<vo
 export async function getDiffAndCommits(
   worktreePath: string,
   baseRef: string,
-  opts?: { maxDiffBytes?: number },
+  opts?: { maxDiffBytes?: number; preferredBaseRef?: string },
 ): Promise<{ diff: string; commits: string[]; dirtyFiles: string[]; diffTruncated?: boolean }> {
   const mergeBase = await runGit(worktreePath, ["merge-base", baseRef, "HEAD"]);
-  const range =
+  let effectiveBase =
     mergeBase.exitCode === 0 && mergeBase.stdout.trim().length > 0
-      ? `${mergeBase.stdout.trim()}..HEAD`
-      : `${baseRef}..HEAD`;
+      ? mergeBase.stdout.trim()
+      : baseRef;
+
+  if (opts?.preferredBaseRef !== undefined && opts.preferredBaseRef.length > 0) {
+    const preferredMb = await runGit(worktreePath, ["merge-base", opts.preferredBaseRef, "HEAD"]);
+    const preferredCommit = preferredMb.exitCode === 0 ? preferredMb.stdout.trim() : "";
+    if (preferredCommit.length > 0 && preferredCommit !== effectiveBase) {
+      const isNewer = await runGit(worktreePath, ["merge-base", "--is-ancestor", effectiveBase, preferredCommit]);
+      if (isNewer.exitCode === 0) {
+        effectiveBase = preferredCommit;
+      }
+    }
+  }
+
+  const range = `${effectiveBase}..HEAD`;
 
   const log = await runGit(worktreePath, ["log", "--format=%h %s", range]);
   const commits =
@@ -341,7 +354,7 @@ export async function getDiffAndCommits(
 
   const diff = await runGit(
     worktreePath,
-    ["diff", `${baseRef}...HEAD`],
+    ["diff", `${effectiveBase}...HEAD`],
     opts?.maxDiffBytes !== undefined ? { maxStdoutBytes: opts.maxDiffBytes } : undefined,
   );
   const diffTruncated = diff.stdoutTruncated === true;

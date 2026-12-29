@@ -1787,7 +1787,12 @@ describe("runTuiChat inline scrollback lifecycle", () => {
     const dispatcher = {
       onEvent: undefined as undefined | ((event: { type: "approval_needed"; approval: { approvalId: string; taskId: string | null; preview: string; title: string; createdAt: number } }) => void),
       approvals: { hasPending: () => false },
-      resolveApproval: () => ({ ok: false }),
+      resolveApproval: (id: string, allow: boolean, source = "cli") => {
+        const existing = getApprovalRecord(db, id);
+        if (!existing) return { ok: false as const, reason: "not_found" };
+        const updated = resolveApprovalRecord(db, id, allow ? "approved" : "denied", source);
+        return updated ? { ok: true as const } : { ok: false as const, reason: "already_resolved" };
+      },
       getTaskActivity: () => [],
       getActiveTaskSummary: () => null,
       abortTask: () => false,
@@ -1859,6 +1864,11 @@ describe("runTuiChat inline scrollback lifecycle", () => {
         },
       });
       await pollUntil(() => tty.getOutput().includes("\x1b]0;⚠ (1) herald · tab-test\x07\x07"), 3000);
+      // Newly blocked task also updates tab title and rings BEL (\x07).
+      const blockedTask = createTask(db, { projectSlug: "demo", title: "blocked one", body: "b", workflow: "gated" }, 3);
+      db.query("UPDATE tasks SET status = 'blocked' WHERE id = ?").run(blockedTask.id);
+      tty.input.write("1");
+      await pollUntil(() => tty.getOutput().includes("\x1b]0;⏸ (1) herald · tab-test\x07\x07"), 3000);
       tty.input.write("/exit\r");
       expect(await runPromise).toBe(CHAT_EXIT_OK);
       expect(tty.getOutput()).toContain("\x1b]0;\x07");

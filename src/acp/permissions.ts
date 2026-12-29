@@ -1112,6 +1112,54 @@ export function evaluatePermissionRequest(
 }
 
 /**
+ * Strict read-only permission policy for code-review runners (e.g. judge).
+ * Never returns `"ask"`: allows ONLY non-write read/search/safe-read tools
+ * inside `context.workspaceRoot` that do not match `denyPatterns`; denies all
+ * shell commands, writes, edits, moves, deletes, user questions, and paths
+ * outside the workspace.
+ */
+export function evaluateReadOnlyPermission(
+  input: PermissionEvalInput,
+  guardrails: GuardrailsConfig,
+  context: PermissionEvalContext = {},
+): PermissionEvalResult {
+  if (typeof input.toolCallId === "string" && input.toolCallId.startsWith("interaction_")) {
+    return { decision: "deny", reason: "Denied by runner permission policy (read_only)" };
+  }
+  const haystack = buildHaystack(input);
+  const denyHit = firstPatternMatch(guardrails.denyPatterns, haystack);
+  if (denyHit !== undefined) {
+    return { decision: "deny", reason: `Denied by guardrail pattern ${denyHit}`, matchedPattern: denyHit };
+  }
+  if (isShellLikeTool(input) || isWriteToolKind(input.toolKind)) {
+    return { decision: "deny", reason: "Denied by runner permission policy (read_only)" };
+  }
+  const safeToolName =
+    typeof input.toolName === "string" && guardrails.autoAllowSafeTools.includes(input.toolName);
+  if (!isReadToolKind(input.toolKind) && !safeToolName) {
+    return { decision: "deny", reason: "Denied by runner permission policy (read_only)" };
+  }
+  const root =
+    typeof context.workspaceRoot === "string" && context.workspaceRoot.length > 0
+      ? context.workspaceRoot
+      : null;
+  if (root !== null) {
+    for (const p of extractPaths(input)) {
+      const absolute = p.startsWith("~") ? resolveCommandTarget(p, root) : p;
+      if (SAFE_DEVICE_PATHS.has(absolute)) continue;
+      if (nodePath.isAbsolute(absolute) && !isPathInsideWorkspace(absolute, root)) {
+        return { decision: "deny", reason: `Path outside workspace (read_only): ${p}` };
+      }
+    }
+  }
+  const toolLabel =
+    typeof input.toolName === "string" && input.toolName.length > 0
+      ? input.toolName
+      : (input.toolKind ?? "tool");
+  return { decision: "allow", reason: `Allowed read-only tool ${toolLabel} inside workspace` };
+}
+
+/**
  * Whether an `ask` permission request may be delegated to the AI supervisor
  * in `auto` mode. Returns false for non-`auto` modes, non-`ask` decisions,
  * `interaction_*` user questions, any hit carrying `matchedPattern`, and any

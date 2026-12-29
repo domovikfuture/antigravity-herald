@@ -112,7 +112,7 @@ git clone https://github.com/domovikfuture/antigravity-herald.git
 cd antigravity-herald
 bun install
 bun link                      # exposes the `herald` binary on your PATH
-herald --version              # prints {"name":"antigravity-herald","version":"0.5.3"} (version from package.json)
+herald --version              # prints {"name":"antigravity-herald","version":"0.5.4"} (version from package.json)
 ```
 
 Alternatively run it without linking: `bun run src/cli.ts <command>`.

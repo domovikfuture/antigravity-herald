@@ -29,6 +29,7 @@ import { buildSafeAcpEnv } from "./env";
 import { filterMcpServersByCapabilities } from "./mcp";
 import {
   evaluatePermissionRequest,
+  evaluateReadOnlyPermission,
   extractPaths,
   formatPermissionPreview,
   isSupervisorEligible,
@@ -525,9 +526,11 @@ export interface AgyAcpRunnerOptions {
    * Permission evaluation mode:
    * - `"guardrails"` (default): evaluate requests against guardrails + workspaceRoot.
    * - `"deny_all"`: unconditionally deny every inbound permission request
-   *   (used for read-only helper runners such as judge and supervisor).
+   *   (used for read-only helper runners such as supervisor, curator, reflector).
+   * - `"read_only"`: allow in-workspace read/search/safe-read tools only; deny
+   *   shell, writes, outside paths, and anything else (used for judge).
    */
-  permissionPolicy?: "guardrails" | "deny_all";
+  permissionPolicy?: "guardrails" | "deny_all" | "read_only";
   /** Absolute workspace root used by the policy engine. */
   workspaceRoot?: string;
   /**
@@ -1487,6 +1490,27 @@ export class AgyAcpRunner implements AgentRunner {
         autoResolved: "deny",
       });
       return this.responseForDecision(params.options, "deny");
+    }
+
+    if (this.options.permissionPolicy === "read_only") {
+      const roResult = evaluateReadOnlyPermission(input, this.guardrails, {
+        workspaceRoot: this.workspaceRoot,
+      });
+      const roDecision = roResult.decision === "allow" ? "allow" : "deny";
+      emitEvent({
+        type: "permission_request",
+        sessionId: params.sessionId,
+        requestId,
+        toolCallId: toolCall.toolCallId,
+        kind,
+        title,
+        preview,
+        options,
+        decision: roDecision,
+        reason: this.redact(roResult.reason),
+        autoResolved: roDecision,
+      });
+      return this.responseForDecision(params.options, roDecision);
     }
 
     const evalContext = {

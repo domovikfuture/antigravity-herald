@@ -11,6 +11,7 @@ import type { AgentRunner } from "../src/acp/runner";
 import {
   AUTO_REQUIRE_HUMAN_PATTERNS,
   evaluatePermissionRequest,
+  evaluateReadOnlyPermission,
   extractMcpToolKey,
   extractPaths,
   formatPermissionPreview,
@@ -1197,5 +1198,38 @@ describe("final security review regressions (C2, I2, I3)", () => {
       expect(evalRes.decision).toBe("ask");
       expect(isSupervisorEligible(input, evalRes, autoCfg)).toBe(false);
     }
+  });
+
+  test("v0.5.4 evaluateReadOnlyPermission allows in-workspace reads only and denies shell/writes/outside", () => {
+    const ctx = { workspaceRoot: WORKSPACE };
+    expect(
+      evaluateReadOnlyPermission(
+        { toolName: "read_file", toolKind: "read", paths: [`${WORKSPACE}/src/index.ts`] },
+        baseGuardrails,
+        ctx,
+      ).decision,
+    ).toBe("allow");
+    expect(
+      evaluateReadOnlyPermission(
+        { toolName: "grep_search", toolKind: "search", paths: [WORKSPACE] },
+        baseGuardrails,
+        ctx,
+      ).decision,
+    ).toBe("allow");
+    expect(evaluateReadOnlyPermission(shellInput("git status"), baseGuardrails, ctx).decision).toBe("deny");
+    expect(
+      evaluateReadOnlyPermission(
+        { toolName: "edit_file", toolKind: "edit", paths: [`${WORKSPACE}/a.ts`] },
+        baseGuardrails,
+        ctx,
+      ).decision,
+    ).toBe("deny");
+    expect(
+      evaluateReadOnlyPermission(
+        { toolName: "read_file", toolKind: "read", paths: ["/etc/passwd"] },
+        baseGuardrails,
+        ctx,
+      ).decision,
+    ).toBe("deny");
   });
 });

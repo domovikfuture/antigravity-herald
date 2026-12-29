@@ -727,7 +727,7 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
       const judgeRunner = new deps.AgyAcpRunner({
         command: cfg.acp.command,
         guardrails: projectGuardrails,
-        permissionPolicy: "deny_all",
+        permissionPolicy: "read_only",
         secretValues: secVals,
         cwd: task.workspacePath ?? homeDir,
         workspaceRoot: task.workspacePath ?? undefined,

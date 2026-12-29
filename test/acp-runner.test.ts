@@ -1315,4 +1315,25 @@ describe("C1 and I5 runner security controls", () => {
     expect(permissionEvent!.preview).toContain("[REDACTED]");
     expect(permissionEvent!.title).not.toContain(rotated);
   }, 20_000);
+
+  test("permissionPolicy read_only allows in-workspace read and denies shell without asking callback", async () => {
+    const { runner, root } = makeTestScope({ permissionPolicy: "read_only" });
+    const session = await runner.startSession({ cwd: root });
+    let askCalled = false;
+    const events: AcpTurnEvent[] = [];
+
+    await runner.sendPrompt(session.sessionId, `[permission:cat ${join(root, "README.md")}]`, {
+      onEvent: (event) => events.push(event),
+      onPermissionRequest: async () => {
+        askCalled = true;
+        return "allow" as const;
+      },
+    });
+    expect(askCalled).toBe(false);
+    const perm = events.find(
+      (e): e is Extract<AcpTurnEvent, { type: "permission_request" }> => e.type === "permission_request",
+    );
+    expect(perm?.decision).toBe("deny");
+    expect(perm?.reason).toContain("read_only");
+  }, 20_000);
 });

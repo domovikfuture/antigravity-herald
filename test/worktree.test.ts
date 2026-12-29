@@ -307,4 +307,34 @@ describe("isInsideDirectory", () => {
     expect(isInsideDirectory(root, join(root, "..", "elsewhere"))).toBe(false);
     expect(isInsideDirectory(root, "/work/other")).toBe(false);
   });
+
+  test("getDiffAndCommits uses preferredBaseRef merge-base when branch moved onto a newer base commit", async () => {
+    const repo = mkdtempSync(join(tmpdir(), "herald-wt-prefbase-"));
+    try {
+      gitSync(repo, ["init", "-b", "main"]);
+      gitSync(repo, ["config", "user.name", "Test"]);
+      gitSync(repo, ["config", "user.email", "test@example.com"]);
+      writeFileSync(join(repo, "base.txt"), "v1\n");
+      gitSync(repo, ["add", "."]);
+      gitSync(repo, ["commit", "-m", "initial"]);
+      const oldBase = gitSync(repo, ["rev-parse", "HEAD"]).stdout.trim();
+
+      writeFileSync(join(repo, "upstream.txt"), "upstream change\n");
+      gitSync(repo, ["add", "."]);
+      gitSync(repo, ["commit", "-m", "upstream commit"]);
+      gitSync(repo, ["update-ref", "refs/remotes/origin/main", "HEAD"]);
+
+      gitSync(repo, ["checkout", "-b", "feat/task"]);
+      writeFileSync(join(repo, "feature.txt"), "feature change\n");
+      gitSync(repo, ["add", "."]);
+      gitSync(repo, ["commit", "-m", "feature commit"]);
+
+      const res = await getDiffAndCommits(repo, oldBase, { preferredBaseRef: "origin/main" });
+      expect(res.commits).toEqual([expect.stringContaining("feature commit")]);
+      expect(res.diff).toContain("feature.txt");
+      expect(res.diff).not.toContain("upstream.txt");
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
 });

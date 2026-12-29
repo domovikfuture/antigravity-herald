@@ -1097,6 +1097,7 @@ export async function runTuiChat(opts: CliChatOptions): Promise<number> {
   let dockCursorRow = 0;
   let lastTerminalTitle: string | null = null;
   const alertedApprovalIds = new Set<string>();
+  let lastBlockedCount = 0;
   let bannerCommitted = false;
   let historyCommitted = false;
   let historyFetched = false;
@@ -1205,6 +1206,11 @@ export async function runTuiChat(opts: CliChatOptions): Promise<number> {
         }
       }
     }
+    const blockedCount = state.counts?.blocked ?? 0;
+    if (blockedCount > lastBlockedCount) {
+      ringBell = true;
+    }
+    lastBlockedCount = blockedCount;
     if (nextTitle !== lastTerminalTitle || ringBell) {
       let seq = "";
       if (nextTitle !== lastTerminalTitle) {

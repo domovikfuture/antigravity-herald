@@ -165,6 +165,7 @@ export function buildJudgePrompt(input: JudgePromptInput): string {
   const dirty = input.dirtyFiles.length > 0 ? input.dirtyFiles.join("\n") : "(none)";
   const lines = [
     "You are a strict, READ-ONLY code reviewer. Do not modify any files; report findings only.",
+    "Do NOT run shell commands (shell execution is disabled in judge sessions and will abort the turn). Review the diff and commits provided below (read-only file reads inside the workspace are permitted if needed), and ALWAYS end with the verdict line.",
     "",
     `Task id: ${input.task.id}`,
     `Title: ${input.task.title}`,
@@ -1344,7 +1345,8 @@ async function runPipelineInner(deps: WorkerDeps, taskInput: TaskRecord, opts: R
         await closeWorkerSession();
         return { kind: "stopped", reason: "task cancelled or re-claimed while running" };
       }
-      const { commits } = await getDiffAndCommits(wt.worktreePath, wt.baseCommit);
+      const preferredBaseRef = `origin/${deps.project.defaultBranch}`;
+      const { commits } = await getDiffAndCommits(wt.worktreePath, wt.baseCommit, { preferredBaseRef });
       // The FINAL summary (worker text + commits + extra, e.g. finalizer
       // stdout) must be masked before it reaches tasks.result_summary,
       // task_events.payload_json, or notify().
@@ -1395,45 +1397,60 @@ async function runPipelineInner(deps: WorkerDeps, taskInput: TaskRecord, opts: R
       const repoChecks = deps.runRepoChecks
         ? await deps.runRepoChecks(wt.worktreePath)
         : [];
-      const { diff, commits, dirtyFiles } = await getDiffAndCommits(wt.worktreePath, wt.baseCommit);
+      const preferredBaseRef = `origin/${deps.project.defaultBranch}`;
+      const { diff, commits, dirtyFiles } = await getDiffAndCommits(wt.worktreePath, wt.baseCommit, { preferredBaseRef });
       const judgePrompt = buildJudgePrompt({ task, diff, commits, dirtyFiles, repoChecks, workerText });
 
-      let judgeText = "";
-      let judgeSessionId: string | null = null;
-      try {
-        // The judge checks the diff against the project's conventions, so it
-        // gets the same project facts as the worker (memory-facts spec §3.2).
-        // Without facts or MCP servers the options object stays `{ cwd }` as before.
-        const judgeSessionOpts: StartSessionOptions = {
-          cwd: wt.worktreePath,
-          ...(projectFactsAppendix === "" ? {} : { systemPromptAppend: projectFactsAppendix }),
-          ...(deps.judgeMcpServers !== undefined ? { mcpServers: deps.judgeMcpServers } : {}),
-        };
-        judgeSessionId = (await judgeRunner.startSession(judgeSessionOpts)).sessionId;
-        let judgeResult: AcpTurnResult;
+      const runJudgeOnce = async (
+        promptText: string,
+      ): Promise<{ ok: true; text: string } | { ok: false; outcome: PipelineOutcome }> => {
+        let session: string | null = null;
         try {
-          judgeResult = await judgeRunner.sendPrompt(judgeSessionId, judgePrompt, {
-            signal: turnAbort.signal,
-            onPermissionRequest: () => "deny", // judge turns are strictly read-only
-            permissionTimeoutMs: 86_400_000,
-            onEvent: makeTurnEventHandler("judge"),
-          });
-        } finally {
-          await closeSessionBestEffort(judgeRunner, judgeSessionId);
+          // The judge checks the diff against the project's conventions, so it
+          // gets the same project facts as the worker (memory-facts spec §3.2).
+          // Without facts or MCP servers the options object stays `{ cwd }` as before.
+          const judgeSessionOpts: StartSessionOptions = {
+            cwd: wt.worktreePath,
+            ...(projectFactsAppendix === "" ? {} : { systemPromptAppend: projectFactsAppendix }),
+            ...(deps.judgeMcpServers !== undefined ? { mcpServers: deps.judgeMcpServers } : {}),
+          };
+          session = (await judgeRunner.startSession(judgeSessionOpts)).sessionId;
+          let judgeResult: AcpTurnResult;
+          try {
+            judgeResult = await judgeRunner.sendPrompt(session, promptText, {
+              signal: turnAbort.signal,
+              onPermissionRequest: () => "deny", // judge turns are strictly read-only
+              permissionTimeoutMs: 86_400_000,
+              onEvent: makeTurnEventHandler("judge"),
+            });
+          } finally {
+            await closeSessionBestEffort(judgeRunner, session);
+          }
+          // Same post-turn mapping as runWorkerTurn: a judge reporting quota
+          // exhaustion as plain turn-completion text, an external stop, or a
+          // timeout must not be mistaken for a missing verdict
+          // (CHANGES_REQUESTED) and burn a judge round.
+          if (isTaskCancelled()) return { ok: false, outcome: await handleTurnFailure({ type: "stopped", reason: "cancelled" }) };
+          if (timedOut) return { ok: false, outcome: await handleTurnFailure({ type: "timeout" }) };
+          if (opts.signal?.aborted || judgeResult.cancelled) {
+            return { ok: false, outcome: await handleTurnFailure({ type: "stopped", reason: "external stop" }) };
+          }
+          if (isQuotaTurnText(judgeResult.text)) return { ok: false, outcome: await handleTurnFailure({ type: "quota" }) };
+          return { ok: true, text: judgeResult.text };
+        } catch (err) {
+          return { ok: false, outcome: await handleTurnFailure(mapTurnError(err)) };
         }
-        // Same post-turn mapping as runWorkerTurn: a judge reporting quota
-        // exhaustion as plain turn-completion text, an external stop, or a
-        // timeout must not be mistaken for a missing verdict
-        // (CHANGES_REQUESTED) and burn a judge round.
-        if (isTaskCancelled()) return await handleTurnFailure({ type: "stopped", reason: "cancelled" });
-        if (timedOut) return await handleTurnFailure({ type: "timeout" });
-        if (opts.signal?.aborted || judgeResult.cancelled) {
-          return await handleTurnFailure({ type: "stopped", reason: "external stop" });
-        }
-        if (isQuotaTurnText(judgeResult.text)) return await handleTurnFailure({ type: "quota" });
-        judgeText = judgeResult.text;
-      } catch (err) {
-        return await handleTurnFailure(mapTurnError(err));
+      };
+
+      const firstJudge = await runJudgeOnce(judgePrompt);
+      if (!firstJudge.ok) return firstJudge.outcome;
+      let judgeText = firstJudge.text;
+      if (judgeText.trim().length === 0) {
+        emitActivity("judge", "stage", "Judge returned empty output; retrying without tools");
+        const retryPrompt = `${judgePrompt}\nIMPORTANT: Your previous review turn ended without output because a tool call was denied. Do NOT invoke any tools at all. Review strictly from the diff above and reply with Verdict: PASS or Verdict: CHANGES_REQUESTED.\n`;
+        const retryJudge = await runJudgeOnce(retryPrompt);
+        if (!retryJudge.ok) return retryJudge.outcome;
+        judgeText = retryJudge.text;
       }
 
       const { verdict, issues } = parseJudgeVerdict(judgeText);
@@ -1460,7 +1477,9 @@ async function runPipelineInner(deps: WorkerDeps, taskInput: TaskRecord, opts: R
       blockTask(
         db,
         task.id,
-        redact(`Judge did not pass after ${maxJudgeRounds} round(s). Blocking issues:\n${issues}`),
+        redact(
+          `⏸ Task ${task.id} (${deps.project.slug}) blocked — ${task.title}: Judge did not pass after ${maxJudgeRounds} round(s). Blocking issues:\n${issues}`,
+        ),
         sessionId,
         now(),
       );

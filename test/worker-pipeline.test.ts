@@ -780,6 +780,7 @@ describe("runTaskPipeline (gated)", () => {
     const blocked = getTask(h.db, task.id)!;
     expect(blocked.status).toBe("blocked");
     expect(blocked.resultSummary).toContain("fix the login validation");
+    expect(blocked.resultSummary).toContain(`⏸ Task ${task.id} (sample) blocked`);
     expect(blocked.resultSummary).toContain("Judge did not pass after 2 round(s)");
     expect(blocked.acpSessionId).not.toBeNull();
     expect(h.pushCalls.length).toBe(0);
@@ -1659,5 +1660,22 @@ describe("runTaskPipeline MCP server wiring", () => {
     for (const call of h.judge.startCalls) {
       expect(call.mcpServers).toEqual(judgeServers);
     }
+  }, PIPELINE_TEST_TIMEOUT_MS);
+
+  test("v0.5.4 judge empty output retries once without tools and recovers to PASS", async () => {
+    const h = makeHarness({
+      mode: "gated",
+      maxJudgeRounds: 1,
+      workerScripts: [[{ kind: "text", text: "implemented fix" }]],
+      judgeScripts: [
+        [{ kind: "text", text: "" }],
+        [{ kind: "text", text: "Looks good.\nVerdict: PASS" }],
+      ],
+    });
+    const task = makeTask(h.db, "gated");
+    const outcome = await runTaskPipeline(h.deps, task);
+    expect(outcome.kind).toBe("done");
+    expect(h.judge.startCalls).toHaveLength(2);
+    expect(getTask(h.db, task.id)!.status).toBe("done");
   }, PIPELINE_TEST_TIMEOUT_MS);
 });

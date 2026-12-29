@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.4] — 2026-12-29
+
+Fix `Judge returned no verdict` blocks caused by `deny_all` aborting read-only judge checks, add smart `merge-base` diffing, and make blocked task notifications unmistakable with terminal bell alerts.
+
+### Fixed
+
+- **`read_only` permission policy for `judgeRunner`** (`src/acp/permissions.ts`, `src/acp/runner.ts`, `src/daemon.ts`): adds `evaluateReadOnlyPermission()` and `permissionPolicy: "read_only"` so the code-review judge can read/search files inside the task worktree while still denying all shell commands, edits, deletes, moves, outside-workspace paths, and `denyPatterns` (never prompting a human). Supervisor, curator, and reflector remain `deny_all`.
+- **Judge prompt hardening & empty-verdict recovery** (`src/kanban/worker.ts`): explicitly instructs the judge not to invoke shell commands and, when a judge turn returns empty output (e.g. after a denied tool call aborts `agy acp`), retries once in a fresh tool-free session instead of burning a round on `Judge returned no verdict`.
+- **Smart `merge-base` diffing via `preferredBaseRef`** (`src/kanban/worktree.ts`, `src/kanban/worker.ts`): `getDiffAndCommits()` advances the diff base to `merge-base(origin/<defaultBranch>, HEAD)` when it is a newer ancestor than `wt.baseCommit`, preventing bloated/truncated diffs when workers branch directly from updated `origin/master`.
+- **Unmistakable blocked task alerts** (`src/kanban/worker.ts`, `src/channels/tui.ts`): prefixes exhausted judge block notices with `⏸ Task <id> (<project>) blocked — <title>:` and rings the terminal bell (`\x07`) alongside the `⏸ (N) herald · <profile>` OSC 0 tab title whenever `counts.blocked` increases.
+
 ## [0.5.3] — 2026-12-29
 
 Fix silent `projects[0]` fallback, `herald task` prose & nvm `PATH` false-positive approvals, Telegram unbound-chat log spam, missing daemon log timestamps, noisy approval chat notices, and cold-wake `Authentication required` failures.
