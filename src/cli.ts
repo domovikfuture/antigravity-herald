@@ -30,19 +30,25 @@ import {
 } from "./config";
 import { openDatabase, withSqliteRetry } from "./db";
 import { checkForUpdate } from "./update-check";
+import { inspectProjectRepo } from "./project-onboard";
 import { formatSearchHit, loadFactDocuments, SearchError, searchFacts, searchHub, type SearchHit } from "./search";
 import {
   appendMessage,
   blockTask,
   cancelTask,
+  cancelWave,
   completeTaskManual,
+  createWaveTasks,
   GENERAL_PROJECT_SLUG,
   type TaskComplexity,
+  type WaveTaskSpec,
   createTask,
   getTask,
+  getWaveSummary,
   listPermissionAudit,
   listTaskEvents,
   listTasks,
+  listWaves,
   retryTask,
   unblockTask,
   type TaskStatus,
@@ -432,8 +438,8 @@ export function helpText(): string {
     "      Passes the token via URL hash fragment (never printed); --no-open prints the",
     "      base URL and daemon.token path instead.",
     "  task create --project <slug|general> --title <t> [--body <b>] [--workflow gated|single-pass]",
-    "              [--complexity normal|complex|--complex] [--priority <n>] [--depends-on <a,b>]...",
-    "  task list [--status <s>] [--project <slug>]",
+    "              [--complexity normal|complex|--complex] [--wave <id>] [--priority <n>] [--depends-on <a,b>]...",
+    "  task list [--status <s>] [--project <slug>] [--wave <id>]",
     "  task show <id>",
     "  task complete|done <id> [--summary <text>]   manually mark a task done",
     "  task retry <id> [--feedback <text>]  failed|cancelled|blocked|done -> ready (previous run cleared)",
@@ -444,7 +450,10 @@ export function helpText(): string {
     "  task deny <approval-id>",
     "      Resolve a pending permission prompt; <approval-id> is the id shown in",
     "      `herald chat` / Telegram (not the task id). Needs the running daemon.",
+    "  wave create --id <id> --file <path|->   atomically create a dependency DAG wave",
+    "  wave list | wave show <id> | wave cancel <id>",
     "  project add <slug> --path <p> [--name <n>] [--default-branch <b>] [--workflow-file <f>]",
+    "  project onboard <slug> [--write] [--force] [--json]",
     "  project list",
     "  cron add --id <id> (--cron \"<expr>\" [--timezone <tz>] | --interval <N[s|m|h|d]>)",
     "               (--prompt \"<text>\" | --monitor-command \"<cmd>\" [--prompt \"<text>\"] | --script-command \"<cmd>\") [--deliver <mode>] [--paused] [--project <slug>]",
@@ -1208,6 +1217,7 @@ async function cmdTask(
             projectSlug: slug,
             workflow,
             complexity,
+            waveId: flags.wave?.[0]?.trim() || undefined,
             priority,
             dependsOn,
           }),
@@ -1238,7 +1248,7 @@ async function cmdTask(
             return 1;
           }
         }
-        printJson(io.stdout, listTasks(db, { status, projectSlug }));
+        printJson(io.stdout, listTasks(db, { status, projectSlug, waveId: flags.wave?.[0]?.trim() || undefined }));
         return 0;
       }
       case "show": {
@@ -1896,8 +1906,191 @@ async function cmdProject(
   if (sub === "add") {
     return await projectAdd(io, flags, home, positionals[2]);
   }
-  io.stderr.write(`error: unknown project subcommand "${sub ?? ""}" (expected add|list)\n`);
+  if (sub === "onboard") {
+    const slug = positionals[2]?.trim();
+    if (!slug) {
+      io.stderr.write("error: missing project slug (usage: project onboard <slug> [--write] [--force] [--json])\n");
+      return 1;
+    }
+    const { config } = loadConfig(home);
+    const project = config.projects.find((p) => p.slug === slug);
+    if (!project || !project.paths[0]) {
+      io.stderr.write(`error: unknown project "${slug}"\n`);
+      return 1;
+    }
+    const report = await inspectProjectRepo(project.paths[0]);
+    const write = flags.write !== undefined;
+    const force = flags.force !== undefined;
+    let addedFacts = 0;
+    let reloaded = false;
+    if (write) {
+      mutateConfig(home, (root) => {
+        const projects = Array.isArray(root.projects)
+          ? (root.projects as Array<Record<string, unknown>>)
+          : [];
+        const idx = projects.findIndex((p) => p?.slug === slug);
+        if (idx === -1) throw new ConfigError(`unknown project "${slug}"`);
+        const next = { ...projects[idx]! };
+        if (force || !next.worktreeSetup) {
+          next.worktreeSetup = report.suggestedWorktreeSetup;
+        }
+        projects[idx] = next;
+        root.projects = projects;
+      });
+      if (report.suggestedFacts.length > 0) {
+        const memPath = projectMemoryPath(home, slug);
+        const existing = existsSync(memPath) ? readFileSync(memPath, "utf8") : "";
+        const toAdd = report.suggestedFacts.filter((fact) => !existing.includes(fact));
+        if (toAdd.length > 0) {
+          const prefix = existing.length > 0 && !existing.endsWith("\n") ? "\n" : "";
+          writeMemoryFileAtomic(memPath, `${existing}${prefix}${toAdd.map((f) => `- ${f}`).join("\n")}\n`);
+          addedFacts = toAdd.length;
+        }
+      }
+      try {
+        const token = readDaemonToken(home);
+        if (token) {
+          const res = await (io.fetch ?? fetch)(`http://127.0.0.1:${config.wsPort}/api/reload`, {
+            method: "POST",
+            headers: { authorization: `Bearer ${token}` },
+          });
+          reloaded = res.ok;
+        }
+      } catch {
+        reloaded = false;
+      }
+    }
+    if (flags.json !== undefined) {
+      printJson(io.stdout, { ok: true, slug, write, addedFacts, reloaded, report });
+    } else {
+      io.stdout.write(
+        [
+          `Project: ${slug} (${report.repoPath})`,
+          `  packageManager: ${report.packageManager}`,
+          `  defaultBranch:  ${report.defaultBranch}`,
+          `  symlinkFiles:   ${report.suggestedWorktreeSetup.symlinkFiles.join(", ") || "(none)"}`,
+          `  setupCommand:   ${report.suggestedWorktreeSetup.setupCommand || "(none)"}`,
+          `  facts (${report.suggestedFacts.length}):`,
+          ...report.suggestedFacts.map((f) => `    - ${f}`),
+          write ? `Applied: worktreeSetup updated, ${addedFacts} fact(s) appended${reloaded ? ", daemon reloaded" : ""}.` : "Dry run (pass --write to apply).",
+          "",
+        ].join("\n"),
+      );
+    }
+    return 0;
+  }
+  io.stderr.write(`error: unknown project subcommand "${sub ?? ""}" (expected add|list|onboard)\n`);
   return 1;
+}
+
+async function cmdWave(
+  io: CliIO,
+  flags: Record<string, string[]>,
+  positionals: string[],
+  home: string,
+): Promise<number> {
+  const sub = positionals[1];
+  const { config } = loadConfig(home);
+  const db = openDatabase(path.join(home, "hub.db"));
+  try {
+    switch (sub) {
+      case "list": {
+        printJson(io.stdout, listWaves(db));
+        return 0;
+      }
+      case "show": {
+        const id = positionals[2]?.trim();
+        if (!id) {
+          io.stderr.write("error: missing wave id (usage: wave show <id>)\n");
+          return 1;
+        }
+        printJson(io.stdout, getWaveSummary(db, id));
+        return 0;
+      }
+      case "cancel": {
+        const id = positionals[2]?.trim();
+        if (!id) {
+          io.stderr.write("error: missing wave id (usage: wave cancel <id>)\n");
+          return 1;
+        }
+        const cancelled = await withSqliteRetry(() => cancelWave(db, id, "cli"));
+        printJson(io.stdout, { wave: getWaveSummary(db, id), cancelledCount: cancelled.length });
+        return 0;
+      }
+      case "create": {
+        const id = flags.id?.[0]?.trim();
+        const file = flags.file?.[0]?.trim();
+        if (!id || !file) {
+          io.stderr.write("error: usage: herald wave create --id <id> --file <path|->\n");
+          return 1;
+        }
+        let rawJson = "";
+        if (file === "-") {
+          rawJson = await new Promise<string>((resolve, reject) => {
+            let buf = "";
+            io.stdin.on("data", (chunk: Buffer | string) => {
+              buf += String(chunk);
+            });
+            io.stdin.on("end", () => resolve(buf));
+            io.stdin.on("error", reject);
+            if (typeof io.stdin.resume === "function") io.stdin.resume();
+          });
+        } else {
+          rawJson = readFileSync(file, "utf8");
+        }
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(rawJson);
+        } catch (err) {
+          io.stderr.write(`error: invalid JSON: ${errorMessage(err)}\n`);
+          return 1;
+        }
+        const items = Array.isArray(parsed)
+          ? parsed
+          : parsed !== null && typeof parsed === "object" && Array.isArray((parsed as { tasks?: unknown }).tasks)
+            ? (parsed as { tasks: unknown[] }).tasks
+            : null;
+        if (items === null) {
+          io.stderr.write("error: wave file must be a JSON array or { \"tasks\": [...] }\n");
+          return 1;
+        }
+        const specs: WaveTaskSpec[] = items.map((entry) => {
+          const rec = (entry ?? {}) as Record<string, unknown>;
+          const slug = typeof rec.projectSlug === "string" ? rec.projectSlug.trim() : "";
+          const workflow: TaskWorkflow =
+            slug === GENERAL_PROJECT_SLUG
+              ? "single-pass"
+              : rec.workflow === "single-pass" || rec.workflow === "gated"
+                ? rec.workflow
+                : config.execution.mode;
+          return {
+            key: typeof rec.key === "string" ? rec.key : "",
+            title: typeof rec.title === "string" ? rec.title : "",
+            body: typeof rec.body === "string" ? rec.body : "",
+            projectSlug: slug,
+            workflow,
+            complexity: rec.complexity === "complex" ? "complex" : "normal",
+            priority: typeof rec.priority === "number" && Number.isInteger(rec.priority) ? rec.priority : 0,
+            dependsOn: Array.isArray(rec.dependsOn)
+              ? rec.dependsOn.filter((d): d is string => typeof d === "string")
+              : [],
+          };
+        });
+        const tasks = await withSqliteRetry(() => createWaveTasks(db, id, specs));
+        printJson(io.stdout, { wave: getWaveSummary(db, id), tasks });
+        return 0;
+      }
+      default: {
+        io.stderr.write(`error: unknown wave subcommand "${sub ?? ""}" (expected create|list|show|cancel)\n`);
+        return 1;
+      }
+    }
+  } catch (err) {
+    io.stderr.write(`error: ${errorMessage(err)}\n`);
+    return 1;
+  } finally {
+    db.close();
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -4710,6 +4903,8 @@ export async function runCli(argv: string[], io: CliIO): Promise<number> {
         return await cmdUi(io, flags, home);
       case "task":
         return await cmdTask(io, flags, parsed.positionals, home);
+      case "wave":
+        return await cmdWave(io, flags, parsed.positionals, home);
       case "project":
         return await cmdProject(io, flags, parsed.positionals, home);
       case "cron":

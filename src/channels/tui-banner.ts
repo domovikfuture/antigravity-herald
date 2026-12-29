@@ -494,6 +494,7 @@ export function renderHelpCard(cols: number, theme: TuiTheme): string[] {
       heading: "Board & History",
       rows: [
         ["/tasks", "Show Kanban board summary card"],
+        ["/intake <goal>", "Decompose a goal into a proposed dependency wave"],
         ["/task watch <id>", "Stream live worker output (/task unwatch to stop)"],
         ["/search <query>", "Search chat, tasks, and memory facts"],
         ["/skills", "List loaded skills"],

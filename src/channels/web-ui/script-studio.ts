@@ -243,7 +243,10 @@ export const WEB_UI_SCRIPT_STUDIO = String.raw`
                       '<span class="badge badge-mono">' + escapeHtml(p.defaultBranch || "main") + "</span>" +
                       '<span class="muted mono" style="font-size:11px">' + escapeHtml((p.paths && p.paths[0]) || "") + "</span>" +
                     "</div>" +
-                    '<button type="submit" class="btn btn-xs btn-primary">Save setup</button>' +
+                    '<div class="panel-actions">' +
+                      '<button type="button" class="btn btn-xs" data-project-onboard="' + escapeHtml(p.slug) + '">Auto-detect</button>' +
+                      '<button type="submit" class="btn btn-xs btn-primary">Save setup</button>' +
+                    "</div>" +
                   "</div>" +
                   '<div class="form-grid">' +
                     '<div><label class="field-label">Symlink files (comma-separated relative paths)</label>' +
@@ -1142,6 +1145,27 @@ export const WEB_UI_SCRIPT_STUDIO = String.raw`
         }
         var projectsListWrap = byId("projects-list-wrap");
         if (projectsListWrap) {
+          projectsListWrap.addEventListener("click", function (e) {
+            var obBtn = e.target.closest("[data-project-onboard]");
+            if (!obBtn) return;
+            var slug = obBtn.getAttribute("data-project-onboard");
+            obBtn.disabled = true;
+            apiFetch("/api/projects/" + encodeURIComponent(slug) + "/onboard", {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({ apply: true })
+            })
+              .then(function (r) { return r.json().then(function (b) { return { ok: r.ok, body: b }; }); })
+              .then(function (res) {
+                if (!res.ok || !res.body.ok) { toast((res.body && res.body.error) || "Auto-detect failed.", "error"); return; }
+                if (res.body.config) state.configData = res.body.config;
+                renderSettingsView();
+                var pm = res.body.report && res.body.report.packageManager ? res.body.report.packageManager : "repo";
+                toast("Detected " + pm + " setup; added " + (res.body.addedFacts || 0) + " fact(s).", "ok");
+              })
+              .catch(function () { toast("Auto-detect failed.", "error"); })
+              .finally(function () { obBtn.disabled = false; });
+          });
           projectsListWrap.addEventListener("submit", function (e) {
             var form = e.target.closest("[data-project-setup-form]");
             if (!form) return;

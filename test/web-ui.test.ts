@@ -1721,6 +1721,7 @@ describe("Embedded Local Web UI", () => {
         "/loop",
         "/search",
         "/model",
+        "/intake",
         "/help",
       ]);
       expect(api.filterSlashCommands("/s").map((c) => c.cmd)).toEqual(["/stop", "/skills", "/search"]);
@@ -2340,5 +2341,10 @@ describe("Embedded Local Web UI", () => {
     expect(html).toContain('id="retry-feedback-form"');
     expect(html).toContain('id="drawer-followup-btn"');
     expect(html).toContain('id="update-badge"');
+
+    // 9. v0.7.0 controls: Auto-detect onboard, wave pill, /intake slash command
+    expect(html).toContain("data-project-onboard");
+    expect(html).toContain("wave:");
+    expect(html).toContain('"/intake"');
   });
 });

@@ -7,15 +7,19 @@ import { getHubState, openDatabase, setHubState } from "../src/db";
 import {
   appendMessage,
   blockTask,
+  cancelWave,
   completeTask,
   createTask,
+  createWaveTasks,
   failTask,
   getLatestTaskSystemMessage,
   getTask,
+  getWaveSummary,
   listMessagesSince,
   listRecentMessages,
   listTaskEvents,
   listTasks,
+  listWaves,
   pickNextReadyTask,
   recoverInterruptedTasks,
   retryTask,
@@ -91,7 +95,7 @@ describe("schema", () => {
     const db = openDatabase(":memory:");
     expect(tableNames(db).sort()).toEqual(EXPECTED_TABLES);
     expect(pragmaValue(db, "foreign_keys")).toBe(1);
-    expect(pragmaValue(db, "user_version")).toBe(5);
+    expect(pragmaValue(db, "user_version")).toBe(6);
     db.close();
   });
 
@@ -607,5 +611,51 @@ describe("createTask validation", () => {
     const ev = listTaskEvents(db, task.id).find((e) => e.kind === "retried");
     expect(ev?.payload).toEqual({ from: "done", source: "cli", feedback: "Fix mobile padding" });
     db.close();
+  });
+});
+
+describe("task waves (v0.7.0)", () => {
+  test("creates a dependency DAG atomically, rejects cycles, tracks summary, and cancels wave", () => {
+    const db = openDatabase(":memory:");
+    try {
+      expect(() =>
+        createWaveTasks(db, "bad-cycle", [
+          { key: "a", title: "A", projectSlug: "p", workflow: "single-pass", dependsOn: ["b"] },
+          { key: "b", title: "B", projectSlug: "p", workflow: "single-pass", dependsOn: ["a"] },
+        ]),
+      ).toThrow("cycle");
+      expect(listTasks(db)).toHaveLength(0);
+
+      const created = createWaveTasks(
+        db,
+        "wave-1",
+        [
+          { key: "api", title: "Build API", projectSlug: "p", workflow: "single-pass" },
+          { key: "ui", title: "Build UI", projectSlug: "p", workflow: "single-pass", dependsOn: ["api"] },
+        ],
+        200,
+      );
+      expect(created).toHaveLength(2);
+      const api = created.find((t) => t.title === "Build API")!;
+      const ui = created.find((t) => t.title === "Build UI")!;
+      expect(api.status).toBe("ready");
+      expect(ui.status).toBe("todo");
+      expect(ui.dependsOn).toEqual([api.id]);
+
+      const s1 = getWaveSummary(db, "wave-1");
+      expect(s1.total).toBe(2);
+      expect(s1.finished).toBe(false);
+      expect(listWaves(db)).toHaveLength(1);
+
+      completeTask(db, api.id, "done", 210);
+      expect(getTask(db, ui.id)?.status).toBe("ready");
+      cancelWave(db, "wave-1", "cli", 220);
+      const s2 = getWaveSummary(db, "wave-1");
+      expect(s2.finished).toBe(true);
+      expect(s2.counts.done).toBe(1);
+      expect(s2.counts.cancelled).toBe(1);
+    } finally {
+      db.close();
+    }
   });
 });

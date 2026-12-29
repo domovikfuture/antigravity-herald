@@ -32,6 +32,7 @@ export interface TaskRecord {
   projectSlug: string;
   workflow: TaskWorkflow;
   complexity: TaskComplexity;
+  waveId: string | null;
   status: TaskStatus;
   priority: number;
   dependsOn: string[];
@@ -55,6 +56,7 @@ export interface CreateTaskInput {
   projectSlug: string;
   workflow: TaskWorkflow;
   complexity?: TaskComplexity;
+  waveId?: string | null;
   priority?: number;
   dependsOn?: string[];
 }
@@ -98,6 +100,7 @@ interface TaskRow {
   project_slug: string;
   workflow: string;
   complexity?: string;
+  wave_id?: string | null;
   status: string;
   priority: number;
   depends_on_json: string;
@@ -164,6 +167,7 @@ function mapTaskRow(row: TaskRow): TaskRecord {
     projectSlug: row.project_slug,
     workflow: row.workflow as TaskWorkflow,
     complexity: row.complexity === "complex" ? "complex" : "normal",
+    waveId: row.wave_id ?? null,
     status: row.status as TaskStatus,
     priority: row.priority,
     dependsOn: parseDependencyIds(row.depends_on_json),
@@ -241,6 +245,18 @@ function requireActive(task: TaskRecord, verb: string): void {
 // Task CRUD
 // ---------------------------------------------------------------------------
 
+const WAVE_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
+
+function normalizeWaveId(raw: string | null | undefined): string | null {
+  if (raw === undefined || raw === null) return null;
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) return null;
+  if (!WAVE_ID_RE.test(trimmed)) {
+    throw new Error(`Invalid waveId "${trimmed}" (expected /^[a-z0-9][a-z0-9._-]{0,63}$/i)`);
+  }
+  return trimmed;
+}
+
 /** Creates a task; status is `ready` without dependencies and `todo` otherwise. */
 export function createTask(db: Database, input: CreateTaskInput, nowSec?: number): TaskRecord {
   const now = nowSec ?? defaultNowSec();
@@ -250,6 +266,7 @@ export function createTask(db: Database, input: CreateTaskInput, nowSec?: number
   if (input.workflow !== "single-pass" && input.workflow !== "gated") {
     throw new Error(`Unknown workflow: ${String(input.workflow)}`);
   }
+  const waveId = normalizeWaveId(input.waveId);
   const dependsOn = [...new Set(input.dependsOn ?? [])];
   let allDependenciesDone = true;
   for (const depId of dependsOn) {
@@ -267,14 +284,171 @@ export function createTask(db: Database, input: CreateTaskInput, nowSec?: number
   const status: TaskStatus = dependsOn.length > 0 && !allDependenciesDone ? "todo" : "ready";
   const tx = db.transaction(() => {
     db.run(
-      `INSERT INTO tasks (id, title, body, project_slug, workflow, complexity, status, priority, depends_on_json, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [id, title, input.body ?? "", input.projectSlug, input.workflow, complexity, status, input.priority ?? 0, JSON.stringify(dependsOn), now, now],
+      `INSERT INTO tasks (id, title, body, project_slug, workflow, complexity, wave_id, status, priority, depends_on_json, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [id, title, input.body ?? "", input.projectSlug, input.workflow, complexity, waveId, status, input.priority ?? 0, JSON.stringify(dependsOn), now, now],
     );
-    insertTaskEvent(db, id, "created", { status, dependsOn, complexity }, now);
+    insertTaskEvent(
+      db,
+      id,
+      "created",
+      { status, dependsOn, complexity, ...(waveId !== null ? { waveId } : {}) },
+      now,
+    );
   });
   tx();
   return getTask(db, id) as TaskRecord;
+}
+
+export interface WaveTaskSpec {
+  key: string;
+  title: string;
+  body?: string;
+  projectSlug: string;
+  workflow: TaskWorkflow;
+  complexity?: TaskComplexity;
+  priority?: number;
+  dependsOn?: string[];
+}
+
+export interface WaveSummary {
+  waveId: string;
+  total: number;
+  counts: Record<TaskStatus, number>;
+  finished: boolean;
+  allDone: boolean;
+  tasks: TaskRecord[];
+}
+
+/**
+ * Atomically creates a dependency DAG wave of tasks, resolving symbolic `key`
+ * entries inside `dependsOn` to the generated task IDs. Rejects duplicate keys,
+ * unknown references, and cycles before writing any row.
+ */
+export function createWaveTasks(
+  db: Database,
+  waveIdRaw: string,
+  specs: ReadonlyArray<WaveTaskSpec>,
+  nowSec?: number,
+): TaskRecord[] {
+  const waveId = normalizeWaveId(waveIdRaw);
+  if (waveId === null) throw new Error("waveId is required");
+  if (specs.length === 0) throw new Error("Wave must contain at least one task");
+  const now = nowSec ?? defaultNowSec();
+
+  const byKey = new Map<string, WaveTaskSpec>();
+  for (const spec of specs) {
+    const key = spec.key.trim();
+    if (key.length === 0) throw new Error("Wave task key must not be empty");
+    if (byKey.has(key)) throw new Error(`Duplicate wave task key: "${key}"`);
+    if (spec.title.trim().length === 0) throw new Error(`Task "${key}" title must not be empty`);
+    if (spec.projectSlug.trim().length === 0) throw new Error(`Task "${key}" projectSlug must not be empty`);
+    if (spec.workflow !== "single-pass" && spec.workflow !== "gated") {
+      throw new Error(`Task "${key}" has unknown workflow: ${String(spec.workflow)}`);
+    }
+    const complexity = spec.complexity ?? "normal";
+    if (complexity !== "normal" && complexity !== "complex") {
+      throw new Error(`Task "${key}" has unknown complexity: ${String(complexity)}`);
+    }
+    byKey.set(key, { ...spec, key });
+  }
+
+  // Topological sort to detect unknown symbolic keys (when not existing task IDs) and cycles.
+  const visiting = new Set<string>();
+  const visited = new Set<string>();
+  const order: string[] = [];
+  const visit = (key: string): void => {
+    if (visited.has(key)) return;
+    if (visiting.has(key)) throw new Error(`Dependency cycle detected involving "${key}"`);
+    visiting.add(key);
+    const spec = byKey.get(key)!;
+    for (const rawDep of spec.dependsOn ?? []) {
+      const dep = rawDep.trim();
+      if (byKey.has(dep)) {
+        visit(dep);
+      } else if (!getTask(db, dep)) {
+        throw new Error(`Task "${key}" references unknown dependency "${dep}"`);
+      }
+    }
+    visiting.delete(key);
+    visited.add(key);
+    order.push(key);
+  };
+  for (const key of byKey.keys()) visit(key);
+
+  const keyToId = new Map<string, string>();
+  const created: TaskRecord[] = [];
+  const tx = db.transaction(() => {
+    for (const key of order) {
+      const spec = byKey.get(key)!;
+      const resolvedDeps = [...new Set((spec.dependsOn ?? []).map((d) => keyToId.get(d.trim()) ?? d.trim()))];
+      const task = createTask(
+        db,
+        {
+          title: spec.title,
+          body: spec.body ?? "",
+          projectSlug: spec.projectSlug,
+          workflow: spec.workflow,
+          complexity: spec.complexity ?? "normal",
+          waveId,
+          priority: spec.priority ?? 0,
+          dependsOn: resolvedDeps,
+        },
+        now,
+      );
+      keyToId.set(key, task.id);
+      created.push(task);
+    }
+  });
+  tx();
+  return created;
+}
+
+/** Computes aggregate counts and terminal status for a wave. */
+export function getWaveSummary(db: Database, waveId: string): WaveSummary {
+  const tasks = listTasks(db, { waveId });
+  const counts: Record<TaskStatus, number> = {
+    todo: 0,
+    ready: 0,
+    in_progress: 0,
+    waiting_approval: 0,
+    blocked: 0,
+    done: 0,
+    failed: 0,
+    cancelled: 0,
+  };
+  for (const task of tasks) counts[task.status] += 1;
+  const total = tasks.length;
+  const finished = total > 0 && counts.done + counts.failed + counts.cancelled === total;
+  const allDone = total > 0 && counts.done === total;
+  return { waveId, total, counts, finished, allDone, tasks };
+}
+
+/** Lists all distinct waves ordered by most recent update descending. */
+export function listWaves(db: Database): WaveSummary[] {
+  const rows = db
+    .query<{ wave_id: string }, []>(
+      "SELECT wave_id FROM tasks WHERE wave_id IS NOT NULL GROUP BY wave_id ORDER BY MAX(updated_at) DESC, wave_id ASC",
+    )
+    .all();
+  return rows.map((row) => getWaveSummary(db, row.wave_id));
+}
+
+/** Cancels every non-terminal task belonging to `waveId`. */
+export function cancelWave(
+  db: Database,
+  waveId: string,
+  source: MessageSource = "cli",
+  nowSec?: number,
+): TaskRecord[] {
+  const tasks = listTasks(db, { waveId });
+  const cancelled: TaskRecord[] = [];
+  for (const task of tasks) {
+    if (CANCELLABLE_STATUSES.has(task.status)) {
+      cancelled.push(cancelTask(db, task.id, source, nowSec));
+    }
+  }
+  return cancelled;
 }
 
 /** Fetches one task by id, or null when absent. */
@@ -284,7 +458,10 @@ export function getTask(db: Database, id: string): TaskRecord | null {
 }
 
 /** Lists tasks ordered by `priority DESC, created_at ASC, id ASC`, with optional filters. */
-export function listTasks(db: Database, filter?: { status?: TaskStatus; projectSlug?: string }): TaskRecord[] {
+export function listTasks(
+  db: Database,
+  filter?: { status?: TaskStatus; projectSlug?: string; waveId?: string },
+): TaskRecord[] {
   const clauses: string[] = [];
   const params: (string | number)[] = [];
   if (filter?.status !== undefined) {
@@ -294,6 +471,10 @@ export function listTasks(db: Database, filter?: { status?: TaskStatus; projectS
   if (filter?.projectSlug !== undefined) {
     clauses.push("project_slug = ?");
     params.push(filter.projectSlug);
+  }
+  if (filter?.waveId !== undefined) {
+    clauses.push("wave_id = ?");
+    params.push(filter.waveId);
   }
   const where = clauses.length > 0 ? ` WHERE ${clauses.join(" AND ")}` : "";
   const rows = db

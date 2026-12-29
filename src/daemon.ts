@@ -37,7 +37,7 @@ import {
 import { createCronControl } from "./cron/manager";
 import { KanbanDispatcher } from "./kanban/dispatcher";
 import type { DispatcherEvent } from "./kanban/dispatcher";
-import { failTask, GENERAL_PROJECT_SLUG, getLatestTaskSystemMessage, listTaskEvents, type StoredMessage, type TaskRecord } from "./kanban/state";
+import { failTask, GENERAL_PROJECT_SLUG, getLatestTaskSystemMessage, getWaveSummary, listTaskEvents, type StoredMessage, type TaskRecord } from "./kanban/state";
 import { runTaskPipeline, type ApprovalResolvedEvent } from "./kanban/worker";
 import { getTaskDiffSnapshot, type TaskDiffSnapshot } from "./kanban/worktree";
 import { redactSecrets, secretValuesOf } from "./redact";
@@ -929,6 +929,7 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
     log,
   });
 
+  const announcedWaves = new Set<string>();
   const desktopNotifier = new DesktopNotifier({
     isEnabled: () => liveConfig.notifications.desktop && process.env.HERALD_DISABLE_DESKTOP_NOTIFY !== "1",
   });
@@ -994,6 +995,15 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
         }
       }
       // Fire-and-forget: returns immediately, the listener never blocks.
+      if (event.task.waveId && !announcedWaves.has(event.task.waveId)) {
+        const waveSummary = getWaveSummary(db, event.task.waveId);
+        if (waveSummary.finished) {
+          announcedWaves.add(event.task.waveId);
+          const msg = `🏁 Wave ${waveSummary.waveId} finished: ${waveSummary.counts.done} done, ${waveSummary.counts.failed} failed, ${waveSummary.counts.cancelled} cancelled`;
+          postNotice(msg);
+          void desktopNotifier.notify(`wave:${waveSummary.waveId}`, `Herald · Wave ${waveSummary.waveId}`, msg);
+        }
+      }
       reflectionHook.onTaskFinished(event.task, event.outcome);
     }
   };

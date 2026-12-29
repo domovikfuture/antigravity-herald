@@ -112,7 +112,7 @@ git clone https://github.com/domovikfuture/antigravity-herald.git
 cd antigravity-herald
 bun install
 bun link                      # exposes the `herald` binary on your PATH
-herald --version              # prints {"name":"antigravity-herald","version":"0.6.1"} (version from package.json)
+herald --version              # prints {"name":"antigravity-herald","version":"0.7.0"} (version from package.json)
 ```
 
 Alternatively run it without linking: `bun run src/cli.ts <command>`.
@@ -205,9 +205,11 @@ All state-changing and listing commands print JSON to stdout; errors go to stder
 | `herald reload` | Ask the running daemon (`POST /api/reload`) to atomically reload `config.json` (models, projects, MCP servers, and cron jobs) without restarting. Prints the JSON response; exits `1` when the daemon is unreachable or rejects the reload. |
 | `herald logs [--task <id>] [--lines <n>] [--json]` | Without `--task`: tail of `logs/daemon.log` and `logs/daemon.err.log` (default 100 lines). With `--task`: the task's event and chat-message timeline from `hub.db`. Every line is secret-redacted. |
 | `herald daemon` | Run the daemon in the foreground (what launchd starts). Refuses to start with zero projects (`at least one project is required — run "herald project add ..."`). |
-| `herald chat [--plain]` | Interactive terminal client connected to the running daemon; exits `1` when the daemon cannot be reached. On a TTY it opens the inline scrollback TUI (`--plain` or non-TTY uses the legacy readline REPL). Daemon-side slash commands: `/new`, `/stop`, `/usage`, `/tasks`, `/skills`, `/loop`, `/search`, `/model`; client-side: `/tasks`, `/ui`, `/status`, `/copy`, `/approve <approval-id>`, `/deny <approval-id>` (aliases `/a`, `/d`), `/attach <path>`, `/clear`, `/help` (TUI) and `/exit` (`/quit`, `/q`). |
+| `herald chat [--plain]` | Interactive terminal client connected to the running daemon; exits `1` when the daemon cannot be reached. On a TTY it opens the inline scrollback TUI (`--plain` or non-TTY uses the legacy readline REPL). Daemon-side slash commands: `/new`, `/stop`, `/usage`, `/tasks`, `/skills`, `/loop`, `/search`, `/model`, `/intake`; client-side: `/tasks`, `/ui`, `/status`, `/copy`, `/approve <approval-id>`, `/deny <approval-id>` (aliases `/a`, `/d`), `/attach <path>`, `/clear`, `/help` (TUI) and `/exit` (`/quit`, `/q`). |
 | `herald ui [--no-open]` | Open the self-contained local Web UI served by the running daemon (`http://127.0.0.1:<wsPort>/`) in your default browser. Checks `GET /health` first (exits `1` if the daemon is down) and passes `daemon.token` via the URL hash fragment (`#token=…`, never printed). With `--no-open`, skips launching the browser and prints the base URL and `<home>/daemon.token` path hint. |
-| `herald task create --project <slug\|general> --title "<t>" [--body "<b>"] [--workflow gated\|single-pass] [--complexity normal\|complex\|--complex] [--priority <n>] [--depends-on <id,id>]` | Queue a task. Use a configured project slug or `general` for non-git tasks (`single-pass`, no worktree). |
+| `herald task create --project <slug\|general> --title "<t>" [--body "<b>"] [--workflow gated\|single-pass] [--complexity normal\|complex\|--complex] [--wave <id>] [--priority <n>] [--depends-on <id,id>]` | Queue a task. Use a configured project slug or `general` for non-git tasks (`single-pass`, no worktree). |
+| `herald wave create --id <id> --file <path\|->` / `list` / `show <id>` / `cancel <id>` | Atomically create, inspect, or cancel a dependency DAG wave (resolves symbolic `dependsOn` keys and rejects cycles). |
+| `herald project onboard <slug> [--write] [--force] [--json]` | Inspect a repo (read-only; never reads `.env*` contents) to suggest `worktreeSetup` and concise project facts. |
 | `herald task list [--status <s>] [--project <slug>]` | List tasks (JSON array). |
 | `herald task show <id>` | One task with its event log. |
 | `herald task complete\|done <id> [--summary "<text>"]` | Manually mark any non-terminal task `done`, cancel its pending approvals, and promote ready dependents. |
@@ -293,7 +295,7 @@ On an interactive TTY, `herald chat` launches an **inline scrollback TUI** (zero
 | `Ctrl+C` | Clear the current draft; press again on an empty draft to exit |
 | `Ctrl+D` | Exit when the draft is empty |
 
-TUI slash commands include all daemon commands (`/new`, `/stop`, `/usage`, `/tasks`, `/skills`, `/loop`, `/search`, `/model`) and local client commands (`/tasks` instant Kanban summary, `/ui` open the Web UI in your browser, `/status` live daemon & board banner, `/copy` copy the last assistant reply to the clipboard, `/clear` clear screen & reprint banner, `/approve` / `/a`, `/deny` / `/d`, `/attach`, `/help`, `/exit` / `/quit` / `/q`).
+TUI slash commands include all daemon commands (`/new`, `/stop`, `/usage`, `/tasks`, `/skills`, `/loop`, `/search`, `/model`, `/intake`) and local client commands (`/tasks` instant Kanban summary, `/ui` open the Web UI in your browser, `/status` live daemon & board banner, `/copy` copy the last assistant reply to the clipboard, `/clear` clear screen & reprint banner, `/approve` / `/a`, `/deny` / `/d`, `/attach`, `/help`, `/exit` / `/quit` / `/q`).
 
 `herald ui [--no-open]` opens the embedded, zero-dependency local Web UI served offline by `herald daemon` at `http://127.0.0.1:<wsPort>/` (Chat + Kanban workspace with live WebSocket streaming and permission approvals):
 

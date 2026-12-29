@@ -2640,7 +2640,7 @@ describe("README CLI reference", () => {
     // pin the exact alias phrases so an undocumented alias cannot slip through.
     expect(readme).toContain("(aliases `/a`, `/d`)");
     expect(readme).toContain("(`/quit`, `/q`)");
-    expect([...HubOrchestrator.CHAT_COMMANDS]).toEqual(["new", "stop", "usage", "tasks", "skills", "loop", "search", "model"]);
+    expect([...HubOrchestrator.CHAT_COMMANDS]).toEqual(["new", "stop", "usage", "tasks", "skills", "loop", "search", "model", "intake"]);
     for (const name of HubOrchestrator.CHAT_COMMANDS) {
       expect(readme).toContain(`/${name}`);
     }

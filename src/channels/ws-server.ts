@@ -9,17 +9,22 @@ import type { Database } from "bun:sqlite";
 import type { Server, ServerWebSocket } from "bun";
 import {
   cancelTask,
+  cancelWave,
   completeTaskManual,
   computeTaskMetrics,
+  createWaveTasks,
   GENERAL_PROJECT_SLUG,
   type TaskComplexity,
+  type WaveTaskSpec,
   createTask,
   getTask,
+  getWaveSummary,
   listMessagesSince,
   listPendingApprovals,
   listRecentMessages,
   listTaskEvents,
   listTasks,
+  listWaves,
   retryTask,
   unblockTask,
   type StoredMessage,
@@ -498,7 +503,9 @@ export async function startWsServer(opts: WsServerOptions): Promise<WsServerHand
     }
     const projectRaw = url.searchParams.get("project");
     const projectSlug = projectRaw !== null && projectRaw.length > 0 ? projectRaw : undefined;
-    return json(200, { tasks: listTasks(db, { status, projectSlug }) });
+    const waveRaw = url.searchParams.get("wave");
+    const waveId = waveRaw !== null && waveRaw.trim().length > 0 ? waveRaw.trim() : undefined;
+    return json(200, { tasks: listTasks(db, { status, projectSlug, waveId }) });
   };
 
   const postTask = async (req: Request): Promise<Response> => {
@@ -574,6 +581,7 @@ export async function startWsServer(opts: WsServerOptions): Promise<WsServerHand
         projectSlug,
         workflow,
         complexity,
+        waveId: typeof body.waveId === "string" ? body.waveId : undefined,
         priority,
         dependsOn,
       });
@@ -812,6 +820,75 @@ export async function startWsServer(opts: WsServerOptions): Promise<WsServerHand
         if (req.method === "GET") return getTasks(url);
         if (req.method === "POST") return await postTask(req);
         return methodNotAllowed();
+      }
+
+      if (path === "/api/waves") {
+        if (!isAuthorized(req)) return unauthorized();
+        if (req.method === "GET") {
+          return json(200, { waves: listWaves(db) });
+        }
+        if (req.method === "POST") {
+          const parsed = await readJsonBody(req, maxBodyBytes);
+          if (!parsed.ok) return json(parsed.status, { error: parsed.error });
+          const raw = parsed.body as { waveId?: unknown; tasks?: unknown } | null;
+          if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+            return json(400, { error: "invalid_body" });
+          }
+          if (typeof raw.waveId !== "string" || raw.waveId.trim().length === 0) {
+            return json(400, { error: "invalid_wave_id" });
+          }
+          if (!Array.isArray(raw.tasks) || raw.tasks.length === 0) {
+            return json(400, { error: "invalid_tasks" });
+          }
+          const currentMeta = opts.getMeta?.() ?? opts.meta;
+          const specs: WaveTaskSpec[] = [];
+          for (const item of raw.tasks) {
+            if (!item || typeof item !== "object" || Array.isArray(item)) {
+              return json(400, { error: "invalid_task_spec" });
+            }
+            const t = item as Record<string, unknown>;
+            const slug = typeof t.projectSlug === "string" ? t.projectSlug.trim() : "";
+            const workflow: TaskWorkflow =
+              slug === GENERAL_PROJECT_SLUG
+                ? "single-pass"
+                : t.workflow === "single-pass" || t.workflow === "gated"
+                  ? t.workflow
+                  : currentMeta?.executionMode === "single-pass"
+                    ? "single-pass"
+                    : "gated";
+            specs.push({
+              key: typeof t.key === "string" ? t.key : "",
+              title: typeof t.title === "string" ? t.title : "",
+              body: typeof t.body === "string" ? t.body : "",
+              projectSlug: slug,
+              workflow,
+              complexity: t.complexity === "complex" ? "complex" : "normal",
+              priority: typeof t.priority === "number" && Number.isInteger(t.priority) ? t.priority : 0,
+              dependsOn: Array.isArray(t.dependsOn)
+                ? t.dependsOn.filter((d): d is string => typeof d === "string")
+                : [],
+            });
+          }
+          try {
+            const tasks = createWaveTasks(db, raw.waveId, specs);
+            wakeDispatcher();
+            return json(201, { wave: getWaveSummary(db, raw.waveId.trim()), tasks });
+          } catch (err) {
+            return json(400, { error: errorMessage(err) });
+          }
+        }
+        return methodNotAllowed();
+      }
+
+      const waveCancelMatch = /^\/api\/waves\/([^/]+)\/cancel$/.exec(path);
+      if (waveCancelMatch !== null) {
+        if (!isAuthorized(req)) return unauthorized();
+        if (req.method !== "POST") return methodNotAllowed();
+        const waveId = decodePathSegment(waveCancelMatch[1]!);
+        if (waveId === null) return json(400, { error: "invalid_wave_id" });
+        const cancelled = cancelWave(db, waveId, "cli");
+        for (const task of cancelled) opts.abortTask?.(task.id);
+        return json(200, { wave: getWaveSummary(db, waveId), cancelled });
       }
 
       const taskActionMatch = /^\/api\/tasks\/([^/]+)\/(retry|cancel|unblock|complete)$/.exec(path);

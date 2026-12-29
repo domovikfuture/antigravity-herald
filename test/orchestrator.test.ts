@@ -693,7 +693,7 @@ describe("hub orchestrator", () => {
     expect(unknown).toEqual({ ok: false, reason: "unknown_command" });
     // The hint lists every implemented command, so it can never go stale.
     expect(
-      messageEvents(h.events).some((message) => message.content === "Unknown command: frobnicate. Known: /new, /stop, /usage, /tasks, /skills, /loop, /search, /model"),
+      messageEvents(h.events).some((message) => message.content === "Unknown command: frobnicate. Known: /new, /stop, /usage, /tasks, /skills, /loop, /search, /model, /intake"),
     ).toBe(true);
 
     // Active skills invoked as /<name> resolve via resolveSlashSkill, keep chat clean,
@@ -1039,8 +1039,22 @@ describe("hub orchestrator", () => {
 // ---------------------------------------------------------------------------
 
 describe("hub skills injection", () => {
-  test("CHAT_COMMANDS pins the eight implemented slash commands", () => {
-    expect([...HubOrchestrator.CHAT_COMMANDS]).toEqual(["new", "stop", "usage", "tasks", "skills", "loop", "search", "model"]);
+  test("CHAT_COMMANDS pins the nine implemented slash commands", () => {
+    expect([...HubOrchestrator.CHAT_COMMANDS]).toEqual(["new", "stop", "usage", "tasks", "skills", "loop", "search", "model", "intake"]);
+  });
+
+  test("/intake returns usage when empty and queues a wave-planning turn when given a goal", async () => {
+    const h = makeHarness([{ text: "Proposed wave plan" }]);
+    const empty = await h.orch.handleCommand("cli", "/intake");
+    expect(empty.ok).toBe(false);
+    expect(empty.reason).toBe("invalid");
+
+    const planned = await h.orch.handleCommand("cli", "/intake Ship dark mode toggle");
+    expect(planned.ok).toBe(true);
+    await h.orch.idle();
+    expect(h.runner.prompts).toHaveLength(1);
+    expect(String(h.runner.prompts[0]!.prompt)).toContain("herald wave create");
+    expect(String(h.runner.prompts[0]!.prompt)).toContain("Ship dark mode toggle");
   });
 
   test("the skillsIndex provider is evaluated on every ensureSession and reaches start and load", async () => {

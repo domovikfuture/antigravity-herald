@@ -158,6 +158,7 @@ export const TUI_COMMAND_CATALOG: ReadonlyArray<TuiCommandEntry> = [
   { cmd: "/loop", description: "Manage scheduled cron jobs", needsArgs: true },
   { cmd: "/search", description: "Search chat & task history", needsArgs: true },
   { cmd: "/model", description: "Pick or switch hub model" },
+  { cmd: "/intake", description: "Decompose a goal into a proposed wave plan", needsArgs: true },
   { cmd: "/permissions", description: "Pick or switch permission mode" },
   { cmd: "/parallel", description: "Configure max parallel Kanban tasks (1–5)" },
   { cmd: "/quota-floor", description: "Pause dispatcher when Gemini quota drops below N% (0–95)" },

@@ -157,7 +157,9 @@ export function buildHubSystemPrompt(
 
   lines.push("");
   lines.push("herald CLI:");
-  lines.push(`Create a background task: ${cliBinPath} task create --project <slug> --title "..." [--body "..."] [--complex] (use --project general for non-git / operational tasks so they run in the background without blocking chat)`);
+  lines.push(`Create a background task: ${cliBinPath} task create --project <slug> --title "..." [--body "..."] [--complex] [--wave <id>] (use --project general for non-git / operational tasks so they run in the background without blocking chat)`);
+  lines.push(`Manage dependency DAG waves: ${cliBinPath} wave create --id <wave-id> --file <path|-> | wave list | wave show <id> | wave cancel <id>`);
+  lines.push(`Auto-detect project worktreeSetup & facts: ${cliBinPath} project onboard <slug> --write`);
   lines.push(`List tasks: ${cliBinPath} task list`);
   lines.push(`Show one task: ${cliBinPath} task show <id>`);
   lines.push(`Mark a task done manually (e.g. after finishing/shipping a blocked task directly in chat): ${cliBinPath} task complete <task-id> --summary "..."`);

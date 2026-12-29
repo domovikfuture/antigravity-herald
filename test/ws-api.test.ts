@@ -386,6 +386,41 @@ describe("v0.5.0 Control Plane APIs & Audit CLI", () => {
         const webApp = setupCfg.projects.find((p) => p.slug === "web-app");
         expect(webApp?.worktreeSetup?.symlinkFiles).toEqual([".env.local"]);
         expect(webApp?.worktreeSetup?.setupCommand).toBe("npm ci");
+
+        // v0.7.0: project auto-onboard endpoint + wave create/list/filter/cancel
+        writeFileSync(join(newProjDir, "package-lock.json"), "{}\n");
+        const onboardRes = await fetch(`${server.url}/api/projects/web-app/onboard`, {
+          method: "POST",
+          headers: jsonAuth,
+          body: JSON.stringify({ apply: false }),
+        });
+        expect(onboardRes.status).toBe(200);
+        const onboardBody = (await onboardRes.json()) as {
+          ok: boolean;
+          report: { packageManager: string };
+        };
+        expect(onboardBody.ok).toBe(true);
+        expect(onboardBody.report.packageManager).toBe("npm");
+
+        const waveRes = await fetch(`${server.url}/api/waves`, {
+          method: "POST",
+          headers: jsonAuth,
+          body: JSON.stringify({
+            waveId: "api-wave-1",
+            tasks: [
+              { key: "first", projectSlug: "general", title: "Step one" },
+              { key: "second", projectSlug: "general", title: "Step two", dependsOn: ["first"] },
+            ],
+          }),
+        });
+        expect(waveRes.status).toBe(201);
+        const filteredWave = await fetch(`${server.url}/api/tasks?wave=api-wave-1`, { headers: auth });
+        expect(((await filteredWave.json()) as { tasks: unknown[] }).tasks).toHaveLength(2);
+        const wavesList = await fetch(`${server.url}/api/waves`, { headers: auth });
+        expect(((await wavesList.json()) as { waves: Array<{ waveId: string }> }).waves.some((w) => w.waveId === "api-wave-1")).toBe(true);
+        const cancelWaveRes = await fetch(`${server.url}/api/waves/api-wave-1/cancel`, { method: "POST", headers: auth });
+        expect(cancelWaveRes.status).toBe(200);
+        expect(((await cancelWaveRes.json()) as { wave: { finished: boolean } }).wave.finished).toBe(true);
       } finally {
         rmSync(newProjDir, { recursive: true, force: true });
       }

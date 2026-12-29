@@ -907,7 +907,7 @@ export class HubOrchestrator {
    * the switch in handleCommand; exported so the README test derives the
    * documented list from the implementation.
    */
-  static readonly CHAT_COMMANDS: readonly string[] = ["new", "stop", "usage", "tasks", "skills", "loop", "search", "model"];
+  static readonly CHAT_COMMANDS: readonly string[] = ["new", "stop", "usage", "tasks", "skills", "loop", "search", "model", "intake"];
 
   private suggestClosestSlashTarget(name: string): string | null {
     const needle = name.toLowerCase();
@@ -1003,6 +1003,8 @@ export class HubOrchestrator {
         return this.commandSearch(cmd);
       case "model":
         return this.commandModel(cmd);
+      case "intake":
+        return this.commandIntake(source, cmd);
       default: {
         const skillRes = this.resolveSkillCommand(source, cmd);
         if (skillRes !== null) return skillRes;
@@ -1012,6 +1014,34 @@ export class HubOrchestrator {
         return { ok: false, reason: "unknown_command" };
       }
     }
+  }
+
+  private commandIntake(source: HubSource, cmd: string): HandleResult {
+    const goal = cmd.trim().replace(/^\/intake\b/i, "").trim();
+    if (goal.length === 0) {
+      this.postSystemMessage('Usage: /intake <goal or feature request>');
+      return { ok: false, reason: "invalid" };
+    }
+    const safeDisplay = redactSecrets(`/intake ${goal}`, this.secrets);
+    const promptOverride = [
+      `Plan a structured delivery wave for this goal: ${goal}`,
+      "",
+      "Rules:",
+      "1. Do NOT create tasks yet (follow plan-before-queue).",
+      "2. Decompose the goal into concrete, minimal tasks across configured projects (or --project general for non-git operational work).",
+      "3. For each task, specify: key, projectSlug, title, workflow (gated|single-pass), complexity (normal|complex), and dependsOn keys.",
+      "4. Output a concise proposed plan plus the exact JSON spec ready for `herald wave create --id <wave-id> --file -`, and ask the user to confirm before queuing.",
+    ].join("\n");
+    const message = appendMessage(
+      this.db,
+      { taskId: null, role: "user", source, content: safeDisplay, attachments: [] },
+      this.now(),
+    );
+    this.emit({ type: "message", message });
+    this.queue.push({ source, content: safeDisplay, promptOverride, attachments: [] });
+    const queued = this.queue.length;
+    this.kickPump();
+    return { ok: true, messageId: message.id, queued };
   }
 
   private dropQueue(): number {

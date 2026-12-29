@@ -146,12 +146,20 @@ ALTER TABLE cron_state ADD COLUMN last_exit_code INTEGER;
   `
 ALTER TABLE tasks ADD COLUMN complexity TEXT NOT NULL DEFAULT 'normal';
 `,
+
+  // Migration 6 (v0.7.0): optional wave_id grouping tasks into dependency DAG waves.
+  `
+ALTER TABLE tasks ADD COLUMN wave_id TEXT;
+CREATE INDEX IF NOT EXISTS idx_tasks_wave_id ON tasks(wave_id);
+`,
 ];
 
 /** Index of the FTS5 migration in `MIGRATIONS`. */
 const FTS_MIGRATION = 3;
 /** Index of the tasks.complexity migration in `MIGRATIONS`. */
 const COMPLEXITY_MIGRATION = 4;
+/** Index of the tasks.wave_id migration in `MIGRATIONS`. */
+const WAVE_MIGRATION = 5;
 
 function getUserVersion(db: Database): number {
   const row = db.query<{ user_version: number }, []>("PRAGMA user_version").get();
@@ -178,6 +186,16 @@ function runMigrations(db: Database, fts5: boolean): void {
             .query<{ name: string }, []>("PRAGMA table_info(tasks)")
             .all()
             .some((col) => col.name === "complexity")
+        ) {
+          db.exec(MIGRATIONS[version]);
+        }
+      } else if (version === WAVE_MIGRATION) {
+        if (
+          schemaObjectExists(db, "table", "tasks") &&
+          !db
+            .query<{ name: string }, []>("PRAGMA table_info(tasks)")
+            .all()
+            .some((col) => col.name === "wave_id")
         ) {
           db.exec(MIGRATIONS[version]);
         }

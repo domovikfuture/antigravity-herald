@@ -1405,6 +1405,7 @@ describe("lifecycle event hooks (Task 22)", () => {
       projectSlug: "demo",
       workflow: "gated",
       complexity: "normal",
+      waveId: null,
       status: "done",
       priority: 2,
       dependsOn: [],

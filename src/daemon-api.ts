@@ -34,6 +34,7 @@ import {
 } from "./memory";
 import { consolidateMemory, memorySkillIdFromLabel, rollbackMemoryFile, runConsolidateSession } from "./memory/consolidate";
 import { redactSecrets } from "./redact";
+import { inspectProjectRepo } from "./project-onboard";
 import { loadFactDocuments, searchHub, type SearchKind } from "./search";
 import { rollbackSkill, setSkillDisabled } from "./skills/apply";
 import { pinSkill, unpinSkill } from "./skills/curator";
@@ -860,11 +861,66 @@ export function buildDaemonWsApi(deps: BuildDaemonWsApiDeps): WsApiDeps {
     }
   };
 
+  const onboardProject = async (
+    slug: string,
+    opts?: { apply?: boolean; force?: boolean },
+  ) => {
+    try {
+      const cfg = deps.getConfig();
+      const project = cfg.projects.find((p) => p.slug === slug);
+      if (!project) throw new ConfigError(`unknown project "${slug}"`);
+      const repoPath = project.paths[0];
+      if (!repoPath) throw new ConfigError(`project "${slug}" has no configured path`);
+      const report = await inspectProjectRepo(repoPath);
+      let addedFacts = 0;
+      if (opts?.apply) {
+        mutateConfig(homeDir, (root) => {
+          const projects = Array.isArray(root.projects)
+            ? (root.projects as Array<Record<string, unknown>>)
+            : [];
+          const idx = projects.findIndex((p) => p?.slug === slug);
+          if (idx === -1) throw new ConfigError(`unknown project "${slug}"`);
+          const next = { ...projects[idx]! };
+          if (opts.force || !next.worktreeSetup) {
+            next.worktreeSetup = report.suggestedWorktreeSetup;
+          }
+          projects[idx] = next;
+          root.projects = projects;
+        });
+        if (report.suggestedFacts.length > 0) {
+          const memPath = projectMemoryPath(homeDir, slug);
+          const existing = existsSync(memPath) ? readFileSync(memPath, "utf8") : "";
+          const toAdd = report.suggestedFacts.filter((fact) => !existing.includes(fact));
+          if (toAdd.length > 0) {
+            const prefix = existing.length > 0 && !existing.endsWith("\n") ? "\n" : "";
+            const nextContent = `${existing}${prefix}${toAdd.map((f) => `- ${f}`).join("\n")}\n`;
+            writeMemoryFileAtomic(memPath, nextContent);
+            addedFacts = toAdd.length;
+          }
+        }
+        const reload = deps.reloadConfig();
+        if (!reload.ok) return { ok: false as const, error: reload.error };
+        return {
+          ok: true as const,
+          report,
+          applied: true,
+          addedFacts,
+          config: getConfigSnapshot(),
+          reload,
+        };
+      }
+      return { ok: true as const, report, applied: false, addedFacts: 0 };
+    } catch (err) {
+      return { ok: false as const, error: describeConfigError(err) };
+    }
+  };
+
   return {
     getConfigSnapshot,
     patchConfig,
     addProject,
     updateProjectSetup,
+    onboardProject,
     mutatePermissionRule,
     toggleMcpServer,
     listCronJobs,

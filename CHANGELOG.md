@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0] — 2026-12-29
+
+Deterministic project auto-onboarding, task waves with dependency DAG validation & completion rollups, and the `/intake` wave-planning command.
+
+### Added
+
+- **Deterministic project auto-onboarding** (`src/project-onboard.ts`, `src/cli.ts`, `src/channels/ws-api.ts`, `src/daemon-api.ts`, `src/channels/web-ui/script-studio.ts`): read-only repository inspector (never reads `.env*` contents) detecting lockfile/package manager (`bun`/`pnpm`/`yarn`/`npm`/`cargo`/`go`), root env filenames for `worktreeSetup.symlinkFiles`, `package.json` scripts, framework/doc markers (`next.config.*`, `playwright.config.*`, `docs/wiki`, `AGENTS.md`, `CLAUDE.md`), and default branch. Exposed via `herald project onboard <slug> [--write] [--force] [--json]`, `POST /api/projects/:slug/onboard`, and the **Auto-detect** button in Web UI **Settings & Cron**.
+- **Task waves & dependency DAG delivery** (`src/db.ts`, `src/kanban/state.ts`, `src/daemon.ts`, `src/cli.ts`, `src/channels/ws-server.ts`, `src/channels/web-ui/script-workspace.ts`): adds DB Migration 6 (`tasks.wave_id` + index), atomic `createWaveTasks()` resolving symbolic `dependsOn` keys with cycle and unknown-reference detection, `getWaveSummary()` / `listWaves()` / `cancelWave()`, `herald wave create|list|show|cancel`, `--wave <id>` on `task create`/`list`, REST endpoints `GET /api/waves`, `POST /api/waves`, `POST /api/waves/:id/cancel`, `GET /api/tasks?wave=<id>`, deduplicated `🏁 Wave <id> finished` notice + desktop notification, and `wave:<id>` pills on Kanban cards and Task Detail Drawer.
+- **`/intake` smart wave planner** (`src/hub/orchestrator.ts`, `src/hub/prompt.ts`, `src/channels/tui.ts`, `src/channels/tui-banner.ts`, `src/channels/web-ui/script-core.ts`): decomposes a goal into proposed tasks across configured projects (or `general`), specifies `complexity` and `dependsOn`, and outputs a `herald wave create` JSON spec for confirmation before queuing (following `plan-before-queue`). Updates the hub prompt with `herald wave` and `herald project onboard` commands.
+
 ## [0.6.1] — 2026-12-29
 
 macOS desktop notifications, retry with feedback & Follow-up task creation, Web UI project & `worktreeSetup` management, chat noise filter, and non-blocking update check.

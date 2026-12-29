@@ -609,6 +609,9 @@ export const WEB_UI_SCRIPT_WORKSPACE = String.raw`
             var complexityHtml = t.complexity === "complex"
               ? '<span class="badge badge-warn">complex</span>'
               : "";
+            var waveHtml = t.waveId
+              ? '<span class="badge badge-mono">wave:' + escapeHtml(t.waveId) + "</span>"
+              : "";
             return (
               '<article class="task-card" data-open-task="' + escapeHtml(t.id) + '">' +
                 '<div class="task-card-top">' +
@@ -619,7 +622,7 @@ export const WEB_UI_SCRIPT_WORKSPACE = String.raw`
                   '<span class="badge badge-mono">' + escapeHtml(t.id) + "</span>" +
                   '<span class="badge">' + escapeHtml(t.projectSlug) + "</span>" +
                   '<span class="badge">' + escapeHtml(t.workflow) + "</span>" +
-                  complexityHtml + timerHtml + depsHtml + failHtml +
+                  complexityHtml + waveHtml + timerHtml + depsHtml + failHtml +
                 "</div>" +
                 '<div class="task-card-footer">' +
                   '<span class="mono">' + escapeHtml(formatDateTime(t.updatedAt || t.createdAt)) + "</span>" +
@@ -800,7 +803,8 @@ export const WEB_UI_SCRIPT_WORKSPACE = String.raw`
           '<span class="badge badge-mono">' + escapeHtml(t.id) + "</span>" +
           '<span class="badge">' + escapeHtml(t.projectSlug) + "</span>" +
           '<span class="badge">' + escapeHtml(t.workflow) + "</span>" +
-          (t.complexity === "complex" ? '<span class="badge badge-warn">complex</span>' : "");
+          (t.complexity === "complex" ? '<span class="badge badge-warn">complex</span>' : "") +
+          (t.waveId ? '<span class="badge badge-mono">wave:' + escapeHtml(t.waveId) + "</span>" : "");
 
         // Preserve active textarea DOM completely while the user is actively typing
         // so background refreshes never wipe input, lose IME composition, or blur focus.

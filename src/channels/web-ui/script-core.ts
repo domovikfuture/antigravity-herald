@@ -35,6 +35,7 @@ export const WEB_UI_SCRIPT_CORE = String.raw`
         { cmd: "/loop", description: "Manage scheduled cron jobs", needsArgs: true },
         { cmd: "/search", description: "Search chat & task history", needsArgs: true },
         { cmd: "/model", description: "Show or switch hub model", needsArgs: false },
+        { cmd: "/intake", description: "Decompose a goal into a proposed wave plan", needsArgs: true },
         { cmd: "/help", description: "Show slash commands & shortcuts", needsArgs: false, clientOnly: true }
       ];
       var GUARDRAIL_MODE_DOCS = {

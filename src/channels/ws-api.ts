@@ -155,6 +155,27 @@ export interface WsApiDeps {
     slug: string,
     setup: WorktreeSetupConfig | null,
   ) => Promise<{ ok: true; config: ConfigApiSnapshot; reload: ConfigReloadResult } | { ok: false; error: string }>;
+  onboardProject?: (
+    slug: string,
+    opts?: { apply?: boolean; force?: boolean },
+  ) => Promise<
+    | {
+        ok: true;
+        report: {
+          repoPath: string;
+          defaultBranch: string;
+          packageManager: string;
+          suggestedWorktreeSetup: WorktreeSetupConfig;
+          suggestedFacts: string[];
+          markers: string[];
+        };
+        applied: boolean;
+        addedFacts: number;
+        config?: ConfigApiSnapshot;
+        reload?: ConfigReloadResult;
+      }
+    | { ok: false; error: string }
+  >;
   mutatePermissionRule?: (op: "add" | "remove", input: PermissionRuleMutationInput) => { ok: true; config: ConfigApiSnapshot; reload: ConfigReloadResult } | { ok: false; error: string };
   toggleMcpServer?: (name: string, enabled: boolean, projectSlug?: string) => { ok: true; config: ConfigApiSnapshot; reload: ConfigReloadResult } | { ok: false; error: string };
   listCronJobs?: () => CronApiJob[];
@@ -527,6 +548,38 @@ export async function handleExtendedApiRoute(ctx: ExtendedApiContext): Promise<R
         ? null
         : { symlinkFiles, setupCommand, timeoutSec };
     const res = await api.updateProjectSetup(slug, setup);
+    return json(res.ok ? 200 : 400, res);
+  }
+
+  const projectOnboardMatch = /^\/api\/projects\/([^/]+)\/onboard$/.exec(pathname);
+  if (projectOnboardMatch !== null) {
+    if (!isAuthorized(req)) return unauthorized();
+    if (req.method !== "POST") return methodNotAllowed();
+    if (!api?.onboardProject) return unavailable("projects");
+    const slug = decodeURIComponent(projectOnboardMatch[1]!).trim();
+    let apply = false;
+    let force = false;
+    const rawText = await req.text();
+    if (rawText.trim().length > 0) {
+      let bodyObj: unknown;
+      try {
+        bodyObj = JSON.parse(rawText);
+      } catch {
+        return json(400, { error: "invalid_json" });
+      }
+      if (bodyObj !== null && typeof bodyObj === "object" && !Array.isArray(bodyObj)) {
+        const rec = bodyObj as Record<string, unknown>;
+        if (rec.apply !== undefined) {
+          if (typeof rec.apply !== "boolean") return json(400, { error: "invalid_apply" });
+          apply = rec.apply;
+        }
+        if (rec.force !== undefined) {
+          if (typeof rec.force !== "boolean") return json(400, { error: "invalid_force" });
+          force = rec.force;
+        }
+      }
+    }
+    const res = await api.onboardProject(slug, { apply, force });
     return json(res.ok ? 200 : 400, res);
   }
 
