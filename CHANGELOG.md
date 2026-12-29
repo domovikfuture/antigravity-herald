@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.2] — 2026-12-29
+
+Static English product website hosted on GitHub Pages (`https://domovikfuture.github.io/antigravity-herald/`) with fresh `v0.9.1` Workbench screenshots and OpenGraph social preview card.
+
+### Added
+
+- **Product website (`website/`) & GitHub Pages workflow (`.github/workflows/pages.yml`)**: zero-dependency dark/light landing page in the Workbench visual system featuring an interactive 4-view screenshot switcher (`Workspace Dark`, `Workspace Light`, `Execution Timeline`, `Analytics & Health`) with lightbox zoom, 5-step task pipeline, feature grid, `herald mcp serve` JSON snippet, comparison table, tabbed install commands, `og-card.png` (1200×630), and automatic `Deploy Pages` workflow on `main`.
+- **Website verification test (`test/website.test.ts`)**: checks asset presence, local `src`/`href` integrity, OpenGraph & canonical tags, absence of external CDN dependencies, and valid `app.js` syntax.
+
+### Changed
+
+- **Refreshed README screenshots (`docs/assets/web-ui-*.png`)**: updated with fresh `v0.9.1` captures showing SVG wave DAG, **Mic** button, **Open PR ↗**, and stepped **Execution timeline**, and linked the live website from `README.md`.
+
 ## [0.9.1] — 2026-12-29
 
 Local voice input across Telegram, Web UI, and TUI, visual SVG wave dependency graphs, stepped attempt timelines in the Task Drawer, and installable mobile PWA support with a Tailscale Serve guide.

@@ -5,6 +5,9 @@ A Hermes-style personal agent hub for the Antigravity CLI — a Kanban of coding
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 ![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Linux-informational)
 ![Runtime](https://img.shields.io/badge/source%20runtime-Bun%20%3E%3D%201.4-14133A)
+[![Website](https://img.shields.io/badge/Website-GitHub%20Pages-4b8bff)](https://domovikfuture.github.io/antigravity-herald/)
+
+**Website:** [domovikfuture.github.io/antigravity-herald](https://domovikfuture.github.io/antigravity-herald/)
 
 **herald** (formerly agy-hub) turns the [Antigravity CLI](https://antigravity.google) (`agy`) into a 24/7 asynchronous coding assistant and orchestrator that runs as a single local daemon on your machine.
 
@@ -143,7 +146,7 @@ git clone https://github.com/domovikfuture/antigravity-herald.git
 cd antigravity-herald
 bun install
 bun link                      # exposes the `herald` binary on your PATH
-herald --version              # prints {"name":"antigravity-herald","version":"0.9.1"} (version from package.json)
+herald --version              # prints {"name":"antigravity-herald","version":"0.9.2"} (version from package.json)
 ```
 
 Alternatively run it without linking: `bun run src/cli.ts <command>`.
