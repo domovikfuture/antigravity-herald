@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.2] — 2026-12-29
+
+Instant SWR `/usage` quota card with startup pre-warm & live Refresh, active skills as first-class `/`-commands with autocomplete, `maxInProgress` parallel task controls in Web UI & TUI, readable Chat pane UX overhaul, `↑`/`↓` prompt history, `Ctrl+O` & Cyrillic/Kitty key fixes, and cold-start model retry.
+
+### Added
+
+- **Skills as first-class `/`-commands with autocomplete** (`src/hub/orchestrator.ts`, `src/daemon.ts`, `src/channels/ws-server.ts`, `src/channels/tui.ts`, `src/channels/web-ui/*`): resolves active skills from Herald's skill store (`~/.herald/skills/` and project/repo skills) inside `HubOrchestrator` with usage telemetry (`recordUsage`), clean chat display, typo suggestions (`Did you mean /<closest>?`) on unknown commands, and `/` autocomplete popovers (`skill` badge) in both TUI and Web UI.
+- **Parallel task controls (`runtime.maxInProgress`)** (`src/channels/ws-api.ts`, `src/daemon-api.ts`, `src/channels/tui.ts`, `src/channels/tui-banner.ts`, `src/channels/web-ui/script-studio.ts`): exposes live concurrency control (`1..10`, validated server-side with `400 invalid_max_in_progress`) via **Max parallel tasks** in Web UI **Settings & Cron** and via `/parallel [N]` / `/concurrency` + interactive picker in TUI.
+- **Prompt history (`↑`/`↓`) in Web UI & seeded TUI history** (`src/channels/web-ui/script-workspace.ts`, `src/channels/tui-editor.ts`, `src/channels/tui.ts`): restores previous user prompts in Web UI `#composer-input` (preserving current draft) and pre-seeds TUI editor history from `/api/messages` on startup.
+- **Instant `/usage` with SWR cache & live refresh** (`src/daemon.ts`, `src/acp/usage.ts`, `src/channels/tui.ts`, `src/channels/tui-banner.ts`, `src/channels/web-ui/*`): pre-warms Antigravity quota on daemon startup and refreshes quietly after completed turns (at most once per minute). Because `agy usage --json` itself takes ~10–13s cold-booting the LS (and `agy acp` does not yet advertise a `quota/status` RPC), `/usage` now responds instantaneously from a 2m fresh / 15m stale-while-revalidate memory cache with cache age indicator and explicit `/usage refresh` + Quota Card `Refresh` button for live forced fetches.
+
+### Changed
+
+- **Web UI Chat pane UX & readability overhaul** (`src/channels/web-ui/styles.ts`, `src/channels/web-ui/markup.ts`, `src/channels/web-ui/script-workspace.ts`): wider chat split (`1.55fr` / `minmax(320px, 0.9fr)`), `14px` prose in a centered `780px` reading column, right-aligned tinted user bubbles (preserving `[telegram]` pill), borderless assistant replies with circular `◆` emblem and bottom action footer, quiet single-line notice chips, cohesive rounded `.composer-box`, floating `Latest ↓` pill, and automatic Quota Card rendering for legacy raw `agy usage` history rows.
+
+### Fixed
+
+- **Slash popover overlap & notice paragraph margins** (`src/channels/web-ui/styles.ts`): moved `.slash-popover` into flow directly above `.composer-box` (aligned to `780px`) so it never covers `#approvals-bar` (`Approve once` / `Deny`), and reset `<p>` margins inside `.notice-main` so leading glyphs align cleanly.
+- **Cold-start `Unknown model ID` retry** (`src/acp/runner.ts`): retries transient `Unknown model ID` errors during `startSession`/`loadSession` with short backoff (`[1200, 2500]` ms) only when the requested model is advertised or the advertised list was empty (genuine unadvertised typos still fail immediately).
+- **Permission path extraction false positives** (`src/acp/permissions.ts`): exempts the `/dev/null` sink from workspace boundary checks while keeping it visible to deny/ask patterns; switches path regexes to Unicode (`\p{L}\p{N}_`) so non-ASCII folders (e.g. Cyrillic) stay one intact path; skips relative Next.js App Router segments like `app/\[locale\]/\(auth\)/`; and strips non-path UI labels and source-code/content fields (`Target`, `Replacement`, `content`, etc.) before path scanning (keeping `target` scanned when no explicit file-path key is present).
+- **Live guardrails propagation to active workers** (`src/daemon.ts`): tracks active Kanban worker runners and propagates `updateGuardrails()` on `reloadConfig()`, while reading `liveConfig` inside the AI supervisor callback instead of the stale startup closure.
+- **AI supervisor timeout & lightweight model fallback** (`src/config.ts`, `src/daemon.ts`): raised default `guardrails.supervisor.timeoutSec` from `20` to `45` and switched the default fallback model preference to lightweight roles (`reflector` → `curator` → `hub` → `judge`) so cold-start ACP evaluations do not time out at 20s.
+- **Web UI `#unblock-answer` draft & focus preservation** (`src/channels/web-ui/script-core.ts`, `src/channels/web-ui/script-workspace.ts`, `src/channels/web-ui/script-studio.ts`): stores drafts per task in `state.unblockDrafts`, patches Task Detail Drawer metrics/diff/activity in place while `#unblock-answer` has focus (zero wipe or blur during background refreshes), and refreshes open drawers without clearing `drawerDetail`.
+- **Terminal & browser tab attention indicator** (`src/channels/tui.ts`, `src/channels/web-ui/script-workspace.ts`): updates terminal tab title via OSC 0 (`⚠ (N) herald · <profile>` + BEL on new pending approvals, `⏸ (N)` for blocked tasks, `▶` when busy, clean reset on exit) and mirrors pending/blocked counts in `document.title` in Web UI.
+- **`Ctrl+O` feedback, `Ctrl+V` Kitty CSI-u & Russian JCuken layout** (`src/channels/tui.ts`, `src/channels/tui-editor.ts`, `src/channels/web-ui/script-core.ts`): gives immediate `Ctrl+O` feedback in TUI even before any tool call runs (and mirrors `tools: expanded` in footer), wires global `Ctrl+O` toggle for all tool groups in Web UI, supports Kitty CSI-u `base-layout-key` + Cyrillic fallback (`1097::111;5u` / `1097;5u` → `Ctrl+O`, `118;5u` → `Ctrl+V`), and ignores key-release events.
+
 ## [0.5.1] — 2026-12-29
 
 Fix 10s Bun HTTP idle timeout on slow Control Plane endpoints (/api/usage, /api/doctor), TTY agy usage timestamp parsing, and doctor model suggestions.

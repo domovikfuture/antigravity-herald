@@ -386,4 +386,78 @@ describe("extractRelativeCommandTargets / resolveCommandTarget", () => {
     });
     expect(inside.decision).toBe("allow");
   });
+
+  test("v0.5.2 path extraction fixes: /dev/null sink, Unicode paths, Next.js relative routes, content stripping", () => {
+    // 1. Safe virtual device sink /dev/null never triggers Path outside workspace,
+    //    while deny/ask patterns and mkfs /dev/null still see it.
+    expect(
+      evaluatePermissionRequest(shell('git grep -n "permanent" next.config.* 2>/dev/null || true'), guardrails, CTX),
+    ).toMatchObject({ decision: "allow" });
+    expect(
+      evaluatePermissionRequest(shell("echo hi >/dev/null && cat </dev/null"), guardrails, CTX),
+    ).toMatchObject({ decision: "allow" });
+    expect(
+      evaluatePermissionRequest(
+        shell("mkfs /dev/null"),
+        { ...guardrails, requireApprovalPatterns: ["\\bmkfs\\b"] },
+        CTX,
+      ),
+    ).toMatchObject({ decision: "ask" });
+
+    // 2. Unicode (Cyrillic) folder path stays one intact path and resolves inside workspace.
+    const cyrillicRoot = "/Users/example/Desktop/Работа/repo/.worktrees/t_1";
+    const cyrillicFile = `${cyrillicRoot}/next.config.mjs`;
+    expect(extractPaths({ toolName: "edit_file", rawInput: { Path: cyrillicFile } })).toEqual([cyrillicFile]);
+    expect(
+      evaluatePermissionRequest(
+        {
+          toolName: "edit_file",
+          toolKind: "edit",
+          rawInput: {
+            Path: cyrillicFile,
+            Target: "source: '/temporary-numbers/united-states'",
+            Replacement: "source: '/en/temporary-numbers/italy', destination: '/temporary-numbers'",
+          },
+        },
+        guardrails,
+        { workspaceRoot: cyrillicRoot },
+      ),
+    ).toMatchObject({ decision: "allow" });
+
+    // 3. Move/copy tools without an explicit file-path key still scan `target`.
+    expect(
+      extractPaths({
+        toolName: "move_file",
+        toolKind: "move",
+        rawInput: { source: "/work/a", target: "/etc/b" },
+      }),
+    ).toEqual(["/work/a", "/etc/b"]);
+
+    // 4. Next.js App Router relative segments are skipped, while dynamic command substitution is still caught.
+    expect(
+      extractPaths(
+        shell('git grep -i -n "italy" app/\\[locale\\]/\\(auth-verification\\)/\\(for-unauthorized\\)/temporary-numbers/ 2>/dev/null || true'),
+      ),
+    ).toEqual(["/dev/null"]);
+    expect(extractPaths(shell("cat $(echo /tmp)/etc/passwd"))).toContain("/etc/passwd");
+    expect(extractPaths(shell("cat $HOME/secret"))).toContain("/secret");
+    expect(extractPaths(shell("foo=/etc/passwd"))).toContain("/etc/passwd");
+    expect(extractPaths(shell("cat 2>/etc/passwd"))).toContain("/etc/passwd");
+
+    // 5. Shell toolSummary labels do not introduce false-positive paths, while command args still do.
+    expect(
+      extractPaths({
+        toolName: "run_command",
+        toolKind: "execute",
+        rawInput: { CommandLine: "git status", toolSummary: "Check /etc/fake label" },
+      }),
+    ).toEqual([]);
+    expect(
+      extractPaths({
+        toolName: "run_command",
+        toolKind: "execute",
+        rawInput: { CommandLine: "cat /etc/passwd", toolSummary: "Read file" },
+      }),
+    ).toEqual(["/etc/passwd"]);
+  });
 });

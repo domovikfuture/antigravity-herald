@@ -696,6 +696,52 @@ describe("hub orchestrator", () => {
       messageEvents(h.events).some((message) => message.content === "Unknown command: frobnicate. Known: /new, /stop, /usage, /tasks, /skills, /loop, /search, /model"),
     ).toBe(true);
 
+    // Active skills invoked as /<name> resolve via resolveSlashSkill, keep chat clean,
+    // send full SKILL.md instructions to the runner, record telemetry, and suggest closest match on typos.
+    const usedSkillIds: string[] = [];
+    const seenPrompts: Array<string | unknown[]> = [];
+    const hSkills = makeHarness([], {
+      resolveSlashSkill: (name) =>
+        name.toLowerCase() === "morning-letter"
+          ? {
+              id: "profile/morning-letter",
+              name: "morning-letter",
+              description: "Use when writing morning plan",
+              skillMd: "/tmp/skills/morning-letter/SKILL.md",
+              body: "Draft the morning plan from Jira and OKRs.",
+            }
+          : null,
+      listSlashSkills: () => [
+        { name: "morning-letter", description: "Use when writing morning plan", scope: "profile" },
+      ],
+      onSkillUsed: (id) => usedSkillIds.push(id),
+      runnerFactory: () => {
+        const inner = new FakeRunner([{ text: "Morning plan ready" }]);
+        const origSend = inner.sendPrompt.bind(inner);
+        inner.sendPrompt = async (sessionId, prompt, opts) => {
+          seenPrompts.push(prompt);
+          return origSend(sessionId, prompt, opts);
+        };
+        return inner;
+      },
+    });
+    const skillRun = await hSkills.orch.handleUserMessage("cli", "/morning-letter today");
+    expect(skillRun.ok).toBe(true);
+    await hSkills.orch.idle();
+    expect(usedSkillIds).toEqual(["profile/morning-letter"]);
+    expect(seenPrompts.length).toBe(1);
+    expect(String(seenPrompts[0])).toContain("Draft the morning plan from Jira and OKRs.");
+    expect(String(seenPrompts[0])).toContain("User arguments: today");
+    expect(
+      messageEvents(hSkills.events).some((m) => m.role === "user" && m.content === "/morning-letter today"),
+    ).toBe(true);
+
+    const typo = await hSkills.orch.handleUserMessage("cli", "/morning-let");
+    expect(typo).toEqual({ ok: false, reason: "unknown_command" });
+    expect(
+      messageEvents(hSkills.events).some((m) => m.content.includes("Did you mean /morning-letter?")),
+    ).toBe(true);
+
     // runUsage failures become a redacted system message, never a throw.
     const h2 = makeHarness([], {
       runUsage: async () => {

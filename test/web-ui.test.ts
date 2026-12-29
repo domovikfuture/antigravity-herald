@@ -838,7 +838,7 @@ describe("Embedded Local Web UI", () => {
     ]) {
       expect(html.toLowerCase()).toContain(token);
     }
-    expect(html).toContain("2.5px solid");
+    expect(html).toContain("border-radius: 14px 14px 4px 14px");
     expect(html).not.toContain('label: "You"');
     expect(html).not.toContain('label: "Herald"');
     expect(html).not.toContain('label: "System"');
@@ -1571,7 +1571,7 @@ describe("Embedded Local Web UI", () => {
           }),
         };
       }
-      if (url === "/api/usage?refresh=1") {
+      if (url === "/api/usage" || url === "/api/usage?refresh=1") {
         return {
           status: 200,
           ok: true,
@@ -1753,7 +1753,7 @@ describe("Embedded Local Web UI", () => {
       expect(txHtml.match(/\[telegram\]/g)?.length).toBe(1);
       expect(txHtml).toContain("notice-chip");
       expect(txHtml).toContain("assistant-dot");
-      expect(txHtml).toContain("●");
+      expect(txHtml).toContain("◆");
       expect(txHtml).toContain("2 tool calls");
       expect(txHtml).toContain("1.6s");
       expect(txHtml).toContain("0.4s");
@@ -2097,17 +2097,20 @@ describe("Embedded Local Web UI", () => {
       expect(approvalsHtml).toContain("&lt;script&gt;");
       expect(approvalsHtml).not.toContain("<b>search</b>");
 
-      // 15. /usage fetches GET /api/usage?refresh=1 and renders structured Quota Card (never POST /api/messages)
+      // 15. /usage fetches cached GET /api/usage (instant SWR); /usage refresh forces ?refresh=1
       fetchCalls.length = 0;
       api.state.messages = [];
       await api.sendMessageText("/usage");
-      expect(fetchCalls).toEqual(["/api/usage?refresh=1"]);
+      expect(fetchCalls).toEqual(["/api/usage"]);
       const usageHtml = getEl("transcript").innerHTML;
       expect(usageHtml).toContain("quota-card");
       expect(usageHtml).toContain("Antigravity Quota");
       expect(usageHtml).toContain("Gemini Models");
       expect(usageHtml).toContain("60%");
       expect(usageHtml).toContain("55%");
+      fetchCalls.length = 0;
+      await api.sendMessageText("/usage refresh");
+      expect(fetchCalls).toEqual(["/api/usage?refresh=1"]);
     } finally {
       Date.now = realDateNow;
     }
@@ -2198,7 +2201,7 @@ describe("Embedded Local Web UI", () => {
       "clearTimeout",
       "setInterval",
       "clearInterval",
-      `${runtimeBody}\nreturn { state, applyTheme, setSection, paletteFlatItems, renderStagedAttachments, lockSession };`,
+      `${runtimeBody}\nreturn { state, applyTheme, setSection, paletteFlatItems, renderStagedAttachments, filterSlashCommands, parseLegacyUsageText, pushPromptHistory, lockSession };`,
     );
 
     const api = factory(
@@ -2291,5 +2294,34 @@ describe("Embedded Local Web UI", () => {
 
     api.lockSession("locked");
     expect(api.state.stagedAttachments).toEqual([]);
+
+    // 5. Skill autocomplete from status.skills + prompt history + legacy usage parser
+    api.state.status = {
+      skills: [{ name: "morning-letter", description: "Use when writing morning plan", scope: "profile" }],
+    };
+    const skillHits = api.filterSlashCommands("/morn");
+    expect(skillHits.length).toBe(1);
+    expect(skillHits[0].cmd).toBe("/morning-letter");
+    expect(skillHits[0].isSkill).toBe(true);
+
+    const legacyParsed = api.parseLegacyUsageText(
+      "Gemini Models\tWeekly Limit Remaining\t55%\t2026-12-30T13:55:21Z\nGemini Models\tFive Hour Limit Remaining\t63%\t2026-12-28T22:53:13Z",
+    );
+    expect(legacyParsed?.entries?.length).toBe(2);
+    expect(legacyParsed?.entries?.[0]?.remainingPercent).toBe(55);
+
+    api.pushPromptHistory("hello world");
+    api.pushPromptHistory("second prompt");
+    expect(api.state.promptHistory).toEqual(["hello world", "second prompt"]);
+    api.lockSession("locked");
+    expect(api.state.promptHistory).toEqual([]);
+    expect(api.state.unblockDrafts).toEqual({});
+
+    // 6. Browser tab attention indicator + unblock draft preservation wiring
+    expect(html).toContain("function syncDocumentTitle()");
+    expect(html).toMatch(/(?:⚠|\\u26A0) \(/);
+    expect(html).toContain("data-task-id");
+    expect(html).toContain("refreshOpenTaskDrawer");
+    expect(html).toContain("unblockDrafts");
   });
 });

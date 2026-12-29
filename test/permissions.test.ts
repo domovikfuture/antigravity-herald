@@ -43,7 +43,7 @@ const baseGuardrails: GuardrailsConfig = {
     "DROP\\s+(TABLE|DATABASE)",
   ],
   denyPatterns: ["--no-verify", "git\\s+push\\s+.*--force"],
-  supervisor: { timeoutSec: 20 },
+  supervisor: { timeoutSec: 45 },
 };
 
 const WORKSPACE = "/work/repo";
@@ -1105,24 +1105,24 @@ describe("v0.4.0 auto mode & AUTO_REQUIRE_HUMAN_PATTERNS", () => {
     expect(isSupervisorEligible(autoFloorCmd, { decision: "ask", reason: "synthetic" }, autoGuardrails)).toBe(false);
   });
 
-  test("mergeGuardrails merges supervisor overrides cleanly and defaults timeoutSec to 20", () => {
+  test("mergeGuardrails merges supervisor overrides cleanly and defaults timeoutSec to 45", () => {
     const parsed = appConfigSchema.parse({});
-    expect(parsed.guardrails.supervisor).toEqual({ timeoutSec: 20 });
+    expect(parsed.guardrails.supervisor).toEqual({ timeoutSec: 45 });
 
     const base: GuardrailsConfig = {
       ...baseGuardrails,
       mode: "auto",
-      supervisor: { model: "gemini-4-hydrogen-low", timeoutSec: 20 },
+      supervisor: { model: "gemini-4-hydrogen-low", timeoutSec: 45 },
     };
 
     // No override clones supervisor.
     const cloned = mergeGuardrails(base);
-    expect(cloned.supervisor).toEqual({ model: "gemini-4-hydrogen-low", timeoutSec: 20 });
+    expect(cloned.supervisor).toEqual({ model: "gemini-4-hydrogen-low", timeoutSec: 45 });
     expect(cloned.supervisor).not.toBe(base.supervisor);
 
     // Partial override keeps unset field.
-    const partial = mergeGuardrails(base, { supervisor: { timeoutSec: 45 } });
-    expect(partial.supervisor).toEqual({ model: "gemini-4-hydrogen-low", timeoutSec: 45 });
+    const partial = mergeGuardrails(base, { supervisor: { timeoutSec: 60 } });
+    expect(partial.supervisor).toEqual({ model: "gemini-4-hydrogen-low", timeoutSec: 60 });
 
     // Full override replaces both fields.
     const full = mergeGuardrails(base, { supervisor: { model: "gemini-4-hydrogen-medium", timeoutSec: 10 } });
@@ -1131,7 +1131,7 @@ describe("v0.4.0 auto mode & AUTO_REQUIRE_HUMAN_PATTERNS", () => {
     // Mode override to auto works.
     const autoOverride = mergeGuardrails(baseGuardrails, { mode: "auto", supervisor: { model: "custom-model" } });
     expect(autoOverride.mode).toBe("auto");
-    expect(autoOverride.supervisor).toEqual({ model: "custom-model", timeoutSec: 20 });
+    expect(autoOverride.supervisor).toEqual({ model: "custom-model", timeoutSec: 45 });
   });
 });
 

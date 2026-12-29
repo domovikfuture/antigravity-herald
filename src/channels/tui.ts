@@ -6,7 +6,7 @@
 
 import * as os from "node:os";
 import * as path from "node:path";
-import type { HandleResult, HubEvent } from "../hub/orchestrator";
+import { isHubChatCommand, type HandleResult, type HubEvent } from "../hub/orchestrator";
 import type { ApprovalRecord, TaskRecord, TaskStatus } from "../kanban/state";
 import { formatPermissionRuleLabel, type ApprovalScope, type PermissionRuleSpec } from "../acp/permissions";
 import type { ParsedUsageSnapshot } from "../acp/usage";
@@ -108,8 +108,10 @@ export interface TuiState {
   profile: string;
   version?: string;
   executionMode?: string;
+  maxInProgress?: number;
   models?: { hub: string; worker: string; judge: string };
   skillsCount?: number;
+  skills?: Array<{ name: string; description: string; scope: string }>;
   mcpCount?: number;
   projects?: Array<{ slug: string; name: string; defaultBranch: string }>;
   activeTasks?: TuiActiveTask[];
@@ -138,6 +140,7 @@ export interface TuiCommandEntry {
   cmd: string;
   description: string;
   needsArgs?: boolean;
+  isSkill?: boolean;
 }
 
 export const TUI_COMMAND_CATALOG: ReadonlyArray<TuiCommandEntry> = [
@@ -154,6 +157,7 @@ export const TUI_COMMAND_CATALOG: ReadonlyArray<TuiCommandEntry> = [
   { cmd: "/search", description: "Search chat & task history", needsArgs: true },
   { cmd: "/model", description: "Pick or switch hub model" },
   { cmd: "/permissions", description: "Pick or switch permission mode" },
+  { cmd: "/parallel", description: "Configure max parallel Kanban tasks (1–5)" },
   { cmd: "/approve", description: "Approve pending action", needsArgs: true },
   { cmd: "/a", description: "Approve pending action (alias)", needsArgs: true },
   { cmd: "/deny", description: "Deny pending action", needsArgs: true },
@@ -192,13 +196,34 @@ const DONE_TOOL_STATUSES = new Set(["completed", "done", "failed", "cancelled", 
 // Slash command matching
 // ---------------------------------------------------------------------------
 
-/** Returns matching command catalog entries for single-line `/` prefixes, else `[]`. */
-export function matchSlashCommandEntries(input: string): TuiCommandEntry[] {
+/** Returns matching command + active skill catalog entries for single-line `/` prefixes, else `[]`. */
+export function matchSlashCommandEntries(
+  input: string,
+  skills: ReadonlyArray<{ name: string; description: string; scope?: string }> = [],
+): TuiCommandEntry[] {
   if (input.length === 0 || input.includes("\n") || !input.startsWith("/") || /\s/.test(input)) {
     return [];
   }
   const needle = input.toLowerCase();
-  return TUI_COMMAND_CATALOG.filter((entry) => entry.cmd.startsWith(needle));
+  const commands = TUI_COMMAND_CATALOG.filter((entry) => entry.cmd.startsWith(needle));
+  const seen = new Set(commands.map((c) => c.cmd.toLowerCase()));
+  const skillEntries: TuiCommandEntry[] = [];
+  for (const s of skills) {
+    if (!s || typeof s.name !== "string" || s.name.trim().length === 0) continue;
+    const cmd = `/${s.name.trim()}`;
+    const lower = cmd.toLowerCase();
+    if (seen.has(lower)) continue;
+    if (!lower.startsWith(needle)) continue;
+    seen.add(lower);
+    const desc = (s.description ?? "").replace(/^Use when\s+/i, "").trim();
+    skillEntries.push({
+      cmd,
+      description: desc.length > 0 ? `[skill] ${desc}` : "[skill] Run skill",
+      isSkill: true,
+    });
+  }
+  skillEntries.sort((a, b) => a.cmd.localeCompare(b.cmd));
+  return [...commands, ...skillEntries];
 }
 
 /** Returns matching slash command strings for single-line `/` prefixes, else `[]`. */
@@ -363,6 +388,25 @@ export function formatToolTree(
   const expanded = opts.expanded === true;
 
   if (opts.streaming === true) {
+    if (!expanded && toolCalls.length > 3) {
+      const done = toolCalls.filter((tc) => tc.status !== "active");
+      const active = toolCalls.filter((tc) => tc.status === "active");
+      const lines: string[] = [];
+      if (done.length > 0) {
+        lines.push(
+          truncateAnsi(
+            `${theme.success("✓")} ${theme.muted(`${done.length} tool call${done.length === 1 ? "" : "s"} completed`)} ${theme.dim("· Ctrl+O to expand")}`,
+            safeCols,
+          ),
+        );
+      }
+      for (const tc of active) {
+        const elapsed = toolElapsedMs(tc, nowMs);
+        const dur = elapsed !== null ? ` ${theme.dim(`(${formatDuration(elapsed)})`)}` : "";
+        lines.push(truncateAnsi(`${theme.warn(spinner)} ${theme.muted(sanitizeSingleLine(tc.summary))}${dur}`, safeCols));
+      }
+      return lines;
+    }
     return toolCalls.map((tc) => {
       const icon = tc.status === "active" ? theme.warn(spinner) : theme.success("✓");
       const elapsed = toolElapsedMs(tc, nowMs);
@@ -715,7 +759,9 @@ function buildFooterLine(
       ? hasScopedApproval
         ? "↑/↓ select · Enter confirm · y/s/a/n"
         : "↑/↓ select · Enter confirm · y/n"
-      : "Shift+Enter newline · Ctrl+O tools · /help";
+      : state.expandedTools
+        ? "Shift+Enter newline · Ctrl+O tools: expanded · /help"
+        : "Shift+Enter newline · Ctrl+O tools · /help";
   const leftWidth = visibleWidth(left);
   if (cols >= leftWidth + hints.length + 3) {
     return `${left}${" ".repeat(cols - leftWidth - hints.length)}${theme.dim(hints)}`;
@@ -775,7 +821,8 @@ export function buildDockRows(
   let remaining = Math.max(0, maxDockRows - chromeBudget - footerBudget - editorRowCount);
 
   // Interactive `/` slash command palette (up to 6 entries)
-  const slashMatches = opts.slashDismissed === true ? [] : matchSlashCommandEntries(editor.value);
+  const slashMatches =
+    opts.slashDismissed === true ? [] : matchSlashCommandEntries(editor.value, state.skills ?? []);
   const slashLines: string[] = [];
   if (slashMatches.length > 0 && remaining >= 1) {
     const pickerMax = Math.min(MAX_SLASH_PICKER_ROWS, remaining);
@@ -907,10 +954,12 @@ interface StatusResponse {
   profile?: unknown;
   version?: unknown;
   executionMode?: unknown;
+  maxInProgress?: unknown;
   models?: unknown;
   telegramEnabled?: unknown;
   projects?: unknown;
   skillsCount?: unknown;
+  skills?: unknown;
   mcpCount?: unknown;
   counts?: unknown;
   activeTasks?: unknown;
@@ -960,6 +1009,28 @@ function formatHistoryDivider(cols: number, theme: TuiTheme): string {
 }
 
 /**
+ * Computes the terminal window/tab title reflecting whether Herald is waiting
+ * on a human approval, has blocked tasks, is busy, or is idle.
+ */
+export function formatTerminalTabTitle(
+  state: Pick<TuiState, "profile" | "pendingApprovals" | "counts" | "activeTasks">,
+  activeTurn: boolean,
+): string {
+  const profile = sanitizeSingleLine(state.profile || "herald").replace(/[\x00-\x1f\x7f]/g, "");
+  if (state.pendingApprovals.length > 0) {
+    return `⚠ (${state.pendingApprovals.length}) herald · ${profile}`;
+  }
+  const blocked = state.counts?.blocked ?? 0;
+  if (blocked > 0) {
+    return `⏸ (${blocked}) herald · ${profile}`;
+  }
+  if (activeTurn || (state.activeTasks?.length ?? 0) > 0) {
+    return `▶ herald · ${profile}`;
+  }
+  return `herald · ${profile}`;
+}
+
+/**
  * Runs the inline scrollback Terminal TUI against the authenticated loopback
  * daemon WS/HTTP API. Enables bracketed paste, Kitty keyboard protocol, and
  * xterm modifyOtherKeys; never enters alt-screen or enables mouse tracking;
@@ -986,8 +1057,10 @@ export async function runTuiChat(opts: CliChatOptions): Promise<number> {
     profile: opts.profile ?? "default",
     version: CLI_VERSION,
     executionMode: "gated",
+    maxInProgress: 1,
     models: { hub: "", worker: "", judge: "" },
     skillsCount: 0,
+    skills: [],
     mcpCount: 0,
     projects: [],
     activeTasks: [],
@@ -1022,6 +1095,8 @@ export async function runTuiChat(opts: CliChatOptions): Promise<number> {
   let firstConnectFailedMessage: string | null = null;
 
   let dockCursorRow = 0;
+  let lastTerminalTitle: string | null = null;
+  const alertedApprovalIds = new Set<string>();
   let bannerCommitted = false;
   let historyCommitted = false;
   let historyFetched = false;
@@ -1116,8 +1191,38 @@ export async function runTuiChat(opts: CliChatOptions): Promise<number> {
     return { text, cursorRow: built.cursorRow };
   };
 
+  const syncTerminalTitle = (): void => {
+    if (!terminalEntered || !output.isTTY) return;
+    const nextTitle = formatTerminalTabTitle(state, activeTurnId !== null || state.busy);
+    let ringBell = false;
+    if (state.pendingApprovals.length === 0) {
+      alertedApprovalIds.clear();
+    } else {
+      for (const ap of state.pendingApprovals) {
+        if (!alertedApprovalIds.has(ap.id)) {
+          alertedApprovalIds.add(ap.id);
+          ringBell = true;
+        }
+      }
+    }
+    if (nextTitle !== lastTerminalTitle || ringBell) {
+      let seq = "";
+      if (nextTitle !== lastTerminalTitle) {
+        seq += `\x1b]0;${nextTitle}\x07`;
+        lastTerminalTitle = nextTitle;
+      }
+      if (ringBell) seq += "\x07";
+      try {
+        output.write(seq);
+      } catch {
+        // Output may already be closed.
+      }
+    }
+  };
+
   const renderDockNow = (): void => {
     if (cleanedUp) return;
+    syncTerminalTitle();
     const { text, cursorRow } = renderDockFragment();
     output.write(`${SYNC_START}${CURSOR_HIDE}${moveDockTopSeq()}${text}${CURSOR_SHOW}${SYNC_END}`);
     dockCursorRow = cursorRow;
@@ -1310,6 +1415,15 @@ export async function runTuiChat(opts: CliChatOptions): Promise<number> {
       if (typeof body.executionMode === "string" && body.executionMode.length > 0) {
         state.executionMode = body.executionMode;
       }
+      if (typeof body.maxInProgress === "number" && Number.isInteger(body.maxInProgress) && body.maxInProgress >= 1) {
+        state.maxInProgress = body.maxInProgress;
+      }
+      if (Array.isArray(body.skills)) {
+        state.skills = body.skills.filter(
+          (s): s is { name: string; description: string; scope: string } =>
+            s !== null && typeof s === "object" && typeof (s as { name?: unknown }).name === "string",
+        );
+      }
       if (body.models !== null && typeof body.models === "object") {
         const m = body.models as Record<string, unknown>;
         state.models = {
@@ -1359,6 +1473,11 @@ export async function runTuiChat(opts: CliChatOptions): Promise<number> {
       const body = (await res.json()) as { messages?: HistoryMessage[] };
       if (cleanedUp) return;
       const messages = Array.isArray(body.messages) ? body.messages : [];
+      editor.seedHistory(
+        messages
+          .filter((m) => m.role === "user" && typeof m.content === "string" && m.content.trim().length > 0)
+          .map((m) => m.content),
+      );
       if (!bannerCommitted) {
         pendingHistoryMessages = messages;
         return;
@@ -1592,15 +1711,16 @@ export async function runTuiChat(opts: CliChatOptions): Promise<number> {
   };
 
   let usageInFlight = false;
-  const handleLocalUsage = async (): Promise<void> => {
+  const handleLocalUsage = async (forceRefresh = false): Promise<void> => {
     if (usageInFlight) return;
     usageInFlight = true;
-    state.localActivity = "Checking quota…";
+    state.localActivity = forceRefresh ? "Refreshing quota…" : "Checking quota…";
     state.localActivityStartedAtMs = Date.now();
     syncSpinnerTimer();
     scheduleRender();
     try {
-      const res = await fetch(`http://${host}:${opts.port}/api/usage?refresh=1`, { headers: authHeaders });
+      const qs = forceRefresh ? "?refresh=1" : "";
+      const res = await fetch(`http://${host}:${opts.port}/api/usage${qs}`, { headers: authHeaders });
       if (cleanedUp) return;
       if (!res.ok) {
         commitLines(formatNoticeBlock(`failed to fetch quota (HTTP ${res.status})`, getSize().cols, theme, "error"));
@@ -1755,6 +1875,92 @@ export async function runTuiChat(opts: CliChatOptions): Promise<number> {
     scheduleRender();
   };
 
+  const applyParallelLimit = async (limit: number): Promise<void> => {
+    try {
+      const res = await fetch(`http://${host}:${opts.port}/api/config`, {
+        method: "PATCH",
+        headers: { ...authHeaders, "content-type": "application/json" },
+        body: JSON.stringify({ maxInProgress: limit }),
+      });
+      if (cleanedUp) return;
+      const body = (await res.json()) as { ok?: boolean; error?: string };
+      if (!res.ok || !body.ok) {
+        commitLines(
+          formatNoticeBlock(
+            `failed to update max parallel tasks: ${body.error ?? `HTTP ${res.status}`}`,
+            getSize().cols,
+            theme,
+            "error",
+          ),
+        );
+        return;
+      }
+      state.maxInProgress = limit;
+      liveItemsCommitted = true;
+      commitLines(
+        formatNoticeBlock(
+          `✓ max parallel tasks set to ${limit}${limit === 1 ? " (sequential)" : ""}`,
+          getSize().cols,
+          theme,
+          "system",
+        ),
+      );
+      void fetchStatus();
+    } catch {
+      if (!cleanedUp) {
+        commitLines(formatNoticeBlock("failed to update max parallel tasks", getSize().cols, theme, "error"));
+      }
+    }
+  };
+
+  const openParallelPicker = async (arg: string): Promise<void> => {
+    const trimmed = arg.trim();
+    if (trimmed.length > 0) {
+      const parsedNum = Number.parseInt(trimmed, 10);
+      if (!/^\d+$/.test(trimmed) || !Number.isInteger(parsedNum) || parsedNum < 1 || parsedNum > 10) {
+        commitLines(
+          formatNoticeBlock(
+            `invalid parallel count "${trimmed}" (expected integer 1–10)`,
+            getSize().cols,
+            theme,
+            "error",
+          ),
+        );
+        return;
+      }
+      await applyParallelLimit(parsedNum);
+      return;
+    }
+    let current = state.maxInProgress ?? 1;
+    try {
+      const res = await fetch(`http://${host}:${opts.port}/api/config`, { headers: authHeaders });
+      if (res.ok) {
+        const data = (await res.json()) as { runtime?: { maxInProgress?: number } };
+        if (typeof data.runtime?.maxInProgress === "number" && data.runtime.maxInProgress >= 1) {
+          current = data.runtime.maxInProgress;
+        }
+      }
+    } catch {
+      // Fall back to cached value.
+    }
+    if (cleanedUp) return;
+    const options = [
+      { value: "1", label: "1", description: "Sequential (lowest memory and quota usage)", current: current === 1 },
+      { value: "2", label: "2", description: "Two parallel worktrees (recommended for 16–18 GB RAM)", current: current === 2 },
+      { value: "3", label: "3", description: "Three parallel worktrees", current: current === 3 },
+      { value: "4", label: "4", description: "Four parallel worktrees (heavy memory/quota)", current: current === 4 },
+      { value: "5", label: "5", description: "Five parallel worktrees", current: current === 5 },
+    ];
+    state.picker = {
+      kind: "parallel",
+      title: "Max Parallel Kanban Tasks",
+      subtitle: `Current runtime.maxInProgress: ${current}`,
+      options,
+      selectedIndex: Math.max(0, options.findIndex((o) => o.current)),
+    };
+    scheduleRender();
+  };
+
   const applyPickerSelection = async (): Promise<void> => {
     const picker = state.picker;
     if (picker == null) return;
@@ -1765,6 +1971,10 @@ export async function runTuiChat(opts: CliChatOptions): Promise<number> {
 
     if (picker.kind === "permissions") {
       await applyPermissionMode(selected.value);
+      return;
+    }
+    if (picker.kind === "parallel") {
+      await applyParallelLimit(Number.parseInt(selected.value, 10) || 1);
       return;
     }
     try {
@@ -1990,12 +2200,23 @@ export async function runTuiChat(opts: CliChatOptions): Promise<number> {
           await openPermissionsPicker(parsed.command.trim().slice("/permissions".length));
           break;
         }
+        if (
+          lower === "/parallel" ||
+          lower.startsWith("/parallel ") ||
+          lower === "/concurrency" ||
+          lower.startsWith("/concurrency ")
+        ) {
+          const cmdWord = lower.startsWith("/concurrency") ? "/concurrency" : "/parallel";
+          await openParallelPicker(parsed.command.trim().slice(cmdWord.length));
+          break;
+        }
         if (lower === "/tasks") {
           await handleLocalTasks();
           break;
         }
-        if (lower === "/usage") {
-          void handleLocalUsage();
+        if (lower === "/usage" || lower.startsWith("/usage ")) {
+          const arg = lower.slice("/usage".length).trim();
+          void handleLocalUsage(arg === "refresh" || arg === "--refresh" || arg === "-r");
           break;
         }
         if (/^\/task(?:\s+|$)/i.test(parsed.command.trim())) {
@@ -2015,7 +2236,17 @@ export async function runTuiChat(opts: CliChatOptions): Promise<number> {
           await handleLocalCopy();
           break;
         }
-        sendFrame({ type: "command", command: parsed.command });
+        if (isHubChatCommand(parsed.command)) {
+          sendFrame({ type: "command", command: parsed.command });
+        } else {
+          const token = (parsed.command.trim().slice(1).split(/\s+/)[0] ?? "").toLowerCase();
+          const isSkill = (state.skills ?? []).some((s) => s.name.toLowerCase() === token);
+          if (isSkill) {
+            sendStagedMessage(parsed.command);
+          } else {
+            sendFrame({ type: "command", command: parsed.command });
+          }
+        }
         break;
       }
       case "message": {
@@ -2367,7 +2598,7 @@ export async function runTuiChat(opts: CliChatOptions): Promise<number> {
       return;
     }
 
-    const slashMatches = slashDismissed ? [] : matchSlashCommandEntries(editor.value);
+    const slashMatches = slashDismissed ? [] : matchSlashCommandEntries(editor.value, state.skills ?? []);
     const slashOpen = slashMatches.length > 0;
     const approvalCardInteractive =
       state.pendingApprovals.length > 0 && editor.value.length === 0 && !slashOpen;
@@ -2588,7 +2819,9 @@ export async function runTuiChat(opts: CliChatOptions): Promise<number> {
           scheduleRender();
         } else if (key.key === "o") {
           state.expandedTools = !state.expandedTools;
-          if (lastTurnToolCalls !== null && lastTurnToolCalls.length > 0) {
+          if (activeTurnItem !== null && (activeTurnItem.toolCalls?.length ?? 0) > 0) {
+            scheduleRender();
+          } else if (lastTurnToolCalls !== null && lastTurnToolCalls.length > 0) {
             liveItemsCommitted = true;
             if (state.expandedTools) {
               commitLines([
@@ -2605,7 +2838,17 @@ export async function runTuiChat(opts: CliChatOptions): Promise<number> {
               );
             }
           } else {
-            scheduleRender();
+            liveItemsCommitted = true;
+            commitLines(
+              formatNoticeBlock(
+                state.expandedTools
+                  ? "tool details: expanded (no tool calls in this session yet)"
+                  : "tool details: compact",
+                getSize().cols,
+                theme,
+                "system",
+              ),
+            );
           }
         } else if (key.key === "l") {
           redrawScreenPreservingTurn();
@@ -2835,6 +3078,10 @@ export async function runTuiChat(opts: CliChatOptions): Promise<number> {
         if (state.streamingItem !== null && state.streamingItem !== undefined && state.streamingItem.content.length > 0) {
           exitSeq += `${formatAssistantBlock({ ...state.streamingItem, streaming: false }, getSize().cols, theme).join("\n")}\n`;
         }
+        if (lastTerminalTitle !== null) {
+          exitSeq += "\x1b]0;\x07";
+          lastTerminalTitle = null;
+        }
         exitSeq += `${KITTY_KEYBOARD_DISABLE}${MODIFY_OTHER_KEYS_DISABLE}${BRACKETED_PASTE_DISABLE}${CURSOR_SHOW}${SYNC_END}`;
         output.write(exitSeq);
       } catch {
@@ -2853,6 +3100,7 @@ export async function runTuiChat(opts: CliChatOptions): Promise<number> {
   try {
     output.write(`${BRACKETED_PASTE_ENABLE}${KITTY_KEYBOARD_ENABLE}${MODIFY_OTHER_KEYS_ENABLE}`);
     terminalEntered = true;
+    syncTerminalTitle();
     if (typeof input.setRawMode === "function") {
       input.setRawMode(true);
       rawModeEnabled = true;

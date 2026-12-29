@@ -49,6 +49,21 @@ export const WEB_UI_SCRIPT_WORKSPACE = String.raw`
         var ovBtn = byId("overview-toggle-btn");
         if (ovBtn) ovBtn.setAttribute("aria-pressed", state.overviewOpen ? "true" : "false");
         renderChatStatus();
+        syncDocumentTitle();
+      }
+
+      function syncDocumentTitle() {
+        var st = state.status;
+        var profile = (st && st.profile) ? st.profile : "herald";
+        var pendingCount = Array.isArray(state.pendingApprovals) ? state.pendingApprovals.length : 0;
+        var blockedCount = (st && st.counts && Number(st.counts.blocked)) ? Number(st.counts.blocked) : 0;
+        if (pendingCount > 0) {
+          document.title = "⚠ (" + pendingCount + ") herald · " + profile;
+        } else if (blockedCount > 0) {
+          document.title = "⏸ (" + blockedCount + ") herald · " + profile;
+        } else {
+          document.title = "herald · " + profile;
+        }
       }
 
       function renderChatStatus() {
@@ -250,11 +265,18 @@ export const WEB_UI_SCRIPT_WORKSPACE = String.raw`
           return renderUsageCardHtml(msg.usageData, timeHtml);
         }
 
+        if ((msg.isError || msg.role === "system" || (msg.role === "assistant" && isSystemNotice(msg))) && typeof parseLegacyUsageText === "function") {
+          var legacyUsage = parseLegacyUsageText(msg.content);
+          if (legacyUsage) {
+            return renderUsageCardHtml(legacyUsage, timeHtml);
+          }
+        }
+
         if (msg.isHelp) {
           return (
             '<article class="msg msg-help">' +
               '<div class="assistant-row">' +
-                '<span class="assistant-dot" aria-hidden="true">●</span>' +
+                '<span class="assistant-dot" aria-hidden="true">◆</span>' +
                 '<div class="assistant-content">' +
                   '<div class="msg-body">' + renderMarkdown(msg.content) + "</div>" +
                 "</div>" +
@@ -287,14 +309,17 @@ export const WEB_UI_SCRIPT_WORKSPACE = String.raw`
 
         if (msg.role === "user") {
           var isTelegram = msg.source === "telegram";
-          var headHtml = isTelegram
-            ? '<div class="msg-user-head"><span class="msg-pill-tg">[telegram]</span><div style="display:flex;align-items:center;gap:6px">' + actionsHtml + timeHtml + "</div></div>"
-            : '<div class="msg-user-head compact">' + actionsHtml + timeHtml + "</div>";
+          var tgHead = isTelegram
+            ? '<div class="msg-user-head"><span class="msg-pill-tg">[telegram]</span></div>'
+            : "";
           return (
             '<article class="msg msg-user' + (isTelegram ? " msg-telegram" : "") + '">' +
-              headHtml +
-              '<div class="msg-body">' + renderMarkdown(msg.content) + "</div>" +
-              filesHtml + imagesHtml +
+              '<div class="user-bubble">' +
+                tgHead +
+                '<div class="msg-body">' + renderMarkdown(msg.content) + "</div>" +
+                filesHtml + imagesHtml +
+              "</div>" +
+              '<div class="msg-footer">' + actionsHtml + timeHtml + "</div>" +
             "</article>"
           );
         }
@@ -305,12 +330,12 @@ export const WEB_UI_SCRIPT_WORKSPACE = String.raw`
         return (
           '<article class="msg msg-assistant">' +
             '<div class="assistant-row">' +
-              '<span class="assistant-dot" aria-hidden="true">●</span>' +
+              '<span class="assistant-dot" aria-hidden="true">◆</span>' +
               '<div class="assistant-content">' +
-                '<div class="assistant-meta">' + actionsHtml + timeHtml + "</div>" +
                 tools +
                 '<div class="msg-body">' + renderMarkdown(msg.content) + "</div>" +
                 filesHtml + imagesHtml +
+                '<div class="msg-footer">' + timeHtml + actionsHtml + "</div>" +
               "</div>" +
             "</div>" +
           "</article>"
@@ -481,6 +506,7 @@ export const WEB_UI_SCRIPT_WORKSPACE = String.raw`
           );
         }).join("");
         renderChatStatus();
+        syncDocumentTitle();
       }
 
       function renderProjectFilters() {
@@ -730,6 +756,15 @@ export const WEB_UI_SCRIPT_WORKSPACE = String.raw`
         var events = Array.isArray(state.drawerDetail.events) ? state.drawerDetail.events : [];
         var metrics = state.drawerDetail.metrics || null;
         var activity = mergeTaskActivity(t.id, state.drawerDetail.activity);
+        var drawerBody = byId("drawer-body");
+        var prevTaskId = drawerBody ? drawerBody.getAttribute("data-task-id") : null;
+        var prevInput = byId("unblock-answer");
+        var hadFocus = Boolean(prevInput && document.activeElement === prevInput);
+        var selStart = hadFocus ? prevInput.selectionStart : null;
+        var selEnd = hadFocus ? prevInput.selectionEnd : null;
+        if (prevInput && prevTaskId === t.id) {
+          state.unblockDrafts[t.id] = prevInput.value;
+        }
 
         byId("drawer-title").textContent = t.title || t.id;
         byId("drawer-badges").innerHTML =
@@ -737,6 +772,18 @@ export const WEB_UI_SCRIPT_WORKSPACE = String.raw`
           '<span class="badge badge-mono">' + escapeHtml(t.id) + "</span>" +
           '<span class="badge">' + escapeHtml(t.projectSlug) + "</span>" +
           '<span class="badge">' + escapeHtml(t.workflow) + "</span>";
+
+        // Preserve the unblock form DOM completely while the user is actively typing
+        // so background refreshes never wipe input, lose IME composition, or blur focus.
+        if (hadFocus && t.status === "blocked" && drawerBody && prevTaskId === t.id) {
+          var diffEl = byId("drawer-diff-container");
+          if (diffEl) diffEl.innerHTML = renderDiffSectionInnerHtml(state.drawerDiff);
+          var actEl = byId("drawer-activity-container");
+          if (actEl) actEl.innerHTML = renderActivitySectionInnerHtml(activity);
+          return;
+        }
+
+        var prevScrollTop = (drawerBody && prevTaskId === t.id) ? drawerBody.scrollTop : 0;
 
         var actions = [];
         if (RETRYABLE[t.status]) {
@@ -771,16 +818,48 @@ export const WEB_UI_SCRIPT_WORKSPACE = String.raw`
             }).join("") +
             "</tbody></table></div>";
 
-        byId("drawer-body").innerHTML =
-          (actions.length ? '<div class="panel-actions">' + actions.join("") + "</div>" : "") +
-          metricsHtml +
-          unblockHtml +
-          (t.body ? '<div class="drawer-section"><h3 class="drawer-section-title">Instructions</h3><div class="card"><div class="msg-body">' + renderMarkdown(t.body) + "</div></div></div>" : "") +
-          (t.resultSummary ? '<div class="drawer-section"><h3 class="drawer-section-title">Result</h3><div class="card"><div class="msg-body">' + renderMarkdown(t.resultSummary) + "</div></div></div>" : "") +
-          (t.errorText ? '<div class="drawer-section"><h3 class="drawer-section-title">Error</h3><div class="notice-chip notice-error">' + escapeHtml(t.errorText) + "</div></div>" : "") +
-          '<div class="drawer-section"><div class="card-head"><h3 class="drawer-section-title">Worktree diff</h3><button type="button" class="btn btn-xs" id="drawer-diff-refresh">Refresh diff</button></div><div id="drawer-diff-container">' + renderDiffSectionInnerHtml(state.drawerDiff) + "</div></div>" +
-          '<div class="drawer-section"><h3 class="drawer-section-title">Live activity</h3><div id="drawer-activity-container">' + renderActivitySectionInnerHtml(activity) + "</div></div>" +
-          '<div class="drawer-section"><h3 class="drawer-section-title">Event timeline</h3>' + eventsHtml + "</div>";
+        if (drawerBody) {
+          drawerBody.setAttribute("data-task-id", t.id);
+          drawerBody.innerHTML =
+            (actions.length ? '<div class="panel-actions">' + actions.join("") + "</div>" : "") +
+            metricsHtml +
+            unblockHtml +
+            (t.body ? '<div class="drawer-section"><h3 class="drawer-section-title">Instructions</h3><div class="card"><div class="msg-body">' + renderMarkdown(t.body) + "</div></div></div>" : "") +
+            (t.resultSummary ? '<div class="drawer-section"><h3 class="drawer-section-title">Result</h3><div class="card"><div class="msg-body">' + renderMarkdown(t.resultSummary) + "</div></div></div>" : "") +
+            (t.errorText ? '<div class="drawer-section"><h3 class="drawer-section-title">Error</h3><div class="notice-chip notice-error">' + escapeHtml(t.errorText) + "</div></div>" : "") +
+            '<div class="drawer-section"><div class="card-head"><h3 class="drawer-section-title">Worktree diff</h3><button type="button" class="btn btn-xs" id="drawer-diff-refresh">Refresh diff</button></div><div id="drawer-diff-container">' + renderDiffSectionInnerHtml(state.drawerDiff) + "</div></div>" +
+            '<div class="drawer-section"><h3 class="drawer-section-title">Live activity</h3><div id="drawer-activity-container">' + renderActivitySectionInnerHtml(activity) + "</div></div>" +
+            '<div class="drawer-section"><h3 class="drawer-section-title">Event timeline</h3>' + eventsHtml + "</div>";
+          if (prevTaskId === t.id) drawerBody.scrollTop = prevScrollTop;
+          var nextInput = byId("unblock-answer");
+          if (nextInput) {
+            var draft = state.unblockDrafts && state.unblockDrafts[t.id];
+            if (typeof draft === "string" && draft.length > 0) nextInput.value = draft;
+            if (hadFocus && typeof nextInput.focus === "function") {
+              nextInput.focus();
+              if (typeof selStart === "number" && typeof selEnd === "number" && typeof nextInput.setSelectionRange === "function") {
+                try { nextInput.setSelectionRange(selStart, selEnd); } catch (_) {}
+              }
+            }
+          }
+        }
+      }
+
+      function refreshOpenTaskDrawer(taskId) {
+        if (state.drawerTaskId !== taskId) return;
+        apiFetch("/api/tasks/" + encodeURIComponent(taskId))
+          .then(function (res) {
+            if (!res.ok) return;
+            return res.json().then(function (detail) {
+              if (state.drawerTaskId !== taskId) return;
+              state.drawerDetail = detail;
+              if (Array.isArray(detail.activity) && detail.activity.length > 0 && !state.taskActivity[taskId]) {
+                state.taskActivity[taskId] = detail.activity.slice(-100);
+              }
+              renderDrawer();
+            });
+          })
+          .catch(function () {});
       }
 
       function openTaskDrawer(taskId) {
@@ -871,10 +950,12 @@ export const WEB_UI_SCRIPT_WORKSPACE = String.raw`
         if (state.slashIndex >= matches.length) state.slashIndex = 0;
         pop.hidden = false;
         pop.innerHTML = matches.map(function (entry, idx) {
+          var badge = entry.isSkill ? '<span class="badge" style="margin-left:auto">skill</span>' : "";
           return (
             '<button type="button" class="slash-item' + (idx === state.slashIndex ? " active" : "") + '" role="option" data-slash-idx="' + idx + '">' +
               '<span class="slash-cmd">' + escapeHtml(entry.cmd) + "</span>" +
               '<span class="slash-desc">' + escapeHtml(entry.description) + "</span>" +
+              badge +
             "</button>"
           );
         }).join("");
@@ -918,14 +999,15 @@ export const WEB_UI_SCRIPT_WORKSPACE = String.raw`
         renderTranscript(true);
       }
 
-      function fetchAndRenderUsage(intoChat) {
+      function fetchAndRenderUsage(intoChat, forceRefresh) {
         if (state.usageLoading) {
           toast("Checking Antigravity quota...");
           return Promise.resolve();
         }
         state.usageLoading = true;
-        toast("Checking Antigravity quota...");
-        return apiFetch("/api/usage?refresh=1")
+        var url = forceRefresh ? "/api/usage?refresh=1" : "/api/usage";
+        if (forceRefresh) toast("Refreshing Antigravity quota...");
+        return apiFetch(url)
           .then(function (res) {
             if (res.status === 401) {
               lockSession("Session expired. Re-enter daemon.token.");
@@ -934,7 +1016,36 @@ export const WEB_UI_SCRIPT_WORKSPACE = String.raw`
             return res.json().then(function (data) {
               state.usageData = data;
               if (typeof renderSettingsQuota === "function") renderSettingsQuota();
-              if (intoChat !== false) {
+              if (intoChat === "update") {
+                var updated = false;
+                for (var mi = state.messages.length - 1; mi >= 0; mi -= 1) {
+                  if (state.messages[mi] && state.messages[mi].isUsage) {
+                    state.messages[mi] = {
+                      id: 0,
+                      role: "system",
+                      source: "system",
+                      isUsage: true,
+                      usageData: data,
+                      content: (data && data.raw) || "",
+                      createdAt: Math.floor(Date.now() / 1000)
+                    };
+                    updated = true;
+                    break;
+                  }
+                }
+                if (!updated) {
+                  state.messages.push({
+                    id: 0,
+                    role: "system",
+                    source: "system",
+                    isUsage: true,
+                    usageData: data,
+                    content: (data && data.raw) || "",
+                    createdAt: Math.floor(Date.now() / 1000)
+                  });
+                }
+                renderTranscript(false);
+              } else if (intoChat !== false) {
                 state.messages.push({
                   id: 0,
                   role: "system",
@@ -1199,18 +1310,46 @@ export const WEB_UI_SCRIPT_WORKSPACE = String.raw`
           .catch(function () {});
       }
 
+      function pushPromptHistory(text) {
+        var val = String(text || "").trim();
+        if (!val) return;
+        if (!Array.isArray(state.promptHistory)) state.promptHistory = [];
+        if (state.promptHistory[state.promptHistory.length - 1] !== val) {
+          state.promptHistory.push(val);
+          if (state.promptHistory.length > 50) {
+            state.promptHistory.splice(0, state.promptHistory.length - 50);
+          }
+        }
+        state.promptHistoryIndex = -1;
+        state.promptDraft = "";
+      }
+
+      function isKnownWebSkill(text) {
+        var trimmed = String(text || "").trim();
+        if (trimmed.charAt(0) !== "/") return false;
+        var token = trimmed.slice(1).split(/\s+/)[0].toLowerCase();
+        if (!token) return false;
+        var skills = (state.status && Array.isArray(state.status.skills)) ? state.status.skills : [];
+        for (var i = 0; i < skills.length; i += 1) {
+          if (skills[i] && String(skills[i].name || "").toLowerCase() === token) return true;
+        }
+        return false;
+      }
+
       function sendMessageText(text) {
         var trimmed = String(text || "").trim();
         var attachments = state.stagedAttachments.slice();
         if (!trimmed && attachments.length === 0) return Promise.resolve();
+        if (trimmed) pushPromptHistory(trimmed);
         if (trimmed === "/help" && attachments.length === 0) {
           appendClientHelp();
           return Promise.resolve();
         }
-        if (trimmed === "/usage" && attachments.length === 0) {
-          return fetchAndRenderUsage(true);
+        if (/^\/usage(?:\s+(?:refresh|--refresh|-r))?$/i.test(trimmed) && attachments.length === 0) {
+          var forceRefresh = /\s+(?:refresh|--refresh|-r)$/i.test(trimmed);
+          return fetchAndRenderUsage(true, forceRefresh);
         }
-        var isCommand = trimmed.charAt(0) === "/" && attachments.length === 0;
+        var isCommand = attachments.length === 0 && trimmed.charAt(0) === "/" && !isKnownWebSkill(trimmed) && !/\r|\n/.test(trimmed);
         var payload = attachments.length > 0 ? { content: trimmed, attachments: attachments } : { content: trimmed };
         return apiFetch("/api/messages", {
           method: "POST",
@@ -1279,7 +1418,7 @@ export const WEB_UI_SCRIPT_WORKSPACE = String.raw`
               toast("Task updated.", "ok");
               refreshTasks();
               refreshStatus();
-              if (state.drawerTaskId === taskId) openTaskDrawer(taskId);
+              if (state.drawerTaskId === taskId) refreshOpenTaskDrawer(taskId);
               return true;
             });
           })
@@ -1350,10 +1489,14 @@ export const WEB_UI_SCRIPT_WORKSPACE = String.raw`
         state.messageTools = Object.create(null);
         state.expandedTools = Object.create(null);
         state.expandedToolGroups = Object.create(null);
+        state.unblockDrafts = Object.create(null);
         state.projectFilter = "all";
         state.streaming = null;
         state.activeTurnTrailing = [];
         state.stagedAttachments = [];
+        state.promptHistory = [];
+        state.promptHistoryIndex = -1;
+        state.promptDraft = "";
         state.pendingApprovals = [];
         state.tasks = [];
         state.taskActivity = Object.create(null);

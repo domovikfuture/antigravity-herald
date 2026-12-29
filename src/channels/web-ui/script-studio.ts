@@ -210,6 +210,8 @@ export const WEB_UI_SCRIPT_STUDIO = String.raw`
 
         var execSel = byId("setting-exec-mode");
         if (execSel) execSel.value = cfg.executionMode || "gated";
+        var parSel = byId("setting-max-parallel");
+        if (parSel) parSel.value = String((cfg.runtime && cfg.runtime.maxInProgress) || 1);
 
         var grid = byId("model-roles-grid");
         if (grid) {
@@ -613,7 +615,15 @@ export const WEB_UI_SCRIPT_STUDIO = String.raw`
                   state.seenMessageIds = Object.create(null);
                   state.lastMessageId = 0;
                   var msgs = Array.isArray(msgData.messages) ? msgData.messages : [];
-                  for (var i = 0; i < msgs.length; i += 1) upsertMessage(msgs[i]);
+                  state.promptHistory = [];
+                  state.promptHistoryIndex = -1;
+                  state.promptDraft = "";
+                  for (var i = 0; i < msgs.length; i += 1) {
+                    upsertMessage(msgs[i]);
+                    if (msgs[i] && msgs[i].role === "user" && typeof msgs[i].content === "string") {
+                      pushPromptHistory(msgs[i].content);
+                    }
+                  }
                   renderTranscript(true);
                   refreshTasks();
                   connectWebSocket();
@@ -678,6 +688,11 @@ export const WEB_UI_SCRIPT_STUDIO = String.raw`
           if (starter) { sendMessageText(starter.getAttribute("data-starter-cmd")); return; }
           var lbBtn = e.target.closest("[data-lightbox-src]");
           if (lbBtn) { openLightbox(lbBtn.getAttribute("data-lightbox-src"), lbBtn.getAttribute("data-lightbox-name")); return; }
+          var refreshUsageBtn = e.target.closest("[data-refresh-usage]");
+          if (refreshUsageBtn) {
+            fetchAndRenderUsage("update", true);
+            return;
+          }
           var copyBtn = e.target.closest("[data-msg-copy]");
           if (copyBtn) {
             var m = state.messages[Number(copyBtn.getAttribute("data-msg-copy"))];
@@ -839,6 +854,49 @@ export const WEB_UI_SCRIPT_STUDIO = String.raw`
               return;
             }
           }
+          if (e.key === "ArrowUp" && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
+            var posUp = typeof comp.selectionStart === "number" ? comp.selectionStart : 0;
+            var onFirstLine = comp.value.slice(0, posUp).indexOf("\n") === -1;
+            if (onFirstLine && Array.isArray(state.promptHistory) && state.promptHistory.length > 0) {
+              if (state.promptHistoryIndex === -1) {
+                state.promptDraft = comp.value;
+                state.promptHistoryIndex = state.promptHistory.length - 1;
+              } else if (state.promptHistoryIndex > 0) {
+                state.promptHistoryIndex -= 1;
+              } else {
+                return;
+              }
+              e.preventDefault();
+              comp.value = state.promptHistory[state.promptHistoryIndex];
+              state.slashDismissed = true;
+              hideSlashPopover();
+              autoResizeComposer();
+              if (typeof comp.setSelectionRange === "function") {
+                comp.setSelectionRange(comp.value.length, comp.value.length);
+              }
+              return;
+            }
+          }
+          if (e.key === "ArrowDown" && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey && state.promptHistoryIndex >= 0) {
+            var posDown = typeof comp.selectionEnd === "number" ? comp.selectionEnd : comp.value.length;
+            var onLastLine = comp.value.slice(posDown).indexOf("\n") === -1;
+            if (onLastLine) {
+              e.preventDefault();
+              if (state.promptHistoryIndex < state.promptHistory.length - 1) {
+                state.promptHistoryIndex += 1;
+                comp.value = state.promptHistory[state.promptHistoryIndex];
+              } else {
+                state.promptHistoryIndex = -1;
+                comp.value = state.promptDraft || "";
+                state.promptDraft = "";
+              }
+              autoResizeComposer();
+              if (typeof comp.setSelectionRange === "function") {
+                comp.setSelectionRange(comp.value.length, comp.value.length);
+              }
+              return;
+            }
+          }
           if (e.key === "Enter" && !e.shiftKey) {
             e.preventDefault();
             byId("composer-form").dispatchEvent(new Event("submit", { cancelable: true }));
@@ -900,11 +958,21 @@ export const WEB_UI_SCRIPT_STUDIO = String.raw`
           var ta = e.target.closest("[data-task-action]");
           if (ta) runTaskAction(ta.getAttribute("data-task-id"), ta.getAttribute("data-task-action"));
         });
+        byId("drawer-body").addEventListener("input", function (e) {
+          if (e.target && e.target.id === "unblock-answer" && state.drawerTaskId) {
+            state.unblockDrafts[state.drawerTaskId] = e.target.value;
+          }
+        });
         byId("drawer-body").addEventListener("submit", function (e) {
           if (e.target && e.target.id === "unblock-form" && state.drawerTaskId) {
             e.preventDefault();
+            var taskId = state.drawerTaskId;
             var ans = byId("unblock-answer").value.trim();
-            if (ans) runTaskAction(state.drawerTaskId, "unblock", { answer: ans });
+            if (ans) {
+              runTaskAction(taskId, "unblock", { answer: ans }).then(function (ok) {
+                if (ok && state.unblockDrafts) delete state.unblockDrafts[taskId];
+              });
+            }
           }
         });
 
@@ -992,10 +1060,12 @@ export const WEB_UI_SCRIPT_STUDIO = String.raw`
             models[inputs[i].getAttribute("data-model-role")] = inputs[i].value.trim();
           }
           var executionMode = byId("setting-exec-mode").value;
+          var parEl = byId("setting-max-parallel");
+          var maxInProgress = parEl ? (Number(parEl.value) || 1) : 1;
           apiFetch("/api/config", {
             method: "PATCH",
             headers: { "content-type": "application/json" },
-            body: JSON.stringify({ executionMode: executionMode, models: models })
+            body: JSON.stringify({ executionMode: executionMode, maxInProgress: maxInProgress, models: models })
           })
             .then(function (r) { return r.json().then(function (b) { return { ok: r.ok, body: b }; }); })
             .then(function (res) {
@@ -1171,13 +1241,33 @@ export const WEB_UI_SCRIPT_STUDIO = String.raw`
           if (e.target === byId("lightbox")) closeLightbox();
         });
 
-        // Global keyboard shortcuts (⌘K / Ctrl+K, Escape)
+        // Global keyboard shortcuts (⌘K / Ctrl+K, Ctrl+O tools toggle, Escape)
         document.addEventListener("keydown", function (e) {
           if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
             if (!state.token) return;
             e.preventDefault();
             if (state.paletteOpen) closePalette();
             else openPalette();
+            return;
+          }
+          if (e.ctrlKey && !e.metaKey && !e.altKey && (String(e.key || "").toLowerCase() === "o" || e.code === "KeyO")) {
+            if (!state.token) return;
+            e.preventDefault();
+            var groups = document.querySelectorAll ? document.querySelectorAll("#transcript details.tool-group") : [];
+            if (!groups || groups.length === 0) {
+              toast("No tool calls in chat yet.");
+              return;
+            }
+            var anyClosed = false;
+            for (var gi = 0; gi < groups.length; gi += 1) {
+              if (!groups[gi].open) { anyClosed = true; break; }
+            }
+            for (var gj = 0; gj < groups.length; gj += 1) {
+              groups[gj].open = anyClosed;
+              var gk = groups[gj].getAttribute && groups[gj].getAttribute("data-tool-group");
+              if (gk) state.expandedToolGroups[gk] = anyClosed;
+            }
+            toast(anyClosed ? "Expanded tool details." : "Collapsed tool details.");
             return;
           }
           if (e.key === "Escape") {

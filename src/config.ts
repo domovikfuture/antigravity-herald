@@ -118,7 +118,7 @@ const mcpPermissionDecisionSchema = z.enum(["allow", "ask", "deny"]);
 const supervisorSchema = z
   .object({
     model: z.string().min(1).optional(),
-    timeoutSec: positiveIntSchema.default(20),
+    timeoutSec: positiveIntSchema.default(45),
   })
   .prefault({});
 

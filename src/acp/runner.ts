@@ -247,6 +247,64 @@ function hasAdvertisedModels(value: unknown): boolean {
 }
 
 /**
+ * Whether an error from `session/set_config_option` is a transient "Unknown model ID"
+ * error that can happen while a cold ACP child is still loading its model catalog.
+ */
+function isTransientUnknownModelError(err: unknown): boolean {
+  const message = err instanceof Error ? err.message : String(err);
+  return /unknown\s+model\s+id/i.test(message);
+}
+
+/** Extracts advertised `model` option values from ACP `configOptions`. */
+function extractConfigOptionModelValues(configOptions: unknown): string[] {
+  if (!Array.isArray(configOptions)) return [];
+  const out: string[] = [];
+  for (const item of configOptions) {
+    if (typeof item !== "object" || item === null) continue;
+    const rec = item as { id?: unknown; category?: unknown; options?: unknown };
+    if (rec.id !== "model" && rec.category !== "model") continue;
+    if (!Array.isArray(rec.options)) continue;
+    for (const opt of rec.options) {
+      if (typeof opt !== "object" || opt === null) continue;
+      const val = (opt as { value?: unknown }).value;
+      if (typeof val === "string" && val.trim().length > 0) out.push(val.trim());
+    }
+  }
+  return out;
+}
+
+/**
+ * Decides how many cold-start retries to allow when `session/set_config_option`
+ * returns "Unknown model ID". Retries when the model is actually advertised (the
+ * live `agy` catalog race) or when no list was advertised yet; fails immediately
+ * for genuinely unadvertised typos so invalid model configs stay fast.
+ */
+function modelUnknownRetryCount(
+  requestedValue: string,
+  fullModel: string,
+  advertised: { configOptions?: unknown; models?: unknown } | undefined,
+  maxDelays: number,
+): number {
+  if (maxDelays <= 0) return 0;
+  const configValues = extractConfigOptionModelValues(advertised?.configOptions);
+  const availableIds = extractAvailableModelIds(advertised?.models);
+  if (configValues.length === 0 && availableIds.length === 0) {
+    return 1;
+  }
+  if (
+    configValues.includes(requestedValue) ||
+    availableIds.includes(fullModel) ||
+    availableIds.includes(requestedValue)
+  ) {
+    return maxDelays;
+  }
+  return 0;
+}
+
+/** Default backoff delays when retrying a transient cold-start Unknown model ID error. */
+const DEFAULT_MODEL_APPLY_RETRY_DELAYS_MS: readonly number[] = [1_200, 2_500];
+
+/**
  * Whether an error from `session/set_config_option` indicates the agent does
  * not support that method or config option (as opposed to rejecting a model ID).
  */
@@ -484,6 +542,8 @@ export interface AgyAcpRunnerOptions {
   killGraceMs?: number;
   /** Default 150 ms before a closed connection fails turns when the child is still alive. */
   connectionCloseGraceMs?: number;
+  /** Backoff delays (ms) for retrying cold-start `Unknown model ID` errors on session start/load. */
+  modelApplyRetryDelaysMs?: readonly number[];
   /** Default 8192-byte stderr ring buffer. */
   stderrTailBytes?: number;
   /** Diagnostics label; default "agy-acp". */
@@ -736,7 +796,9 @@ export class AgyAcpRunner implements AgentRunner {
       const advertisedModels = readPath(response, "models");
       const advertised = { configOptions: advertisedConfigOptions, models: advertisedModels };
       this.sessionModelMeta.set(response.sessionId, advertised);
-      const applied = await this.applyModel(agent, response.sessionId, opts.model, advertised);
+      const applied = await this.applyModel(agent, response.sessionId, opts.model, advertised, {
+        retryTransient: true,
+      });
       return {
         sessionId: response.sessionId,
         modes: response.modes ?? undefined,
@@ -788,7 +850,9 @@ export class AgyAcpRunner implements AgentRunner {
       };
       const advertised = { configOptions: response.configOptions, models: response.models };
       this.sessionModelMeta.set(sessionId, advertised);
-      const applied = await this.applyModel(agent, sessionId, opts.model, advertised);
+      const applied = await this.applyModel(agent, sessionId, opts.model, advertised, {
+        retryTransient: true,
+      });
       return {
         sessionId,
         modes: response.modes ?? undefined,
@@ -837,11 +901,26 @@ export class AgyAcpRunner implements AgentRunner {
    * rejects the model ID (e.g. JSON-RPC -32602 "Unknown model ID"), the error
    * propagates so the session fails instead of silently running another model.
    */
+  private async sleepWhileOpen(ms: number): Promise<boolean> {
+    if (this.isClosedFlag) return false;
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(() => {
+        resolve();
+      }, ms);
+      void this.closed.then(() => {
+        clearTimeout(timer);
+        resolve();
+      });
+    });
+    return !this.isClosedFlag;
+  }
+
   private async applyModel(
     agent: acp.ClientContext,
     sessionId: string,
     sessionModel: string | undefined,
     advertised?: { configOptions?: unknown; models?: unknown },
+    opts?: { retryTransient?: boolean },
   ): Promise<{ applied: boolean; configOptions?: unknown; reason?: string }> {
     const model = sessionModel ?? this.options.model;
     if (model === undefined || model.trim().length === 0) {
@@ -856,25 +935,44 @@ export class AgyAcpRunner implements AgentRunner {
       this.emitWarning(reason);
       return { applied: false, reason };
     }
+    const retryDelays =
+      opts?.retryTransient === true
+        ? (this.options.modelApplyRetryDelaysMs ?? DEFAULT_MODEL_APPLY_RETRY_DELAYS_MS)
+        : [];
     let configOptions: unknown;
     for (const change of modelToSessionConfigChanges(model)) {
-      try {
-        const response = (await agent.request(acp.methods.agent.session.setConfigOption, {
-          sessionId,
-          configId: change.configId,
-          value: change.value,
-        } satisfies acp.SetSessionConfigOptionRequest)) as acp.SetSessionConfigOptionResponse;
-        if (response && typeof response === "object" && "configOptions" in response) {
-          configOptions = readPath(response, "configOptions") ?? configOptions;
+      const maxRetries =
+        change.configId === "model"
+          ? modelUnknownRetryCount(change.value, model.trim(), advertised, retryDelays.length)
+          : 0;
+      let attempt = 0;
+      for (;;) {
+        try {
+          const response = (await agent.request(acp.methods.agent.session.setConfigOption, {
+            sessionId,
+            configId: change.configId,
+            value: change.value,
+          } satisfies acp.SetSessionConfigOptionRequest)) as acp.SetSessionConfigOptionResponse;
+          if (response && typeof response === "object" && "configOptions" in response) {
+            configOptions = readPath(response, "configOptions") ?? configOptions;
+          }
+          break;
+        } catch (err) {
+          if (isUnsupportedConfigOptionError(err)) {
+            const detail = err instanceof Error ? err.message : String(err);
+            const reason = `ACP agent does not support session/set_config_option (${change.configId}): ${detail}`;
+            this.emitWarning(reason);
+            return { applied: false, configOptions, reason };
+          }
+          if (attempt < maxRetries && isTransientUnknownModelError(err)) {
+            const delayMs = retryDelays[attempt] ?? 1_200;
+            attempt += 1;
+            const stillOpen = await this.sleepWhileOpen(delayMs);
+            if (!stillOpen) throw err;
+            continue;
+          }
+          throw err;
         }
-      } catch (err) {
-        if (isUnsupportedConfigOptionError(err)) {
-          const detail = err instanceof Error ? err.message : String(err);
-          const reason = `ACP agent does not support session/set_config_option (${change.configId}): ${detail}`;
-          this.emitWarning(reason);
-          return { applied: false, configOptions, reason };
-        }
-        throw err;
       }
     }
     return { applied: true, configOptions };

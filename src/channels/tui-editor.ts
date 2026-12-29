@@ -342,6 +342,28 @@ export class MultiLineEditor {
     }
   }
 
+  /**
+   * Pre-populates prompt history (oldest -> newest) from persisted chat
+   * messages without overwriting any entries already typed in this session or
+   * disturbing the current draft.
+   */
+  seedHistory(entries: readonly string[]): void {
+    const cleaned: string[] = [];
+    for (const raw of entries) {
+      const trimmed = raw.trim();
+      if (trimmed.length === 0) continue;
+      if (cleaned[cleaned.length - 1] === trimmed) continue;
+      cleaned.push(trimmed);
+    }
+    if (cleaned.length === 0) return;
+    const merged = [...cleaned];
+    for (const existing of this.history) {
+      if (merged[merged.length - 1] === existing) continue;
+      merged.push(existing);
+    }
+    this.history = merged.length > this.maxHistory ? merged.slice(merged.length - this.maxHistory) : merged;
+  }
+
   submit(): string {
     const trimmed = this.value.trim();
     if (trimmed.length > 0 && this.history[this.history.length - 1] !== trimmed) {
@@ -456,6 +478,7 @@ const KITTY_CSI_U = new Map<string, TuiKey>([
   ["108;5", { type: "ctrl", key: "l" }],
   ["111;5", { type: "ctrl", key: "o" }],
   ["117;5", { type: "ctrl", key: "u" }],
+  ["118;5", { type: "ctrl", key: "v" }],
   ["119;5", { type: "ctrl", key: "w" }],
   ["121;3", { type: "alt", key: "y" }],
   ["121;4", { type: "alt", key: "y" }],
@@ -471,6 +494,60 @@ const SS3_KEYS = new Map<string, TuiKey>([
   ["H", { type: "home" }],
   ["F", { type: "end" }],
 ]);
+
+/** Fallback map from Russian JCuken lowercase codepoints to US-QWERTY base keys for Ctrl shortcuts. */
+const CYRILLIC_TO_LATIN_KEY = new Map<number, number>([
+  [1092, 97], // ф -> a
+  [1089, 99], // с -> c
+  [1074, 100], // в -> d
+  [1091, 101], // у -> e
+  [1083, 107], // л -> k
+  [1076, 108], // д -> l
+  [1097, 111], // щ -> o
+  [1075, 117], // г -> u
+  [1084, 118], // м -> v
+  [1094, 119], // ц -> w
+]);
+
+function parseKittyCsiU(body: string): TuiKey | null {
+  const direct = KITTY_CSI_U.get(body);
+  if (direct !== undefined) return direct;
+
+  const semiIdx = body.indexOf(";");
+  const codePart = semiIdx >= 0 ? body.slice(0, semiIdx) : body;
+  const modPart = semiIdx >= 0 ? body.slice(semiIdx + 1) : "";
+
+  let mod = modPart;
+  const modColon = modPart.indexOf(":");
+  if (modColon >= 0) {
+    const eventType = modPart.slice(modColon + 1);
+    // Ignore key-release events (Kitty event type 3).
+    if (eventType === "3") return null;
+    mod = modPart.slice(0, modColon);
+  }
+  const suffix = mod.length > 0 ? `;${mod}` : "";
+
+  const codeParts = codePart.split(":");
+  const primary = codeParts[0] ?? "";
+  const base = codeParts[2] ?? "";
+
+  if (primary.length > 0) {
+    const byPrimary = KITTY_CSI_U.get(`${primary}${suffix}`);
+    if (byPrimary !== undefined) return byPrimary;
+  }
+  if (base.length > 0) {
+    const byBase = KITTY_CSI_U.get(`${base}${suffix}`);
+    if (byBase !== undefined) return byBase;
+  }
+  if (mod === "5" && primary.length > 0) {
+    const cp = Number.parseInt(primary, 10);
+    const latin = Number.isFinite(cp) ? CYRILLIC_TO_LATIN_KEY.get(cp) : undefined;
+    if (latin !== undefined) {
+      return KITTY_CSI_U.get(`${latin};5`) ?? null;
+    }
+  }
+  return null;
+}
 
 function parseCsi(seq: string): TuiKey | null {
   const body = seq.slice(2, -1);
@@ -502,7 +579,7 @@ function parseCsi(seq: string): TuiKey | null {
       if (body === "27;2;13" || body === "27;3;13" || body === "27;5;13") return { type: "newline" };
       return null;
     case "u":
-      return KITTY_CSI_U.get(body) ?? null;
+      return parseKittyCsiU(body);
     default:
       return null;
   }

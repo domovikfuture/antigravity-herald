@@ -212,14 +212,41 @@ describe("v0.5.0 Control Plane APIs & Audit CLI", () => {
       const patchRes = await fetch(`${server.url}/api/config`, {
         method: "PATCH",
         headers: jsonAuth,
-        body: JSON.stringify({ guardrailsMode: "auto", executionMode: "single-pass", models: { worker: "my-model" } }),
+        body: JSON.stringify({
+          guardrailsMode: "auto",
+          executionMode: "single-pass",
+          maxInProgress: 3,
+          models: { worker: "my-model" },
+        }),
       });
       expect(patchRes.status).toBe(200);
-      const patched = (await patchRes.json()) as { ok: boolean; config: { guardrails: { mode: string }; executionMode: string; models: { worker: string } } };
+      const patched = (await patchRes.json()) as {
+        ok: boolean;
+        config: {
+          guardrails: { mode: string };
+          executionMode: string;
+          runtime?: { maxInProgress: number };
+          models: { worker: string };
+        };
+      };
       expect(patched.ok).toBe(true);
       expect(patched.config.guardrails.mode).toBe("auto");
       expect(patched.config.executionMode).toBe("single-pass");
+      expect(patched.config.runtime?.maxInProgress).toBe(3);
       expect(patched.config.models.worker).toBe("my-model");
+
+      const badParallel = await fetch(`${server.url}/api/config`, {
+        method: "PATCH",
+        headers: jsonAuth,
+        body: JSON.stringify({ maxInProgress: 0 }),
+      });
+      expect(badParallel.status).toBe(400);
+      const tooManyParallel = await fetch(`${server.url}/api/config`, {
+        method: "PATCH",
+        headers: jsonAuth,
+        body: JSON.stringify({ maxInProgress: 99 }),
+      });
+      expect(tooManyParallel.status).toBe(400);
 
       // 3. POST / DELETE /api/permissions/rules
       const addRule = await fetch(`${server.url}/api/permissions/rules`, {

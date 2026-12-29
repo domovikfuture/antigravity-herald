@@ -41,6 +41,7 @@ import { getTaskDiffSnapshot, type TaskDiffSnapshot } from "./kanban/worktree";
 import { redactSecrets, secretValuesOf } from "./redact";
 import { renderProfileSkillsIndex } from "./skills/render";
 import { activeSkills, loadSkillCatalog } from "./skills/store";
+import { recordUsage } from "./skills/usage";
 import { loadMemoryFiles } from "./memory";
 import { loadFactDocuments, searchHub } from "./search";
 import { renderUserMemoryAppendix } from "./hub/prompt";
@@ -667,6 +668,8 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
     }
   };
 
+  const activeWorkerRunners = new Map<string, { runner: AgentRunner; projectSlug: string }>();
+
   const dispatcher = new deps.KanbanDispatcher({
     db,
     config: liveConfig,
@@ -716,6 +719,7 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
         env: withRoleMarkers(buildSafeAcpEnv(), { role: "judge", project: null }),
         onWarning: log,
       });
+      activeWorkerRunners.set(task.id, { runner: workerRunner, projectSlug: task.projectSlug });
       try {
         return await runTaskPipeline(
           {
@@ -732,23 +736,35 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
             notify: (text, _taskId, message) => postNotice(text, message),
             onActivity: (activity) => dispatcher.recordActivity(activity),
             onPersistRule: persistGuardrailRule,
-            supervisor: (t, req, signal) =>
-              evaluateWithSupervisor({
+            supervisor: (t, req, signal) => {
+              const curCfg = liveConfig;
+              const curSecs = liveSecretValues;
+              const curProject =
+                curCfg.projects.find((candidate) => candidate.slug === t.projectSlug) ??
+                curCfg.projects[0]!;
+              const curGuardrails = mergeGuardrails(curCfg.guardrails, curProject.guardrails);
+              return evaluateWithSupervisor({
                 runnerFactory: () =>
                   new deps.AgyAcpRunner({
-                    command: cfg.acp.command,
-                    guardrails: projectGuardrails,
+                    command: curCfg.acp.command,
+                    guardrails: curGuardrails,
                     permissionPolicy: "deny_all",
-                    secretValues: secVals,
+                    secretValues: curSecs,
                     cwd: homeDir,
-                    model: projectGuardrails.supervisor.model || cfg.models.judge || cfg.models.hub || undefined,
+                    model:
+                      curGuardrails.supervisor.model ||
+                      curCfg.models.reflector ||
+                      curCfg.models.curator ||
+                      curCfg.models.hub ||
+                      curCfg.models.judge ||
+                      undefined,
                     name: "supervisor",
                     env: withRoleMarkers(buildSafeAcpEnv(), { role: "judge", project: null }),
                     onWarning: log,
                   }),
                 cwd: homeDir,
-                secrets: secVals,
-                timeoutMs: projectGuardrails.supervisor.timeoutSec * 1000,
+                secrets: curSecs,
+                timeoutMs: curGuardrails.supervisor.timeoutSec * 1000,
                 signal,
                 request: {
                   taskId: t.id,
@@ -760,12 +776,14 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
                   reason: req.reason,
                   preview: req.preview,
                 },
-              }),
+              });
+            },
           },
           task,
           opts,
         );
       } finally {
+        activeWorkerRunners.delete(task.id);
         await Promise.allSettled([workerRunner.close(), judgeRunner.close()]);
       }
     },
@@ -969,6 +987,13 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
     telegram?.updateSecrets(liveSecretValues);
     dispatcher.updateSecrets?.(liveSecretValues);
     dispatcher.updateConfig?.(liveConfig);
+    for (const entry of activeWorkerRunners.values()) {
+      const project =
+        liveConfig.projects.find((candidate) => candidate.slug === entry.projectSlug) ??
+        liveConfig.projects[0];
+      const nextProjectGuardrails = mergeGuardrails(liveConfig.guardrails, project?.guardrails);
+      entry.runner.updateGuardrails?.(nextProjectGuardrails);
+    }
     scheduler?.updateSecrets?.(liveSecretValues);
     scheduler?.updateConfig?.(liveConfig);
     log(
@@ -981,6 +1006,17 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
       projectCount: liveConfig.projects.length,
       cron: cronResult,
     };
+  };
+
+  const listActiveHubSkills = () => {
+    try {
+      if (!liveConfig.skills.enabled) return [];
+      return activeSkills(loadSkillCatalog({ homeDir, config: liveConfig })).sort((a, b) =>
+        a.name.localeCompare(b.name),
+      );
+    } catch {
+      return [];
+    }
   };
 
   // d. hub orchestrator (wraps dispatcher.onEvent, forwards approvals). The
@@ -997,6 +1033,19 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
     dispatcher,
     workflowTexts,
     skillsIndex: () => renderProfileSkillsIndex({ homeDir, config: liveConfig, cliBinPath: "herald" }),
+    resolveSlashSkill: (name) => {
+      const needle = name.toLowerCase();
+      return listActiveHubSkills().find((s) => s.name.toLowerCase() === needle) ?? null;
+    },
+    listSlashSkills: () =>
+      listActiveHubSkills().map((s) => ({ name: s.name, description: s.description, scope: s.scope })),
+    onSkillUsed: (skillId) => {
+      try {
+        recordUsage(homeDir, { id: skillId, type: "view", by: "user" });
+      } catch {
+        // Best-effort telemetry.
+      }
+    },
     // Persona / user / memory files (chat-ops spec §7), read on every session
     // start; truncation warnings go to the daemon log.
     loadMemoryFiles: () => loadMemoryFiles(homeDir, liveConfig),
@@ -1163,6 +1212,7 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
       profile: liveConfig.profile,
       version: CLI_VERSION,
       executionMode: liveConfig.execution.mode,
+      maxInProgress: liveConfig.runtime.maxInProgress,
       guardrailsMode: liveConfig.guardrails.mode,
       models: {
         hub: liveConfig.models.hub,
@@ -1177,34 +1227,64 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
         name: project.name,
         defaultBranch: project.defaultBranch,
       })),
-      getSkillsCount: () => {
-        try {
-          return liveConfig.skills.enabled ? activeSkills(loadSkillCatalog({ homeDir, config: liveConfig })).length : 0;
-        } catch {
-          return 0;
-        }
-      },
+      getSkillsCount: () => listActiveHubSkills().length,
+      getSkills: () =>
+        listActiveHubSkills().map((s) => ({ name: s.name, description: s.description, scope: s.scope })),
     });
     let cachedUsage: ParsedUsageSnapshot | null = null;
     let inFlightUsage: Promise<ParsedUsageSnapshot> | null = null;
-    const USAGE_CACHE_TTL_MS = 15_000;
-    const getUsage = async (opts?: { force?: boolean }): Promise<ParsedUsageSnapshot> => {
-      if (!opts?.force && cachedUsage !== null && Date.now() - cachedUsage.fetchedAt < USAGE_CACHE_TTL_MS) {
-        return cachedUsage;
-      }
+    let lastUsageRefreshAttemptAt = 0;
+    const USAGE_CACHE_TTL_MS = 120_000;
+    const USAGE_STALE_MAX_MS = 15 * 60_000;
+    const USAGE_TURN_REFRESH_MIN_MS = 60_000;
+    const startUsageFetch = (): Promise<ParsedUsageSnapshot> => {
       if (inFlightUsage !== null) return inFlightUsage;
+      lastUsageRefreshAttemptAt = Date.now();
       const run = fetchParsedUsage({
         redact: (text) => redactSecrets(text, liveSecretValues),
-      });
+      })
+        .then((snap) => {
+          if (snap.ok) cachedUsage = snap;
+          return snap;
+        })
+        .finally(() => {
+          if (inFlightUsage === run) inFlightUsage = null;
+        });
       inFlightUsage = run;
-      try {
-        const snap = await run;
-        if (snap.ok) cachedUsage = snap;
-        return snap;
-      } finally {
-        if (inFlightUsage === run) inFlightUsage = null;
-      }
+      return run;
     };
+    const refreshUsageInBackground = (): void => {
+      void startUsageFetch().catch(() => {
+        // Best-effort background refresh; next request retries.
+      });
+    };
+    const getUsage = async (opts?: { force?: boolean }): Promise<ParsedUsageSnapshot> => {
+      if (!opts?.force && cachedUsage !== null) {
+        const age = Date.now() - cachedUsage.fetchedAt;
+        if (age < USAGE_CACHE_TTL_MS) {
+          return { ...cachedUsage, cached: true, stale: false, refreshing: inFlightUsage !== null };
+        }
+        if (age < USAGE_STALE_MAX_MS) {
+          refreshUsageInBackground();
+          return { ...cachedUsage, cached: true, stale: true, refreshing: true };
+        }
+      }
+      const snap = await startUsageFetch();
+      return { ...snap, cached: false, stale: false, refreshing: false };
+    };
+    // Only pre-warm in real daemon runs (never spawn `agy usage` inside unit tests
+    // that inject a fake `startWsServer`).
+    const shouldPrewarmUsage = deps.startWsServer === startWsServer;
+    if (shouldPrewarmUsage) {
+      orchestrator.subscribe((event) => {
+        if (
+          event.type === "turn_completed" &&
+          Date.now() - lastUsageRefreshAttemptAt >= USAGE_TURN_REFRESH_MIN_MS
+        ) {
+          refreshUsageInBackground();
+        }
+      });
+    }
 
     ws = await deps.startWsServer({
       port: liveConfig.wsPort,
@@ -1269,6 +1349,10 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
         return snap;
       },
     });
+
+    if (shouldPrewarmUsage) {
+      refreshUsageInBackground();
+    }
 
     // j. Telegram: only when a bot token is configured.
     if ((liveSecrets.TELEGRAM_BOT_TOKEN ?? "").length > 0) {

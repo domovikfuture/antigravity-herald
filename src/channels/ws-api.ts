@@ -33,6 +33,7 @@ export interface ConfigApiSnapshot {
   profile: string;
   version: string;
   executionMode: AppConfig["execution"]["mode"];
+  runtime?: { maxInProgress: number };
   models: AppConfig["models"];
   availableModels: string[];
   guardrails: AppConfig["guardrails"];
@@ -57,6 +58,7 @@ export interface ConfigApiSnapshot {
 
 export interface ConfigPatchInput {
   executionMode?: AppConfig["execution"]["mode"];
+  maxInProgress?: number;
   guardrailsMode?: GuardrailsMode;
   projectSlug?: string;
   models?: Partial<Record<ModelRole, string>>;
@@ -369,6 +371,17 @@ export async function handleExtendedApiRoute(ctx: ExtendedApiContext): Promise<R
           return json(400, { error: "invalid_execution_mode" });
         }
         patch.executionMode = raw.executionMode;
+      }
+      if (raw.maxInProgress !== undefined) {
+        if (
+          typeof raw.maxInProgress !== "number" ||
+          !Number.isInteger(raw.maxInProgress) ||
+          raw.maxInProgress < 1 ||
+          raw.maxInProgress > 10
+        ) {
+          return json(400, { error: "invalid_max_in_progress" });
+        }
+        patch.maxInProgress = raw.maxInProgress;
       }
       if (raw.guardrailsMode !== undefined) {
         if (typeof raw.guardrailsMode !== "string" || !(GUARDRAILS_MODES as readonly string[]).includes(raw.guardrailsMode)) {

@@ -128,6 +128,18 @@ export interface HubDeps {
   onPersistRule?: (rule: PermissionRuleSpec) => void | Promise<void>;
   /** Optional persistence hook for `/model <id>` (called after live ACP switch succeeds). */
   setHubModel?: (modelId: string) => Promise<{ ok: boolean; error?: string }> | { ok: boolean; error?: string };
+  /** Optional resolver for `/<skill-name>` slash invocations against the active skill catalog. */
+  resolveSlashSkill?: (name: string) => {
+    id: string;
+    name: string;
+    description: string;
+    skillMd: string;
+    body: string;
+  } | null;
+  /** Optional provider listing active skills for typo suggestions on unknown `/` commands. */
+  listSlashSkills?: () => Array<{ name: string; description: string; scope: string }>;
+  /** Optional usage telemetry hook called when a user runs a skill via `/<skill>`. */
+  onSkillUsed?: (skillId: string) => void;
   /** Default: spawns `agy usage` with a sanitized environment. */
   runUsage?: () => Promise<string>;
   /** Unix seconds; default Date.now()/1000. */
@@ -149,6 +161,8 @@ export interface HandleResult {
 interface QueuedTurn {
   source: HubSource;
   content: string;
+  /** Optional expanded prompt sent to the ACP agent while `content` stays clean in chat history. */
+  promptOverride?: string;
   /** Files saved on disk that travel with the message (spec §3.6). */
   attachments: Attachment[];
 }
@@ -248,6 +262,21 @@ function describeError(err: unknown): string {
 function isCancelledTurnError(err: unknown): boolean {
   const candidate = err as { cancelled?: unknown } | null;
   return err instanceof Error && candidate !== null && candidate.cancelled === true;
+}
+
+/**
+ * True iff `input` is a single-line slash command handled directly by
+ * `HubOrchestrator` (e.g. `/new`, `/usage`, `/model`). Unknown `/<skill>`
+ * commands like `/morning-letter` return false so they are forwarded verbatim
+ * to the ACP agent.
+ */
+export function isHubChatCommand(input: string): boolean {
+  const trimmed = input.trim();
+  if (!trimmed.startsWith("/") || trimmed.includes("\n") || trimmed.includes("\r")) {
+    return false;
+  }
+  const name = (trimmed.slice(1).split(/\s+/)[0] ?? "").toLowerCase();
+  return name.length > 0 && HubOrchestrator.CHAT_COMMANDS.includes(name);
 }
 
 // ---------------------------------------------------------------------------
@@ -402,7 +431,19 @@ export class HubOrchestrator {
   ): Promise<HandleResult> {
     const trimmed = content.trim();
     if (trimmed.length === 0 && (attachments?.length ?? 0) === 0) return { ok: false, reason: "empty" };
-    if (trimmed.startsWith("/")) return this.handleCommand(source, trimmed);
+    if (
+      (attachments?.length ?? 0) === 0 &&
+      trimmed.startsWith("/") &&
+      !trimmed.includes("\n") &&
+      !trimmed.includes("\r")
+    ) {
+      if (isHubChatCommand(trimmed)) {
+        return this.handleCommand(source, trimmed);
+      }
+      const skillRes = this.resolveSkillCommand(source, trimmed, attachments);
+      if (skillRes !== null) return skillRes;
+      return this.handleCommand(source, trimmed);
+    }
 
     const safe = redactSecrets(trimmed, this.secrets);
     const list = attachments ?? [];
@@ -640,9 +681,10 @@ export class HubOrchestrator {
    * `promptCapabilities.image` — documents always stay in the text.
    */
   private buildTurnPrompt(item: QueuedTurn): string | PromptBlock[] {
-    if (item.attachments.length === 0) return item.content;
+    const baseText = item.promptOverride ?? item.content;
+    if (item.attachments.length === 0) return baseText;
     const notice = buildAttachmentNotice(item.attachments);
-    const turnText = item.content.length > 0 ? `${item.content}\n\n${notice}` : notice;
+    const turnText = baseText.length > 0 ? `${baseText}\n\n${notice}` : notice;
     const blocks: PromptBlock[] = [{ type: "text", text: turnText }];
     if (this.sessionSupportsImages) {
       for (const attachment of item.attachments) {
@@ -867,8 +909,82 @@ export class HubOrchestrator {
    */
   static readonly CHAT_COMMANDS: readonly string[] = ["new", "stop", "usage", "tasks", "skills", "loop", "search", "model"];
 
+  private suggestClosestSlashTarget(name: string): string | null {
+    const needle = name.toLowerCase();
+    if (needle.length === 0) return null;
+    const skills = this.deps.listSlashSkills?.() ?? [];
+    const candidates = skills.map((s) => s.name).filter((n) => n.length > 0);
+    if (candidates.length === 0) return null;
+    const prefix = candidates.find((c) => c.toLowerCase().startsWith(needle) || needle.startsWith(c.toLowerCase()));
+    if (prefix !== undefined) return prefix;
+    const needleParts = needle.split("-").filter((p) => p.length > 0);
+    let best: string | null = null;
+    let bestScore = 0;
+    for (const c of candidates) {
+      const lower = c.toLowerCase();
+      if (lower.includes(needle) || needle.includes(lower)) return c;
+      const parts = lower.split("-").filter((p) => p.length > 0);
+      let score = 0;
+      for (const p of needleParts) {
+        if (parts.some((cp) => cp === p || cp.startsWith(p) || p.startsWith(cp))) score += p.length;
+      }
+      if (score > bestScore) {
+        bestScore = score;
+        best = c;
+      }
+    }
+    return bestScore >= 3 ? best : null;
+  }
+
+  private resolveSkillCommand(
+    source: HubSource,
+    raw: string,
+    attachments?: Attachment[],
+  ): HandleResult | null {
+    if (this.deps.resolveSlashSkill === undefined) return null;
+    const trimmed = raw.trim();
+    if (!trimmed.startsWith("/")) return null;
+    const match = /^\/(\S+)(?:\s+([\s\S]+))?$/.exec(trimmed);
+    if (match === null) return null;
+    const name = match[1]!;
+    const args = (match[2] ?? "").trim();
+    const skill = this.deps.resolveSlashSkill(name);
+    if (skill === null) return null;
+    try {
+      this.deps.onSkillUsed?.(skill.id);
+    } catch {
+      // Usage telemetry is best-effort.
+    }
+    const safeDisplay = redactSecrets(trimmed, this.secrets);
+    const promptBody = [
+      `Run skill "${skill.name}" (from ${skill.skillMd}).`,
+      "",
+      "Follow its instructions carefully:",
+      `<skill name="${skill.name}">`,
+      skill.body,
+      "</skill>",
+      ...(args.length > 0 ? ["", `User arguments: ${args}`] : []),
+    ].join("\n");
+    const safePrompt = redactSecrets(promptBody, this.secrets);
+    const list = attachments ?? [];
+    const message = appendMessage(
+      this.db,
+      { taskId: null, role: "user", source, content: safeDisplay, attachments: list },
+      this.now(),
+    );
+    const paths = list.length > 0 ? list.map((a) => a.path) : undefined;
+    if (paths !== undefined) {
+      this.emit({ type: "message", message, files: paths });
+    } else {
+      this.emit({ type: "message", message });
+    }
+    this.queue.push({ source, content: safeDisplay, promptOverride: safePrompt, attachments: list });
+    const queued = this.queue.length;
+    this.kickPump();
+    return { ok: true, messageId: message.id, queued };
+  }
+
   async handleCommand(source: HubSource, cmd: string): Promise<HandleResult> {
-    void source;
     const name = (cmd.trim().replace(/^\//, "").split(/\s+/)[0] ?? "").toLowerCase();
     switch (name) {
       case "new":
@@ -888,9 +1004,11 @@ export class HubOrchestrator {
       case "model":
         return this.commandModel(cmd);
       default: {
-        this.postSystemMessage(
-          `Unknown command: ${name}. Known: ${HubOrchestrator.CHAT_COMMANDS.map((c) => `/${c}`).join(", ")}`,
-        );
+        const skillRes = this.resolveSkillCommand(source, cmd);
+        if (skillRes !== null) return skillRes;
+        const suggestion = this.suggestClosestSlashTarget(name);
+        const base = `Unknown command: ${name}. Known: ${HubOrchestrator.CHAT_COMMANDS.map((c) => `/${c}`).join(", ")}`;
+        this.postSystemMessage(suggestion !== null ? `${base}\nDid you mean /${suggestion}?` : base);
         return { ok: false, reason: "unknown_command" };
       }
     }

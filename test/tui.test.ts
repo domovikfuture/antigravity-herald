@@ -18,7 +18,7 @@ import {
 } from "../src/kanban/state";
 import { startWsServer, type WsServerHandle } from "../src/channels/ws-server";
 import type { AgentRunner, StartSessionResult } from "../src/acp/runner";
-import { MultiLineEditor } from "../src/channels/tui-editor";
+import { MultiLineEditor, createKeyParser } from "../src/channels/tui-editor";
 import { CHAT_EXIT_DISCONNECTED, CHAT_EXIT_OK, formatToolCallSummary, runCliChat } from "../src/channels/cli-chat";
 import { createTheme } from "../src/channels/tui-theme";
 import { runCli } from "../src/cli";
@@ -28,6 +28,7 @@ import {
   buildDockRows,
   formatAssistantBlock,
   formatNoticeBlock,
+  formatTerminalTabTitle,
   formatToolTree,
   formatUserBlock,
   matchSlashCommandEntries,
@@ -1564,6 +1565,7 @@ describe("runTuiChat inline scrollback lifecycle", () => {
     });
     let currentMode: "auto" | "workspace" | "supervised-shell" | "strict" = "workspace";
     let currentHubModel = "";
+    let currentMaxInProgress = 1;
     const orch = new HubOrchestrator({
       db,
       config,
@@ -1578,11 +1580,22 @@ describe("runTuiChat inline scrollback lifecycle", () => {
       token,
       orchestrator: orch,
       db,
+      meta: {
+        profile: "tui-v3-test",
+        version: "0.5.2",
+        executionMode: "gated",
+        maxInProgress: currentMaxInProgress,
+        models: { hub: "", worker: "", judge: "" },
+        telegramEnabled: false,
+        projects: [],
+        skills: [{ name: "morning-letter", description: "Use when writing morning plan", scope: "profile" }],
+      },
       api: {
         getConfigSnapshot: () => ({
           profile: "tui-v3-test",
-          version: "0.5.0",
+          version: "0.5.2",
           executionMode: "gated",
+          runtime: { maxInProgress: currentMaxInProgress },
           models: {
             hub: currentHubModel,
             worker: "",
@@ -1602,14 +1615,16 @@ describe("runTuiChat inline scrollback lifecycle", () => {
         }),
         patchConfig: async (patch) => {
           if (patch.guardrailsMode) currentMode = patch.guardrailsMode;
+          if (patch.maxInProgress !== undefined) currentMaxInProgress = patch.maxInProgress;
           if (patch.models?.hub !== undefined) currentHubModel = patch.models.hub;
           return {
             ok: true,
             liveModelApplied: false,
             config: {
               profile: "tui-v3-test",
-              version: "0.5.0",
+              version: "0.5.2",
               executionMode: "gated",
+              runtime: { maxInProgress: currentMaxInProgress },
               models: {
                 hub: currentHubModel,
                 worker: "",
@@ -1670,10 +1685,44 @@ describe("runTuiChat inline scrollback lifecycle", () => {
       tty.input.write("\x1b");
       await pollUntil(() => stripAnsi(tty.getOutput()).includes("cleared staged attachments"), 3000);
 
-      // 5. Tool call summary simplifies ugly ../../Shared/... paths
+      // 5. /parallel 3 updates maxInProgress via PATCH /api/config
+      tty.input.write("/parallel 3\r");
+      await pollUntil(() => stripAnsi(tty.getOutput()).includes("max parallel tasks set to 3"), 3000);
+      expect(currentMaxInProgress).toBe(3);
+
+      // 6. Ctrl+O gives unmistakable feedback even before any tool call runs, and Kitty Russian Ctrl+O works
+      tty.input.write("\x1b[1097::111;5u");
+      await pollUntil(() => stripAnsi(tty.getOutput()).includes("tool details: expanded"), 3000);
+
+      // 7. Skill autocomplete lists active skills from /api/status
+      const skillMatches = matchSlashCommandEntries("/morn", [
+        { name: "morning-letter", description: "Use when writing morning plan", scope: "profile" },
+      ]);
+      expect(skillMatches.map((m) => m.cmd)).toEqual(["/morning-letter"]);
+      expect(skillMatches[0]?.isSkill).toBe(true);
+
+      // 8. Tool call summary simplifies ugly ../../Shared/... paths
       expect(formatToolCallSummary({ toolCallId: "t1", title: "File ../../Shared/agy-hub/src/config.ts" })).toBe(
         "File src/config.ts",
       );
+
+      // 9. Kitty Ctrl+V and Cyrillic Ctrl+Щ without base-key decode cleanly; seedHistory supports Up/Down
+      const parsedKeys: unknown[] = [];
+      const kp = createKeyParser((k) => parsedKeys.push(k));
+      kp.feed("\x1b[118;5u\x1b[1097;5u");
+      kp.dispose();
+      expect(parsedKeys).toEqual([
+        { type: "ctrl", key: "v" },
+        { type: "ctrl", key: "o" },
+      ]);
+      const histEd = new MultiLineEditor();
+      histEd.seedHistory(["first msg", "second msg"]);
+      histEd.moveUp();
+      expect(histEd.value).toBe("second msg");
+      histEd.moveUp();
+      expect(histEd.value).toBe("first msg");
+      histEd.moveDown();
+      expect(histEd.value).toBe("second msg");
 
       tty.input.write("/exit\r");
       expect(await runPromise).toBe(CHAT_EXIT_OK);
@@ -1681,6 +1730,141 @@ describe("runTuiChat inline scrollback lifecycle", () => {
       await handle.close();
       db.close();
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("formatTerminalTabTitle reflects approval, blocked, busy, and idle states and strips control chars", () => {
+    const base = {
+      profile: "work\x07\x1b",
+      pendingApprovals: [],
+      counts: {
+        queued: 0,
+        in_progress: 0,
+        waiting_approval: 0,
+        blocked: 0,
+        done: 0,
+        failed: 0,
+        cancelled: 0,
+        total: 0,
+      },
+      activeTasks: [],
+    };
+    expect(formatTerminalTabTitle(base, false)).toBe("herald · work");
+    expect(formatTerminalTabTitle(base, true)).toBe("▶ herald · work");
+    expect(formatTerminalTabTitle({ ...base, counts: { ...base.counts, blocked: 2 } }, true)).toBe(
+      "⏸ (2) herald · work",
+    );
+    expect(
+      formatTerminalTabTitle(
+        {
+          ...base,
+          counts: { ...base.counts, blocked: 2 },
+          pendingApprovals: [
+            {
+              id: "a_1",
+              taskId: "t_1",
+              acpSessionId: "s_1",
+              toolCallId: "tc_1",
+              preview: "ls",
+              status: "pending",
+              resolvedBy: null,
+              createdAt: 1,
+              resolvedAt: null,
+            },
+          ],
+        },
+        true,
+      ),
+    ).toBe("⚠ (1) herald · work");
+  });
+
+  test("runTuiChat emits OSC 0 tab title + BEL on pending approval and resets title on exit", async () => {
+    const db = openDatabase(":memory:");
+    const config = appConfigSchema.parse({
+      profile: "tab-test",
+      projects: [{ slug: "demo", paths: ["/tmp/demo"] }],
+    });
+    const dispatcher = {
+      onEvent: undefined as undefined | ((event: { type: "approval_needed"; approval: { approvalId: string; taskId: string | null; preview: string; title: string; createdAt: number } }) => void),
+      approvals: { hasPending: () => false },
+      resolveApproval: () => ({ ok: false }),
+      getTaskActivity: () => [],
+      getActiveTaskSummary: () => null,
+      abortTask: () => false,
+    };
+    const orch = new HubOrchestrator({
+      db,
+      config,
+      secrets: ["tok"],
+      dispatcher: dispatcher as unknown as ConstructorParameters<typeof HubOrchestrator>[0]["dispatcher"],
+      runnerFactory: () => ({
+        startSession: async (): Promise<StartSessionResult> => ({
+          sessionId: "s_tab",
+          agentCapabilities: {},
+          loadSessionSupported: true,
+          systemPromptAppendSupported: true,
+        }),
+        loadSession: async (sessionId: string): Promise<StartSessionResult> => ({
+          sessionId,
+          agentCapabilities: {},
+          loadSessionSupported: true,
+          systemPromptAppendSupported: true,
+        }),
+        sendPrompt: async (sessionId) => ({ sessionId, stopReason: "end_turn", text: "ok", cancelled: false }),
+        cancel: async () => {},
+        closeSession: async () => {},
+        close: async () => {},
+      }),
+      cwd: "/tmp/herald-tui-tests",
+      timeouts: { acpIdleTimeoutMs: 60, approvalTimeoutMs: 5000 },
+    });
+    const token = "tui-tab-token";
+    const handle: WsServerHandle = await startWsServer({
+      port: 0,
+      token,
+      orchestrator: orch,
+      db,
+      meta: {
+        profile: "tab-test",
+        version: "0.5.2",
+        executionMode: "gated",
+        models: { hub: "", worker: "", judge: "" },
+        telegramEnabled: false,
+        projects: [{ slug: "demo", name: "demo", defaultBranch: "main" }],
+      },
+    });
+    const tty = createFakeTty(80, 24);
+    const runPromise = runTuiChat({
+      port: handle.port,
+      token,
+      profile: "tab-test",
+      input: tty.input as unknown as NodeJS.ReadableStream,
+      output: tty.output as unknown as NodeJS.WritableStream,
+      maxReconnectAttempts: 0,
+    });
+
+    try {
+      await pollUntil(() => stripAnsi(tty.getOutput()).includes("● connected"), 3000);
+      await pollUntil(() => tty.getOutput().includes("\x1b]0;herald · tab-test\x07"), 3000);
+      const task = createTask(db, { projectSlug: "demo", title: "need approval", body: "b", workflow: "gated" }, 1);
+      const ap = createApprovalRecord(db, { id: "a_tab1", taskId: task.id, preview: "echo hi" });
+      dispatcher.onEvent?.({
+        type: "approval_needed",
+        approval: {
+          approvalId: ap.id,
+          taskId: ap.taskId,
+          preview: ap.preview,
+          title: "run cmd",
+          createdAt: ap.createdAt,
+        },
+      });
+      await pollUntil(() => tty.getOutput().includes("\x1b]0;⚠ (1) herald · tab-test\x07\x07"), 3000);
+      tty.input.write("/exit\r");
+      expect(await runPromise).toBe(CHAT_EXIT_OK);
+      expect(tty.getOutput()).toContain("\x1b]0;\x07");
+    } finally {
+      await handle.close();
+      db.close();
     }
   });
 });

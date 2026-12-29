@@ -138,6 +138,7 @@ export function buildDaemonWsApi(deps: BuildDaemonWsApiDeps): WsApiDeps {
       profile: cfg.profile,
       version: CLI_VERSION,
       executionMode: cfg.execution.mode,
+      runtime: { maxInProgress: cfg.runtime.maxInProgress },
       models: { ...cfg.models },
       availableModels: orchestrator.getAvailableModels?.() ?? [],
       guardrails: {
@@ -185,6 +186,14 @@ export function buildDaemonWsApi(deps: BuildDaemonWsApiDeps): WsApiDeps {
               : {};
           exec.mode = patch.executionMode;
           root.execution = exec;
+        }
+        if (patch.maxInProgress !== undefined) {
+          const runtime =
+            root.runtime !== null && typeof root.runtime === "object" && !Array.isArray(root.runtime)
+              ? { ...(root.runtime as Record<string, unknown>) }
+              : {};
+          runtime.maxInProgress = patch.maxInProgress;
+          root.runtime = runtime;
         }
         if (patch.guardrailsMode !== undefined) {
           const container = rawGuardrailsContainer(root, patch.projectSlug);

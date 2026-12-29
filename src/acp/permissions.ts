@@ -221,19 +221,125 @@ export function resolveCommandTarget(target: string, cwd: string): string {
 /**
  * Absolute path token: a `/` at a token boundary (not a continuation of a
  * relative path such as `src/index.ts`, a `../x` segment, a URL host or a
- * `~`-relative path, which have their own scanners below).
+ * `~`-relative path, which have their own scanners below). Uses Unicode
+ * property escapes so non-ASCII folders (e.g. Cyrillic) stay one intact path.
  */
-const ABSOLUTE_PATH_RE = /(?<![\w.~/])(\/(?:[\w.\-@+]+\/)*[\w.\-@+]+|\/(?=[\s"'&|;)]|$))/g;
+const ABSOLUTE_PATH_RE = /(?<![\p{L}\p{N}_.~/])(\/(?:[\p{L}\p{N}_.\-@+]+\/)*[\p{L}\p{N}_.\-@+]+|\/(?=[\s"'&|;)]|$))/gu;
 
 /** Home-relative path token (`~/x`, `~user/x`): outside every worktree. */
-const TILDE_PATH_RE = /(?<![\w.~/])(~(?:[\w.\-@+]+)?(?:\/[\w.\-@+]+)+)/g;
+const TILDE_PATH_RE = /(?<![\p{L}\p{N}_.~/])(~(?:[\p{L}\p{N}_.\-@+]+)?(?:\/[\p{L}\p{N}_.\-@+]+)+)/gu;
+
+/** Virtual device sinks that are safe as shell redirection targets during workspace boundary checks. */
+const SAFE_DEVICE_PATHS = new Set(["/dev/null"]);
+
+/** UI label and non-path content/query fields omitted when scanning rawInput for filesystem paths. */
+const SHELL_LABEL_KEYS = new Set(["toolSummary", "summary", "Summary", "description", "Description"]);
+const EXPLICIT_FILE_PATH_KEYS = new Set([
+  "Path",
+  "path",
+  "TargetFile",
+  "file_path",
+  "filePath",
+  "filepath",
+  "AbsolutePath",
+  "DirectoryPath",
+  "SearchPath",
+  "TargetDirectory",
+  "target_file",
+]);
+const NON_PATH_CONTENT_KEYS = new Set([
+  "content",
+  "Content",
+  "replacement",
+  "Replacement",
+  "ReplacementContent",
+  "TargetContent",
+  "old_string",
+  "new_string",
+  "oldString",
+  "newString",
+  "OldString",
+  "NewString",
+  "old_str",
+  "new_str",
+  "oldText",
+  "newText",
+  "patch",
+  "diff",
+  "text",
+  "body",
+  "code",
+  "Edits",
+  "edits",
+  "ReplacementChunks",
+  "query",
+  "Query",
+  "pattern",
+  "Pattern",
+  "regex",
+  "Regex",
+  "toolSummary",
+  "summary",
+  "Summary",
+  "description",
+  "Description",
+  "Instruction",
+  "instruction",
+]);
+
+/**
+ * Returns true only when `matchIndex` sits inside a plain relative path token
+ * such as `app/\[locale\]/\(auth\)/page.tsx` (starts with a relative segment
+ * ending in `/` and contains no shell substitution/wildcard characters).
+ */
+function isMidRelativePathSegment(scanText: string, matchIndex: number): boolean {
+  let start = matchIndex;
+  while (start > 0) {
+    const ch = scanText[start - 1]!;
+    if (/\s/.test(ch) || `"'&|;<>=:,{`.includes(ch)) break;
+    start -= 1;
+  }
+  const prefix = scanText.slice(start, matchIndex);
+  if (!prefix.includes("/")) return false;
+  if (prefix.includes("$") || prefix.includes("`") || prefix.includes("*")) return false;
+  return /^[\p{L}\p{N}_.-]+\//u.test(prefix);
+}
+
+/**
+ * Strips non-path UI labels (for shell tools) or source-code/content/query
+ * fields (for non-shell tools) before scanning `rawInput` for paths. Never
+ * used by `buildHaystack()`, so deny/ask patterns still inspect everything.
+ */
+function sanitizeRawInputForPathScan(input: PermissionEvalInput): unknown {
+  const raw = input.rawInput;
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+    return raw;
+  }
+  const record = raw as Record<string, unknown>;
+  if (isShellLikeTool(input)) {
+    const out: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(record)) {
+      if (!SHELL_LABEL_KEYS.has(key)) out[key] = value;
+    }
+    return out;
+  }
+  const hasExplicitFilePathKey = Object.keys(record).some((key) => EXPLICIT_FILE_PATH_KEYS.has(key));
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(record)) {
+    if (NON_PATH_CONTENT_KEYS.has(key)) continue;
+    if (hasExplicitFilePathKey && (key === "target" || key === "Target")) continue;
+    out[key] = value;
+  }
+  return out;
+}
 
 /**
  * Extracts the paths relevant for the policy check:
  * - every entry of `input.paths` (toolCall.locations plus caller-supplied ones),
  * - every absolute or `~`-relative path-like token found in the JSON-serialised
  *   rawInput (shell `$IFS` is normalised to whitespace first so `cat$IFS/etc/x`
- *   cannot hide a path; `/x` inside `src/x`, `../x` or a URL is NOT a path),
+ *   cannot hide a path; `/x` inside `src/x`, `../x`, Next.js relative route
+ *   segments, or a URL is NOT a path),
  * deduplicated in first-seen order. Circular rawInput values are tolerated and
  * contribute no matches.
  */
@@ -254,7 +360,7 @@ export function extractPaths(input: PermissionEvalInput): string[] {
   let serialized = "";
   if (input.rawInput !== undefined && input.rawInput !== null) {
     try {
-      serialized = JSON.stringify(input.rawInput) ?? "";
+      serialized = JSON.stringify(sanitizeRawInputForPathScan(input)) ?? "";
     } catch {
       serialized = "";
     }
@@ -266,7 +372,10 @@ export function extractPaths(input: PermissionEvalInput): string[] {
       .replaceAll("${IFS}", " ")
       .replaceAll("$IFS", " ")
       .replace(/\$\{?\w+\}?/g, "*");
-    for (const match of scanText.matchAll(ABSOLUTE_PATH_RE)) push(match[1]!);
+    for (const match of scanText.matchAll(ABSOLUTE_PATH_RE)) {
+      if (match.index !== undefined && isMidRelativePathSegment(scanText, match.index)) continue;
+      push(match[1]!);
+    }
     for (const match of scanText.matchAll(TILDE_PATH_RE)) push(match[1]!);
   }
 
@@ -888,6 +997,7 @@ export function evaluatePermissionRequest(
   if (root !== null && isBoundaryChecked(input, safeToolName)) {
     for (const p of paths) {
       const absolute = p.startsWith("~") ? resolveCommandTarget(p, root) : p;
+      if (SAFE_DEVICE_PATHS.has(absolute)) continue;
       if (nodePath.isAbsolute(absolute) && !isPathInsideWorkspace(absolute, root)) {
         if (canUseAllowedReadPaths && isInsideAllowedReadPath(absolute, allowedReadPaths)) {
           continue;

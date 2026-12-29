@@ -81,34 +81,38 @@ export const WEB_UI_MARKUP = `
             <div class="panel-actions">
               <button type="button" id="overview-toggle-btn" class="btn btn-sm" aria-pressed="false">Overview</button>
               <button type="button" class="btn btn-sm" data-quick-cmd="/new">New chat</button>
-              <button type="button" id="scroll-bottom-btn" class="btn btn-sm" hidden>Latest ↓</button>
             </div>
           </div>
 
           <div id="overview-slot" class="overview-slot" hidden></div>
 
-          <div id="transcript" class="transcript"></div>
+          <div class="transcript-shell">
+            <div id="transcript" class="transcript"></div>
+            <button type="button" id="scroll-bottom-btn" class="btn btn-sm scroll-bottom-pill" hidden>Latest ↓</button>
+          </div>
 
           <div id="approvals-bar" class="approvals-bar" hidden></div>
 
           <form id="composer-form" class="composer">
             <div id="slash-popover" class="slash-popover" role="listbox" aria-label="Slash commands" hidden></div>
-            <div id="staged-attachments" class="staged-attachments" hidden></div>
-            <textarea
-              id="composer-input"
-              class="composer-input"
-              rows="1"
-              placeholder="Write a message, paste an image, or type / for commands..."
-            ></textarea>
-            <div class="composer-footer">
-              <div class="composer-left-tools">
-                <input id="file-upload-input" type="file" multiple hidden />
-                <button type="button" id="attach-btn" class="btn btn-sm">Attach</button>
-                <span class="composer-hint">Type / for commands · Paste or drop images · Enter to send · Shift+Enter for new line</span>
-              </div>
-              <div class="composer-right-tools">
-                <button type="button" id="stop-btn" class="btn btn-danger btn-sm" hidden>Stop</button>
-                <button id="send-btn" type="submit" class="btn btn-primary btn-sm" disabled>Send</button>
+            <div class="composer-box">
+              <div id="staged-attachments" class="staged-attachments" hidden></div>
+              <textarea
+                id="composer-input"
+                class="composer-input"
+                rows="1"
+                placeholder="Write a message, paste an image, or type / for commands..."
+              ></textarea>
+              <div class="composer-footer">
+                <div class="composer-left-tools">
+                  <input id="file-upload-input" type="file" multiple hidden />
+                  <button type="button" id="attach-btn" class="btn btn-ghost btn-sm">Attach</button>
+                  <span class="composer-hint">Enter send · Shift+Enter newline · ↑ history · Ctrl+O tools · / commands</span>
+                </div>
+                <div class="composer-right-tools">
+                  <button type="button" id="stop-btn" class="btn btn-danger btn-sm" hidden>Stop</button>
+                  <button id="send-btn" type="submit" class="btn btn-primary btn-sm" disabled>Send</button>
+                </div>
               </div>
             </div>
           </form>
@@ -216,12 +220,24 @@ export const WEB_UI_MARKUP = `
                 <h2 class="card-title">Models &amp; execution</h2>
                 <button type="submit" id="save-models-btn" class="btn btn-primary btn-sm">Save settings</button>
               </div>
-              <div>
-                <label class="field-label" for="setting-exec-mode">Task execution mode</label>
-                <select id="setting-exec-mode" class="select-input">
-                  <option value="gated">Gated (worker + independent judge)</option>
-                  <option value="single-pass">Single-pass (worker only)</option>
-                </select>
+              <div class="form-grid">
+                <div>
+                  <label class="field-label" for="setting-exec-mode">Task execution mode</label>
+                  <select id="setting-exec-mode" class="select-input">
+                    <option value="gated">Gated (worker + independent judge)</option>
+                    <option value="single-pass">Single-pass (worker only)</option>
+                  </select>
+                </div>
+                <div>
+                  <label class="field-label" for="setting-max-parallel">Max parallel tasks</label>
+                  <select id="setting-max-parallel" class="select-input">
+                    <option value="1">1 (sequential)</option>
+                    <option value="2">2 parallel tasks</option>
+                    <option value="3">3 parallel tasks</option>
+                    <option value="4">4 parallel tasks</option>
+                    <option value="5">5 parallel tasks</option>
+                  </select>
+                </div>
               </div>
               <div class="form-grid" id="model-roles-grid"></div>
               <p class="field-help">Leave a model blank to use the active ACP agent default.</p>

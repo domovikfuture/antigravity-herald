@@ -379,6 +379,21 @@ export function renderUsageCard(
     }
   });
 
+  if (snapshot.cached === true) {
+    const ageSec = Math.max(0, Math.round((nowMs - snapshot.fetchedAt) / 1000));
+    const ageLabel =
+      ageSec < 60
+        ? `${ageSec}s ago`
+        : ageSec < 3600
+          ? `${Math.floor(ageSec / 60)}m ago`
+          : `${Math.floor(ageSec / 3600)}h ago`;
+    const note =
+      snapshot.refreshing === true
+        ? `cached ${ageLabel} · refreshing…`
+        : `cached ${ageLabel} · /usage refresh for live fetch`;
+    out.push(boxLine(theme.dim(note), boxWidth, theme));
+  }
+
   out.push(bottomBorder(boxWidth, theme));
   return out;
 }
@@ -391,7 +406,7 @@ export interface TuiPickerOption {
 }
 
 export interface TuiPickerState {
-  kind: "model" | "permissions";
+  kind: "model" | "permissions" | "parallel";
   title: string;
   subtitle?: string;
   options: TuiPickerOption[];
@@ -491,6 +506,7 @@ export function renderHelpCard(cols: number, theme: TuiTheme): string[] {
         ["/usage", "Show Antigravity quota bars & local reset times"],
         ["/model [id]", "Open interactive model picker or switch directly"],
         ["/permissions [mode]", "Open permission mode picker (auto/workspace/supervised-shell/strict)"],
+        ["/parallel [N]", "Set max parallel Kanban tasks (1–5, or interactive picker)"],
         ["/status", "Refresh live daemon & board summary"],
         ["/ui", "Open the local Web UI in your browser"],
       ],

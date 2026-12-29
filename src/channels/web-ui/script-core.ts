@@ -88,6 +88,7 @@ export const WEB_UI_SCRIPT_CORE = String.raw`
         drawerDiff: null,
         diffReqId: 0,
         drawerFocusUnblock: false,
+        unblockDrafts: Object.create(null),
         usageLoading: false,
         usageData: null,
         configData: null,
@@ -102,6 +103,9 @@ export const WEB_UI_SCRIPT_CORE = String.raw`
         logFiles: [],
         activeLogFile: "daemon.log",
         logFilter: "",
+        promptHistory: [],
+        promptHistoryIndex: -1,
+        promptDraft: "",
         paletteOpen: false,
         paletteQuery: "",
         paletteHits: [],
@@ -437,8 +441,24 @@ export const WEB_UI_SCRIPT_CORE = String.raw`
         if (val.charAt(0) !== "/" || /\s/.test(val)) return [];
         var lower = val.toLowerCase();
         var out = [];
+        var seen = Object.create(null);
         for (var i = 0; i < SLASH_COMMANDS.length; i += 1) {
-          if (SLASH_COMMANDS[i].cmd.indexOf(lower) === 0) out.push(SLASH_COMMANDS[i]);
+          if (SLASH_COMMANDS[i].cmd.indexOf(lower) === 0) {
+            seen[SLASH_COMMANDS[i].cmd.toLowerCase()] = true;
+            out.push(SLASH_COMMANDS[i]);
+          }
+        }
+        var skills = (state.status && Array.isArray(state.status.skills)) ? state.status.skills : [];
+        for (var j = 0; j < skills.length; j += 1) {
+          var s = skills[j];
+          if (!s || !s.name) continue;
+          var cmd = "/" + s.name;
+          var cmdLower = cmd.toLowerCase();
+          if (seen[cmdLower]) continue;
+          if (cmdLower.indexOf(lower) !== 0) continue;
+          seen[cmdLower] = true;
+          var desc = String(s.description || "Run skill").replace(/^Use when\s+/i, "").trim();
+          out.push({ cmd: cmd, description: desc || "Run skill", needsArgs: false, isSkill: true });
         }
         return out;
       }
@@ -509,8 +529,52 @@ export const WEB_UI_SCRIPT_CORE = String.raw`
         }).join("");
       }
 
+      function parseLegacyUsageText(raw) {
+        var text = String(raw || "").trim();
+        if (!text || !/Limit\s+Remaining/i.test(text)) return null;
+        var lines = text.split(/\r?\n/);
+        var entries = [];
+        for (var i = 0; i < lines.length; i += 1) {
+          var line = lines[i].trim();
+          if (!line) continue;
+          var cols = line.indexOf("\t") !== -1
+            ? line.split("\t").map(function (p) { return p.trim(); })
+            : line.split(/\s{2,}/).map(function (p) { return p.trim(); });
+          while (cols.length > 0 && cols[cols.length - 1] === "") cols.pop();
+          if (cols.length < 3) continue;
+          var pm = /^(\d{1,3})(?:\.\d+)?%$/.exec(cols[2]);
+          if (!pm) continue;
+          var win = cols[1];
+          var lower = win.toLowerCase();
+          var kind = /five[\s-]*hour|\b5[\s-]*h\b|5[\s-]*hour/.test(lower) ? "five_hour" : (/week/.test(lower) ? "weekly" : "other");
+          var rawReset = cols[3] || "";
+          entries.push({
+            group: cols[0],
+            window: win,
+            windowKind: kind,
+            remainingPercent: Math.max(0, Math.min(100, parseInt(pm[1], 10))),
+            resetAt: rawReset && isFinite(Date.parse(rawReset)) ? rawReset : null
+          });
+        }
+        return entries.length > 0 ? { ok: true, fetchedAt: Date.now(), entries: entries, raw: text } : null;
+      }
+
+      function formatCacheAge(fetchedAt) {
+        var sec = Math.max(0, Math.round((Date.now() - Number(fetchedAt || Date.now())) / 1000));
+        if (sec < 60) return sec + "s ago";
+        if (sec < 3600) return Math.floor(sec / 60) + "m ago";
+        return Math.floor(sec / 3600) + "h ago";
+      }
+
       function renderUsageCardHtml(data, timeHtml) {
-        var head = '<div class="quota-card-head"><span>◆ Antigravity Quota</span>' + (timeHtml || "") + "</div>";
+        var meta = "";
+        if (data && data.cached && data.fetchedAt) {
+          meta += '<span class="quota-cache-note">' +
+            escapeHtml((data.refreshing ? "refreshing · " : "") + "cached " + formatCacheAge(data.fetchedAt)) +
+            "</span>";
+        }
+        var refreshBtn = '<button type="button" class="btn btn-ghost btn-xs" data-refresh-usage="1">Refresh</button>';
+        var head = '<div class="quota-card-head"><span>◆ Antigravity Quota</span><div class="quota-head-right">' + meta + refreshBtn + (timeHtml || "") + "</div></div>";
         return '<article class="msg quota-card">' + head + renderUsageCardInnerHtml(data) + "</article>";
       }
 

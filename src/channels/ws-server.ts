@@ -70,6 +70,7 @@ export interface WsServerMeta {
   profile: string;
   version: string;
   executionMode: string;
+  maxInProgress?: number;
   guardrailsMode?: string;
   models: { hub: string; worker: string; judge: string };
   availableModels?: string[];
@@ -77,6 +78,8 @@ export interface WsServerMeta {
   mcpCount?: number;
   projects: Array<{ slug: string; name: string; defaultBranch: string }>;
   getSkillsCount?: () => number;
+  skills?: Array<{ name: string; description: string; scope: string }>;
+  getSkills?: () => Array<{ name: string; description: string; scope: string }>;
 }
 
 /** All valid Kanban task statuses, shared with query validation and status counts. */
@@ -445,10 +448,21 @@ export async function startWsServer(opts: WsServerOptions): Promise<WsServerHand
         skillsCount = 0;
       }
     }
+    let skills: Array<{ name: string; description: string; scope: string }> = [];
+    if (meta.getSkills !== undefined) {
+      try {
+        skills = meta.getSkills();
+      } catch {
+        skills = [];
+      }
+    } else if (Array.isArray(meta.skills)) {
+      skills = meta.skills;
+    }
     return json(200, {
       profile: meta.profile,
       version: meta.version,
       executionMode: meta.executionMode,
+      ...(meta.maxInProgress !== undefined ? { maxInProgress: meta.maxInProgress } : {}),
       ...(meta.guardrailsMode !== undefined ? { guardrailsMode: meta.guardrailsMode } : {}),
       models: meta.models,
       availableModels: meta.availableModels ?? orchestrator.getAvailableModels?.() ?? [],
@@ -456,6 +470,7 @@ export async function startWsServer(opts: WsServerOptions): Promise<WsServerHand
       mcpCount: meta.mcpCount ?? 0,
       projects: meta.projects,
       skillsCount,
+      skills,
       counts,
       activeTasks,
       pendingApprovals: listPendingApprovals(db).map((row) => {

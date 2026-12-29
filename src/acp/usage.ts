@@ -35,6 +35,12 @@ export interface ParsedUsageSnapshot {
   /** Redacted raw text from `agy usage` (or error text). */
   raw: string;
   error?: string;
+  /** True when served from daemon memory cache (stale-while-revalidate). */
+  cached?: boolean;
+  /** True when cached data is older than the fresh TTL and a background refresh is queued. */
+  stale?: boolean;
+  /** True when a background refresh is currently running. */
+  refreshing?: boolean;
 }
 
 const ISO_TIMESTAMP_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;

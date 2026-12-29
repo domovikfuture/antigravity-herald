@@ -431,4 +431,86 @@ describe("runDoctor custom acp.command", () => {
     expect(acpCheck.status).toBe("skip");
     expect(handshakeCalled).toBe(false);
   });
+
+  test("retries transient cold-start Unknown model ID when model is advertised, fails fast on unadvertised typo", async () => {
+    const dir = makeTempDir("herald-cold-model-");
+    const transientScript = join(dir, "transient-model.ts");
+    writeFileSync(
+      transientScript,
+      `
+import readline from "node:readline";
+let modelAttempts = 0;
+function send(msg) { process.stdout.write(JSON.stringify(msg) + "\\n"); }
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  const trimmed = line.trim();
+  if (!trimmed) return;
+  const msg = JSON.parse(trimmed);
+  if (msg.id === undefined) return;
+  if (msg.method === "initialize") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentCapabilities: {}, agentInfo: { name: "cold-agy", version: "1.6.5" } } });
+    return;
+  }
+  if (msg.method === "session/new") {
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {
+        sessionId: "cold-1",
+        configOptions: [
+          { id: "model", category: "model", options: [{ value: "gemini-helium", name: "Gemini Helium" }] },
+          { id: "thought_level", category: "thought_level", options: [{ value: "medium", name: "Medium" }] },
+        ],
+        models: { availableModels: [{ modelId: "gemini-helium-medium" }] },
+      },
+    });
+    return;
+  }
+  if (msg.method === "session/set_config_option") {
+    if (msg.params?.configId === "model") {
+      modelAttempts += 1;
+      if (modelAttempts === 1 && msg.params?.value === "gemini-helium") {
+        send({ jsonrpc: "2.0", id: msg.id, error: { code: -32602, message: "Unknown model ID: gemini-helium" } });
+        return;
+      }
+      if (msg.params?.value !== "gemini-helium") {
+        send({ jsonrpc: "2.0", id: msg.id, error: { code: -32602, message: "Unknown model ID: " + msg.params?.value } });
+        return;
+      }
+    }
+    send({ jsonrpc: "2.0", id: msg.id, result: { configOptions: [{ id: "model", currentValue: msg.params?.value }] } });
+    return;
+  }
+  send({ jsonrpc: "2.0", id: msg.id, error: { code: -32601, message: "unsupported" } });
+});
+`,
+      "utf8",
+    );
+
+    const runner = new AgyAcpRunner({
+      command: [process.execPath, "run", transientScript],
+      guardrails: baseGuardrails,
+      cwd: dir,
+      model: "gemini-helium-medium",
+      modelApplyRetryDelaysMs: [10, 20],
+      env: buildSafeAcpEnv(),
+    });
+    runners.push(runner);
+    const started = await runner.startSession({ cwd: dir });
+    expect(started.sessionId).toBe("cold-1");
+
+    // Unadvertised typo fails immediately without waiting for retry delays
+    const typoRunner = new AgyAcpRunner({
+      command: [process.execPath, "run", transientScript],
+      guardrails: baseGuardrails,
+      cwd: dir,
+      model: "totally-missing-model-low",
+      modelApplyRetryDelaysMs: [5_000],
+      env: buildSafeAcpEnv(),
+    });
+    runners.push(typoRunner);
+    const t0 = Date.now();
+    await expect(typoRunner.startSession({ cwd: dir })).rejects.toThrow(/Unknown model ID/);
+    expect(Date.now() - t0).toBeLessThan(2_000);
+  }, 20_000);
 });
