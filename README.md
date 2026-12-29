@@ -3,9 +3,27 @@
 A Hermes-style personal agent hub for the Antigravity CLI — a Kanban of coding tasks in worktrees, Terminal ↔ Telegram chat, cron, skills and memory.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-![Runtime](https://img.shields.io/badge/runtime-Bun%20%3E%3D%201.4-14133A)
+![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Linux-informational)
+![Runtime](https://img.shields.io/badge/source%20runtime-Bun%20%3E%3D%201.4-14133A)
 
-**herald** (formerly agy-hub) turns the [Antigravity CLI](https://antigravity.google) (`agy`) into a 24/7 asynchronous coding assistant and orchestrator that runs as a single daemon on your machine.
+**herald** (formerly agy-hub) turns the [Antigravity CLI](https://antigravity.google) (`agy`) into a 24/7 asynchronous coding assistant and orchestrator that runs as a single local daemon on your machine.
+
+> **Try it in 10 seconds (no logins, tokens, or repos required):**
+> ```bash
+> brew tap domovikfuture/tap && brew install herald
+> herald demo
+> ```
+> Opens the full Workbench Web UI with sample chat, wave progress bar, worktree diff, quota card, and approval flow backed by an offline mock ACP server.
+
+![herald Workbench Web UI (Dark mode)](docs/assets/web-ui-dark.png)
+
+<details>
+<summary>More screenshots (Light mode &amp; Task Detail Drawer with worktree diff)</summary>
+
+![herald Workbench Web UI (Light mode)](docs/assets/web-ui-light.png)
+![herald Task Detail Drawer with worktree diff](docs/assets/web-ui-drawer.png)
+
+</details>
 
 One `herald daemon` process per OS user gives you:
 
@@ -31,6 +49,7 @@ The agent talks to the daemon through `agy acp --stdio` ([Agent Client Protocol]
 
 ## Contents
 
+- [Why herald?](#why-herald)
 - [Prerequisites](#prerequisites)
 - [Install](#install)
 - [Quick start](#quick-start)
@@ -39,6 +58,7 @@ The agent talks to the daemon through `agy acp --stdio` ([Agent Client Protocol]
 - [Running as a service (launchd, systemd)](#running-as-a-service-launchd-systemd)
 - [Multiple profiles on one Mac](#multiple-profiles-on-one-mac)
 - [Configuration reference](#configuration-reference)
+- [Custom ACP backends (experimental)](#custom-acp-backends-experimental)
 - [Execution modes: `gated` vs `single-pass`](#execution-modes-gated-vs-single-pass)
 - [Custom workflows and `finalizerCommand`](#custom-workflows-and-finalizercommand)
 - [Skills](#skills)
@@ -48,20 +68,31 @@ The agent talks to the daemon through `agy acp --stdio` ([Agent Client Protocol]
 - [Event hooks](#event-hooks)
 - [Memory and persona](#memory-and-persona)
 - [Search](#search)
+- [Troubleshooting & FAQ](#troubleshooting--faq)
 - [Security notes](#security-notes)
 - [Development](#development)
 - [Publishing a release](#publishing-a-release)
 - [License](#license)
 
+## Why herald?
+
+| Capability | Raw `agy` CLI | Typical terminal agent | **herald** |
+| --- | --- | --- | --- |
+| Runs async tasks in isolated `git worktree`s | No | Manual | **Built-in SQLite WAL Kanban + DAG waves** |
+| Independent code-review gate before push/PR | No | Manual | **Built-in `gated` mode (worker → read-only judge → finalizer)** |
+| Safe permissions (no `--dangerously-skip-permissions`) | Interactive only | Often all-or-nothing | **4 modes + read-only AI supervisor + scoped approvals** |
+| Approve / steer from your phone | No | No | **Synchronized Terminal + Web UI + Telegram DM** |
+| Zero-cost diff-gated monitoring cron | No | No | **Built-in `CronScheduler` with diff gate** |
+| Hosting & privacy | Local | Local or cloud | **100% local-first single binary, zero telemetry** |
+
 ## Prerequisites
 
 | Requirement | Why |
 | --- | --- |
-| [Bun](https://bun.sh) `>= 1.4` | runtime, `bun:sqlite`, tests |
-| **Node `>= 24`** | `agy` and its ACP server refuse to start on older Node; herald picks the newest Node 24+ installed under `~/.nvm/versions/node` (else the newest `node` on `PATH`) and prepends it to `PATH` for every `agy` process and for the launchd service |
-| `agy` CLI installed and signed in (`agy login`) | the agent runtime (`agy acp --stdio`) and `agy usage` |
-| A Telegram bot token (optional) | Telegram DM channel; without a token the daemon still serves the terminal chat and the Kanban queue |
-| macOS | `launchd` service management; the daemon itself is plain Bun and runs anywhere Bun does |
+| **Node `>= 24`** | `agy` and its ACP server refuse to start on older Node; herald picks the newest Node 24+ installed under `~/.nvm/versions/node` (else the newest `node` on `PATH`) and prepends it to `PATH` for every `agy` process and for the background service |
+| `agy` CLI installed and signed in (`agy login`) | the agent runtime (`agy acp --stdio`) and `agy usage` (not needed for `herald demo`) |
+| A Telegram bot token (optional) | Telegram DM channel; without a token the daemon still serves the terminal chat, Web UI, and Kanban queue |
+| [Bun](https://bun.sh) `>= 1.4` *(source/npm dev only)* | **Not required** for Homebrew or prebuilt standalone binaries |
 
 Check the Node version that `agy` will see:
 
@@ -112,7 +143,7 @@ git clone https://github.com/domovikfuture/antigravity-herald.git
 cd antigravity-herald
 bun install
 bun link                      # exposes the `herald` binary on your PATH
-herald --version              # prints {"name":"antigravity-herald","version":"0.8.0"} (version from package.json)
+herald --version              # prints {"name":"antigravity-herald","version":"0.8.1"} (version from package.json)
 ```
 
 Alternatively run it without linking: `bun run src/cli.ts <command>`.
@@ -427,6 +458,28 @@ Each OS user has exactly one `~/.herald/` and one daemon; `runtime.maxInProgress
 | `cronJobs[]` | `[]` | See [Cron jobs](#cron-jobs). |
 
 Paths must be absolute: herald does not expand `~`. The `.env` file is a plain `KEY=value` file without variable expansion; `loadConfig` also exposes `daemon.token` as `DAEMON_TOKEN`.
+
+## Custom ACP backends (experimental)
+
+`herald` is built and verified against `agy acp --stdio`, which remains the default and first-class runtime. Because all agent communication uses the standard [Agent Client Protocol](https://agentclientprotocol.com) (`@agentclientprotocol/sdk`), you can point `acp.command` in `~/.herald/config.json` at any compatible stdio ACP adapter:
+
+```json
+{
+  "acp": {
+    "command": ["/abs/path/to/your-acp-adapter", "--stdio"]
+  }
+}
+```
+
+Note that `herald` rejects `--dangerously-skip-permissions` inside `acp.command`. If you test another ACP adapter and hit compatibility quirks, please open an issue or PR with `herald doctor --json` output.
+
+## Troubleshooting & FAQ
+
+- **macOS Gatekeeper says the downloaded archive cannot be opened:** releases installed via Homebrew (`brew install herald`) avoid quarantine automatically. For manual `.zip` downloads, verify `SHA256SUMS` and run `xattr -dr com.apple.quarantine herald-darwin-arm64`.
+- **`agy` fails on Node version:** `agy` requires Node `>= 24`. Install Node 24 via `nvm` (or Homebrew) and re-run `herald doctor` (or `herald service install` so the daemon picks up the new `PATH`).
+- **Windows:** run `herald` inside **WSL2** (Linux standalone binary or Homebrew on Linux) and access `herald ui` from your Windows browser.
+- **No Telegram notifications:** send `/start` to your bot once from your authorized Telegram user ID so the daemon learns and persists your `chat_id`.
+- **Clean uninstall:** run `herald uninstall` to remove the background service, or `herald uninstall --purge --yes` to also delete `~/.herald`.
 
 ## Execution modes: `gated` vs `single-pass`
 

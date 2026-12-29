@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.1] — 2026-12-29
+
+Public launch kit, upgraded README with live Workbench screenshots and honest ACP backend docs, and open-source community files (`SECURITY.md`, `CONTRIBUTING.md`, GitHub issue templates).
+
+### Added
+
+- **Demo Workbench screenshots** (`docs/assets/web-ui-dark.png`, `docs/assets/web-ui-light.png`, `docs/assets/web-ui-drawer.png`): captured directly from `herald demo` (dark/light workspace and task detail drawer).
+- **Open-source community files**: added `SECURITY.md`, `CONTRIBUTING.md`, `.github/ISSUE_TEMPLATE/bug_report.md`, and `.github/ISSUE_TEMPLATE/feature_request.md`.
+
+### Changed
+
+- **README launch upgrade** (`README.md`): added hero Workbench screenshots, 10-second `herald demo` callout, **Why herald?** comparison table, clarified Prerequisites (Bun is not required for Homebrew/standalone binaries), honest **Custom ACP backends (experimental)** section (`acp.command`), and **Troubleshooting & FAQ**.
+
 ## [0.8.0] — 2026-12-29
 
 60-second first impression (`herald demo`, `herald quickstart`, `herald doctor --fix`, `herald uninstall`) and Web UI 1.0 polish (Wave progress bar and in-UI Cron job creation/deletion).
