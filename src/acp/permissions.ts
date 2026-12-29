@@ -8,7 +8,7 @@
 import * as nodePath from "node:path";
 import { realpathSync, lstatSync, readlinkSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import type { GuardrailsConfig } from "../config";
+import { FORCE_PUSH_ANY_PATTERN, type GuardrailsConfig } from "../config";
 import { redactSecrets, redactSecretsDeep } from "../redact";
 
 // ---------------------------------------------------------------------------
@@ -450,6 +450,7 @@ export function normalizeForPatterns(haystack: string): string {
     .replaceAll("''", "")
     .replaceAll("\\\\\\n", "")
     .replace(/(?<=\w)\\\\(?=\w)/g, "")
+    .replace(/(?<=\s)\\+(?=-)|(?<=-)\\+(?=\w)/g, "")
     .replace(/["'`]/g, "");
 }
 
@@ -458,6 +459,7 @@ export function normalizeForPatterns(haystack: string): string {
  * require human approval and NEVER delegate to the AI supervisor.
  */
 export const AUTO_REQUIRE_HUMAN_PATTERNS: readonly string[] = [
+  FORCE_PUSH_ANY_PATTERN,
   "git\\s+push\\b.*--delete\\b",
   "git\\s+push\\b.*:[^\\s]+",
   "\\bnpm\\s+publish\\b",

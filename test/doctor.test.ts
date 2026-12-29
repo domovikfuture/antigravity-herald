@@ -155,7 +155,9 @@ describe("runDoctor", () => {
       "agy-binary",
       "agy-acp",
       "config",
+      "guardrails",
       "projects",
+      "macos-tcc",
       "cron",
       "env-perms",
       "hooks",
@@ -181,7 +183,7 @@ describe("runDoctor", () => {
     const text = formatDoctorReport(result);
     expect(text).toContain("herald doctor — no blocking issues");
     expect(text).toContain("[ok  ] Bun runtime: Bun 1.4.0");
-    expect(text).toContain("17 check(s): 17 ok, 0 warning(s), 0 failed, 0 skipped");
+    expect(text).toContain("19 check(s): 19 ok, 0 warning(s), 0 failed, 0 skipped");
     expect(text).not.toContain(TOKEN);
     expect(text).not.toContain(DAEMON_TOKEN);
   });
@@ -237,7 +239,7 @@ describe("runDoctor", () => {
         },
       }),
     );
-    expect(result.checks).toHaveLength(17);
+    expect(result.checks).toHaveLength(19);
     expect(byId(result, "agy-acp").status).toBe("fail");
     expect(byId(result, "agy-acp").detail).toContain("ECONNREFUSED");
   });
@@ -681,7 +683,7 @@ describe("runDoctor", () => {
     expect(text).toMatch(/\[WARN\] launchd service: launchd agent not installed/);
     expect(text).toMatch(/\[FAIL\] agy CLI: /);
     expect(text).toMatch(/\[skip\] agy acp handshake: skipped/);
-    expect(text).toMatch(/17 check\(s\): 12 ok, 1 warning\(s\), 2 failed, 2 skipped/);
+    expect(text).toMatch(/19 check\(s\): 14 ok, 1 warning\(s\), 2 failed, 2 skipped/);
     expect(text).toMatch(/fix: Run `herald service install`/);
   });
 
@@ -738,7 +740,9 @@ describe("runDoctor", () => {
       "agy-binary",
       "agy-acp",
       "config",
+      "guardrails",
       "projects",
+      "macos-tcc",
       "cron",
       "env-perms",
       "hooks",
@@ -837,7 +841,7 @@ describe("runDoctor", () => {
     );
     const text = formatDoctorReport(result);
     expect(text).toMatch(/\[WARN\] systemd service: systemd user unit not installed/);
-    expect(text).toContain("17 check(s): 15 ok, 1 warning(s), 0 failed, 1 skipped");
+    expect(text).toContain("19 check(s): 16 ok, 1 warning(s), 0 failed, 2 skipped");
     expect(text).not.toContain("launchd service");
   });
 

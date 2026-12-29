@@ -72,7 +72,9 @@ import { runCliChat } from "./channels/cli-chat";
 import {
   createRedactingLaunchctlRunner,
   installLaunchdService,
+  launchAgentPath,
   launchctlServiceAction,
+  parseLaunchdProgramArguments,
   readLaunchdServiceState,
   renderLaunchdPlist,
   uninstallLaunchdService,
@@ -80,7 +82,19 @@ import {
   type LaunchctlRunner,
   type LaunchctlServiceAction,
 } from "./service/launchd";
-import { serviceStateName, sourceServiceCommand, standaloneServiceCommand, type ServiceCommand } from "./service/command";
+import {
+  isStaleCellarPath,
+  resolveStableExecutablePath,
+  serviceStateName,
+  sourceServiceCommand,
+  standaloneServiceCommand,
+  type ServiceCommand,
+} from "./service/command";
+import {
+  ensureMacosLauncherApp,
+  isMacosLauncherPath,
+  wrapCommandWithMacosLauncher,
+} from "./service/macos-launcher";
 import {
   createRedactingSystemctlRunner,
   installSystemdService,
@@ -96,7 +110,14 @@ import {
 } from "./service/systemd";
 import { detectStandalone, examplesDir } from "./paths";
 import { buildCronSchedulerForConfig, runDaemon } from "./daemon";
-import { formatDoctorReport, locateOnPath, runDoctor, type DoctorOptions } from "./doctor";
+import {
+  findMacosTccProtectedPaths,
+  formatDoctorReport,
+  locateOnPath,
+  migrateLegacyForcePushGuardrails,
+  runDoctor,
+  type DoctorOptions,
+} from "./doctor";
 import { findProjectByPath, findRepoRoot, loadSkillCatalog, resolveSkill, type SkillRecord } from "./skills/store";
 import { readLedger } from "./skills/ledger";
 import { readUsage, readUsageEvents, recordUsage, usageEventsPath } from "./skills/usage";
@@ -422,8 +443,9 @@ export function helpText(): string {
     "      Check Bun, Node >= 24, the agy CLI + live `agy acp` handshake, config.json,",
     "      .env/daemon.token permissions, Telegram getMe, hub.db integrity, configured models,",
     "      MCP servers, and the launchd service (the systemd user unit on Linux); prints",
-    "      actionable fixes. --fix creates missing directories and tightens private file",
-    "      permissions. Exit 1 when any check fails.",
+    "      actionable fixes. --fix creates missing directories, tightens private file",
+    "      permissions, migrates legacy force-push denyPatterns, and repairs stale macOS",
+    "      launchd plists / TCC launcher wrapping. Exit 1 when any check fails.",
     "  demo [--port <n>] [--no-open]",
     "      Start an ephemeral offline demo Workbench with mock ACP data (no tokens or repos needed).",
     "  quickstart [--project-path <dir>] [--no-service] [--no-open] [--force]",
@@ -579,7 +601,7 @@ export function helpText(): string {
     "  usage",
     "      Show `agy usage` output (secrets redacted).",
     "  service install|uninstall|start|stop|restart|status|print [--profile <p>] [--bun <path>]",
-    "         [--cli <path>] [--path <dir>]... [--init launchd|systemd]",
+    "         [--cli <path>] [--path <dir>]... [--init launchd|systemd] [--no-app-launcher]",
     "      Manage the login service: the macOS launchd user agent (default on macOS) or",
     "      the Linux systemd user unit (default on Linux; --init overrides). stop = bootout",
     "      on macOS (stays installed, status: \"stopped\"); start = kickstart when loaded,",
@@ -1904,10 +1926,86 @@ async function cmdLogs(io: CliIO, flags: Record<string, string[]>, home: string)
 /** `herald doctor [--json] [--fix]`: prints the health report; exit 1 when any check fails. */
 async function cmdDoctor(io: CliIO, flags: Record<string, string[]>, home: string): Promise<number> {
   const fix = flags.fix !== undefined;
+  const actions: string[] = [];
   if (fix) {
     ensureUserDirs(home);
+    actions.push("Ensured workspace directories and permissions.");
+
+    const configPath = path.join(home, "config.json");
+    if (migrateLegacyForcePushGuardrails(configPath)) {
+      actions.push("Migrated legacy force-push denyPattern to require human approval (main/master force-push remains denied).");
+    }
+
+    const platform = io.platform ?? process.platform;
+    const osHome = io.env.HOME?.trim() ?? "";
+    const canTouchRealLaunchd = io.doctorDeps === undefined || io.runLaunchctl !== undefined;
+    if (platform === "darwin" && osHome.length > 0 && canTouchRealLaunchd) {
+      try {
+        const cfg = loadConfig(home).config;
+        const plistPath = launchAgentPath(osHome, cfg.profile);
+        if (existsSync(plistPath)) {
+          const argv = parseLaunchdProgramArguments(readFileSync(plistPath, "utf8"));
+          const hasStaleCellar = argv.some((arg) => isStaleCellarPath(arg));
+          const hasTccPaths = findMacosTccProtectedPaths(
+            cfg.projects.flatMap((p) => p.paths),
+            osHome,
+          ).length > 0;
+          const missingLauncher = hasTccPaths && (argv[0] === undefined || !isMacosLauncherPath(argv[0]));
+          if (hasStaleCellar || missingLauncher) {
+            const baseCommand = resolveServiceCommand(io, flags, home);
+            if (typeof baseCommand !== "string") {
+              const useAppLauncher = flags["no-app-launcher"] === undefined && io.runLaunchctl === undefined;
+              const launcher = useAppLauncher
+                ? ensureMacosLauncherApp({ osHomeDir: osHome, platform })
+                : null;
+              if (!hasStaleCellar && missingLauncher && launcher === null) {
+                actions.push(
+                  "Skipped launchd reinstall: Herald.app launcher could not be built (install Xcode Command Line Tools or move repos out of Desktop/Documents/Downloads).",
+                );
+              } else {
+                const command =
+                  launcher !== null
+                    ? wrapCommandWithMacosLauncher(baseCommand, launcher.executablePath)
+                    : baseCommand;
+                const redactionSecrets = loadRedactionSecrets(home);
+                const runLaunchctl = io.runLaunchctl ?? createRedactingLaunchctlRunner(redactionSecrets);
+                await installLaunchdService({
+                  osHomeDir: osHome,
+                  hubHomeDir: home,
+                  profile: cfg.profile,
+                  command,
+                  nodeBinDir: resolveNode24BinDir(),
+                  extraEnvPaths: resolveServiceExtraPaths(io, osHome, baseCommand, flags),
+                  ...(launcher !== null
+                    ? {
+                        associatedBundleIdentifier: launcher.bundleId,
+                        processType: "Interactive" as const,
+                      }
+                    : {}),
+                  runLaunchctl,
+                });
+                actions.push(
+                  launcher !== null
+                    ? `Reinstalled launchd service with stable path and ${launcher.appPath} launcher.`
+                    : "Reinstalled launchd service with upgrade-safe executable path.",
+                );
+              }
+            }
+          }
+        }
+      } catch (err) {
+        const msg = `warning: failed to repair launchd service: ${errorMessage(err)}`;
+        actions.push(msg);
+        if (flags.json === undefined) {
+          io.stderr.write(`${msg}\n`);
+        }
+      }
+    }
+
     if (flags.json === undefined) {
-      io.stdout.write("Fixed permissions and workspace directories.\n");
+      for (const line of actions) {
+        io.stdout.write(`${line}\n`);
+      }
     }
   }
   const result = await runDoctor({
@@ -1916,7 +2014,7 @@ async function cmdDoctor(io: CliIO, flags: Record<string, string[]>, home: strin
     ...(io.doctorDeps ?? {}),
   });
   if (flags.json !== undefined) {
-    printJson(io.stdout, fix ? { ...result, fixed: true } : result);
+    printJson(io.stdout, fix ? { ...result, fixed: true, actions } : result);
   } else {
     io.stdout.write(formatDoctorReport(result));
   }
@@ -4854,24 +4952,43 @@ async function cmdService(
   const runLaunchctl = io.runLaunchctl ?? createRedactingLaunchctlRunner(redactionSecrets);
 
   if (action === "install") {
-    const command = resolveServiceCommand(io, flags, home);
-    if (typeof command === "string") {
-      io.stderr.write(`error: ${command}\n`);
+    const baseCommand = resolveServiceCommand(io, flags, home);
+    if (typeof baseCommand === "string") {
+      io.stderr.write(`error: ${baseCommand}\n`);
       return 1;
     }
+    const useAppLauncher = flags["no-app-launcher"] === undefined && io.runLaunchctl === undefined;
+    const platform = (io.platform ?? process.platform) as NodeJS.Platform;
+    const launcher = useAppLauncher
+      ? ensureMacosLauncherApp({
+          osHomeDir: osHome,
+          platform,
+        })
+      : null;
+    const command =
+      launcher !== null
+        ? wrapCommandWithMacosLauncher(baseCommand, launcher.executablePath)
+        : baseCommand;
     const result = await installLaunchdService({
       osHomeDir: osHome,
       hubHomeDir: home,
       profile,
       command,
       nodeBinDir: resolveNode24BinDir(),
-      extraEnvPaths: resolveServiceExtraPaths(io, osHome, command, flags),
+      extraEnvPaths: resolveServiceExtraPaths(io, osHome, baseCommand, flags),
+      ...(launcher !== null
+        ? {
+            associatedBundleIdentifier: launcher.bundleId,
+            processType: "Interactive" as const,
+          }
+        : {}),
       ...(runLaunchctl !== undefined ? { runLaunchctl } : {}),
     });
     printJson(io.stdout, {
       installed: true,
       label: result.label,
       plistPath: result.plistPath,
+      launcherApp: launcher?.appPath ?? null,
       bootout: result.bootout,
       bootstrap: result.bootstrap,
     });
@@ -4981,7 +5098,7 @@ function resolveServiceExtraPaths(
     extra.push(path.dirname(heraldPath));
   }
   if (detectStandalone(command.program)) {
-    extra.push(path.dirname(command.program));
+    extra.push(path.dirname(resolveStableExecutablePath(command.program)));
   }
   extra.push(...collectList(flags, "path"));
   return [...new Set(extra.filter((dir) => dir.length > 0))];

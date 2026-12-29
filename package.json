@@ -1,6 +1,6 @@
 {
   "name": "antigravity-herald",
-  "version": "0.9.2",
+  "version": "0.9.3",
   "description": "Public MIT TypeScript + Bun orchestrator daemon and CLI backed by agy acp --stdio",
   "keywords": [
     "antigravity",
@@ -8,14 +8,25 @@
     "agy",
     "hermes",
     "agent orchestrator",
-    "kanban",
-    "telegram",
-    "cron",
+    "ai-agents",
+    "coding agents",
     "acp",
-    "coding agents"
+    "mcp",
+    "mcp-server",
+    "kanban",
+    "git-worktree",
+    "local-first",
+    "telegram",
+    "voice",
+    "whisper",
+    "pwa",
+    "cron",
+    "cli",
+    "daemon"
   ],
   "type": "module",
   "license": "MIT",
+  "homepage": "https://domovikfuture.github.io/antigravity-herald/",
   "repository": {
     "type": "git",
     "url": "https://github.com/domovikfuture/antigravity-herald.git"

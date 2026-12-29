@@ -3509,7 +3509,7 @@ describe("doctor command", () => {
     expect(await runCli(["--home", home, "doctor"], io)).toBe(0);
     expect(io.out()).toContain("[ok  ] Bun runtime: Bun 1.4.0");
     expect(io.out()).toContain("launchd service: running (pid 1)");
-    expect(io.out()).toContain("17 check(s):");
+    expect(io.out()).toContain("19 check(s):");
   });
 
   test("--json prints the structured report; a failing check exits 1", async () => {

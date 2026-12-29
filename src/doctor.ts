@@ -9,16 +9,36 @@
 // - `ok` is false only for `fail` checks; `warn` (installed-but-stopped,
 //   missing project paths, unreachable Telegram) still exits 0 with hints.
 
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { chmodSync, existsSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import * as path from "node:path";
 import { Database } from "bun:sqlite";
-import { appConfigSchema, ConfigError, DEFAULT_ACP_COMMAND, loadConfig, loadSecrets, type AppConfig, type McpServerConfig } from "./config";
+import {
+  appConfigSchema,
+  ConfigError,
+  DEFAULT_ACP_COMMAND,
+  DEFAULT_REQUIRE_APPROVAL_PATTERNS,
+  FORCE_PUSH_ANY_PATTERN,
+  FORCE_PUSH_DEFAULT_BRANCH_DENY_PATTERNS,
+  LEGACY_FORCE_PUSH_DENY_PATTERN,
+  loadConfig,
+  loadSecrets,
+  type AppConfig,
+  type McpServerConfig,
+} from "./config";
 import { compareSemver, resolveNode24BinDir } from "./acp/env";
 import { formatMcpVarStatus, mergeMcpServers } from "./acp/mcp";
 import { AgyAcpRunner, extractAvailableModelIds, type AgyAcpRunnerOptions } from "./acp/runner";
 
 export { extractAvailableModelIds };
-import { createRedactingLaunchctlRunner, readLaunchdServiceState, type LaunchdServiceState } from "./service/launchd";
+import { isStaleCellarPath } from "./service/command";
+import {
+  createRedactingLaunchctlRunner,
+  launchAgentPath,
+  parseLaunchdProgramArguments,
+  readLaunchdServiceState,
+  type LaunchdServiceState,
+} from "./service/launchd";
+import { isMacosLauncherPath, macosLauncherAppPath } from "./service/macos-launcher";
 import { createRedactingSystemctlRunner, readSystemdServiceState, type SystemdServiceState } from "./service/systemd";
 import { redactSecrets, secretValuesOf } from "./redact";
 import { errorMessage } from "./util";
@@ -1075,16 +1095,215 @@ async function checkLaunchd(
     return { id: "launchd", label: "launchd service", status: "warn", summary: `launchctl query failed (${errorMessage(err)})`, fix: "Check that `launchctl` works (`launchctl print gui/$(id -u)`)." };
   }
   const described = describeLaunchdState(state);
-  const detail = [`profile ${profile}${state.plistPath !== null ? `, plist ${state.plistPath}` : ""}`, state.print.stderr.trim().length > 0 ? `launchctl: ${state.print.stderr.trim()}` : ""]
-    .filter((line) => line.length > 0)
-    .join("\n");
+  let status = described.status;
+  let summary = described.summary;
+  let fix = described.fix;
+  const detailLines = [
+    `profile ${profile}${state.plistPath !== null ? `, plist ${state.plistPath}` : ""}`,
+    state.print.stderr.trim().length > 0 ? `launchctl: ${state.print.stderr.trim()}` : "",
+  ].filter((line) => line.length > 0);
+
+  if (state.installed === true && state.plistPath !== null && existsSync(state.plistPath)) {
+    try {
+      const plistXml = readFileSync(state.plistPath, "utf8");
+      const argv = parseLaunchdProgramArguments(plistXml);
+      const staleArg = argv.find((arg) => isStaleCellarPath(arg));
+      if (staleArg !== undefined) {
+        const missing = !existsSync(staleArg);
+        if (missing) {
+          status = "fail";
+          summary = `plist pins missing Homebrew Cellar path (${staleArg})`;
+        } else if (status === "ok") {
+          status = "warn";
+          summary = `${described.summary}; plist pins stale Homebrew Cellar path (${staleArg})`;
+        } else {
+          detailLines.push(`stale Cellar path: ${staleArg}`);
+        }
+        fix = "Run `herald doctor --fix` or `herald service install` to switch to an upgrade-safe path.";
+      }
+    } catch {
+      // Ignore unreadable plist here; private-files / launchctl already cover it.
+    }
+  }
+
+  const detail = detailLines.join("\n");
   return {
     id: "launchd",
     label: "launchd service",
-    status: described.status,
-    summary: described.summary,
+    status,
+    summary,
     ...(detail.length > 0 ? { detail } : {}),
-    ...(described.fix !== undefined ? { fix: described.fix } : {}),
+    ...(fix !== undefined ? { fix } : {}),
+  };
+}
+
+/**
+ * Returns configured project paths living under macOS TCC-protected folders
+ * (`~/Desktop`, `~/Documents`, `~/Downloads`).
+ */
+export function findMacosTccProtectedPaths(projectPaths: string[], osHomeDir: string): string[] {
+  const base = path.resolve(osHomeDir);
+  const protectedRoots = ["Desktop", "Documents", "Downloads"].map((name) => path.join(base, name));
+  const hits: string[] = [];
+  for (const raw of projectPaths) {
+    const resolved = path.resolve(raw);
+    const matched = protectedRoots.some((root) => resolved === root || resolved.startsWith(`${root}${path.sep}`));
+    if (matched) hits.push(raw);
+  }
+  return [...new Set(hits)];
+}
+
+/**
+ * Migrates a legacy `guardrails.denyPatterns` entry (`git\s+push\s+.*--force`)
+ * to default-branch-only force-push denies while ensuring feature-branch force
+ * push stays gated by human approval (`requireApprovalPatterns`).
+ * Returns true when `config.json` was modified.
+ */
+export function migrateLegacyForcePushGuardrails(configPath: string): boolean {
+  if (!existsSync(configPath)) return false;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileSync(configPath, "utf8"));
+  } catch {
+    return false;
+  }
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return false;
+  const root = parsed as Record<string, unknown>;
+  const guardrails = root.guardrails;
+  if (guardrails === null || typeof guardrails !== "object" || Array.isArray(guardrails)) return false;
+  const g = guardrails as Record<string, unknown>;
+  if (!Array.isArray(g.denyPatterns) || !g.denyPatterns.includes(LEGACY_FORCE_PUSH_DENY_PATTERN)) {
+    return false;
+  }
+
+  const nextDeny: string[] = [];
+  for (const entry of g.denyPatterns) {
+    if (typeof entry !== "string") continue;
+    if (entry === LEGACY_FORCE_PUSH_DENY_PATTERN) {
+      for (const replacement of FORCE_PUSH_DEFAULT_BRANCH_DENY_PATTERNS) {
+        if (!nextDeny.includes(replacement)) nextDeny.push(replacement);
+      }
+    } else if (!nextDeny.includes(entry)) {
+      nextDeny.push(entry);
+    }
+  }
+  for (const replacement of FORCE_PUSH_DEFAULT_BRANCH_DENY_PATTERNS) {
+    if (!nextDeny.includes(replacement)) nextDeny.push(replacement);
+  }
+  g.denyPatterns = nextDeny;
+
+  const existingAsk = Array.isArray(g.requireApprovalPatterns)
+    ? g.requireApprovalPatterns.filter((entry): entry is string => typeof entry === "string")
+    : [...DEFAULT_REQUIRE_APPROVAL_PATTERNS];
+  const nextAsk = [...existingAsk];
+  if (!nextAsk.includes(FORCE_PUSH_ANY_PATTERN)) {
+    nextAsk.push(FORCE_PUSH_ANY_PATTERN);
+  }
+  g.requireApprovalPatterns = nextAsk;
+
+  const tmpPath = `${configPath}.tmp.${process.pid}.${Date.now()}`;
+  try {
+    writeFileSync(tmpPath, `${JSON.stringify(root, null, 2)}\n`, { mode: 0o600 });
+    chmodSync(tmpPath, 0o600);
+    renameSync(tmpPath, configPath);
+  } catch (err) {
+    rmSync(tmpPath, { force: true });
+    throw err;
+  }
+  return true;
+}
+
+function checkGuardrails(config: ReturnType<typeof loadConfig> | null): DoctorCheck {
+  if (config === null) {
+    return { id: "guardrails", label: "guardrails", status: "skip", summary: "skipped: config.json invalid" };
+  }
+  const { mode, denyPatterns, requireApprovalPatterns } = config.config.guardrails;
+  if (denyPatterns.includes(LEGACY_FORCE_PUSH_DENY_PATTERN)) {
+    return {
+      id: "guardrails",
+      label: "guardrails",
+      status: "warn",
+      summary: "legacy denyPattern hard-blocks feature-branch git push --force/--force-with-lease even after approval",
+      fix: "Run `herald doctor --fix` to migrate force-push to human approval (keeping main/master force-push denied).",
+    };
+  }
+  const defaultBranchDenied = FORCE_PUSH_DEFAULT_BRANCH_DENY_PATTERNS.every((p) => denyPatterns.includes(p));
+  const featureAskGated = requireApprovalPatterns.includes(FORCE_PUSH_ANY_PATTERN);
+  const policyNote =
+    defaultBranchDenied && featureAskGated
+      ? "main/master force-push denied, feature-branch force-push requires human approval"
+      : `${denyPatterns.length} deny pattern(s), ${requireApprovalPatterns.length} approval pattern(s)`;
+  return {
+    id: "guardrails",
+    label: "guardrails",
+    status: "ok",
+    summary: `mode ${mode}; ${policyNote}`,
+  };
+}
+
+function checkMacosTcc(opts: DoctorOptions, config: ReturnType<typeof loadConfig> | null): DoctorCheck {
+  if ((opts.platform ?? process.platform) !== "darwin") {
+    return { id: "macos-tcc", label: "macOS folder access", status: "skip", summary: "skipped: not macOS" };
+  }
+  if (config === null) {
+    return { id: "macos-tcc", label: "macOS folder access", status: "skip", summary: "skipped: config.json invalid" };
+  }
+  const osHomeDir = opts.env.HOME?.trim() ?? "";
+  if (osHomeDir.length === 0) {
+    return { id: "macos-tcc", label: "macOS folder access", status: "skip", summary: "skipped: $HOME not set" };
+  }
+  const allPaths = config.config.projects.flatMap((project) => project.paths);
+  const protectedPaths = findMacosTccProtectedPaths(allPaths, osHomeDir);
+  if (protectedPaths.length === 0) {
+    return { id: "macos-tcc", label: "macOS folder access", status: "ok", summary: "no projects in TCC-protected folders (Desktop/Documents/Downloads)" };
+  }
+
+  const blocked: string[] = [];
+  for (const dir of protectedPaths) {
+    if (!existsSync(dir)) continue;
+    try {
+      readdirSync(dir);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === "EPERM" || code === "EACCES") blocked.push(dir);
+    }
+  }
+  if (blocked.length > 0) {
+    const appPath = macosLauncherAppPath(osHomeDir);
+    return {
+      id: "macos-tcc",
+      label: "macOS folder access",
+      status: "fail",
+      summary: `${blocked.length} project folder(s) blocked by macOS TCC (EPERM/EACCES)`,
+      detail: blocked.join("\n"),
+      fix: `Grant Files & Folders (or Full Disk Access) to ${appPath} (or run \`herald service install\` to set up Herald.app), or move repositories out of Desktop/Documents/Downloads.`,
+    };
+  }
+
+  const plistPath = launchAgentPath(osHomeDir, config.config.profile);
+  if (existsSync(plistPath)) {
+    try {
+      const argv = parseLaunchdProgramArguments(readFileSync(plistPath, "utf8"));
+      if (argv[0] !== undefined && !isMacosLauncherPath(argv[0])) {
+        return {
+          id: "macos-tcc",
+          label: "macOS folder access",
+          status: "warn",
+          summary: `${protectedPaths.length} project(s) live in macOS TCC-protected folder(s) while launchd runs a raw binary whose TCC grants reset on brew upgrade`,
+          detail: protectedPaths.join("\n"),
+          fix: "Run `herald doctor --fix` or `herald service install` to wrap the daemon in the persistent Herald.app launcher (or move repos out of Desktop/Documents/Downloads).",
+        };
+      }
+    } catch {
+      // Unreadable plist is surfaced by launchd/private-files checks.
+    }
+  }
+
+  return {
+    id: "macos-tcc",
+    label: "macOS folder access",
+    status: "ok",
+    summary: `${protectedPaths.length} project(s) in TCC-protected folder(s), accessible`,
   };
 }
 
@@ -1546,7 +1765,9 @@ export async function runDoctor(opts: DoctorOptions): Promise<DoctorResult> {
     }),
   );
   add(await guarded("config", "config.json", () => checkConfig(opts).check));
+  add(await guarded("guardrails", "guardrails", () => checkGuardrails(config)));
   add(await guarded("projects", "projects", () => checkProjects(config)));
+  add(await guarded("macos-tcc", "macOS folder access", () => checkMacosTcc(opts, config)));
   add(await guarded("cron", "cron jobs", () => checkCronJobs(config)));
   add(await guarded("env-perms", "private files", () => checkPrivateFiles(opts)));
   add(await guarded("hooks", "event hooks", () => checkHooks(opts, config?.config ?? null)));

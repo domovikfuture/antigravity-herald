@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.3] — 2026-12-29
+
+Human-approved feature-branch force-push guardrails (with hard-denied `main`/`master` protection), upgrade-safe macOS LaunchAgent resolution with a persistent `Herald.app` TCC-stable launcher, `herald doctor --fix` auto-migration, and npm `homepage` pointing to the GitHub Pages site.
+
+### Added
+
+- **Persistent macOS `Herald.app` TCC launcher (`src/service/macos-launcher.ts`)**: compiles a minimal POSIX supervisor (`posix_spawn` + `waitpid` with signal-mask-safe `SIGTERM`/`SIGINT`/`SIGHUP` forwarding and `POSIX_SPAWN_SETSIGMASK`) once into `~/Library/Application Support/Herald/Herald.app` (`LSUIElement=true`, stable bundle ID and ABI stamp). Never recompiles when the ABI version matches, so macOS TCC permissions for `~/Desktop`, `~/Documents`, and `~/Downloads` survive `brew upgrade herald`. Gracefully skipped on Linux or when Xcode Command Line Tools are absent (`xcode-select -p` check avoids GUI prompts). Opt out with `--no-app-launcher`.
+- **Upgrade-safe Homebrew binary resolution (`src/service/command.ts`)**: `resolveStableExecutablePath` maps versioned Cellar paths (`/opt/homebrew/Cellar/...`, `/usr/local/Cellar/...`) to stable symlinks (`/opt/homebrew/bin/...`, `/opt/homebrew/opt/...`) for both standalone and source installs.
+- **`herald doctor` checks & `--fix` auto-migration (`src/doctor.ts`, `src/cli.ts`)**: adds `guardrails` and `macos-tcc` checks plus stale Cellar plist detection; `herald doctor --fix` atomically migrates legacy `git\s+push\s+.*--force` `denyPatterns` (preserving default `requireApprovalPatterns`) and repairs stale/unwrapped macOS launchd plists.
+- **npm package `homepage`**: set `"homepage": "https://domovikfuture.github.io/antigravity-herald/"` in `package.json`.
+
+### Changed
+
+- **Force-push guardrails (`src/config.ts`, `src/acp/permissions.ts`, `src/hub/prompt.ts`)**: default `denyPatterns` now hard-deny `--no-verify` and force-pushes targeting `main`/`master` (including `--force`, `--force-with-lease`, `--force-if-includes`, bundled short flags like `-uf`, plus-refspecs like `+main`/`+HEAD:main`, global git flags like `git -C . push`, and backslash-escaped `\-f`/`-\f`). Feature-branch force-pushes move to `requireApprovalPatterns` and `AUTO_REQUIRE_HUMAN_PATTERNS` so they always require explicit human approval (never auto-approved, never delegated to the AI supervisor, never suggested as permanent allow rules). Hub system prompt updated accordingly.
+
+### Fixed
+
+- **Launchd plist helpers (`src/service/launchd.ts`)**: added optional `associatedBundleIdentifier`, `processType`, and `parseLaunchdProgramArguments` while keeping default rendered plists byte-identical.
+
 ## [0.9.2] — 2026-12-29
 
 Static English product website hosted on GitHub Pages (`https://domovikfuture.github.io/antigravity-herald/`) with fresh `v0.9.1` Workbench screenshots and OpenGraph social preview card.

@@ -126,6 +126,22 @@ const supervisorSchema = z
   })
   .prefault({});
 
+export const LEGACY_FORCE_PUSH_DENY_PATTERN = "git\\s+push\\s+.*--force";
+const GIT_PUSH_PREFIX = "git\\s+(?:-[^\\s]+(?:\\s+[^\\s-]+)?\\s+)*push\\b";
+const FORCE_PUSH_INDICATOR = "(?:--force(?:-with-lease|-if-includes)?|\\s-[a-zA-Z]*f[a-zA-Z]*\\b|\\s\\+[A-Za-z0-9_./:-]+)";
+export const FORCE_PUSH_ANY_PATTERN = `${GIT_PUSH_PREFIX}.*${FORCE_PUSH_INDICATOR}`;
+export const FORCE_PUSH_DEFAULT_BRANCH_DENY_PATTERNS: readonly string[] = [
+  `${GIT_PUSH_PREFIX}.*${FORCE_PUSH_INDICATOR}.*\\b(?:main|master)\\b`,
+  `${GIT_PUSH_PREFIX}.*\\b(?:main|master)\\b.*${FORCE_PUSH_INDICATOR}`,
+  `${GIT_PUSH_PREFIX}.*\\s\\+(?:[^\\s]*:)?(?:main|master)\\b`,
+];
+export const DEFAULT_REQUIRE_APPROVAL_PATTERNS: readonly string[] = [
+  "git\\s+push.*\\b(main|master)\\b",
+  FORCE_PUSH_ANY_PATTERN,
+  "prisma\\s+migrate\\s+reset",
+  "DROP\\s+(TABLE|DATABASE)",
+];
+
 const guardrailsSchema = z
   .object({
     mode: z.enum(GUARDRAILS_MODES).default("workspace"),
@@ -136,14 +152,10 @@ const guardrailsSchema = z
     mcpPolicy: z.record(z.string().min(1), mcpPermissionDecisionSchema).default({}),
     requireApprovalPatterns: z
       .array(patternSchema)
-      .default([
-        "git\\s+push.*\\b(main|master)\\b",
-        "prisma\\s+migrate\\s+reset",
-        "DROP\\s+(TABLE|DATABASE)",
-      ]),
+      .default([...DEFAULT_REQUIRE_APPROVAL_PATTERNS]),
     denyPatterns: z
       .array(patternSchema)
-      .default(["--no-verify", "git\\s+push\\s+.*--force"]),
+      .default(["--no-verify", ...FORCE_PUSH_DEFAULT_BRANCH_DENY_PATTERNS]),
     supervisor: supervisorSchema,
   })
   .prefault({});

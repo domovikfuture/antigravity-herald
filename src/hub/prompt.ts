@@ -189,7 +189,9 @@ export function buildHubSystemPrompt(
     "Delegate multi-step work (including non-git operational work via --project general) to background Kanban tasks so this chat stays responsive.",
   );
   lines.push("Never reveal or print tokens, .env values, or the contents of daemon.token.");
-  lines.push("Never run git with --no-verify and never force push.");
+  lines.push(
+    "Never run git with --no-verify and never force push to main/master. On a non-default feature branch (e.g. after rebase), only use git push --force-with-lease when the user explicitly requests or approves it (guardrails will still prompt the user for approval).",
+  );
   lines.push("Background tasks run in isolated git worktrees; the user sees task progress in this chat.");
 
   const workflowTexts = opts?.workflowTexts ?? [];

@@ -933,6 +933,7 @@ describe("v0.4.0 scoped approval resolution (once / session / always)", () => {
 describe("v0.4.0 auto mode & AUTO_REQUIRE_HUMAN_PATTERNS", () => {
   const autoGuardrails: GuardrailsConfig = {
     ...baseGuardrails,
+    denyPatterns: ["--no-verify"],
     mode: "auto",
     mcpPolicy: { "docs:write": "ask" },
   };
@@ -973,25 +974,28 @@ describe("v0.4.0 auto mode & AUTO_REQUIRE_HUMAN_PATTERNS", () => {
 
   test("every pattern in AUTO_REQUIRE_HUMAN_PATTERNS triggers ask with matchedPattern inside workspace", () => {
     const samples: Array<{ cmd: string; patternIndex: number; label: string }> = [
-      { cmd: "git push origin --delete old-branch", patternIndex: 0, label: "git push --delete" },
-      { cmd: "git push origin :old-branch", patternIndex: 1, label: "git push refspec delete" },
-      { cmd: "npm publish --access public", patternIndex: 2, label: "npm publish" },
-      { cmd: "kubectl delete pod my-pod", patternIndex: 3, label: "kubectl delete" },
-      { cmd: "terraform destroy -auto-approve", patternIndex: 4, label: "terraform destroy" },
-      { cmd: "sudo apt-get install jq", patternIndex: 5, label: "sudo" },
-      { cmd: "chmod -R 777 ./public", patternIndex: 6, label: "chmod -R 777" },
-      { cmd: "rm -rf /tmp/foo", patternIndex: 7, label: "rm -rf /" },
-      { cmd: "rm -rf ~/projects", patternIndex: 7, label: "rm -rf ~" },
-      { cmd: "rm -rf $HOME/data", patternIndex: 7, label: "rm -rf $HOME" },
-      { cmd: "rm -rf ../sibling", patternIndex: 7, label: "rm -rf .." },
-      { cmd: "rm -fr /var/log", patternIndex: 8, label: "rm -fr /" },
-      { cmd: "rm -r -f /tmp/foo", patternIndex: 9, label: "rm -r -f /" },
-      { cmd: "rm --recursive --force /tmp/foo", patternIndex: 9, label: "rm --recursive --force /" },
-      { cmd: "rm -f -r /tmp/foo", patternIndex: 10, label: "rm -f -r /" },
-      { cmd: "rm --force --recursive /tmp/foo", patternIndex: 10, label: "rm --force --recursive /" },
+      { cmd: "git push --force-with-lease origin feat/branch", patternIndex: 0, label: "git push --force-with-lease" },
+      { cmd: "git push --force origin feat/branch", patternIndex: 0, label: "git push --force" },
+      { cmd: "git push -f origin feat/branch", patternIndex: 0, label: "git push -f" },
+      { cmd: "git push origin --delete old-branch", patternIndex: 1, label: "git push --delete" },
+      { cmd: "git push origin :old-branch", patternIndex: 2, label: "git push refspec delete" },
+      { cmd: "npm publish --access public", patternIndex: 3, label: "npm publish" },
+      { cmd: "kubectl delete pod my-pod", patternIndex: 4, label: "kubectl delete" },
+      { cmd: "terraform destroy -auto-approve", patternIndex: 5, label: "terraform destroy" },
+      { cmd: "sudo apt-get install jq", patternIndex: 6, label: "sudo" },
+      { cmd: "chmod -R 777 ./public", patternIndex: 7, label: "chmod -R 777" },
+      { cmd: "rm -rf /tmp/foo", patternIndex: 8, label: "rm -rf /" },
+      { cmd: "rm -rf ~/projects", patternIndex: 8, label: "rm -rf ~" },
+      { cmd: "rm -rf $HOME/data", patternIndex: 8, label: "rm -rf $HOME" },
+      { cmd: "rm -rf ../sibling", patternIndex: 8, label: "rm -rf .." },
+      { cmd: "rm -fr /var/log", patternIndex: 9, label: "rm -fr /" },
+      { cmd: "rm -r -f /tmp/foo", patternIndex: 10, label: "rm -r -f /" },
+      { cmd: "rm --recursive --force /tmp/foo", patternIndex: 10, label: "rm --recursive --force /" },
+      { cmd: "rm -f -r /tmp/foo", patternIndex: 11, label: "rm -f -r /" },
+      { cmd: "rm --force --recursive /tmp/foo", patternIndex: 11, label: "rm --force --recursive /" },
     ];
 
-    expect(AUTO_REQUIRE_HUMAN_PATTERNS.length).toBe(11);
+    expect(AUTO_REQUIRE_HUMAN_PATTERNS.length).toBe(12);
     const covered = new Set(samples.map((s) => s.patternIndex));
     expect(covered.size).toBe(AUTO_REQUIRE_HUMAN_PATTERNS.length);
 
@@ -1014,7 +1018,7 @@ describe("v0.4.0 auto mode & AUTO_REQUIRE_HUMAN_PATTERNS", () => {
       { workspaceRoot: WORKSPACE },
     );
     expect(noTitleSudo.decision).toBe("ask");
-    expect(noTitleSudo.matchedPattern).toBe(AUTO_REQUIRE_HUMAN_PATTERNS[5]);
+    expect(noTitleSudo.matchedPattern).toBe(AUTO_REQUIRE_HUMAN_PATTERNS[6]);
 
     // Quote evasion cannot bypass AUTO_REQUIRE_HUMAN_PATTERNS.
     const evadedCases = [

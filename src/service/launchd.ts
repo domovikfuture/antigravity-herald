@@ -43,6 +43,10 @@ export interface LaunchdPlistOptions extends LaunchdPlistBaseOptions {
   bunPath?: string;
   /** Absolute path of the CLI script (src/cli.ts) (source install). */
   cliScriptPath?: string;
+  /** Optional launchd AssociatedBundleIdentifiers (set when using Herald.app launcher). */
+  associatedBundleIdentifier?: string;
+  /** Optional launchd ProcessType; defaults to "Background" when omitted. */
+  processType?: "Background" | "Interactive" | "Standard";
 }
 
 export interface LaunchctlResult {
@@ -89,6 +93,29 @@ function escapeXml(value: string): string {
     .replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;")
     .replace(/'/g, "&apos;");
+}
+
+/** Unescapes the five XML entities produced by `escapeXml`. */
+function unescapeXml(value: string): string {
+  return value
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&amp;/g, "&");
+}
+
+/** Extracts `<string>` entries from a launchd plist's `ProgramArguments` array. */
+export function parseLaunchdProgramArguments(xml: string): string[] {
+  const match = /<key>\s*ProgramArguments\s*<\/key>\s*<array>([\s\S]*?)<\/array>/i.exec(xml);
+  if (match === null || match[1] === undefined) return [];
+  const out: string[] = [];
+  const itemRe = /<string>([\s\S]*?)<\/string>/gi;
+  let item: RegExpExecArray | null;
+  while ((item = itemRe.exec(match[1])) !== null) {
+    out.push(unescapeXml(item[1] ?? ""));
+  }
+  return out;
 }
 
 /**
@@ -161,8 +188,14 @@ export function renderLaunchdPlist(opts: LaunchdPlistOptions): string {
     `  <true/>`,
     `  <key>RunAtLoad</key>`,
     `  <true/>`,
+    ...(opts.associatedBundleIdentifier !== undefined && opts.associatedBundleIdentifier.length > 0
+      ? [
+          `  <key>AssociatedBundleIdentifiers</key>`,
+          `  <string>${escapeXml(opts.associatedBundleIdentifier)}</string>`,
+        ]
+      : []),
     `  <key>ProcessType</key>`,
-    `  <string>Background</string>`,
+    `  <string>${escapeXml(opts.processType ?? "Background")}</string>`,
     `  <key>ThrottleInterval</key>`,
     `  <integer>5</integer>`,
     `  <key>StandardOutPath</key>`,

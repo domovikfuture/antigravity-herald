@@ -4,7 +4,54 @@
 // shapes end with `daemon --home <hub home>`, so the launchd plist (and the
 // systemd unit) take one ServiceCommand instead of a bun path plus a CLI path.
 
+import { existsSync, realpathSync } from "node:fs";
+import * as path from "node:path";
 import { detectStandalone } from "../paths";
+
+const HOMEBREW_CELLAR_RE = /^(.+)\/Cellar\/([^/]+)\/[^/]+\/bin\/([^/]+)$/;
+
+/**
+ * Resolves a versioned Homebrew Cellar binary path (e.g.
+ * `/opt/homebrew/Cellar/herald/0.9.2/bin/herald`) to its upgrade-safe symlink
+ * (`/opt/homebrew/bin/herald`, falling back to `/opt/homebrew/opt/herald/bin/herald`).
+ * Non-Cellar paths pass through unchanged.
+ */
+export function resolveStableExecutablePath(
+  execPath: string,
+  opts?: { exists?: (p: string) => boolean; realpath?: (p: string) => string },
+): string {
+  const match = HOMEBREW_CELLAR_RE.exec(execPath);
+  if (match === null) return execPath;
+  const [, prefix, formula, binName] = match;
+  if (prefix === undefined || formula === undefined || binName === undefined) return execPath;
+  const exists = opts?.exists ?? existsSync;
+  const realpath = opts?.realpath ?? realpathSync;
+  const candidates = [
+    path.posix.join(prefix, "bin", binName),
+    path.posix.join(prefix, "opt", formula, "bin", binName),
+  ];
+  let execReal: string | null = null;
+  try {
+    execReal = realpath(execPath);
+  } catch {
+    execReal = null;
+  }
+  for (const candidate of candidates) {
+    if (!exists(candidate)) continue;
+    if (execReal === null) return candidate;
+    try {
+      if (realpath(candidate) === execReal) return candidate;
+    } catch {
+      // Candidate exists but realpath failed (e.g. stubbed fs or race); keep checking.
+    }
+  }
+  return execPath;
+}
+
+/** True when a path pins a versioned Homebrew Cellar binary (`.../Cellar/<formula>/<ver>/bin/<bin>`). */
+export function isStaleCellarPath(programPath: string): boolean {
+  return HOMEBREW_CELLAR_RE.test(programPath);
+}
 
 export interface ServiceCommand {
   /** Executable the service manager starts: the Bun runtime or the `herald` binary. */
@@ -48,14 +95,14 @@ export function serviceStateName(state: { installed: boolean | null; loaded: boo
   return state.running ? "running" : "loaded-not-running";
 }
 
-/** Source install: `<bunPath> run <cliPath> daemon --home <hubHomeDir>`. */
+/** Source install: `<stableBunPath> run <cliPath> daemon --home <hubHomeDir>`. */
 export function sourceServiceCommand(bunPath: string, cliPath: string, hubHomeDir: string): ServiceCommand {
-  return { program: bunPath, args: ["run", cliPath, "daemon", "--home", hubHomeDir] };
+  return { program: resolveStableExecutablePath(bunPath), args: ["run", cliPath, "daemon", "--home", hubHomeDir] };
 }
 
-/** Standalone executable: `<execPath> daemon --home <hubHomeDir>`. */
+/** Standalone executable: `<stableExecPath> daemon --home <hubHomeDir>`. */
 export function standaloneServiceCommand(execPath: string, hubHomeDir: string): ServiceCommand {
-  return { program: execPath, args: ["daemon", "--home", hubHomeDir] };
+  return { program: resolveStableExecutablePath(execPath), args: ["daemon", "--home", hubHomeDir] };
 }
 
 /**
