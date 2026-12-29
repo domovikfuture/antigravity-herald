@@ -5,20 +5,32 @@
     typeof window.matchMedia === "function" &&
     window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
+  // Pause SMIL animations inside inline SVGs when reduced motion is requested
+  var patchbaySvg = document.getElementById("patchbay-svg");
+  var tccSvg = document.getElementById("tcc-svg");
+  if (REDUCED_MOTION) {
+    if (patchbaySvg && typeof patchbaySvg.pauseAnimations === "function") patchbaySvg.pauseAnimations();
+    if (tccSvg && typeof tccSvg.pauseAnimations === "function") tccSvg.pauseAnimations();
+  }
+
   // -------------------------------------------------------------------------
-  // Theme toggle
+  // Theme toggle (syncs particle canvas palette too)
   // -------------------------------------------------------------------------
   var THEME_KEY = "herald-site-theme";
   var root = document.documentElement;
   var themeBtn = document.getElementById("theme-toggle");
+  var themeMeta = document.querySelector('meta[name="theme-color"]');
+  var redrawStaticCanvas = null;
 
   function applyTheme(next) {
     var theme = next === "light" ? "light" : "dark";
     root.setAttribute("data-theme", theme);
     if (themeBtn) themeBtn.textContent = theme === "dark" ? "Light" : "Dark";
+    if (themeMeta) themeMeta.setAttribute("content", theme === "light" ? "#f6f8fd" : "#070912");
     try {
       localStorage.setItem(THEME_KEY, theme);
     } catch (_) {}
+    if (REDUCED_MOTION && typeof redrawStaticCanvas === "function") redrawStaticCanvas();
   }
 
   try {
@@ -34,20 +46,76 @@
   }
 
   // -------------------------------------------------------------------------
-  // Single centralized scroll clock (progress hairline + 5-step pipeline)
+  // Pointer-tracking spotlight sheen across cards & frames
+  // -------------------------------------------------------------------------
+  var spotlights = document.querySelectorAll(".spotlight-surface");
+  if (!REDUCED_MOTION && typeof window.matchMedia === "function" && window.matchMedia("(hover: hover) and (pointer: fine)").matches) {
+    for (var sp = 0; sp < spotlights.length; sp += 1) {
+      spotlights[sp].addEventListener("pointermove", function (ev) {
+        var el = ev.currentTarget;
+        var rect = el.getBoundingClientRect();
+        el.style.setProperty("--mx", (ev.clientX - rect.left).toFixed(1) + "px");
+        el.style.setProperty("--my", (ev.clientY - rect.top).toFixed(1) + "px");
+      }, { passive: true });
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Choreographed section reveals (visible immediately on reduced motion / no JS)
+  // -------------------------------------------------------------------------
+  var revealTargets = document.querySelectorAll(".reveal-target");
+  var revealObserver = null;
+  if (!REDUCED_MOTION && typeof window.IntersectionObserver === "function") {
+    revealObserver = new IntersectionObserver(function (entries) {
+      for (var i = 0; i < entries.length; i += 1) {
+        if (entries[i].isIntersecting) {
+          entries[i].target.classList.add("is-visible");
+          revealObserver.unobserve(entries[i].target);
+        }
+      }
+    }, { threshold: 0.08, rootMargin: "0px 0px -40px 0px" });
+
+    for (var r = 0; r < revealTargets.length; r += 1) {
+      var rect = revealTargets[r].getBoundingClientRect();
+      revealTargets[r].classList.add("reveal-ready");
+      if (rect.top < (window.innerHeight || 800)) {
+        revealTargets[r].classList.add("is-visible");
+      } else {
+        revealObserver.observe(revealTargets[r]);
+      }
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Single centralized scroll clock (hairline + pipeline + particle morphing)
   // -------------------------------------------------------------------------
   var progressEl = document.getElementById("scroll-progress");
   var pipelineEl = document.getElementById("pipeline-grid");
   var pipelineFill = document.getElementById("pipeline-rail-fill");
   var pipelineSteps = document.querySelectorAll("[data-pipe-step]");
   var scrollTicking = false;
+  var scrollRatio = 0;
+
+  function revealVisibleSections() {
+    var vh = window.innerHeight || 800;
+    for (var i = 0; i < revealTargets.length; i += 1) {
+      var target = revealTargets[i];
+      if (!target.classList.contains("reveal-ready") || target.classList.contains("is-visible")) continue;
+      var r = target.getBoundingClientRect();
+      if (r.top < vh * 0.96) {
+        target.classList.add("is-visible");
+        if (revealObserver) revealObserver.unobserve(target);
+      }
+    }
+  }
 
   function updateScrollDriven() {
     scrollTicking = false;
     var docHeight = document.documentElement.scrollHeight - window.innerHeight;
-    var ratio = docHeight > 0 ? Math.min(1, Math.max(0, window.scrollY / docHeight)) : 0;
+    scrollRatio = docHeight > 0 ? Math.min(1, Math.max(0, window.scrollY / docHeight)) : 0;
+    revealVisibleSections();
     if (progressEl) {
-      progressEl.style.transform = "scaleX(" + ratio.toFixed(4) + ")";
+      progressEl.style.transform = "scaleX(" + scrollRatio.toFixed(4) + ")";
     }
     if (pipelineEl && pipelineSteps.length > 0) {
       var rect = pipelineEl.getBoundingClientRect();
@@ -63,6 +131,9 @@
         pipelineSteps[i].classList.toggle("active", i <= activeIdx);
       }
     }
+    if (REDUCED_MOTION && typeof redrawStaticCanvas === "function") {
+      redrawStaticCanvas();
+    }
   }
 
   function requestScrollUpdate() {
@@ -75,7 +146,7 @@
   window.addEventListener("resize", requestScrollUpdate, { passive: true });
   updateScrollDriven();
 
-  // Subtle pointer-reactive aura in the Hero
+  // Pointer-reactive aura in the Hero
   var heroEl = document.getElementById("hero");
   if (heroEl && !REDUCED_MOTION) {
     heroEl.addEventListener("pointermove", function (ev) {
@@ -85,6 +156,286 @@
       heroEl.style.setProperty("--px", px);
       heroEl.style.setProperty("--py", py);
     }, { passive: true });
+  }
+
+  // -------------------------------------------------------------------------
+  // Full-bleed scroll-morphing Particle Constellation (SHELEG_DESIGN.md §4–§5)
+  // -------------------------------------------------------------------------
+  var canvas = document.getElementById("ambient-canvas");
+  if (canvas && canvas.getContext) {
+    var ctx = canvas.getContext("2d");
+    var pointerX = -9999;
+    var pointerY = -9999;
+    var cw = 1280;
+    var ch = 800;
+    var rafId = null;
+
+    function mulberry32(seed) {
+      var a = seed >>> 0;
+      return function () {
+        a |= 0;
+        a = (a + 0x6d2b79f5) | 0;
+        var t = Math.imul(a ^ (a >>> 15), 1 | a);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+      };
+    }
+
+    var rng = mulberry32(0x48455241);
+    var MAX_PARTICLES = 68;
+    var particles = [];
+    for (var pi = 0; pi < MAX_PARTICLES; pi += 1) {
+      particles.push({
+        idx: pi,
+        angle: rng() * Math.PI * 2,
+        radiusFactor: 0.18 + rng() * 0.36,
+        orbitSpeed: (rng() - 0.5) * 0.18,
+        driftX: rng(),
+        driftY: rng(),
+        arcSign: rng() < 0.5 ? -1 : 1,
+        size: 1.5 + rng() * 2.1,
+        colorIdx: pi % 4,
+        phase: rng() * Math.PI * 2
+      });
+    }
+
+    function paletteForTheme() {
+      if (root.getAttribute("data-theme") === "light") {
+        return ["13, 148, 136", "2, 132, 199", "124, 58, 237", "234, 88, 12"];
+      }
+      return ["0, 229, 204", "56, 189, 248", "167, 139, 250", "255, 123, 84"];
+    }
+
+    function resizeCanvas() {
+      var dpr = Math.min(2, window.devicePixelRatio || 1);
+      cw = window.innerWidth || 1280;
+      ch = window.innerHeight || 800;
+      canvas.width = Math.floor(cw * dpr);
+      canvas.height = Math.floor(ch * dpr);
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    }
+
+    function sceneTarget(p, sceneIdx, timeSec, count) {
+      var norm = p.idx / Math.max(1, count - 1);
+      if (sceneIdx === 0) {
+        // Hero: orbital constellation framing split layout
+        var a = p.angle + timeSec * p.orbitSpeed;
+        var rx = Math.min(cw, 1180) * p.radiusFactor;
+        var ry = ch * (0.2 + (p.radiusFactor * 0.75));
+        return {
+          x: cw * 0.5 + Math.cos(a) * rx,
+          y: ch * 0.46 + Math.sin(a) * ry,
+          alpha: 0.72
+        };
+      }
+      if (sceneIdx === 1) {
+        // Patchbay & Bento: engineered lattice with gentle shimmer
+        var cols = cw < 720 ? 5 : 10;
+        var rows = Math.ceil(count / cols);
+        var col = p.idx % cols;
+        var row = Math.floor(p.idx / cols);
+        return {
+          x: cw * 0.08 + (col / Math.max(1, cols - 1)) * cw * 0.84,
+          y: ch * 0.14 + (row / Math.max(1, rows - 1)) * ch * 0.72 + Math.sin(timeSec * 0.9 + col * 0.6) * 8,
+          alpha: 0.42
+        };
+      }
+      if (sceneIdx === 2) {
+        // Workbench screenshots: quiet peripheral halo so captures stay crisp
+        var edgeAngle = norm * Math.PI * 2 + timeSec * 0.04;
+        return {
+          x: cw * 0.5 + Math.cos(edgeAngle) * cw * 0.46,
+          y: ch * 0.5 + Math.sin(edgeAngle) * ch * 0.44,
+          alpha: 0.28
+        };
+      }
+      if (sceneIdx === 3) {
+        // Workflow pipeline: horizontal flowing stream
+        var sx = ((p.driftX + timeSec * 0.038) % 1) * (cw + 80) - 40;
+        var sy = ch * 0.22 + (norm * ch * 0.56) + Math.sin(timeSec * 1.1 + p.phase) * 18;
+        return { x: sx, y: sy, alpha: 0.52 };
+      }
+      // Install: focused converging beacon
+      var ba = p.angle + timeSec * 0.14;
+      var br = 70 + p.radiusFactor * Math.min(cw, ch) * 0.55;
+      return {
+        x: cw * 0.5 + Math.cos(ba) * br,
+        y: ch * 0.52 + Math.sin(ba) * br * 0.56,
+        alpha: 0.62
+      };
+    }
+
+    function drawFrame(ts) {
+      var timeSec = (ts || 0) * 0.001;
+      ctx.clearRect(0, 0, cw, ch);
+
+      var count = cw < 720 ? 38 : MAX_PARTICLES;
+      var isLight = root.getAttribute("data-theme") === "light";
+      var colors = paletteForTheme();
+
+      var scaled = scrollRatio * 4;
+      var sceneA = Math.min(4, Math.floor(scaled));
+      var sceneB = Math.min(4, sceneA + 1);
+      var localT = scaled - sceneA;
+      // Smooth cubic ease for morphing between scenes
+      var easeT = localT < 0.5
+        ? 4 * localT * localT * localT
+        : 1 - Math.pow(-2 * localT + 2, 3) / 2;
+
+      var positions = [];
+      for (var i = 0; i < count; i += 1) {
+        var p = particles[i];
+        var tA = sceneTarget(p, sceneA, timeSec, count);
+        var tB = sceneTarget(p, sceneB, timeSec, count);
+        var x = tA.x + (tB.x - tA.x) * easeT;
+        var y = tA.y + (tB.y - tA.y) * easeT;
+
+        // Subtle arc-curved redeployment mid-transition
+        var arcBoost = Math.sin(easeT * Math.PI) * 26 * p.arcSign;
+        y += arcBoost;
+
+        // Pointer repulsion inside hero/foreground
+        if (!REDUCED_MOTION) {
+          var dx = x - pointerX;
+          var dy = y - pointerY;
+          var distSq = dx * dx + dy * dy;
+          if (distSq < 22500 && distSq > 4) {
+            var dist = Math.sqrt(distSq);
+            var push = (1 - dist / 150) * 24;
+            x += (dx / dist) * push;
+            y += (dy / dist) * push;
+          }
+        }
+
+        var alpha = (tA.alpha + (tB.alpha - tA.alpha) * easeT) * (isLight ? 0.55 : 0.85);
+        positions.push({ x: x, y: y, alpha: alpha, p: p });
+      }
+
+      // Draw luminous filaments between nearby particles
+      var maxLinkDist = cw < 720 ? 110 : 148;
+      var maxLinkDistSq = maxLinkDist * maxLinkDist;
+      ctx.lineWidth = 1;
+      for (var a = 0; a < positions.length; a += 1) {
+        for (var b = a + 1; b < positions.length; b += 1) {
+          var pa = positions[a];
+          var pb = positions[b];
+          var lx = pa.x - pb.x;
+          var ly = pa.y - pb.y;
+          var lsq = lx * lx + ly * ly;
+          if (lsq < maxLinkDistSq) {
+            var strength = (1 - Math.sqrt(lsq) / maxLinkDist) * Math.min(pa.alpha, pb.alpha) * (isLight ? 0.24 : 0.28);
+            ctx.strokeStyle = "rgba(" + colors[pa.p.colorIdx] + ", " + strength.toFixed(3) + ")";
+            ctx.beginPath();
+            ctx.moveTo(pa.x, pa.y);
+            ctx.lineTo(pb.x, pb.y);
+            ctx.stroke();
+          }
+        }
+      }
+
+      // Draw particles with soft outer halo
+      for (var d = 0; d < positions.length; d += 1) {
+        var item = positions[d];
+        var rgb = colors[item.p.colorIdx];
+        ctx.fillStyle = "rgba(" + rgb + ", " + (item.alpha * 0.24).toFixed(3) + ")";
+        ctx.beginPath();
+        ctx.arc(item.x, item.y, item.p.size * 2.8, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.fillStyle = "rgba(" + rgb + ", " + Math.min(1, item.alpha).toFixed(3) + ")";
+        ctx.beginPath();
+        ctx.arc(item.x, item.y, item.p.size, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    function loop(ts) {
+      if (document.hidden || REDUCED_MOTION) {
+        rafId = null;
+        return;
+      }
+      drawFrame(ts);
+      rafId = window.requestAnimationFrame(loop);
+    }
+
+    redrawStaticCanvas = function () {
+      drawFrame(0);
+    };
+
+    function onResizeCanvas() {
+      resizeCanvas();
+      if (REDUCED_MOTION) drawFrame(0);
+    }
+
+    resizeCanvas();
+    drawFrame(0);
+
+    function syncSvgPause(paused) {
+      if (paused) {
+        if (patchbaySvg && typeof patchbaySvg.pauseAnimations === "function") patchbaySvg.pauseAnimations();
+        if (tccSvg && typeof tccSvg.pauseAnimations === "function") tccSvg.pauseAnimations();
+      } else {
+        if (patchbaySvg && typeof patchbaySvg.unpauseAnimations === "function") patchbaySvg.unpauseAnimations();
+        if (tccSvg && typeof tccSvg.unpauseAnimations === "function") tccSvg.unpauseAnimations();
+      }
+    }
+
+    if (!REDUCED_MOTION) {
+      window.addEventListener("pointermove", function (ev) {
+        pointerX = ev.clientX;
+        pointerY = ev.clientY;
+      }, { passive: true });
+      window.addEventListener("resize", onResizeCanvas, { passive: true });
+      document.addEventListener("visibilitychange", function () {
+        if (document.hidden) {
+          syncSvgPause(true);
+          if (rafId !== null) {
+            window.cancelAnimationFrame(rafId);
+            rafId = null;
+          }
+        } else {
+          syncSvgPause(false);
+          if (rafId === null) {
+            rafId = window.requestAnimationFrame(loop);
+          }
+        }
+      });
+      rafId = window.requestAnimationFrame(loop);
+    } else {
+      window.addEventListener("resize", onResizeCanvas, { passive: true });
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Patchbay live topology mode filter
+  // -------------------------------------------------------------------------
+  var pbBtns = document.querySelectorAll("[data-pb-mode]");
+  var pbStatus = document.getElementById("patchbay-status");
+  var pbFlowEls = patchbaySvg ? patchbaySvg.querySelectorAll("[data-flows]") : [];
+  var PB_LABELS = {
+    all: "4 surfaces · 3 worktrees · read-only judge active",
+    wave: "Parallel wave · TUI/PWA/MCP → 3 worktrees → read-only judge",
+    voice: "Voice → PR · Telegram offline Whisper → parallel worktrees → PR",
+    approval: "Approval gate · judge retry / human approval loop back to daemon"
+  };
+
+  for (var pbi = 0; pbi < pbBtns.length; pbi += 1) {
+    pbBtns[pbi].addEventListener("click", function (ev) {
+      var mode = ev.currentTarget.getAttribute("data-pb-mode") || "all";
+      for (var q = 0; q < pbBtns.length; q += 1) {
+        var active = pbBtns[q].getAttribute("data-pb-mode") === mode;
+        pbBtns[q].classList.toggle("active", active);
+        pbBtns[q].setAttribute("aria-pressed", active ? "true" : "false");
+      }
+      for (var f = 0; f < pbFlowEls.length; f += 1) {
+        var flows = (pbFlowEls[f].getAttribute("data-flows") || "").split(/\s+/);
+        pbFlowEls[f].classList.toggle("pb-dimmed", mode !== "all" && flows.indexOf(mode) === -1);
+      }
+      if (pbStatus) {
+        var spans = pbStatus.getElementsByTagName("span");
+        if (spans.length > 1) spans[1].textContent = PB_LABELS[mode] || PB_LABELS.all;
+      }
+    });
   }
 
   // -------------------------------------------------------------------------
@@ -138,7 +489,7 @@
       ],
       steps: [
         { ts: "00:01", tag: "INFO", cls: "info", msg: "git rebase origin/master inside .worktrees/t_f91a", states: { a: "running", b: "queued", c: "queued" }, activeEdges: [] },
-        { ts: "00:08", tag: "OK", cls: "ok", msg: "Conflicts resolved cleanly · bun test 2048/2048 pass", states: { a: "done", b: "waiting", c: "queued" }, activeEdges: ["a->b"], pauseForApproval: true }
+        { ts: "00:08", tag: "OK", cls: "ok", msg: "Conflicts resolved cleanly · bun test 2049/2049 pass", states: { a: "done", b: "waiting", c: "queued" }, activeEdges: ["a->b"], pauseForApproval: true }
       ],
       onApprove: [
         { ts: "00:19", tag: "OK", cls: "ok", msg: "Human approved once -> git push --force-with-lease", states: { a: "done", b: "done", c: "running" }, activeEdges: ["b->c"] },
@@ -212,8 +563,18 @@
       rect.setAttribute("y", String(n.y));
       rect.setAttribute("width", String(n.w));
       rect.setAttribute("height", String(n.h));
-      rect.setAttribute("rx", "8");
+      rect.setAttribute("rx", "9");
       g.appendChild(rect);
+
+      if (st === "running") {
+        var pulse = document.createElementNS(SVG_NS, "circle");
+        pulse.setAttribute("cx", String(n.x + n.w - 13));
+        pulse.setAttribute("cy", String(n.y + 13));
+        pulse.setAttribute("r", "3.5");
+        pulse.setAttribute("fill", "#00e5cc");
+        pulse.setAttribute("class", "dag-pulse-dot");
+        g.appendChild(pulse);
+      }
 
       var t1 = document.createElementNS(SVG_NS, "text");
       t1.setAttribute("x", String(n.x + 11));
@@ -315,7 +676,7 @@
     simDenyBtn.addEventListener("click", function () {
       var sc = SIM_SCENARIOS.approval;
       if (simApprovalCard) simApprovalCard.hidden = true;
-      playSteps(sc, sc.onDeny, 0, sc.steps.length + 1, sc.steps.length);
+      playSteps(sc, sc.onDeny, 0, sc.steps.length + sc.onApprove.length, sc.steps.length);
     });
   }
   startScenario("wave");
@@ -462,6 +823,8 @@
     voiceBtn.addEventListener("click", function () {
       if (voiceRunning) return;
       voiceRunning = true;
+      voiceBtn.disabled = true;
+      voiceBtn.setAttribute("aria-busy", "true");
       voiceBtn.textContent = "Playing…";
       waveform.classList.add("playing");
       if (voiceStage) voiceStage.textContent = "Transcribing locally · mlx_whisper";
@@ -488,13 +851,15 @@
         if (voiceCards[2]) { voiceCards[2].classList.remove("active"); voiceCards[2].classList.add("done"); }
         if (voiceStage) voiceStage.textContent = "Done · PR #483 linked · 0 cloud bytes";
         voiceBtn.textContent = "Play sample";
+        voiceBtn.disabled = false;
+        voiceBtn.removeAttribute("aria-busy");
         voiceRunning = false;
       }, delay * 3.6);
     });
   }
 
   // -------------------------------------------------------------------------
-  // MCP Tool Explorer
+  // MCP Tool Explorer (safe DOM syntax highlighting via textContent)
   // -------------------------------------------------------------------------
   var MCP_SAMPLES = {
     task_create: {
@@ -522,6 +887,45 @@
   var mcpBtns = document.querySelectorAll("[data-mcp-tool]");
   var mcpOut = document.getElementById("mcp-json-out");
 
+  function appendHighlightedLine(parent, line) {
+    if (line.indexOf("//") === 0) {
+      var c = document.createElement("span");
+      c.className = "syn-comment";
+      c.textContent = line;
+      parent.appendChild(c);
+      parent.appendChild(document.createTextNode("\n"));
+      return;
+    }
+    var tokenRe = /("(?:\\.|[^"\\])*")(\s*:)?|\b(true|false|null)\b|(-?\d+(?:\.\d+)?)/g;
+    var lastIndex = 0;
+    var match;
+    while ((match = tokenRe.exec(line)) !== null) {
+      if (match.index > lastIndex) {
+        parent.appendChild(document.createTextNode(line.slice(lastIndex, match.index)));
+      }
+      var span = document.createElement("span");
+      if (match[1] !== undefined) {
+        span.className = match[2] ? "syn-key" : "syn-str";
+        span.textContent = match[1];
+        parent.appendChild(span);
+        if (match[2]) parent.appendChild(document.createTextNode(match[2]));
+      } else if (match[3] !== undefined) {
+        span.className = "syn-bool";
+        span.textContent = match[3];
+        parent.appendChild(span);
+      } else if (match[4] !== undefined) {
+        span.className = "syn-num";
+        span.textContent = match[4];
+        parent.appendChild(span);
+      }
+      lastIndex = tokenRe.lastIndex;
+    }
+    if (lastIndex < line.length) {
+      parent.appendChild(document.createTextNode(line.slice(lastIndex)));
+    }
+    parent.appendChild(document.createTextNode("\n"));
+  }
+
   function showMcpTool(key) {
     var data = MCP_SAMPLES[key];
     if (!data || !mcpOut) return;
@@ -530,11 +934,16 @@
       mcpBtns[i].classList.toggle("active", active);
       mcpBtns[i].setAttribute("aria-selected", active ? "true" : "false");
     }
-    mcpOut.textContent =
+    var text =
       "// -> request\n" +
       JSON.stringify(data.req, null, 2) +
       "\n\n// <- response\n" +
       JSON.stringify(data.res, null, 2);
+    clearEl(mcpOut);
+    var lines = text.split("\n");
+    for (var li = 0; li < lines.length; li += 1) {
+      appendHighlightedLine(mcpOut, lines[li]);
+    }
   }
 
   for (var mt = 0; mt < mcpBtns.length; mt += 1) {
@@ -550,6 +959,7 @@
   var pruneBtn = document.getElementById("prune-demo-btn");
   var gcS1 = document.getElementById("gc-s1");
   var gcS2 = document.getElementById("gc-s2");
+  var gcFill = document.getElementById("gc-meter-fill");
   var gcSummary = document.getElementById("gc-summary");
   var pruned = false;
 
@@ -559,11 +969,13 @@
       if (pruned) {
         if (gcS1) { gcS1.textContent = "pruned · diff saved"; gcS1.classList.add("gc-pruned"); }
         if (gcS2) { gcS2.textContent = "pruned · diff saved"; gcS2.classList.add("gc-pruned"); }
+        if (gcFill) gcFill.classList.add("pruned");
         if (gcSummary) gcSummary.textContent = "Reclaimed 4.2 GB · both diffs & commits remain viewable in Task Drawer";
         pruneBtn.textContent = "Reset demo";
       } else {
         if (gcS1) { gcS1.textContent = "1.8 GB"; gcS1.classList.remove("gc-pruned"); }
         if (gcS2) { gcS2.textContent = "2.4 GB"; gcS2.classList.remove("gc-pruned"); }
+        if (gcFill) gcFill.classList.remove("pruned");
         if (gcSummary) gcSummary.textContent = "4.2 GB reclaimable · diff snapshots saved in SQLite before removal";
         pruneBtn.textContent = "Simulate prune";
       }

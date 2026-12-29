@@ -29,7 +29,10 @@ describe("static product website (GitHub Pages)", () => {
     expect(html).not.toMatch(/\/Users\/(?!your-user)[A-Za-z0-9._-]+/);
 
     for (const id of [
+      'id="ambient-canvas"',
       'id="hero-sim"',
+      'id="architecture"',
+      'id="patchbay-svg"',
       'id="guardrails-input"',
       'id="voice-demo"',
       'id="mcp-explorer"',
@@ -37,6 +40,8 @@ describe("static product website (GitHub Pages)", () => {
     ]) {
       expect(html).toContain(id);
     }
+
+    expect(html).toContain("<animateMotion");
 
     const ldMatch = html.match(/<script type="application\/ld\+json">([\s\S]*?)<\/script>/);
     expect(ldMatch).not.toBeNull();
@@ -65,10 +70,11 @@ describe("static product website (GitHub Pages)", () => {
     expect(css).toContain('data-theme="light"');
   });
 
-  test("app.js parses cleanly, avoids innerHTML, and has zero external CDN URLs", () => {
+  test("app.js parses cleanly, avoids innerHTML, pauses SMIL on reduced motion, and has zero external CDN URLs", () => {
     const js = readFileSync(path.join(SITE_DIR, "app.js"), "utf8");
     expect(() => new Function(js)).not.toThrow();
     expect(js).not.toContain("innerHTML");
+    expect(js).toContain("pauseAnimations");
     expect(js).not.toMatch(/https?:\/\/(?!127\.0\.0\.1|www\.w3\.org\/2000\/svg)/);
   });
 });

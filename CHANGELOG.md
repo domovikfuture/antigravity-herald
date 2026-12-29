@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.5] — 2026-12-29
+
+Vibrant aurora & prismatic website upgrade with a scroll-morphing particle constellation canvas, live Patchbay architecture schematic with SMIL traveling light packets, pointer-tracking spotlights, safe DOM syntax highlighting, and tightened WCAG AA contrast.
+
+### Added
+
+- **Scroll-morphing particle constellation canvas (`website/index.html`, `website/app.js`, `website/styles.css`)**: deterministic seeded `mulberry32` 2D canvas (`#ambient-canvas`) transitioning smoothly across 5 scroll formations (orbital constellation → lattice → dimmed screenshot halo → flowing stream → beacon) with pointer repulsion, DPR capped at 2, `visibilitychange` pause, and single static frame under `prefers-reduced-motion`.
+- **Live Patchbay architecture schematic (`#architecture`, `#patchbay-svg`)**: full-width topology diagram linking `Terminal TUI`, `Web PWA`, `Telegram Voice`, and `IDE MCP` through the glowing `Herald Daemon` hub to parallel worktrees, read-only judge, and PR/auto-prune delivery, with multi-hue SMIL `<animateMotion>` signal packets and interactive flow filters (`All Signals`, `Parallel Wave`, `Voice → PR`, `Approval Gate`). SMIL animations pause on `prefers-reduced-motion` and hidden tabs.
+
+### Changed
+
+- **Aurora dark & prismatic light themes + kinetic polish (`website/styles.css`, `website/app.js`)**: upgraded to a luminous cyan/sky/violet/coral palette on obsidian-indigo (`#070912`) with drifting ambient aurora layers (`0%`/`100%` identical keyframes), pointer-tracking spotlight sheens, GPU-composited waveform animation (`scaleY`), safe DOM-based JSON syntax highlighting in MCP Tool Explorer (zero `innerHTML`), scroll-reveal anchor safety, live `<meta name="theme-color">` sync, and tightened light-mode WCAG AA contrast (`#047857`, `#0f766e`, `#92400e`, `#475569`).
+- **Website tests (`test/website.test.ts`)**: added assertions for `#ambient-canvas`, `#architecture`, `#patchbay-svg`, `<animateMotion`, and `pauseAnimations` reduced-motion handling.
+
 ## [0.9.4] — 2026-12-29
 
 Interactive product website redesign with a live SVG Wave DAG simulator, Guardrails Sandbox, Voice → Wave demo, MCP Tool Explorer, macOS `Herald.app` architecture & Worktree GC visualizer, and updated example config guardrails.

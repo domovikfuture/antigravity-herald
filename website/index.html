@@ -7,7 +7,7 @@
   <meta name="description" content="Run Antigravity ACP coding agents in parallel inside isolated git worktrees with an independent read-only judge, human-approved guardrails, local voice control, MCP server mode, and an embedded mobile PWA." />
   <link rel="canonical" href="https://domovikfuture.github.io/antigravity-herald/" />
   <link rel="icon" type="image/svg+xml" href="assets/icon.svg" />
-  <meta name="theme-color" content="#0b0e14" />
+  <meta name="theme-color" content="#070912" />
 
   <meta property="og:type" content="website" />
   <meta property="og:title" content="herald — Local-first orchestrator for Antigravity ACP agents" />
@@ -31,7 +31,7 @@
     "license": "https://opensource.org/licenses/MIT",
     "url": "https://domovikfuture.github.io/antigravity-herald/",
     "downloadUrl": "https://www.npmjs.com/package/antigravity-herald",
-    "softwareVersion": "0.9.4",
+    "softwareVersion": "0.9.5",
     "description": "Local-first daemon, Kanban workbench, Telegram bot, and stdio MCP server orchestrating Antigravity ACP coding agents in parallel inside isolated git worktrees."
   }
   </script>
@@ -39,6 +39,16 @@
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
+  <!-- Ambient aurora light layers (slow clock 9s–13s, identical 0%/100% keyframes) -->
+  <div class="aurora-field" aria-hidden="true">
+    <span class="aurora-orb aurora-orb-cyan"></span>
+    <span class="aurora-orb aurora-orb-violet"></span>
+    <span class="aurora-orb aurora-orb-coral"></span>
+  </div>
+
+  <!-- Scroll-morphing particle constellation canvas (SHELEG_DESIGN.md §4–§5) -->
+  <canvas id="ambient-canvas" class="ambient-canvas" aria-hidden="true"></canvas>
+
   <div class="scroll-progress" id="scroll-progress" aria-hidden="true"></div>
 
   <header class="topbar">
@@ -46,10 +56,11 @@
       <a class="brand" href="#top" aria-label="herald home">
         <img class="brand-mark" src="assets/icon.svg" alt="" width="22" height="22" />
         <span>herald</span>
-        <span class="brand-pill mono">v0.9.4</span>
+        <span class="brand-pill mono">v0.9.5</span>
       </a>
       <nav class="nav-links" aria-label="Primary">
         <a href="#hero-sim">Live Demo</a>
+        <a href="#architecture">Architecture</a>
         <a href="#interactive">Interactive</a>
         <a href="#workbench">Workbench</a>
         <a href="#how-it-works">Workflow</a>
@@ -63,20 +74,20 @@
     </div>
   </header>
 
-  <main id="top">
+  <main id="top" class="page-content">
     <!-- Asymmetric Split Hero -->
     <section class="hero" id="hero">
       <div class="hero-backdrop" aria-hidden="true"></div>
       <div class="container hero-grid">
         <div class="hero-copy">
           <div class="hero-badge-row">
-            <a class="badge badge-accent mono" href="https://github.com/domovikfuture/antigravity-herald/releases/tag/v0.9.4" target="_blank" rel="noopener noreferrer">
+            <a class="badge badge-accent mono" href="https://github.com/domovikfuture/antigravity-herald/releases/tag/v0.9.5" target="_blank" rel="noopener noreferrer">
               <span class="dot" aria-hidden="true"></span>
-              <span id="version-badge">v0.9.4</span> · MIT · macOS &amp; Linux
+              <span id="version-badge">v0.9.5</span> · MIT · macOS &amp; Linux
             </a>
           </div>
 
-          <h1>Run coding agents in parallel. Keep every repo local.</h1>
+          <h1>Run coding agents in <span class="hero-gradient-text">parallel.</span> Keep every repo local.</h1>
           <p class="hero-sub">
             A local-first daemon, Kanban workbench, Telegram bot, and stdio MCP server backed by
             <code class="mono">agy acp --stdio</code>. Isolated git worktrees, an independent
@@ -89,13 +100,13 @@
               <code id="hero-cmd">brew install domovikfuture/tap/herald &amp;&amp; herald demo</code>
               <button type="button" class="copy-btn" data-copy-target="hero-cmd">Copy</button>
             </div>
-            <a class="btn hero-github-btn" href="https://github.com/domovikfuture/antigravity-herald" target="_blank" rel="noopener noreferrer">
+            <a class="btn btn-primary hero-github-btn" href="https://github.com/domovikfuture/antigravity-herald" target="_blank" rel="noopener noreferrer">
               View source
             </a>
           </div>
 
           <div class="trust-strip">
-            <span class="trust-item"><strong>2,048+</strong> tests passing</span>
+            <span class="trust-item"><strong class="tabular">2,049+</strong> tests passing</span>
             <span class="trust-item">SQLite + WAL on disk</span>
             <span class="trust-item">No tokens for <code>herald demo</code></span>
             <span class="trust-item">Zero telemetry</span>
@@ -104,7 +115,7 @@
 
         <!-- Live Interactive Hero Simulator -->
         <div class="hero-sim-wrap">
-          <div class="sim-window" id="hero-sim" role="region" aria-label="Interactive Herald simulator">
+          <div class="sim-window spotlight-surface" id="hero-sim" role="region" aria-label="Interactive Herald simulator">
             <div class="sim-chrome">
               <div class="window-dots" aria-hidden="true"><span></span><span></span><span></span></div>
               <span class="mono sim-title" id="sim-status-pill">wave:live · 3 worktrees</span>
@@ -141,7 +152,7 @@
             <div class="sim-log-panel">
               <div class="sim-panel-label mono">
                 <span>stream · worker / judge</span>
-                <span id="sim-progress-label">0 / 4 steps</span>
+                <span id="sim-progress-label" class="tabular">0 / 4 steps</span>
               </div>
               <div class="sim-log mono" id="sim-log" aria-live="polite"></div>
             </div>
@@ -150,18 +161,245 @@
       </div>
     </section>
 
+    <!-- Live Patchbay Architecture Schematic -->
+    <section id="architecture" class="section section-patchbay reveal-target">
+      <div class="container">
+        <div class="section-head">
+          <span class="section-kicker">Live Topology · Patchbay</span>
+          <h2>Watch every signal travel from trigger to PR</h2>
+          <p>Four local surfaces feed one daemon over SQLite WAL and strict guardrails. Each worker runs in its own git worktree before an independent read-only judge signs off.</p>
+        </div>
+
+        <div class="patchbay-frame spotlight-surface" id="patchbay-frame">
+          <div class="patchbay-toolbar">
+            <div class="patchbay-modes" role="group" aria-label="Filter signal paths">
+              <button type="button" class="pb-mode-btn active" data-pb-mode="all" aria-pressed="true">All Signals</button>
+              <button type="button" class="pb-mode-btn" data-pb-mode="wave" aria-pressed="false">Parallel Wave</button>
+              <button type="button" class="pb-mode-btn" data-pb-mode="voice" aria-pressed="false">Voice → PR</button>
+              <button type="button" class="pb-mode-btn" data-pb-mode="approval" aria-pressed="false">Approval Gate</button>
+            </div>
+            <div class="patchbay-status mono" id="patchbay-status" aria-live="polite">
+              <span class="status-pulse" aria-hidden="true"></span>
+              <span>4 surfaces · 3 worktrees · read-only judge active</span>
+            </div>
+          </div>
+
+          <div class="patchbay-canvas-wrap">
+            <svg id="patchbay-svg" class="patchbay-svg" viewBox="0 0 1040 344" role="img" aria-label="Live Herald architecture diagram with surfaces, daemon hub, parallel worktrees, read-only judge, and PR delivery">
+              <defs>
+                <linearGradient id="pb-hub-border" x1="0%" y1="0%" x2="100%" y2="100%">
+                  <stop offset="0%" stop-color="#00e5cc" />
+                  <stop offset="35%" stop-color="#38bdf8" />
+                  <stop offset="70%" stop-color="#8b5cf6" />
+                  <stop offset="100%" stop-color="#ff7b54" />
+                </linearGradient>
+                <linearGradient id="pb-hub-fill" x1="0%" y1="0%" x2="100%" y2="100%">
+                  <stop offset="0%" stop-color="rgba(0, 229, 204, 0.16)" />
+                  <stop offset="55%" stop-color="rgba(139, 92, 246, 0.14)" />
+                  <stop offset="100%" stop-color="rgba(255, 123, 84, 0.10)" />
+                </linearGradient>
+                <filter id="pb-glow" x="-40%" y="-40%" width="180%" height="180%">
+                  <feGaussianBlur stdDeviation="3.2" result="blur" />
+                  <feMerge>
+                    <feMergeNode in="blur" />
+                    <feMergeNode in="SourceGraphic" />
+                  </feMerge>
+                </filter>
+              </defs>
+
+              <!-- Feedback arc lives cleanly above all column frames -->
+              <rect x="492" y="2" width="212" height="22" rx="11" class="pb-feedback-pill" data-flows="all approval" />
+              <text x="598" y="16.5" text-anchor="middle" class="pb-feedback-label" data-flows="all approval">verdict retry / approval gate</text>
+
+              <!-- Column group frames -->
+              <rect x="16" y="76" width="186" height="252" rx="14" class="pb-group" />
+              <text x="32" y="96" class="pb-group-label">SURFACES</text>
+
+              <rect x="520" y="76" width="176" height="252" rx="14" class="pb-group" />
+              <text x="536" y="96" class="pb-group-label">ISOLATED WORKTREES</text>
+
+              <rect x="752" y="76" width="272" height="252" rx="14" class="pb-group" />
+              <text x="768" y="96" class="pb-group-label">VERIFY &amp; SHIP</text>
+
+              <!-- Cords: Surfaces -> Herald Daemon -->
+              <path id="cord-s1" class="pb-cord pb-cord-cyan" data-flows="all wave approval" d="M 186 130 C 236 130, 232 202, 282 202" />
+              <path id="cord-s2" class="pb-cord pb-cord-sky" data-flows="all wave approval" d="M 186 182 C 236 182, 236 202, 282 202" />
+              <path id="cord-s3" class="pb-cord pb-cord-coral" data-flows="all voice" d="M 186 234 C 236 234, 236 202, 282 202" />
+              <path id="cord-s4" class="pb-cord pb-cord-violet" data-flows="all wave" d="M 186 286 C 236 286, 232 202, 282 202" />
+
+              <!-- Cords: Herald Daemon -> Worktrees -->
+              <path id="cord-w1" class="pb-cord pb-cord-cyan" data-flows="all wave voice" d="M 464 202 C 500 202, 502 142, 536 142" />
+              <path id="cord-w2" class="pb-cord pb-cord-violet" data-flows="all wave approval" d="M 464 202 C 500 202, 502 212, 536 212" />
+              <path id="cord-w3" class="pb-cord pb-cord-coral" data-flows="all wave voice" d="M 464 202 C 500 202, 502 282, 536 282" />
+
+              <!-- Cords: Worktrees -> Judge -->
+              <path id="cord-j1" class="pb-cord pb-cord-emerald" data-flows="all wave voice" d="M 680 142 C 722 142, 728 178, 768 178" />
+              <path id="cord-j2" class="pb-cord pb-cord-emerald" data-flows="all wave approval" d="M 680 212 C 722 212, 728 178, 768 178" />
+              <path id="cord-j3" class="pb-cord pb-cord-emerald" data-flows="all wave voice" d="M 680 282 C 722 282, 728 178, 768 178" />
+
+              <!-- Cord: Judge -> PR & Auto-Prune -->
+              <path id="cord-pr" class="pb-cord pb-cord-cyan" data-flows="all wave voice approval" d="M 888 214 L 888 246" />
+
+              <!-- Dashed feedback cord: Judge -> Daemon (retry / human approval) -->
+              <path id="cord-fb" class="pb-cord pb-cord-dashed pb-cord-amber" data-flows="all approval" d="M 888 76 C 888 22, 373 22, 373 144" />
+
+              <!-- SMIL Traveling Light Packets (paused via svg.pauseAnimations() on reduced motion) -->
+              <g class="pb-packets" filter="url(#pb-glow)">
+                <circle r="3.4" fill="#00e5cc" data-flows="all wave approval">
+                  <animateMotion dur="2.6s" repeatCount="indefinite" begin="0s">
+                    <mpath href="#cord-s1" />
+                  </animateMotion>
+                </circle>
+                <circle r="3.2" fill="#38bdf8" data-flows="all wave approval">
+                  <animateMotion dur="2.4s" repeatCount="indefinite" begin="0.5s">
+                    <mpath href="#cord-s2" />
+                  </animateMotion>
+                </circle>
+                <circle r="3.4" fill="#ff7b54" data-flows="all voice">
+                  <animateMotion dur="2.8s" repeatCount="indefinite" begin="0.2s">
+                    <mpath href="#cord-s3" />
+                  </animateMotion>
+                </circle>
+                <circle r="3.2" fill="#a78bfa" data-flows="all wave">
+                  <animateMotion dur="3.1s" repeatCount="indefinite" begin="0.9s">
+                    <mpath href="#cord-s4" />
+                  </animateMotion>
+                </circle>
+
+                <circle r="3.5" fill="#00e5cc" data-flows="all wave voice">
+                  <animateMotion dur="2.3s" repeatCount="indefinite" begin="0.3s">
+                    <mpath href="#cord-w1" />
+                  </animateMotion>
+                </circle>
+                <circle r="3.5" fill="#00e5cc" data-flows="all wave voice">
+                  <animateMotion dur="2.3s" repeatCount="indefinite" begin="1.45s">
+                    <mpath href="#cord-w1" />
+                  </animateMotion>
+                </circle>
+                <circle r="3.5" fill="#a78bfa" data-flows="all wave approval">
+                  <animateMotion dur="2.6s" repeatCount="indefinite" begin="0.7s">
+                    <mpath href="#cord-w2" />
+                  </animateMotion>
+                </circle>
+                <circle r="3.5" fill="#ff7b54" data-flows="all wave voice">
+                  <animateMotion dur="2.9s" repeatCount="indefinite" begin="1.1s">
+                    <mpath href="#cord-w3" />
+                  </animateMotion>
+                </circle>
+
+                <circle r="3.2" fill="#34d399" data-flows="all wave voice">
+                  <animateMotion dur="2.5s" repeatCount="indefinite" begin="0.4s">
+                    <mpath href="#cord-j1" />
+                  </animateMotion>
+                </circle>
+                <circle r="3.2" fill="#34d399" data-flows="all wave approval">
+                  <animateMotion dur="2.2s" repeatCount="indefinite" begin="1.0s">
+                    <mpath href="#cord-j2" />
+                  </animateMotion>
+                </circle>
+                <circle r="3.2" fill="#34d399" data-flows="all wave voice">
+                  <animateMotion dur="2.7s" repeatCount="indefinite" begin="0.6s">
+                    <mpath href="#cord-j3" />
+                  </animateMotion>
+                </circle>
+
+                <circle r="3.5" fill="#00e5cc" data-flows="all wave voice approval">
+                  <animateMotion dur="2.0s" repeatCount="indefinite" begin="0s">
+                    <mpath href="#cord-pr" />
+                  </animateMotion>
+                </circle>
+
+                <circle r="3.4" fill="#fbbf24" data-flows="all approval">
+                  <animateMotion dur="3.4s" repeatCount="indefinite" begin="0.2s">
+                    <mpath href="#cord-fb" />
+                  </animateMotion>
+                </circle>
+              </g>
+
+              <!-- Surface Nodes -->
+              <g class="pb-node" data-flows="all wave approval">
+                <rect x="32" y="108" width="154" height="44" rx="9" class="pb-box" />
+                <circle cx="48" cy="130" r="4" fill="#00e5cc" />
+                <text x="60" y="127" class="pb-node-title">TERMINAL TUI</text>
+                <text x="60" y="141" class="pb-node-sub">keys · voice · /skills</text>
+              </g>
+              <g class="pb-node" data-flows="all wave approval">
+                <rect x="32" y="160" width="154" height="44" rx="9" class="pb-box" />
+                <circle cx="48" cy="182" r="4" fill="#38bdf8" />
+                <text x="60" y="179" class="pb-node-title">WEB PWA</text>
+                <text x="60" y="193" class="pb-node-sub">kanban · DAG · mobile</text>
+              </g>
+              <g class="pb-node" data-flows="all voice">
+                <rect x="32" y="212" width="154" height="44" rx="9" class="pb-box" />
+                <circle cx="48" cy="234" r="4" fill="#ff7b54" />
+                <text x="60" y="231" class="pb-node-title">TELEGRAM VOICE</text>
+                <text x="60" y="245" class="pb-node-sub">mlx_whisper offline</text>
+              </g>
+              <g class="pb-node" data-flows="all wave">
+                <rect x="32" y="264" width="154" height="44" rx="9" class="pb-box" />
+                <circle cx="48" cy="286" r="4" fill="#a78bfa" />
+                <text x="60" y="283" class="pb-node-title">IDE MCP</text>
+                <text x="60" y="297" class="pb-node-sub">10 stdio MCP tools</text>
+              </g>
+
+              <!-- Center Hub: Herald Daemon -->
+              <g class="pb-node pb-hub" data-flows="all wave voice approval">
+                <rect x="278" y="140" width="190" height="124" rx="14" class="pb-hub-halo" />
+                <rect x="282" y="144" width="182" height="116" rx="12" fill="url(#pb-hub-fill)" stroke="url(#pb-hub-border)" stroke-width="2" />
+                <text x="373" y="176" text-anchor="middle" class="pb-hub-kicker">ORCHESTRATOR CORE</text>
+                <text x="373" y="200" text-anchor="middle" class="pb-hub-title">Herald Daemon</text>
+                <text x="373" y="220" text-anchor="middle" class="pb-node-sub">SQLite WAL · Scheduler</text>
+                <text x="373" y="236" text-anchor="middle" class="pb-node-sub">Guardrails · TCC Wrapper</text>
+              </g>
+
+              <!-- Worktree Nodes -->
+              <g class="pb-node" data-flows="all wave voice">
+                <rect x="536" y="114" width="144" height="56" rx="10" class="pb-box pb-box-cyan" />
+                <text x="550" y="137" class="pb-node-title">WORKTREE t_1</text>
+                <text x="550" y="154" class="pb-node-sub">branch · acp stdio</text>
+              </g>
+              <g class="pb-node" data-flows="all wave approval">
+                <rect x="536" y="184" width="144" height="56" rx="10" class="pb-box pb-box-violet" />
+                <text x="550" y="207" class="pb-node-title">WORKTREE t_2</text>
+                <text x="550" y="224" class="pb-node-sub">rebase · human gate</text>
+              </g>
+              <g class="pb-node" data-flows="all wave voice">
+                <rect x="536" y="254" width="144" height="56" rx="10" class="pb-box pb-box-coral" />
+                <text x="550" y="277" class="pb-node-title">WORKTREE t_3</text>
+                <text x="550" y="294" class="pb-node-sub">e2e · isolated deps</text>
+              </g>
+
+              <!-- Judge & Delivery Nodes -->
+              <g class="pb-node" data-flows="all wave voice approval">
+                <rect x="768" y="144" width="240" height="70" rx="11" class="pb-box pb-box-emerald" />
+                <circle cx="786" cy="169" r="4.5" fill="#34d399" />
+                <text x="798" y="173" class="pb-node-title">READ-ONLY JUDGE</text>
+                <text x="786" y="193" class="pb-node-sub">diff audit · tests · verdict</text>
+              </g>
+              <g class="pb-node" data-flows="all wave voice approval">
+                <rect x="768" y="246" width="240" height="64" rx="11" class="pb-box pb-box-accent" />
+                <circle cx="786" cy="271" r="4.5" fill="#00e5cc" />
+                <text x="798" y="275" class="pb-node-title">PR &amp; AUTO-PRUNE</text>
+                <text x="786" y="294" class="pb-node-sub">SQLite diff snapshot · TTL GC</text>
+              </g>
+            </svg>
+          </div>
+        </div>
+      </div>
+    </section>
+
     <!-- Interactive 12-Column Bento -->
-    <section id="interactive" class="section">
+    <section id="interactive" class="section reveal-target">
       <div class="container">
         <div class="section-head">
           <span class="section-kicker">Try it right here</span>
           <h2>Inspect how Herald protects, listens, and integrates</h2>
-          <p>Every widget below runs the same guardrail regexes, JSON-RPC shapes, and architecture shipped in <code>v0.9.4</code> — right in your browser, offline.</p>
+          <p>Every widget below runs the same guardrail regexes, JSON-RPC shapes, and architecture shipped in <code>v0.9.5</code> — right in your browser, offline.</p>
         </div>
 
         <div class="bento-grid">
           <!-- Guardrails Sandbox (7 cols) -->
-          <article class="bento-card bento-7" id="guardrails-sandbox">
+          <article class="bento-card bento-7 spotlight-surface" id="guardrails-sandbox">
             <div class="bento-head">
               <div>
                 <span class="bento-tag mono">v0.9.3 Guardrails Engine</span>
@@ -200,7 +438,7 @@
           </article>
 
           <!-- Voice -> Wave Visualizer (5 cols) -->
-          <article class="bento-card bento-5" id="voice-demo">
+          <article class="bento-card bento-5 spotlight-surface" id="voice-demo">
             <div class="bento-head">
               <div>
                 <span class="bento-tag mono">Local STT · Zero Cloud</span>
@@ -218,7 +456,7 @@
             </div>
 
             <div class="voice-transcript" id="voice-transcript">
-              <span class="mono voice-stage" id="voice-stage">Ready · mlx_whisper (local)</span>
+              <span class="mono voice-stage" id="voice-stage" aria-live="polite">Ready · mlx_whisper (local)</span>
               <p id="voice-text">“Fix the flaky CI browser image, update the stale e2e spec, and open a PR after review.”</p>
             </div>
 
@@ -242,7 +480,7 @@
           </article>
 
           <!-- MCP Tool Explorer (6 cols) -->
-          <article class="bento-card bento-6" id="mcp-explorer">
+          <article class="bento-card bento-6 spotlight-surface" id="mcp-explorer">
             <div class="bento-head">
               <div>
                 <span class="bento-tag mono">herald mcp serve · stdio</span>
@@ -264,7 +502,7 @@
           </article>
 
           <!-- macOS Herald.app TCC & Worktree GC (6 cols) -->
-          <article class="bento-card bento-6" id="tcc-gc-card">
+          <article class="bento-card bento-6 spotlight-surface" id="tcc-gc-card">
             <div class="bento-head">
               <div>
                 <span class="bento-tag mono">macOS Stability &amp; Disk Hygiene</span>
@@ -274,35 +512,48 @@
             </div>
             <p class="bento-desc">Upgrading Homebrew no longer resets macOS folder permissions: launchd runs a tiny static <code>Herald.app</code> wrapper whose CDHash never changes, spawning <code>/opt/homebrew/bin/herald</code>.</p>
 
-            <svg class="arch-svg" viewBox="0 0 520 96" role="img" aria-label="macOS launchd to Herald.app to Homebrew herald symlink architecture">
-              <rect x="6" y="16" width="128" height="64" rx="8" class="arch-box" />
+            <svg id="tcc-svg" class="arch-svg" viewBox="0 0 520 96" role="img" aria-label="macOS launchd to Herald.app to Homebrew herald symlink architecture">
+              <rect x="6" y="16" width="128" height="64" rx="9" class="arch-box" />
               <text x="70" y="42" text-anchor="middle" class="arch-title">launchd</text>
               <text x="70" y="60" text-anchor="middle" class="arch-sub">gui/uid agent</text>
 
-              <line x1="134" y1="48" x2="178" y2="48" class="arch-edge" />
+              <path id="tcc-e1" d="M 134 48 L 178 48" class="arch-edge" />
               <polygon points="178,48 170,43 170,53" class="arch-arrow" />
+              <circle r="3" fill="#00e5cc">
+                <animateMotion dur="2s" repeatCount="indefinite" begin="0s">
+                  <mpath href="#tcc-e1" />
+                </animateMotion>
+              </circle>
 
-              <rect x="180" y="10" width="160" height="76" rx="8" class="arch-box arch-box-accent" />
+              <rect x="180" y="10" width="160" height="76" rx="9" class="arch-box arch-box-accent" />
               <text x="260" y="36" text-anchor="middle" class="arch-title">Herald.app</text>
               <text x="260" y="53" text-anchor="middle" class="arch-sub">static CDHash · TCC</text>
               <text x="260" y="69" text-anchor="middle" class="arch-sub">posix_spawn + sigmask</text>
 
-              <line x1="340" y1="48" x2="384" y2="48" class="arch-edge" />
+              <path id="tcc-e2" d="M 340 48 L 384 48" class="arch-edge" />
               <polygon points="384,48 376,43 376,53" class="arch-arrow" />
+              <circle r="3" fill="#a78bfa">
+                <animateMotion dur="2s" repeatCount="indefinite" begin="0.8s">
+                  <mpath href="#tcc-e2" />
+                </animateMotion>
+              </circle>
 
-              <rect x="386" y="16" width="128" height="64" rx="8" class="arch-box" />
+              <rect x="386" y="16" width="128" height="64" rx="9" class="arch-box" />
               <text x="450" y="42" text-anchor="middle" class="arch-title">herald bin</text>
               <text x="450" y="60" text-anchor="middle" class="arch-sub">/opt/homebrew/bin</text>
             </svg>
 
             <div class="gc-panel" id="gc-panel">
+              <div class="gc-meter" aria-hidden="true">
+                <div class="gc-meter-fill" id="gc-meter-fill"></div>
+              </div>
               <div class="gc-row">
                 <span class="mono gc-label">.worktrees/t_82ab (done · 52h)</span>
-                <span class="mono gc-size" id="gc-s1">1.8 GB</span>
+                <span class="mono gc-size tabular" id="gc-s1">1.8 GB</span>
               </div>
               <div class="gc-row">
                 <span class="mono gc-label">.worktrees/t_19ef (done · 61h)</span>
-                <span class="mono gc-size" id="gc-s2">2.4 GB</span>
+                <span class="mono gc-size tabular" id="gc-s2">2.4 GB</span>
               </div>
               <div class="gc-row">
                 <span class="mono gc-label">.worktrees/t_74cd (in_progress)</span>
@@ -316,7 +567,7 @@
     </section>
 
     <!-- Real Workbench Screenshots -->
-    <section id="workbench" class="section section-alt">
+    <section id="workbench" class="section section-alt reveal-target">
       <div class="container">
         <div class="section-head">
           <span class="section-kicker">Real Workbench UI</span>
@@ -331,7 +582,7 @@
           <button type="button" class="seg-tab" role="tab" aria-selected="false" data-shot-tab="analytics">Analytics &amp; Health</button>
         </div>
 
-        <div class="window-frame">
+        <div class="window-frame spotlight-surface">
           <div class="window-chrome">
             <div class="window-dots" aria-hidden="true"><span></span><span></span><span></span></div>
             <span class="mono" id="showcase-path">http://127.0.0.1:47310 · dark</span>
@@ -348,7 +599,7 @@
     </section>
 
     <!-- Scroll-Driven 5-Step Pipeline -->
-    <section id="how-it-works" class="section">
+    <section id="how-it-works" class="section reveal-target">
       <div class="container">
         <div class="section-head">
           <span class="section-kicker">Workflow</span>
@@ -390,7 +641,7 @@
     </section>
 
     <!-- Comparison -->
-    <section id="compare" class="section section-alt">
+    <section id="compare" class="section section-alt reveal-target">
       <div class="container">
         <div class="section-head">
           <span class="section-kicker">Comparison</span>
@@ -464,7 +715,7 @@
     </section>
 
     <!-- Install -->
-    <section id="install" class="section">
+    <section id="install" class="section reveal-target">
       <div class="container">
         <div class="section-head">
           <span class="section-kicker">Get started</span>
@@ -479,7 +730,7 @@
           <button type="button" class="seg-tab" role="tab" aria-selected="false" data-install-tab="mcp">MCP client</button>
         </div>
 
-        <div class="install-box">
+        <div class="install-box spotlight-surface">
           <div data-install-panel="brew">
             <div class="code-head"><span>Homebrew + interactive demo</span><button type="button" class="copy-btn" data-copy-target="cmd-brew">Copy</button></div>
             <pre class="mono" id="cmd-brew">brew install domovikfuture/tap/herald
