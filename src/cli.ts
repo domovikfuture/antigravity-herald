@@ -34,6 +34,9 @@ import {
   appendMessage,
   blockTask,
   cancelTask,
+  completeTaskManual,
+  GENERAL_PROJECT_SLUG,
+  type TaskComplexity,
   createTask,
   getTask,
   listPermissionAudit,
@@ -425,10 +428,11 @@ export function helpText(): string {
     "      Open the local Web UI served by the running daemon in your default browser.",
     "      Passes the token via URL hash fragment (never printed); --no-open prints the",
     "      base URL and daemon.token path instead.",
-    "  task create --project <slug> --title <t> [--body <b>] [--workflow gated|single-pass]",
-    "              [--priority <n>] [--depends-on <a,b>]...",
+    "  task create --project <slug|general> --title <t> [--body <b>] [--workflow gated|single-pass]",
+    "              [--complexity normal|complex|--complex] [--priority <n>] [--depends-on <a,b>]...",
     "  task list [--status <s>] [--project <slug>]",
     "  task show <id>",
+    "  task complete|done <id> [--summary <text>]   manually mark a task done",
     "  task retry <id>          failed|cancelled|blocked|done -> ready (previous run cleared)",
     "  task cancel <id>          todo|ready|in_progress|waiting_approval|blocked -> cancelled",
     "  task block <id> --question <q>",
@@ -1158,22 +1162,31 @@ async function cmdTask(
           io.stderr.write("error: --title must be a non-empty string\n");
           return 1;
         }
-        const project = config.projects.find((candidate) => candidate.slug === slug);
-        if (project === undefined) {
+        const isGeneral = slug === GENERAL_PROJECT_SLUG;
+        const project = isGeneral
+          ? undefined
+          : config.projects.find((candidate) => candidate.slug === slug);
+        if (!isGeneral && project === undefined) {
           const known = config.projects.map((candidate) => candidate.slug).join(", ");
           io.stderr.write(
-            `error: unknown project "${slug}" (known projects: ${known.length > 0 ? known : "(none configured)"})\n`,
+            `error: unknown project "${slug}" (known projects: ${known.length > 0 ? known : "(none configured)"}; or use "${GENERAL_PROJECT_SLUG}")\n`,
           );
           return 1;
         }
-        // Profile default (execution.mode) unless the task overrides it.
-        const workflow = flags.workflow?.[0] ?? config.execution.mode;
+        // General tasks default to single-pass; git projects use profile default.
+        const workflow = flags.workflow?.[0] ?? (isGeneral ? "single-pass" : config.execution.mode);
         if (workflow !== "gated" && workflow !== "single-pass") {
           io.stderr.write(
             `error: invalid --workflow "${workflow}" (expected one of: ${WORKFLOWS.join(", ")})\n`,
           );
           return 1;
         }
+        const complexityRaw = flags.complexity?.[0] ?? (flags.complex !== undefined ? "complex" : "normal");
+        if (complexityRaw !== "normal" && complexityRaw !== "complex") {
+          io.stderr.write(`error: invalid --complexity "${complexityRaw}" (expected normal|complex)\n`);
+          return 1;
+        }
+        const complexity: TaskComplexity = complexityRaw;
         const priorityRaw = flags.priority?.[0];
         let priority = 0;
         if (priorityRaw !== undefined) {
@@ -1191,6 +1204,7 @@ async function cmdTask(
             body: flags.body?.[0] ?? "",
             projectSlug: slug,
             workflow,
+            complexity,
             priority,
             dependsOn,
           }),
@@ -1265,6 +1279,56 @@ async function cmdTask(
           return 1;
         }
         const task = unblockTask(db, id, answer, "cli");
+        printJson(io.stdout, task);
+        return 0;
+      }
+      case "complete":
+      case "done": {
+        if (isHubRole(io.env)) {
+          io.stderr.write(`error: task complete is reserved for the hub/operator session (HERALD_ROLE=${currentRole(io.env)})\n`);
+          return 1;
+        }
+        const id = positionals[2];
+        if (id === undefined || id.length === 0) {
+          io.stderr.write(`error: missing task id (usage: task ${sub} <id> [--summary <text>])\n`);
+          return 1;
+        }
+        const summary = flags.summary?.[0]?.trim() || undefined;
+        let token = "";
+        try {
+          token = loadSecrets(home).DAEMON_TOKEN ?? "";
+        } catch {
+          token = "";
+        }
+        if (token.length > 0) {
+          try {
+            const res = await (io.fetch ?? fetch)(
+              `http://127.0.0.1:${config.wsPort}/api/tasks/${encodeURIComponent(id)}/complete`,
+              {
+                method: "POST",
+                headers: {
+                  authorization: `Bearer ${token}`,
+                  "content-type": "application/json",
+                },
+                body: JSON.stringify(summary !== undefined ? { summary } : {}),
+                signal: AbortSignal.timeout(5_000),
+              },
+            );
+            if (res.ok) {
+              const payload = (await res.json()) as { task?: unknown };
+              printJson(io.stdout, payload.task ?? payload);
+              return 0;
+            }
+          } catch {
+            // Daemon unreachable; fall back to direct SQLite update below.
+          }
+        }
+        const before = getTask(db, id);
+        if (before === null) {
+          io.stderr.write(`error: unknown task "${id}"\n`);
+          return 1;
+        }
+        const task = await withSqliteRetry(() => completeTaskManual(db, id, summary, "cli"));
         printJson(io.stdout, task);
         return 0;
       }

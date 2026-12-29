@@ -16,7 +16,11 @@ export type TaskStatus =
   | "failed"
   | "cancelled";
 
+/** Reserved project slug for non-git / general tasks executed in the hub home without a worktree. */
+export const GENERAL_PROJECT_SLUG = "general";
+
 export type TaskWorkflow = "single-pass" | "gated";
+export type TaskComplexity = "normal" | "complex";
 export type MessageRole = "user" | "assistant" | "system";
 export type MessageSource = "cli" | "telegram" | "system" | "cron";
 
@@ -27,6 +31,7 @@ export interface TaskRecord {
   body: string;
   projectSlug: string;
   workflow: TaskWorkflow;
+  complexity: TaskComplexity;
   status: TaskStatus;
   priority: number;
   dependsOn: string[];
@@ -49,6 +54,7 @@ export interface CreateTaskInput {
   body?: string;
   projectSlug: string;
   workflow: TaskWorkflow;
+  complexity?: TaskComplexity;
   priority?: number;
   dependsOn?: string[];
 }
@@ -91,6 +97,7 @@ interface TaskRow {
   body: string;
   project_slug: string;
   workflow: string;
+  complexity?: string;
   status: string;
   priority: number;
   depends_on_json: string;
@@ -156,6 +163,7 @@ function mapTaskRow(row: TaskRow): TaskRecord {
     body: row.body,
     projectSlug: row.project_slug,
     workflow: row.workflow as TaskWorkflow,
+    complexity: row.complexity === "complex" ? "complex" : "normal",
     status: row.status as TaskStatus,
     priority: row.priority,
     dependsOn: parseDependencyIds(row.depends_on_json),
@@ -249,17 +257,21 @@ export function createTask(db: Database, input: CreateTaskInput, nowSec?: number
     if (!dependency) throw new Error(`Unknown dependency task: ${depId}`);
     if (dependency.status !== "done") allDependenciesDone = false;
   }
+  const complexity: TaskComplexity = input.complexity ?? "normal";
+  if (complexity !== "normal" && complexity !== "complex") {
+    throw new Error(`Unknown complexity: ${String(complexity)}`);
+  }
   const id = `t_${randomBytes(6).toString("hex")}`;
   // Dependencies that are already done must not strand the task in `todo`:
   // promotion otherwise only runs when a parent completes later.
   const status: TaskStatus = dependsOn.length > 0 && !allDependenciesDone ? "todo" : "ready";
   const tx = db.transaction(() => {
     db.run(
-      `INSERT INTO tasks (id, title, body, project_slug, workflow, status, priority, depends_on_json, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [id, title, input.body ?? "", input.projectSlug, input.workflow, status, input.priority ?? 0, JSON.stringify(dependsOn), now, now],
+      `INSERT INTO tasks (id, title, body, project_slug, workflow, complexity, status, priority, depends_on_json, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [id, title, input.body ?? "", input.projectSlug, input.workflow, complexity, status, input.priority ?? 0, JSON.stringify(dependsOn), now, now],
     );
-    insertTaskEvent(db, id, "created", { status, dependsOn }, now);
+    insertTaskEvent(db, id, "created", { status, dependsOn, complexity }, now);
   });
   tx();
   return getTask(db, id) as TaskRecord;
@@ -334,6 +346,36 @@ export function completeTask(db: Database, id: string, summary: string, nowSec?:
       [summary, now, now, id],
     );
     insertTaskEvent(db, id, "completed", { summary }, now);
+    promoteReadyDependents(db, id, now);
+  });
+  tx();
+  return getTask(db, id) as TaskRecord;
+}
+
+/**
+ * Manually completes any non-terminal task (`herald task complete <id>` or Web UI Mark done),
+ * cancelling pending approvals and promoting eligible dependent tasks.
+ */
+export function completeTaskManual(
+  db: Database,
+  id: string,
+  summary?: string,
+  source: MessageSource = "cli",
+  nowSec?: number,
+): TaskRecord {
+  const now = nowSec ?? defaultNowSec();
+  const tx = db.transaction(() => {
+    const task = loadForTransition(db, id);
+    if (!CANCELLABLE_STATUSES.has(task.status)) {
+      throw new Error(`Task ${task.id} is ${task.status} and cannot be marked done`);
+    }
+    const finalSummary = summary?.trim() || task.resultSummary || "Completed manually";
+    db.run(
+      "UPDATE tasks SET status = 'done', result_summary = ?, error_text = NULL, retry_after = NULL, completed_at = ?, updated_at = ? WHERE id = ?",
+      [finalSummary, now, now, id],
+    );
+    cancelPendingApprovals(db, id, source, now);
+    insertTaskEvent(db, id, "completed", { manual: true, from: task.status, source, summary: finalSummary }, now);
     promoteReadyDependents(db, id, now);
   });
   tx();

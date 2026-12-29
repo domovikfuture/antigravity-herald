@@ -28,6 +28,10 @@ export interface DispatcherDeps {
   config: AppConfig;
   secrets: string[];
   pipeline: (task: TaskRecord, opts: { signal: AbortSignal }) => Promise<PipelineOutcome | void>;
+  /** Optional quota-budget gate checked before claiming the next ready task. */
+  checkQuotaGate?: () => Promise<{ allow: boolean; reason?: string }>;
+  /** Optional transition callback fired once when quota gate pauses or resumes dispatch. */
+  onQuotaGateChange?: (paused: boolean, reason?: string) => void;
   /** Unix seconds; default Date.now()/1000. */
   now?: () => number;
   /** Default 1000 ms. */
@@ -80,6 +84,7 @@ export class KanbanDispatcher {
   private readonly emittedApprovals = new Set<string>();
   private wakeRequested = false;
   private wakeDeferred: { promise: Promise<void>; resolve: () => void } | null = null;
+  private quotaPaused = false;
 
   constructor(deps: DispatcherDeps, options?: { maxInProgress?: number }) {
     this.deps = deps;
@@ -289,6 +294,28 @@ export class KanbanDispatcher {
       try {
         let startedAny = false;
         while (this.running && this.inflight.size < this.maxInProgress) {
+          if (this.deps.checkQuotaGate !== undefined) {
+            const gate = await this.deps.checkQuotaGate();
+            if (!gate.allow) {
+              if (!this.quotaPaused) {
+                this.quotaPaused = true;
+                try {
+                  this.deps.onQuotaGateChange?.(true, gate.reason);
+                } catch {
+                  // Swallowed.
+                }
+              }
+              break;
+            }
+            if (this.quotaPaused) {
+              this.quotaPaused = false;
+              try {
+                this.deps.onQuotaGateChange?.(false);
+              } catch {
+                // Swallowed.
+              }
+            }
+          }
           const task = pickNextReadyTask(this.deps.db, this.nowSec());
           if (task === null) break;
           startTask(this.deps.db, task.id, undefined, this.nowSec());

@@ -90,7 +90,7 @@ describe("schema", () => {
     const db = openDatabase(":memory:");
     expect(tableNames(db).sort()).toEqual(EXPECTED_TABLES);
     expect(pragmaValue(db, "foreign_keys")).toBe(1);
-    expect(pragmaValue(db, "user_version")).toBe(4);
+    expect(pragmaValue(db, "user_version")).toBe(5);
     db.close();
   });
 
@@ -550,7 +550,7 @@ describe("createTask validation", () => {
     expect(t.createdAt).toBe(100);
     expect(t.updatedAt).toBe(100);
     const created = listTaskEvents(db, t.id).find((candidate) => candidate.kind === "created");
-    expect(created?.payload).toEqual({ status: "ready", dependsOn: [] });
+    expect(created?.payload).toEqual({ status: "ready", dependsOn: [], complexity: "normal" });
     db.close();
   });
 
@@ -575,7 +575,7 @@ describe("createTask validation", () => {
     expect(child.dependsOn).toEqual([parent.id]);
     expect(child.status).toBe("todo");
     const created = listTaskEvents(db, child.id).find((candidate) => candidate.kind === "created");
-    expect(created?.payload).toEqual({ status: "todo", dependsOn: [parent.id] });
+    expect(created?.payload).toEqual({ status: "todo", dependsOn: [parent.id], complexity: "normal" });
     db.close();
   });
 

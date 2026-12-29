@@ -112,7 +112,7 @@ git clone https://github.com/domovikfuture/antigravity-herald.git
 cd antigravity-herald
 bun install
 bun link                      # exposes the `herald` binary on your PATH
-herald --version              # prints {"name":"antigravity-herald","version":"0.5.4"} (version from package.json)
+herald --version              # prints {"name":"antigravity-herald","version":"0.6.0"} (version from package.json)
 ```
 
 Alternatively run it without linking: `bun run src/cli.ts <command>`.
@@ -207,9 +207,10 @@ All state-changing and listing commands print JSON to stdout; errors go to stder
 | `herald daemon` | Run the daemon in the foreground (what launchd starts). Refuses to start with zero projects (`at least one project is required — run "herald project add ..."`). |
 | `herald chat [--plain]` | Interactive terminal client connected to the running daemon; exits `1` when the daemon cannot be reached. On a TTY it opens the inline scrollback TUI (`--plain` or non-TTY uses the legacy readline REPL). Daemon-side slash commands: `/new`, `/stop`, `/usage`, `/tasks`, `/skills`, `/loop`, `/search`, `/model`; client-side: `/tasks`, `/ui`, `/status`, `/copy`, `/approve <approval-id>`, `/deny <approval-id>` (aliases `/a`, `/d`), `/attach <path>`, `/clear`, `/help` (TUI) and `/exit` (`/quit`, `/q`). |
 | `herald ui [--no-open]` | Open the self-contained local Web UI served by the running daemon (`http://127.0.0.1:<wsPort>/`) in your default browser. Checks `GET /health` first (exits `1` if the daemon is down) and passes `daemon.token` via the URL hash fragment (`#token=…`, never printed). With `--no-open`, skips launching the browser and prints the base URL and `<home>/daemon.token` path hint. |
-| `herald task create --project <slug> --title "<t>" [--body "<b>"] [--workflow gated\|single-pass] [--priority <n>] [--depends-on <id,id>]` | Queue a task. The project slug must exist in `config.json`. |
+| `herald task create --project <slug\|general> --title "<t>" [--body "<b>"] [--workflow gated\|single-pass] [--complexity normal\|complex\|--complex] [--priority <n>] [--depends-on <id,id>]` | Queue a task. Use a configured project slug or `general` for non-git tasks (`single-pass`, no worktree). |
 | `herald task list [--status <s>] [--project <slug>]` | List tasks (JSON array). |
 | `herald task show <id>` | One task with its event log. |
+| `herald task complete\|done <id> [--summary "<text>"]` | Manually mark any non-terminal task `done`, cancel its pending approvals, and promote ready dependents. |
 | `herald task retry <id>` | Move a `failed`, `cancelled`, `blocked` or `done` task back to `ready`, clearing the previous session/error/result; the dispatcher picks it up on its next tick. |
 | `herald task cancel <id>` | Move a `todo`/`ready`/`in_progress`/`waiting_approval`/`blocked` task to `cancelled` and cancel its pending approvals. A worker already running it stops at the end of its current turn. |
 | `herald task block <id> --question "<q>"` | Mark a task `blocked` with a question; the worker session is released and the question is posted to chat. |
@@ -385,8 +386,10 @@ Each OS user has exactly one `~/.herald/` and one daemon; `runtime.maxInProgress
 | `telegram.maxAttachmentBytes` | `20000000` | Largest file the hub may deliver (20 MB); a value above the Bot API ceiling of `49000000` is rejected at load. Applies to `MEDIA:` delivery and files staged with `/attach`. |
 | `telegram.maxInboundBytes` | `20000000` | Largest photo/document the bot downloads from Telegram; larger files are answered with a `⚠️ … too large` line and no attachment. |
 | `telegram.longMessages` | `"chunk"` | Over-long finals and notices (more than 4000 characters after HTML escaping): `"chunk"` splits them into messages, `"document"` sends one `.md` document with a short caption instead. Approval prompts are never converted. |
-| `models.hub` / `worker` / `complexWorker` / `judge` | `gemini-4-hydrogen-low` / `-medium` / `-high` / `-medium` | `agy` model per role, applied per session through ACP `session/set_config_option` (`model` + `thought_level`; a `-low/-medium/-high/-xhigh` suffix maps to the agent's thought level). `hub`, `worker` and `judge` are wired; `complexWorker` is reserved for the pipeline's complex-task path. The agent rejects an unknown id with `-32602`, which fails the session instead of silently running on another model. |
+| `models.hub` / `worker` / `complexWorker` / `judge` | `gemini-4-hydrogen-low` / `-medium` / `-high` / `-medium` | `agy` model per role, applied per session through ACP `session/set_config_option` (`model` + `thought_level`; a `-low/-medium/-high/-xhigh` suffix maps to the agent's thought level). `complex` tasks route to `complexWorker` (falling back to `worker`). The agent rejects an unknown id with `-32602`, which fails the session instead of silently running on another model. |
+| `models.workerFallback` | `[]` | Ordered fallback worker model ids tried once each via `setModel()` when a worker hits a quota error before entering quota backoff. |
 | `runtime.maxInProgress` | `1` | Parallel worker sessions. |
+| `runtime.quotaFloorPct` | `0` | Integer `0..95` (`0` = disabled). Pauses dispatching new tasks when remaining Gemini quota drops below this percentage. Configurable via Web UI **Settings & Cron** or TUI `/quota-floor [0–95]`. |
 | `runtime.acpIdleTimeoutSec` | `900` | Hub ACP session is reaped after this idle period. |
 | `runtime.taskTimeoutSec` | `3600` | Hard budget for one task run. |
 | `runtime.approvalTimeoutSec` | `1800` | Pending permission prompts are denied after this. |
@@ -409,6 +412,7 @@ Each OS user has exactly one `~/.herald/` and one daemon; `runtime.maxInProgress
 | `guardrails.denyPatterns` | `--no-verify`, force-push | Regexes that are always denied. |
 | `guardrails.supervisor` | `{ timeoutSec: 20 }` | Optional AI supervisor settings for `auto` mode: `model` (optional model id override) and `timeoutSec` (positive int, default `20`). |
 | `projects[]` | `[]` | `slug`, `name`, `paths` (absolute; `~` is not expanded), `defaultBranch` (`main`), `workflowFile` (absolute path, optional). |
+| `projects[].worktreeSetup` | omitted | Optional `{ symlinkFiles: string[], setupCommand: string, timeoutSec: 300 }` run before a worker starts in a git worktree: idempotently symlinks safe relative files (rejects absolute paths and `..`) and runs `setupCommand` once per worktree (guarded by `<git-dir>/.herald-setup-done`). |
 | `projects[].skillsRepo` | `"read"` | Repo-tier skills gate per project: `off` ignores `<repo>/.agents/skills/`, `read` loads them, `write` (arriving in a later release) additionally lets workers add skills there. |
 | `projects[].mcpServers[]` | omitted | Optional project-scoped MCP server overrides/additions merged by `name` over top-level `mcpServers[]` (including `enabled: false` to disable a profile server for one project). See [MCP servers](#mcp-servers). |
 | `mcpServers[]` | `[]` | Profile-level MCP servers attached to ACP sessions (`session/new` and `session/load`) filtered by role (`hub`, `worker`, `judge`) and advertised agent capabilities. See [MCP servers](#mcp-servers). |

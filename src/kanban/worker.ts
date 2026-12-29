@@ -47,6 +47,7 @@ import {
   blockTask,
   completeTask,
   createApprovalRecord,
+  GENERAL_PROJECT_SLUG,
   failTask,
   getApprovalRecord,
   getTask,
@@ -61,7 +62,14 @@ import {
   type TaskRecord,
   type TaskWorkflow,
 } from "./state";
-import { ensureTaskWorktree, getDiffAndCommits, isInsideDirectory, pushBranch as pushBranchDefault } from "./worktree";
+import {
+  ensureTaskWorktree,
+  getDiffAndCommits,
+  isInsideDirectory,
+  pushBranch as pushBranchDefault,
+  runWorktreeSetup,
+  type TaskWorktree,
+} from "./worktree";
 
 // ---------------------------------------------------------------------------
 // Small helpers
@@ -760,6 +768,10 @@ export interface WorkerDeps {
   judgeMcpServers?: acp.McpServer[];
   approvals: ApprovalBroker;
   project: AppConfig["projects"][number];
+  /** Override workspace mode; `"none"` skips git worktree & setup (general tasks). */
+  workspaceKind?: "worktree" | "dir" | "none";
+  /** Ordered fallback worker models tried once each on quota errors before backoff. */
+  fallbackModels?: string[];
   /**
    * The hub home whose skill tiers are loaded (spec §6.1); default
    * `defaultHomeDir()`. The profile and project tiers are read from here,
@@ -1091,30 +1103,58 @@ async function runPipelineInner(deps: WorkerDeps, taskInput: TaskRecord, opts: R
     if (opts.signal?.aborted || isTaskCancelled()) {
       return { kind: "stopped", reason: "cancelled" };
     }
-    emitActivity("worktree", "stage", "Preparing worktree");
-    const repoPath = deps.project.paths[0]!;
-    const kind = resolveWorkspaceKind(task, repoPath);
-    const wt = await ensureTaskWorktree({
-      taskId: task.id,
-      project: { slug: deps.project.slug, paths: deps.project.paths, defaultBranch: deps.project.defaultBranch },
-      workspaceKind: kind,
-      workspacePath: kind === "dir" ? task.workspacePath : null,
-      branchName: task.branchName,
-    });
+    const isGeneralTask =
+      deps.workspaceKind === "none" || task.projectSlug === GENERAL_PROJECT_SLUG;
+    let wt: TaskWorktree;
+    if (isGeneralTask) {
+      const hubRoot = deps.homeDir ?? defaultHomeDir();
+      wt = {
+        worktreePath: hubRoot,
+        branchName: "",
+        baseCommit: "",
+        repoPath: hubRoot,
+        reused: true,
+      };
+    } else {
+      emitActivity("worktree", "stage", "Preparing worktree");
+      const repoPath = deps.project.paths[0]!;
+      const kind = resolveWorkspaceKind(task, repoPath);
+      wt = await ensureTaskWorktree({
+        taskId: task.id,
+        project: { slug: deps.project.slug, paths: deps.project.paths, defaultBranch: deps.project.defaultBranch },
+        workspaceKind: kind,
+        workspacePath: kind === "dir" ? task.workspacePath : null,
+        branchName: task.branchName,
+      });
+      if (deps.project.worktreeSetup !== undefined) {
+        emitActivity("worktree", "stage", "Running worktree setup…");
+        await runWorktreeSetup({
+          repoPath: wt.repoPath,
+          worktreePath: wt.worktreePath,
+          setup: deps.project.worktreeSetup,
+          env: buildSafeAcpEnv(),
+          secrets: deps.secrets,
+          signal: turnAbort.signal,
+          reused: wt.reused,
+        });
+      }
+    }
     deps.runner.setWorkspaceRoot?.(wt.worktreePath);
     deps.judgeRunner?.setWorkspaceRoot?.(wt.worktreePath);
-    const current = getTask(db, task.id) ?? task;
-    if (
-      current.workspacePath !== wt.worktreePath ||
-      current.branchName !== wt.branchName ||
-      current.baseCommit !== wt.baseCommit
-    ) {
-      attachTaskWorkspace(
-        db,
-        task.id,
-        { workspacePath: wt.worktreePath, branchName: wt.branchName, baseCommit: wt.baseCommit },
-        now(),
-      );
+    if (!isGeneralTask) {
+      const current = getTask(db, task.id) ?? task;
+      if (
+        current.workspacePath !== wt.worktreePath ||
+        current.branchName !== wt.branchName ||
+        current.baseCommit !== wt.baseCommit
+      ) {
+        attachTaskWorkspace(
+          db,
+          task.id,
+          { workspacePath: wt.worktreePath, branchName: wt.branchName, baseCommit: wt.baseCommit },
+          now(),
+        );
+      }
     }
 
     // -------------------------------------------------------------- session
@@ -1257,21 +1297,61 @@ async function runPipelineInner(deps: WorkerDeps, taskInput: TaskRecord, opts: R
       return { type: "failed", message: describeError(err) };
     };
 
+    const triedFallbacks = new Set<string>();
+    const activeWorkerModel =
+      task.complexity === "complex"
+        ? (deps.config.models.complexWorker || deps.config.models.worker || "")
+        : (deps.config.models.worker || "");
+    if (activeWorkerModel.length > 0) triedFallbacks.add(activeWorkerModel);
+
     const runWorkerTurn = async (prompt: string): Promise<TurnOutcome> => {
-      let result: AcpTurnResult;
-      try {
-        result = await deps.runner.sendPrompt(sessionId!, prompt, workerSendOpts());
-      } catch (err) {
-        return mapTurnError(err);
+      while (true) {
+        let result: AcpTurnResult;
+        try {
+          result = await deps.runner.sendPrompt(sessionId!, prompt, workerSendOpts());
+        } catch (err) {
+          const mapped = mapTurnError(err);
+          if (mapped.type === "quota") {
+            const nextModel = (deps.fallbackModels ?? []).find(
+              (m) => m.length > 0 && !triedFallbacks.has(m),
+            );
+            if (nextModel !== undefined && typeof deps.runner.setModel === "function" && sessionId !== null) {
+              triedFallbacks.add(nextModel);
+              try {
+                await deps.runner.setModel(sessionId, nextModel);
+                emitActivity("worker", "stage", `Quota hit; switching worker to fallback model ${nextModel}`);
+                continue;
+              } catch {
+                // Fallback model failed to apply; try next or schedule quota retry.
+              }
+            }
+          }
+          return mapped;
+        }
+        const fresh = getTask(db, task.id);
+        if (fresh?.status === "cancelled") return { type: "stopped", reason: "cancelled" };
+        if (fresh?.status === "blocked") return { type: "agent_blocked" };
+        if (opts.signal?.aborted) return { type: "stopped", reason: "external stop" };
+        if (timedOut) return { type: "timeout" };
+        if (isQuotaTurnText(result.text)) {
+          const nextModel = (deps.fallbackModels ?? []).find(
+            (m) => m.length > 0 && !triedFallbacks.has(m),
+          );
+          if (nextModel !== undefined && typeof deps.runner.setModel === "function" && sessionId !== null) {
+            triedFallbacks.add(nextModel);
+            try {
+              await deps.runner.setModel(sessionId, nextModel);
+              emitActivity("worker", "stage", `Quota hit; switching worker to fallback model ${nextModel}`);
+              continue;
+            } catch {
+              // Fallback model failed to apply; fall through to quota retry.
+            }
+          }
+          return { type: "quota" };
+        }
+        if (result.cancelled) return { type: "failed", message: "Worker turn was cancelled" };
+        return { type: "ok", text: result.text };
       }
-      const fresh = getTask(db, task.id);
-      if (fresh?.status === "cancelled") return { type: "stopped", reason: "cancelled" };
-      if (fresh?.status === "blocked") return { type: "agent_blocked" };
-      if (opts.signal?.aborted) return { type: "stopped", reason: "external stop" };
-      if (timedOut) return { type: "timeout" };
-      if (isQuotaTurnText(result.text)) return { type: "quota" };
-      if (result.cancelled) return { type: "failed", message: "Worker turn was cancelled" };
-      return { type: "ok", text: result.text };
     };
 
     /** Performs the state transitions for a failed/stopped turn outcome. */
@@ -1345,8 +1425,11 @@ async function runPipelineInner(deps: WorkerDeps, taskInput: TaskRecord, opts: R
         await closeWorkerSession();
         return { kind: "stopped", reason: "task cancelled or re-claimed while running" };
       }
-      const preferredBaseRef = `origin/${deps.project.defaultBranch}`;
-      const { commits } = await getDiffAndCommits(wt.worktreePath, wt.baseCommit, { preferredBaseRef });
+      const commits = isGeneralTask
+        ? []
+        : (await getDiffAndCommits(wt.worktreePath, wt.baseCommit, {
+            preferredBaseRef: `origin/${deps.project.defaultBranch}`,
+          })).commits;
       // The FINAL summary (worker text + commits + extra, e.g. finalizer
       // stdout) must be masked before it reaches tasks.result_summary,
       // task_events.payload_json, or notify().
@@ -1365,9 +1448,9 @@ async function runPipelineInner(deps: WorkerDeps, taskInput: TaskRecord, opts: R
     };
 
     // ------------------------------------------------------------- pipeline
-    if (task.workflow === "single-pass") {
+    if (isGeneralTask || task.workflow === "single-pass") {
       opts.onStage?.("worker");
-      emitActivity("worker", "stage", "Running worker (single-pass)");
+      emitActivity("worker", "stage", isGeneralTask ? "Running general task" : "Running worker (single-pass)");
       const turn = await runWorkerTurn(buildTaskPrompt(task, deps.project, "single-pass", workflowText));
       if (turn.type !== "ok") return await handleTurnFailure(turn);
       return await completeAsDone(turn.text, "");
@@ -1532,7 +1615,7 @@ async function runPipelineInner(deps: WorkerDeps, taskInput: TaskRecord, opts: R
         {
           taskId: task.id,
           branchName: wt.branchName,
-          repoPath,
+          repoPath: deps.project.paths[0] ?? wt.worktreePath,
           worktreePath: wt.worktreePath,
           summary,
           judgeVerdict: "PASS",

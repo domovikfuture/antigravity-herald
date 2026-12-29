@@ -783,6 +783,8 @@ describe("hub orchestrator", () => {
     expect(prompt).toContain("Hub model: agent default");
     expect(prompt).toContain(`- demo (demo) branch=main paths=${PROJECT_PATH}`);
     expect(prompt).toContain('/usr/local/bin/herald task create --project <slug> --title "..."');
+    expect(prompt).toContain("--project general");
+    expect(prompt).toContain('/usr/local/bin/herald task complete <task-id> --summary "..."');
     // The approval id (not the task id) is what `task approve` takes; the
     // prompt must spell that out so the agent never passes a task id.
     expect(prompt).toContain("/usr/local/bin/herald task approve <approval-id> or task deny <approval-id>");

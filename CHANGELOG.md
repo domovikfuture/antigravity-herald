@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0] — 2026-12-29
+
+Autonomous workers (`worktreeSetup`, `complexWorker` routing, `workerFallback`), quota-budget guard (`runtime.quotaFloorPct`), warm AI supervisor pooling (`WarmSupervisorPool`), general non-git tasks (`projectSlug: "general"`), manual task completion (`herald task complete` + Web UI **Mark done**), and TUI queued-message visibility.
+
+### Added
+
+- **Declarative per-project `worktreeSetup`** (`src/config.ts`, `src/kanban/worktree.ts`, `src/kanban/worker.ts`): configure `symlinkFiles` (relative paths only; rejects absolute paths and `..` traversal), a one-time `setupCommand` guarded by `<git-dir>/.herald-setup-done`, and `timeoutSec` (default `300`) so fresh worktrees receive `.env*` files and dependencies before the worker starts.
+- **`complexWorker` routing & `models.workerFallback`** (`src/db.ts`, `src/kanban/state.ts`, `src/daemon.ts`, `src/kanban/worker.ts`, `src/cli.ts`, `src/channels/ws-server.ts`, `src/channels/web-ui/*`): adds DB Migration 5 (`tasks.complexity: 'normal' | 'complex'`, safely guarded for partial legacy schemas), `--complexity normal|complex` / `--complex` CLI flags, Web UI selector & `complex` badge, routes `complex` tasks to `models.complexWorker` (falling back to `models.worker`), and switches worker sessions once per untried model in `models.workerFallback` via `setModel()` on quota errors before entering backoff.
+- **Quota-budget guard (`runtime.quotaFloorPct`)** (`src/config.ts`, `src/kanban/dispatcher.ts`, `src/daemon.ts`, `src/daemon-api.ts`, `src/channels/ws-api.ts`, `src/channels/tui.ts`, `src/channels/tui-banner.ts`, `src/channels/web-ui/*`): integer `0..95` (`0` = disabled); pauses task dispatch with deduplicated pause/resume notices when remaining Gemini quota drops below the floor. Configurable in Web UI **Settings & Cron** (`#setting-quota-floor`), TUI (`/quota-floor [0–95]`), and `PATCH /api/config`.
+- **Warm AI supervisor pool (`WarmSupervisorPool`)** (`src/acp/supervisor.ts`, `src/daemon.ts`): reuses one warm read-only ACP runner across supervisor evaluations while isolating every check in a fresh `startSession` + `closeSession`, serialized via a FIFO queue and automatically respawning on model change, timeout, abort, or runner failure.
+- **General non-git tasks (`projectSlug: "general"`)** (`src/kanban/state.ts`, `src/kanban/worker.ts`, `src/daemon.ts`, `src/cli.ts`, `src/channels/ws-server.ts`, `src/channels/web-ui/*`): run non-repository operational tasks (`single-pass`, no git worktree/setup, hub MCP servers attached) in the hub home directory; selectable via `--project general` and Web UI **New task** (`general (no repo)`).
+- **Manual task completion** (`src/kanban/state.ts`, `src/cli.ts`, `src/channels/ws-server.ts`, `src/channels/web-ui/script-workspace.ts`, `src/hub/prompt.ts`): adds `completeTaskManual()`, `herald task complete|done <id> [--summary <text>]`, `POST /api/tasks/:id/complete`, and the **Mark done** button in the Web UI Task Detail Drawer (cancels pending approvals and promotes ready dependents). Also teaches the hub system prompt to call `task complete` immediately after shipping a blocked task directly in chat and to delegate non-git multi-step work via `--project general`.
+
+### Fixed
+
+- **TUI queued-message off-by-one & visibility** (`src/channels/tui.ts`): fixes `queuedCount` calculation when a message is sent while `state.busy` is already true (previously subtracted `1`, hiding `q:1`) and emits a visible `⏳ queued (#N behind active turn · /stop to cancel)` notice so long turns never look frozen.
+
 ## [0.5.4] — 2026-12-29
 
 Fix `Judge returned no verdict` blocks caused by `deny_all` aborting read-only judge checks, add smart `merge-base` diffing, and make blocked task notifications unmistakable with terminal bell alerts.

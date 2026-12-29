@@ -140,10 +140,18 @@ ALTER TABLE cron_state ADD COLUMN last_exit_code INTEGER;
   // its content table) or skips them on a build without FTS5;
   // `ensureFtsSchema` completes the set on a later open.
   "",
+
+  // Migration 5 (v0.6.0): task complexity tier ('normal' | 'complex') for
+  // routing complex tasks to models.complexWorker.
+  `
+ALTER TABLE tasks ADD COLUMN complexity TEXT NOT NULL DEFAULT 'normal';
+`,
 ];
 
 /** Index of the FTS5 migration in `MIGRATIONS`. */
 const FTS_MIGRATION = 3;
+/** Index of the tasks.complexity migration in `MIGRATIONS`. */
+const COMPLEXITY_MIGRATION = 4;
 
 function getUserVersion(db: Database): number {
   const row = db.query<{ user_version: number }, []>("PRAGMA user_version").get();
@@ -163,6 +171,16 @@ function runMigrations(db: Database, fts5: boolean): void {
     const apply = db.transaction(() => {
       if (version === FTS_MIGRATION) {
         if (fts5) createFtsObjects(db);
+      } else if (version === COMPLEXITY_MIGRATION) {
+        if (
+          schemaObjectExists(db, "table", "tasks") &&
+          !db
+            .query<{ name: string }, []>("PRAGMA table_info(tasks)")
+            .all()
+            .some((col) => col.name === "complexity")
+        ) {
+          db.exec(MIGRATIONS[version]);
+        }
       } else {
         db.exec(MIGRATIONS[version]);
       }

@@ -6,8 +6,10 @@
 // inherited by git or its credential helpers. Pushes never use --force and are
 // refused outright for default-looking branch names.
 
-import { existsSync, mkdirSync, realpathSync, statSync } from "node:fs";
-import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { existsSync, lstatSync, mkdirSync, realpathSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { spawn } from "node:child_process";
+import type { WorktreeSetupConfig } from "../config";
 import { buildSafeAcpEnv } from "../acp/env";
 import { redactSecrets } from "../redact";
 
@@ -525,6 +527,135 @@ export async function removeTaskWorktree(
       await runGit(repoPath, ["branch", "-D", short]); // tolerated when already gone
     }
   }
+}
+
+export interface RunWorktreeSetupOptions {
+  repoPath: string;
+  worktreePath: string;
+  setup: WorktreeSetupConfig;
+  env: Record<string, string>;
+  secrets: string[];
+  signal?: AbortSignal;
+  reused: boolean;
+  onWarning?: (msg: string) => void;
+}
+
+/**
+ * Runs deterministic per-project worktree setup BEFORE a worker starts:
+ * - idempotently symlinks each safe relative path in `setup.symlinkFiles`
+ *   from `repoPath` into `worktreePath` (rejecting absolute paths and `..`);
+ * - runs `setup.setupCommand` once per worktree, guarded by a
+ *   `.herald-setup-done` marker inside the worktree's git admin dir.
+ */
+export async function runWorktreeSetup(opts: RunWorktreeSetupOptions): Promise<void> {
+  const { repoPath, worktreePath, setup, env, secrets, signal, onWarning } = opts;
+
+  for (const rel of setup.symlinkFiles) {
+    if (isAbsolute(rel)) {
+      throw new Error(`worktreeSetup.symlinkFiles entry must be relative: ${rel}`);
+    }
+    const src = resolve(repoPath, rel);
+    const dest = resolve(worktreePath, rel);
+    if (!isInsideDirectory(repoPath, src) || !isInsideDirectory(worktreePath, dest)) {
+      throw new Error(`worktreeSetup.symlinkFiles entry escapes workspace: ${rel}`);
+    }
+    if (!existsSync(src)) {
+      onWarning?.(`worktreeSetup: source missing for symlink "${rel}", skipping`);
+      continue;
+    }
+    let destExists = false;
+    try {
+      lstatSync(dest);
+      destExists = true;
+    } catch {
+      destExists = false;
+    }
+    if (destExists) continue;
+    mkdirSync(dirname(dest), { recursive: true });
+    symlinkSync(src, dest);
+  }
+
+  const command = setup.setupCommand?.trim() ?? "";
+  if (command.length === 0) return;
+
+  const gitDirRes = await runGit(worktreePath, ["rev-parse", "--git-dir"]);
+  const adminDir =
+    gitDirRes.exitCode === 0 && gitDirRes.stdout.trim().length > 0
+      ? resolve(worktreePath, gitDirRes.stdout.trim())
+      : worktreePath;
+  const markerPath = join(adminDir, ".herald-setup-done");
+  if (existsSync(markerPath)) return;
+
+  const timeoutMs = Math.max(1, setup.timeoutSec) * 1000;
+  await new Promise<void>((resolvePromise, rejectPromise) => {
+    let settled = false;
+    const finish = (err?: Error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (signal && onAbort) signal.removeEventListener("abort", onAbort);
+      if (err) rejectPromise(err);
+      else resolvePromise();
+    };
+    const child = spawn("sh", ["-c", command], {
+      cwd: worktreePath,
+      env,
+      detached: true,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let outputTail = "";
+    const pushOut = (chunk: Buffer) => {
+      outputTail += chunk.toString("utf8");
+      if (outputTail.length > 4000) outputTail = outputTail.slice(outputTail.length - 4000);
+    };
+    child.stdout?.on("data", pushOut);
+    child.stderr?.on("data", pushOut);
+    const killGroup = () => {
+      try {
+        if (child.pid !== undefined) process.kill(-child.pid, "SIGKILL");
+      } catch {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          // Process already exited.
+        }
+      }
+    };
+    const onAbort = () => {
+      killGroup();
+      finish(new Error("worktreeSetup aborted"));
+    };
+    if (signal?.aborted) {
+      killGroup();
+      finish(new Error("worktreeSetup aborted"));
+      return;
+    }
+    if (signal) signal.addEventListener("abort", onAbort, { once: true });
+    const timer = setTimeout(() => {
+      killGroup();
+      finish(new Error(`worktreeSetup timed out after ${setup.timeoutSec}s`));
+    }, timeoutMs);
+    child.on("error", (err) => {
+      finish(new Error(redactSecrets(`worktreeSetup failed to spawn: ${err.message}`, secrets)));
+    });
+    child.on("close", (code) => {
+      if (code === 0) {
+        try {
+          writeFileSync(markerPath, `${new Date().toISOString()}\n`, "utf8");
+        } catch {
+          // Non-fatal marker write failure.
+        }
+        finish();
+      } else {
+        const excerpt = redactSecrets(outputTail.trim().slice(-600), secrets);
+        finish(
+          new Error(
+            `worktreeSetup exited with code ${String(code)}${excerpt.length > 0 ? `: ${excerpt}` : ""}`,
+          ),
+        );
+      }
+    });
+  });
 }
 
 /** True when `candidate` lives under `parentDir` (path-containment check; `..`/`../x` are outside, a `..x` sibling is not). */

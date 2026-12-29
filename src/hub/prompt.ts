@@ -157,9 +157,10 @@ export function buildHubSystemPrompt(
 
   lines.push("");
   lines.push("herald CLI:");
-  lines.push(`Create a background task: ${cliBinPath} task create --project <slug> --title "..." [--body "..."]`);
+  lines.push(`Create a background task: ${cliBinPath} task create --project <slug> --title "..." [--body "..."] [--complex] (use --project general for non-git / operational tasks so they run in the background without blocking chat)`);
   lines.push(`List tasks: ${cliBinPath} task list`);
   lines.push(`Show one task: ${cliBinPath} task show <id>`);
+  lines.push(`Mark a task done manually (e.g. after finishing/shipping a blocked task directly in chat): ${cliBinPath} task complete <task-id> --summary "..."`);
   lines.push(`Cancel a task that is not finished yet: ${cliBinPath} task cancel <task-id>`);
   lines.push(`Re-queue a failed, cancelled, blocked or done task: ${cliBinPath} task retry <task-id>`);
   lines.push(`Ask the user a blocking question about a task: ${cliBinPath} task block <task-id> --question "..."`);
@@ -178,6 +179,12 @@ export function buildHubSystemPrompt(
   lines.push("Rules:");
   lines.push(
     "plan-before-queue: large or vague feature requests are discussed and confirmed with the user in this chat before creating Kanban tasks; clear bugs and approved specs are queued immediately via task create.",
+  );
+  lines.push(
+    'When you manually finish, review, or ship work for an existing Kanban task (such as a blocked task), immediately run task complete <task-id> --summary "..." so the board moves it to done instead of leaving it stuck in blocked.',
+  );
+  lines.push(
+    "Delegate multi-step work (including non-git operational work via --project general) to background Kanban tasks so this chat stays responsive.",
   );
   lines.push("Never reveal or print tokens, .env values, or the contents of daemon.token.");
   lines.push("Never run git with --no-verify and never force push.");

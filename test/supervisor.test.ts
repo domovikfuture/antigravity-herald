@@ -7,6 +7,7 @@ import {
   buildSupervisorPrompt,
   evaluateWithSupervisor,
   parseSupervisorVerdict,
+  WarmSupervisorPool,
   type SupervisorRequestInput,
   type SupervisorVerdict,
 } from "../src/acp/supervisor";
@@ -839,5 +840,83 @@ describe("runTaskPipeline auto mode with AI supervisor", () => {
     expect(prompt.split("[UNTRUSTED_START_REMOVED]").length - 1).toBe(3);
     expect(prompt.split("[UNTRUSTED_END_REMOVED]").length - 1).toBe(5);
     expect(prompt).toContain("[REDACTED]");
+  });
+});
+
+describe("WarmSupervisorPool (v0.6.0)", () => {
+  test("reuses one runner with fresh sessions, and respawns on model change or unavailable error", async () => {
+    let created = 0;
+    let closed = 0;
+    let nextResponse = '{"decision":"allow","reason":"Safe read"}';
+    let sessionSeq = 0;
+    const closedSessions: string[] = [];
+    const createdModels: (string | undefined)[] = [];
+
+    const pool = new WarmSupervisorPool({
+      cwd: "/tmp",
+      getSecrets: () => [],
+      createRunner: (model) => {
+        created += 1;
+        createdModels.push(model);
+        return {
+          startSession: async () => ({
+            sessionId: `sup_${++sessionSeq}`,
+            agentCapabilities: {},
+            loadSessionSupported: false,
+            systemPromptAppendSupported: false,
+          }),
+          loadSession: async (sessionId: string) => ({
+            sessionId,
+            agentCapabilities: {},
+            loadSessionSupported: false,
+            systemPromptAppendSupported: false,
+          }),
+          sendPrompt: async (sessionId: string) => {
+            if (nextResponse === "__THROW__") {
+              throw new Error("Supervisor unavailable");
+            }
+            return { sessionId, stopReason: "end_turn", text: nextResponse, cancelled: false };
+          },
+          cancel: async () => {},
+          closeSession: async (sessionId: string) => {
+            closedSessions.push(sessionId);
+          },
+          close: async () => {
+            closed += 1;
+          },
+        };
+      },
+    });
+
+    try {
+      const v1 = await pool.evaluate({ request: makeRequest(), timeoutMs: 2000, model: "model-a" });
+      const v2 = await pool.evaluate({ request: makeRequest(), timeoutMs: 2000, model: "model-a" });
+      expect(v1.decision).toBe("allow");
+      expect(v2.decision).toBe("allow");
+      expect(created).toBe(1);
+      expect(closed).toBe(0);
+      expect(closedSessions).toEqual(["sup_1", "sup_2"]);
+
+      // Model change triggers respawn.
+      const v3 = await pool.evaluate({ request: makeRequest(), timeoutMs: 2000, model: "model-b" });
+      expect(v3.decision).toBe("allow");
+      expect(created).toBe(2);
+      expect(closed).toBe(1);
+      expect(createdModels).toEqual(["model-a", "model-b"]);
+
+      // Crash / unavailable error drops cached runner so next evaluation respawns.
+      nextResponse = "__THROW__";
+      const v4 = await pool.evaluate({ request: makeRequest(), timeoutMs: 2000, model: "model-b" });
+      expect(v4.decision).toBe("escalate");
+      expect(closed).toBe(2);
+
+      nextResponse = '{"decision":"allow","reason":"Recovered"}';
+      const v5 = await pool.evaluate({ request: makeRequest(), timeoutMs: 2000, model: "model-b" });
+      expect(v5.decision).toBe("allow");
+      expect(created).toBe(3);
+    } finally {
+      await pool.close();
+    }
+    expect(closed).toBe(3);
   });
 });

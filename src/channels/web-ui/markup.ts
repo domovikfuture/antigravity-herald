@@ -238,6 +238,11 @@ export const WEB_UI_MARKUP = `
                     <option value="5">5 parallel tasks</option>
                   </select>
                 </div>
+                <div>
+                  <label class="field-label" for="setting-quota-floor">Quota floor (%)</label>
+                  <input id="setting-quota-floor" class="text-input mono" type="number" min="0" max="95" step="1" value="0" />
+                  <p class="field-help">Pause new tasks when remaining Gemini quota drops below this % (0 = disabled).</p>
+                </div>
               </div>
               <div class="form-grid" id="model-roles-grid"></div>
               <p class="field-help">Leave a model blank to use the active ACP agent default.</p>
@@ -383,6 +388,13 @@ export const WEB_UI_MARKUP = `
           <select id="new-task-workflow" class="select-input">
             <option value="gated">Gated (worker + judge)</option>
             <option value="single-pass">Single-pass</option>
+          </select>
+        </div>
+        <div>
+          <label class="field-label" for="new-task-complexity">Complexity</label>
+          <select id="new-task-complexity" class="select-input">
+            <option value="normal">Normal (worker model)</option>
+            <option value="complex">Complex (complexWorker model)</option>
           </select>
         </div>
         <div>

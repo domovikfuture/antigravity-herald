@@ -383,3 +383,119 @@ export async function evaluateWithSupervisor(
     }
   }
 }
+
+export interface WarmSupervisorPoolOptions {
+  createRunner: (model: string | undefined) => AgentRunner;
+  cwd: string;
+  getSecrets: () => string[];
+  onLog?: (msg: string) => void;
+}
+
+export interface WarmSupervisorEvalInput {
+  request: SupervisorRequestInput;
+  timeoutMs: number;
+  model: string | undefined;
+  signal?: AbortSignal;
+}
+
+/**
+ * Reuses one warm read-only ACP runner across supervisor evaluations while
+ * isolating every check in its own fresh `startSession` + `closeSession`.
+ * Serializes evaluations via an internal FIFO queue and respawns cleanly on
+ * model change, timeout, abort, or runner crash.
+ */
+export class WarmSupervisorPool {
+  private readonly opts: WarmSupervisorPoolOptions;
+  private cachedRunner: AgentRunner | null = null;
+  private activeModel: string | undefined = undefined;
+  private queueTail: Promise<void> = Promise.resolve();
+  private closed = false;
+
+  constructor(opts: WarmSupervisorPoolOptions) {
+    this.opts = opts;
+  }
+
+  evaluate(input: WarmSupervisorEvalInput): Promise<SupervisorVerdict> {
+    if (this.closed) {
+      return Promise.resolve({ decision: "escalate", reason: "Supervisor pool closed" });
+    }
+    const run = async (): Promise<SupervisorVerdict> => {
+      if (this.closed) {
+        return { decision: "escalate", reason: "Supervisor pool closed" };
+      }
+      if (input.signal?.aborted) {
+        return { decision: "escalate", reason: ABORTED_VERDICT_REASON };
+      }
+      if (
+        this.cachedRunner !== null &&
+        (this.activeModel !== input.model ||
+          (this.cachedRunner as { isClosed?: boolean }).isClosed === true)
+      ) {
+        await this.dropCachedRunner();
+      }
+      if (this.cachedRunner === null) {
+        this.cachedRunner = this.opts.createRunner(input.model);
+        this.activeModel = input.model;
+      }
+      const warm = this.cachedRunner;
+      // Delegate every session call to the warm child while making `close()` a
+      // no-op on normal completion so the child stays warm.
+      const borrowedRunner: AgentRunner = {
+        startSession: (opts) => warm.startSession(opts),
+        loadSession: (sid, cwd, opts) => warm.loadSession(sid, cwd, opts),
+        sendPrompt: (sid, prompt, opts) => warm.sendPrompt(sid, prompt, opts),
+        cancel: (sid) => warm.cancel(sid),
+        closeSession: (sid) => warm.closeSession(sid),
+        close: async () => {},
+      };
+      const verdict = await evaluateWithSupervisor({
+        runnerFactory: () => borrowedRunner,
+        cwd: this.opts.cwd,
+        secrets: this.opts.getSecrets(),
+        timeoutMs: input.timeoutMs,
+        signal: input.signal,
+        request: input.request,
+      });
+      const runnerDead = (warm as { isClosed?: boolean }).isClosed === true;
+      if (runnerDead || verdict.reason.startsWith("Supervisor unavailable (")) {
+        await this.dropCachedRunner();
+      }
+      return verdict;
+    };
+
+    const resultPromise = this.queueTail.then(run, run);
+    this.queueTail = resultPromise.then(
+      () => undefined,
+      () => undefined,
+    );
+    return resultPromise;
+  }
+
+  async reset(): Promise<void> {
+    const prev = this.queueTail;
+    const resetPromise = prev.then(
+      () => this.dropCachedRunner(),
+      () => this.dropCachedRunner(),
+    );
+    this.queueTail = resetPromise;
+    await resetPromise;
+  }
+
+  async close(): Promise<void> {
+    this.closed = true;
+    await this.reset();
+  }
+
+  private async dropCachedRunner(): Promise<void> {
+    const runner = this.cachedRunner;
+    this.cachedRunner = null;
+    this.activeModel = undefined;
+    if (runner !== null) {
+      try {
+        await runner.close();
+      } catch {
+        // Best-effort cleanup.
+      }
+    }
+  }
+}

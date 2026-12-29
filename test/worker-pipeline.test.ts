@@ -198,6 +198,7 @@ class FakeRunner implements AgentRunner {
   readonly decisions: ("allow" | "deny")[] = [];
   readonly cancelCalls: string[] = [];
   readonly closedSessions: string[] = [];
+  readonly setModelCalls: { sessionId: string; model: string }[] = [];
   private callIndex = 0;
   private sessionCount = 0;
   lastCwd = "";
@@ -260,6 +261,10 @@ class FakeRunner implements AgentRunner {
 
   async closeSession(sessionId: string): Promise<void> {
     this.closedSessions.push(sessionId);
+  }
+
+  async setModel(sessionId: string, model: string): Promise<void> {
+    this.setModelCalls.push({ sessionId, model });
   }
 
   async close(): Promise<void> {}
@@ -1677,5 +1682,70 @@ describe("runTaskPipeline MCP server wiring", () => {
     expect(outcome.kind).toBe("done");
     expect(h.judge.startCalls).toHaveLength(2);
     expect(getTask(h.db, task.id)!.status).toBe("done");
+  }, PIPELINE_TEST_TIMEOUT_MS);
+});
+
+describe("v0.6.0 general tasks and workerFallback", () => {
+  test("workspaceKind 'none' executes a general task single-pass without git worktree creation", async () => {
+    const h = makeHarness({
+      mode: "gated",
+      workerScripts: [[{ kind: "text", text: "checked WordPress banner" }]],
+    });
+    const generalDir = mkdtempSync(join(tmpdir(), "herald-general-ws-"));
+    roots.push(generalDir);
+    const task = createTask(
+      h.db,
+      {
+        title: "General non-git task",
+        body: "Run operational check",
+        projectSlug: "general",
+        workflow: "gated",
+      },
+      1000,
+    );
+    const outcome = await runTaskPipeline(
+      {
+        ...h.deps,
+        workspaceKind: "none",
+        project: {
+          slug: "general",
+          name: "General",
+          paths: [generalDir],
+          defaultBranch: "main",
+          skillsRepo: "read",
+        },
+      },
+      task,
+    );
+    expect(outcome.kind).toBe("done");
+    expect(h.runner.startCalls).toHaveLength(1);
+    expect(h.runner.startCalls[0]!.cwd).toBe(h.deps.homeDir!);
+    expect(h.judge.startCalls).toHaveLength(0);
+    const saved = getTask(h.db, task.id)!;
+    expect(saved.status).toBe("done");
+    expect(saved.resultSummary).toContain("checked WordPress banner");
+  }, PIPELINE_TEST_TIMEOUT_MS);
+
+  test("fallbackModels switches via setModel on quota error before entering backoff", async () => {
+    const h = makeHarness({
+      mode: "single-pass",
+      workerScripts: [
+        [{ kind: "quota" }],
+        [{ kind: "text", text: "succeeded on fallback model" }],
+      ],
+    });
+    const task = makeTask(h.db, "single-pass");
+    const outcome = await runTaskPipeline(
+      {
+        ...h.deps,
+        fallbackModels: ["fallback-model-a"],
+      },
+      task,
+    );
+    expect(outcome.kind).toBe("done");
+    expect(h.runner.setModelCalls).toEqual([{ sessionId: "s_0", model: "fallback-model-a" }]);
+    const saved = getTask(h.db, task.id)!;
+    expect(saved.status).toBe("done");
+    expect(saved.retryAfter).toBeNull();
   }, PIPELINE_TEST_TIMEOUT_MS);
 });

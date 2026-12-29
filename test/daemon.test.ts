@@ -1404,6 +1404,7 @@ describe("lifecycle event hooks (Task 22)", () => {
       body: "BODY-NEVER-IN-PAYLOAD",
       projectSlug: "demo",
       workflow: "gated",
+      complexity: "normal",
       status: "done",
       priority: 2,
       dependsOn: [],

@@ -212,6 +212,11 @@ export const WEB_UI_SCRIPT_STUDIO = String.raw`
         if (execSel) execSel.value = cfg.executionMode || "gated";
         var parSel = byId("setting-max-parallel");
         if (parSel) parSel.value = String((cfg.runtime && cfg.runtime.maxInProgress) || 1);
+        var quotaFloorEl = byId("setting-quota-floor");
+        if (quotaFloorEl) {
+          var floorVal = cfg.runtime && typeof cfg.runtime.quotaFloorPct === "number" ? cfg.runtime.quotaFloorPct : 0;
+          quotaFloorEl.value = String(floorVal);
+        }
 
         var grid = byId("model-roles-grid");
         if (grid) {
@@ -926,13 +931,15 @@ export const WEB_UI_SCRIPT_STUDIO = String.raw`
           var body = byId("new-task-body").value;
           var projectSlug = byId("new-task-project").value;
           var workflow = byId("new-task-workflow").value;
+          var complexityEl = byId("new-task-complexity");
+          var complexity = complexityEl ? complexityEl.value : "normal";
           var priority = Number(byId("new-task-priority").value) || 0;
           var depsRaw = byId("new-task-depends").value.trim();
           var dependsOn = depsRaw ? depsRaw.split(",").map(function (s) { return s.trim(); }).filter(Boolean) : [];
           apiFetch("/api/tasks", {
             method: "POST",
             headers: { "content-type": "application/json" },
-            body: JSON.stringify({ title: title, body: body, projectSlug: projectSlug, workflow: workflow, priority: priority, dependsOn: dependsOn })
+            body: JSON.stringify({ title: title, body: body, projectSlug: projectSlug, workflow: workflow, complexity: complexity, priority: priority, dependsOn: dependsOn })
           })
             .then(function (r) { return r.json().then(function (b) { return { ok: r.ok, body: b }; }); })
             .then(function (res) {
@@ -1062,10 +1069,13 @@ export const WEB_UI_SCRIPT_STUDIO = String.raw`
           var executionMode = byId("setting-exec-mode").value;
           var parEl = byId("setting-max-parallel");
           var maxInProgress = parEl ? (Number(parEl.value) || 1) : 1;
+          var floorEl = byId("setting-quota-floor");
+          var rawFloor = floorEl ? Number(floorEl.value) : 0;
+          var quotaFloorPct = isFinite(rawFloor) ? Math.max(0, Math.min(95, Math.round(rawFloor))) : 0;
           apiFetch("/api/config", {
             method: "PATCH",
             headers: { "content-type": "application/json" },
-            body: JSON.stringify({ executionMode: executionMode, maxInProgress: maxInProgress, models: models })
+            body: JSON.stringify({ executionMode: executionMode, maxInProgress: maxInProgress, quotaFloorPct: quotaFloorPct, models: models })
           })
             .then(function (r) { return r.json().then(function (b) { return { ok: r.ok, body: b }; }); })
             .then(function (res) {

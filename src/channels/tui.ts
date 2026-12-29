@@ -109,6 +109,7 @@ export interface TuiState {
   version?: string;
   executionMode?: string;
   maxInProgress?: number;
+  quotaFloorPct?: number;
   models?: { hub: string; worker: string; judge: string };
   skillsCount?: number;
   skills?: Array<{ name: string; description: string; scope: string }>;
@@ -158,6 +159,7 @@ export const TUI_COMMAND_CATALOG: ReadonlyArray<TuiCommandEntry> = [
   { cmd: "/model", description: "Pick or switch hub model" },
   { cmd: "/permissions", description: "Pick or switch permission mode" },
   { cmd: "/parallel", description: "Configure max parallel Kanban tasks (1–5)" },
+  { cmd: "/quota-floor", description: "Pause dispatcher when Gemini quota drops below N% (0–95)" },
   { cmd: "/approve", description: "Approve pending action", needsArgs: true },
   { cmd: "/a", description: "Approve pending action (alias)", needsArgs: true },
   { cmd: "/deny", description: "Deny pending action", needsArgs: true },
@@ -955,6 +957,7 @@ interface StatusResponse {
   version?: unknown;
   executionMode?: unknown;
   maxInProgress?: unknown;
+  quotaFloorPct?: unknown;
   models?: unknown;
   telegramEnabled?: unknown;
   projects?: unknown;
@@ -1058,6 +1061,7 @@ export async function runTuiChat(opts: CliChatOptions): Promise<number> {
     version: CLI_VERSION,
     executionMode: "gated",
     maxInProgress: 1,
+    quotaFloorPct: 0,
     models: { hub: "", worker: "", judge: "" },
     skillsCount: 0,
     skills: [],
@@ -1423,6 +1427,9 @@ export async function runTuiChat(opts: CliChatOptions): Promise<number> {
       }
       if (typeof body.maxInProgress === "number" && Number.isInteger(body.maxInProgress) && body.maxInProgress >= 1) {
         state.maxInProgress = body.maxInProgress;
+      }
+      if (typeof body.quotaFloorPct === "number" && Number.isInteger(body.quotaFloorPct) && body.quotaFloorPct >= 0 && body.quotaFloorPct <= 95) {
+        state.quotaFloorPct = body.quotaFloorPct;
       }
       if (Array.isArray(body.skills)) {
         state.skills = body.skills.filter(
@@ -1967,6 +1974,85 @@ export async function runTuiChat(opts: CliChatOptions): Promise<number> {
     scheduleRender();
   };
 
+  const handleQuotaFloorCommand = async (arg: string): Promise<void> => {
+    const trimmed = arg.trim();
+    if (trimmed.length === 0) {
+      let current = state.quotaFloorPct ?? 0;
+      try {
+        const res = await fetch(`http://${host}:${opts.port}/api/config`, { headers: authHeaders });
+        if (res.ok) {
+          const data = (await res.json()) as { runtime?: { quotaFloorPct?: number } };
+          if (typeof data.runtime?.quotaFloorPct === "number" && Number.isInteger(data.runtime.quotaFloorPct)) {
+            current = data.runtime.quotaFloorPct;
+            state.quotaFloorPct = current;
+          }
+        }
+      } catch {
+        // Fall back to cached value.
+      }
+      if (cleanedUp) return;
+      liveItemsCommitted = true;
+      commitLines(
+        formatNoticeBlock(
+          `quota floor: ${current === 0 ? "disabled (0%)" : `${current}%`} · usage: /quota-floor <0–95>`,
+          getSize().cols,
+          theme,
+          "system",
+        ),
+      );
+      return;
+    }
+    const parsedNum = Number.parseInt(trimmed, 10);
+    if (!/^\d+$/.test(trimmed) || !Number.isInteger(parsedNum) || parsedNum < 0 || parsedNum > 95) {
+      commitLines(
+        formatNoticeBlock(
+          `invalid quota floor "${trimmed}" (expected integer 0–95)`,
+          getSize().cols,
+          theme,
+          "error",
+        ),
+      );
+      return;
+    }
+    try {
+      const res = await fetch(`http://${host}:${opts.port}/api/config`, {
+        method: "PATCH",
+        headers: { ...authHeaders, "content-type": "application/json" },
+        body: JSON.stringify({ quotaFloorPct: parsedNum }),
+      });
+      if (cleanedUp) return;
+      const body = (await res.json()) as { ok?: boolean; error?: string };
+      if (!res.ok || !body.ok) {
+        commitLines(
+          formatNoticeBlock(
+            `failed to update quota floor: ${body.error ?? `HTTP ${res.status}`}`,
+            getSize().cols,
+            theme,
+            "error",
+          ),
+        );
+        return;
+      }
+      state.quotaFloorPct = parsedNum;
+      liveItemsCommitted = true;
+      commitLines(
+        formatNoticeBlock(
+          parsedNum === 0
+            ? "✓ quota floor disabled (0%)"
+            : `✓ quota floor set to ${parsedNum}% (dispatcher pauses below ${parsedNum}%)`,
+          getSize().cols,
+          theme,
+          "system",
+        ),
+      );
+      void fetchStatus();
+    } catch {
+      if (!cleanedUp) {
+        commitLines(formatNoticeBlock("failed to update quota floor", getSize().cols, theme, "error"));
+      }
+    }
+  };
+
   const applyPickerSelection = async (): Promise<void> => {
     const picker = state.picker;
     if (picker == null) return;
@@ -2082,6 +2168,16 @@ export async function runTuiChat(opts: CliChatOptions): Promise<number> {
     if (cleanedUp) return;
     liveItemsCommitted = true;
     commitBanner();
+    if ((state.quotaFloorPct ?? 0) > 0) {
+      commitLines(
+        formatNoticeBlock(
+          `quota floor active: ${state.quotaFloorPct}% (dispatcher pauses below ${state.quotaFloorPct}% remaining Gemini quota)`,
+          getSize().cols,
+          theme,
+          "system",
+        ),
+      );
+    }
   };
 
   const handleLocalCopy = async (): Promise<void> => {
@@ -2214,6 +2310,16 @@ export async function runTuiChat(opts: CliChatOptions): Promise<number> {
         ) {
           const cmdWord = lower.startsWith("/concurrency") ? "/concurrency" : "/parallel";
           await openParallelPicker(parsed.command.trim().slice(cmdWord.length));
+          break;
+        }
+        if (
+          lower === "/quota-floor" ||
+          lower.startsWith("/quota-floor ") ||
+          lower === "/quotafloor" ||
+          lower.startsWith("/quotafloor ")
+        ) {
+          const cmdWord = lower.startsWith("/quotafloor") ? "/quotafloor" : "/quota-floor";
+          await handleQuotaFloorCommand(parsed.command.trim().slice(cmdWord.length));
           break;
         }
         if (lower === "/tasks") {
@@ -2964,8 +3070,21 @@ export async function runTuiChat(opts: CliChatOptions): Promise<number> {
         if (!result.ok && result.reason === "idle") {
           commitLines(formatNoticeBlock("nothing to stop.", getSize().cols, theme, "system"));
         } else if (result.ok && typeof result.queued === "number") {
-          state.queuedCount = Math.max(0, result.queued - 1);
-          scheduleRender();
+          const waiting = state.busy ? result.queued : Math.max(0, result.queued - 1);
+          state.queuedCount = waiting;
+          if (state.busy && waiting > 0) {
+            liveItemsCommitted = true;
+            commitLines(
+              formatNoticeBlock(
+                `⏳ queued (#${waiting} behind active turn · /stop to cancel)`,
+                getSize().cols,
+                theme,
+                "system",
+              ),
+            );
+          } else {
+            scheduleRender();
+          }
         }
       } else if (frame.type === "error") {
         commitLines(

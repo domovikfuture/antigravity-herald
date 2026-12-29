@@ -83,6 +83,7 @@ const modelsSchema = z
     hub: z.string().default(""),
     worker: z.string().default(""),
     complexWorker: z.string().default(""),
+    workerFallback: z.array(z.string().min(1)).default([]),
     judge: z.string().default(""),
     reflector: z.string().default(""),
     curator: z.string().default(""),
@@ -92,6 +93,7 @@ const modelsSchema = z
 const runtimeSchema = z
   .object({
     maxInProgress: positiveIntSchema.default(1),
+    quotaFloorPct: z.number().int().min(0).max(95).default(0),
     acpIdleTimeoutSec: positiveIntSchema.default(900),
     taskTimeoutSec: positiveIntSchema.default(3600),
     approvalTimeoutSec: positiveIntSchema.default(1800),
@@ -246,6 +248,14 @@ function refineUniqueMcpNames(
 
 const mcpServerListSchema = z.array(mcpServerConfigSchema).superRefine(refineUniqueMcpNames);
 
+const worktreeSetupSchema = z.object({
+  symlinkFiles: z.array(z.string().min(1)).default([]),
+  setupCommand: z.string().optional(),
+  timeoutSec: positiveIntSchema.default(300),
+});
+
+export type WorktreeSetupConfig = z.infer<typeof worktreeSetupSchema>;
+
 const projectSchema = z
   .object({
     slug: z.string().min(1),
@@ -256,6 +266,7 @@ const projectSchema = z
     skillsRepo: skillsRepoModeSchema.default("read"),
     mcpServers: mcpServerListSchema.optional(),
     guardrails: projectGuardrailsOverrideSchema.optional(),
+    worktreeSetup: worktreeSetupSchema.optional(),
   })
   .transform((project) => ({ ...project, name: project.name ?? project.slug }));
 

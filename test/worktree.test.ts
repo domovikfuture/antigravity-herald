@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -9,6 +9,7 @@ import {
   mergeBranchIntoBase,
   pushBranch,
   removeTaskWorktree,
+  runWorktreeSetup,
 } from "../src/kanban/worktree";
 
 // ---------------------------------------------------------------------------
@@ -336,5 +337,73 @@ describe("isInsideDirectory", () => {
     } finally {
       rmSync(repo, { recursive: true, force: true });
     }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// runWorktreeSetup (v0.6.0)
+// ---------------------------------------------------------------------------
+
+describe("runWorktreeSetup", () => {
+  test("creates idempotent relative symlinks, rejects traversal, and runs setupCommand once", async () => {
+    const { repoPath } = setupRepo();
+    writeFileSync(join(repoPath, ".env.local"), "FOO=bar\n");
+    const wt = await ensureTaskWorktree({
+      taskId: "t_setup1",
+      project: { slug: "demo", paths: [repoPath], defaultBranch: "main" },
+      fetch: false,
+    });
+    const counterFile = join(wt.worktreePath, ".setup-runs");
+    const setup = {
+      symlinkFiles: [".env.local"],
+      setupCommand: `printf x >> "${counterFile}"`,
+      timeoutSec: 30,
+    };
+
+    await runWorktreeSetup({
+      repoPath,
+      worktreePath: wt.worktreePath,
+      setup,
+      reused: false,
+      env: process.env as Record<string, string>,
+      secrets: [],
+    });
+    expect(lstatSync(join(wt.worktreePath, ".env.local")).isSymbolicLink()).toBe(true);
+    expect(readFileSync(join(wt.worktreePath, ".env.local"), "utf8")).toBe("FOO=bar\n");
+    expect(readFileSync(counterFile, "utf8")).toBe("x");
+
+    // Second invocation is idempotent: symlink stays valid and setupCommand is skipped via marker.
+    await runWorktreeSetup({
+      repoPath,
+      worktreePath: wt.worktreePath,
+      setup,
+      reused: true,
+      env: process.env as Record<string, string>,
+      secrets: [],
+    });
+    expect(lstatSync(join(wt.worktreePath, ".env.local")).isSymbolicLink()).toBe(true);
+    expect(readFileSync(counterFile, "utf8")).toBe("x");
+
+    await expect(
+      runWorktreeSetup({
+        repoPath,
+        worktreePath: wt.worktreePath,
+        setup: { symlinkFiles: ["/etc/hosts"], setupCommand: "", timeoutSec: 10 },
+        reused: true,
+        env: process.env as Record<string, string>,
+        secrets: [],
+      }),
+    ).rejects.toThrow("must be relative");
+
+    await expect(
+      runWorktreeSetup({
+        repoPath,
+        worktreePath: wt.worktreePath,
+        setup: { symlinkFiles: ["../outside.env"], setupCommand: "", timeoutSec: 10 },
+        reused: true,
+        env: process.env as Record<string, string>,
+        secrets: [],
+      }),
+    ).rejects.toThrow("escapes workspace");
   });
 });

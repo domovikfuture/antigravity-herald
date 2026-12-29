@@ -1566,6 +1566,7 @@ describe("runTuiChat inline scrollback lifecycle", () => {
     let currentMode: "auto" | "workspace" | "supervised-shell" | "strict" = "workspace";
     let currentHubModel = "";
     let currentMaxInProgress = 1;
+    let currentQuotaFloorPct = 0;
     const orch = new HubOrchestrator({
       db,
       config,
@@ -1595,11 +1596,12 @@ describe("runTuiChat inline scrollback lifecycle", () => {
           profile: "tui-v3-test",
           version: "0.5.2",
           executionMode: "gated",
-          runtime: { maxInProgress: currentMaxInProgress },
+          runtime: { maxInProgress: currentMaxInProgress, quotaFloorPct: currentQuotaFloorPct },
           models: {
             hub: currentHubModel,
             worker: "",
             complexWorker: "",
+            workerFallback: [],
             judge: "",
             reflector: "",
             curator: "",
@@ -1616,6 +1618,7 @@ describe("runTuiChat inline scrollback lifecycle", () => {
         patchConfig: async (patch) => {
           if (patch.guardrailsMode) currentMode = patch.guardrailsMode;
           if (patch.maxInProgress !== undefined) currentMaxInProgress = patch.maxInProgress;
+          if (patch.quotaFloorPct !== undefined) currentQuotaFloorPct = patch.quotaFloorPct;
           if (patch.models?.hub !== undefined) currentHubModel = patch.models.hub;
           return {
             ok: true,
@@ -1624,11 +1627,12 @@ describe("runTuiChat inline scrollback lifecycle", () => {
               profile: "tui-v3-test",
               version: "0.5.2",
               executionMode: "gated",
-              runtime: { maxInProgress: currentMaxInProgress },
+              runtime: { maxInProgress: currentMaxInProgress, quotaFloorPct: currentQuotaFloorPct },
               models: {
                 hub: currentHubModel,
                 worker: "",
                 complexWorker: "",
+                workerFallback: [],
                 judge: "",
                 reflector: "",
                 curator: "",
@@ -1689,6 +1693,15 @@ describe("runTuiChat inline scrollback lifecycle", () => {
       tty.input.write("/parallel 3\r");
       await pollUntil(() => stripAnsi(tty.getOutput()).includes("max parallel tasks set to 3"), 3000);
       expect(currentMaxInProgress).toBe(3);
+
+      // 5b. /quota-floor displays current, rejects >95, and updates via PATCH /api/config
+      tty.input.write("/quota-floor\r");
+      await pollUntil(() => stripAnsi(tty.getOutput()).includes("quota floor: disabled (0%)"), 3000);
+      tty.input.write("/quota-floor 99\r");
+      await pollUntil(() => stripAnsi(tty.getOutput()).includes("invalid quota floor \"99\""), 3000);
+      tty.input.write("/quota-floor 25\r");
+      await pollUntil(() => stripAnsi(tty.getOutput()).includes("quota floor set to 25%"), 3000);
+      expect(currentQuotaFloorPct).toBe(25);
 
       // 6. Ctrl+O gives unmistakable feedback even before any tool call runs, and Kitty Russian Ctrl+O works
       tty.input.write("\x1b[1097::111;5u");
@@ -1872,6 +1885,90 @@ describe("runTuiChat inline scrollback lifecycle", () => {
       tty.input.write("/exit\r");
       expect(await runPromise).toBe(CHAT_EXIT_OK);
       expect(tty.getOutput()).toContain("\x1b]0;\x07");
+    } finally {
+      await handle.close();
+      db.close();
+    }
+  });
+
+  test("runTuiChat emits visible queued notice when a message arrives during an active turn", async () => {
+    const db = openDatabase(":memory:");
+    let releaseTurn: (() => void) | null = null;
+    const turnStarted = new Promise<void>((resolve) => {
+      releaseTurn = resolve;
+    });
+    let finishFirstTurn!: () => void;
+    const firstTurnGate = new Promise<void>((resolve) => {
+      finishFirstTurn = resolve;
+    });
+    let promptCount = 0;
+    const orch = new HubOrchestrator({
+      db,
+      config: appConfigSchema.parse({ profile: "queue-test" }),
+      secrets: [],
+      runnerFactory: () => ({
+        startSession: async (): Promise<StartSessionResult> => ({
+          sessionId: "s_q1",
+          agentCapabilities: {},
+          loadSessionSupported: true,
+          systemPromptAppendSupported: true,
+        }),
+        loadSession: async (sessionId: string): Promise<StartSessionResult> => ({
+          sessionId,
+          agentCapabilities: {},
+          loadSessionSupported: true,
+          systemPromptAppendSupported: true,
+        }),
+        sendPrompt: async (sessionId) => {
+          promptCount += 1;
+          if (promptCount === 1) {
+            releaseTurn?.();
+            await firstTurnGate;
+          }
+          return { sessionId, stopReason: "end_turn", text: `reply ${promptCount}`, cancelled: false };
+        },
+        cancel: async () => {},
+        closeSession: async () => {},
+        close: async () => {},
+      }),
+      cwd: "/tmp/herald-tui-tests",
+      timeouts: { acpIdleTimeoutMs: 60, approvalTimeoutMs: 5000 },
+    });
+    const token = "tui-queue-token";
+    const handle: WsServerHandle = await startWsServer({
+      port: 0,
+      token,
+      orchestrator: orch,
+      db,
+      meta: {
+        profile: "queue-test",
+        version: "0.6.0",
+        executionMode: "gated",
+        models: { hub: "", worker: "", judge: "" },
+        telegramEnabled: false,
+        projects: [],
+      },
+    });
+    const tty = createFakeTty(80, 24);
+    const runPromise = runTuiChat({
+      port: handle.port,
+      token,
+      profile: "queue-test",
+      input: tty.input as unknown as NodeJS.ReadableStream,
+      output: tty.output as unknown as NodeJS.WritableStream,
+      maxReconnectAttempts: 0,
+    });
+    try {
+      await pollUntil(() => stripAnsi(tty.getOutput()).includes("● connected"), 3000);
+      tty.input.write("first long turn\r");
+      await turnStarted;
+      await pollUntil(() => stripAnsi(tty.getOutput()).includes("first long turn"), 3000);
+      tty.input.write("second queued turn\r");
+      await pollUntil(() => stripAnsi(tty.getOutput()).includes("queued (#1 behind active turn"), 3000);
+      finishFirstTurn();
+      await pollUntil(() => stripAnsi(tty.getOutput()).includes("reply 2"), 3000);
+      tty.input.write("/exit\r");
+      expect(await runPromise).toBe(CHAT_EXIT_OK);
     } finally {
       await handle.close();
       db.close();

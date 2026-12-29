@@ -36,6 +36,7 @@ function makeTask(overrides: Partial<TaskRecord>): TaskRecord {
     body: "",
     projectSlug: "alpha",
     workflow: "single-pass",
+    complexity: "normal",
     status: "ready",
     priority: 1,
     dependsOn: [],

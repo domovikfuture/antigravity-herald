@@ -587,6 +587,9 @@ export const WEB_UI_SCRIPT_WORKSPACE = String.raw`
             if (CANCELLABLE[t.status]) {
               quickAction += '<button type="button" class="btn btn-xs" data-task-action="cancel" data-task-id="' + escapeHtml(t.id) + '">Cancel</button>';
             }
+            var complexityHtml = t.complexity === "complex"
+              ? '<span class="badge badge-warn">complex</span>'
+              : "";
             return (
               '<article class="task-card" data-open-task="' + escapeHtml(t.id) + '">' +
                 '<div class="task-card-top">' +
@@ -597,7 +600,7 @@ export const WEB_UI_SCRIPT_WORKSPACE = String.raw`
                   '<span class="badge badge-mono">' + escapeHtml(t.id) + "</span>" +
                   '<span class="badge">' + escapeHtml(t.projectSlug) + "</span>" +
                   '<span class="badge">' + escapeHtml(t.workflow) + "</span>" +
-                  timerHtml + depsHtml + failHtml +
+                  complexityHtml + timerHtml + depsHtml + failHtml +
                 "</div>" +
                 '<div class="task-card-footer">' +
                   '<span class="mono">' + escapeHtml(formatDateTime(t.updatedAt || t.createdAt)) + "</span>" +
@@ -771,7 +774,8 @@ export const WEB_UI_SCRIPT_WORKSPACE = String.raw`
           statusBadgeHtml(t.status) +
           '<span class="badge badge-mono">' + escapeHtml(t.id) + "</span>" +
           '<span class="badge">' + escapeHtml(t.projectSlug) + "</span>" +
-          '<span class="badge">' + escapeHtml(t.workflow) + "</span>";
+          '<span class="badge">' + escapeHtml(t.workflow) + "</span>" +
+          (t.complexity === "complex" ? '<span class="badge badge-warn">complex</span>' : "");
 
         // Preserve the unblock form DOM completely while the user is actively typing
         // so background refreshes never wipe input, lose IME composition, or blur focus.
@@ -790,6 +794,7 @@ export const WEB_UI_SCRIPT_WORKSPACE = String.raw`
           actions.push('<button type="button" class="btn btn-primary btn-sm" data-task-action="retry" data-task-id="' + escapeHtml(t.id) + '">Retry task</button>');
         }
         if (CANCELLABLE[t.status]) {
+          actions.push('<button type="button" class="btn btn-sm" data-task-action="complete" data-task-id="' + escapeHtml(t.id) + '">Mark done</button>');
           actions.push('<button type="button" class="btn btn-danger btn-sm" data-task-action="cancel" data-task-id="' + escapeHtml(t.id) + '">Cancel task</button>');
         }
 
@@ -897,10 +902,17 @@ export const WEB_UI_SCRIPT_WORKSPACE = String.raw`
         var select = byId("new-task-project");
         if (select) {
           var projects = (state.status && Array.isArray(state.status.projects)) ? state.status.projects : [];
-          select.innerHTML = projects.length > 0
-            ? projects.map(function (p) { return '<option value="' + escapeHtml(p.slug) + '">' + escapeHtml(p.name || p.slug) + "</option>"; }).join("")
-            : '<option value="default">default</option>';
+          var hasGeneral = projects.some(function (p) { return p && p.slug === "general"; });
+          var opts = projects.map(function (p) {
+            return '<option value="' + escapeHtml(p.slug) + '">' + escapeHtml(p.name || p.slug) + "</option>";
+          });
+          if (!hasGeneral) {
+            opts.push('<option value="general">general (no repo)</option>');
+          }
+          select.innerHTML = opts.join("");
         }
+        var complexityEl = byId("new-task-complexity");
+        if (complexityEl) complexityEl.value = "normal";
         var titleEl = byId("new-task-title");
         var bodyEl = byId("new-task-body");
         if (titleEl) titleEl.value = (prefill && prefill.title) || "";

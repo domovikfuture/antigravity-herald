@@ -2323,5 +2323,13 @@ describe("Embedded Local Web UI", () => {
     expect(html).toContain("data-task-id");
     expect(html).toContain("refreshOpenTaskDrawer");
     expect(html).toContain("unblockDrafts");
+
+    // 7. v0.6.0 controls: quotaFloorPct, task complexity, general project option, Mark done
+    expect(html).toContain('id="setting-quota-floor"');
+    expect(html).toContain('id="new-task-complexity"');
+    expect(html).toContain("general (no repo)");
+    expect(html).toContain('data-task-action="complete"');
+    expect(html).toContain("Mark done");
+    expect(html).toContain("badge-warn");
   });
 });

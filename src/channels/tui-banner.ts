@@ -507,6 +507,7 @@ export function renderHelpCard(cols: number, theme: TuiTheme): string[] {
         ["/model [id]", "Open interactive model picker or switch directly"],
         ["/permissions [mode]", "Open permission mode picker (auto/workspace/supervised-shell/strict)"],
         ["/parallel [N]", "Set max parallel Kanban tasks (1–5, or interactive picker)"],
+        ["/quota-floor [N]", "Pause dispatcher when Gemini quota < N% (0–95)"],
         ["/status", "Refresh live daemon & board summary"],
         ["/ui", "Open the local Web UI in your browser"],
       ],

@@ -13,7 +13,7 @@ import { Bot } from "grammy";
 import type { Database } from "bun:sqlite";
 import { ConfigError, loadConfig, mergeGuardrails, type AppConfig } from "./config";
 import type { PermissionRuleSpec } from "./acp/permissions";
-import { evaluateWithSupervisor } from "./acp/supervisor";
+import { WarmSupervisorPool } from "./acp/supervisor";
 import { mutateConfig } from "./config-store";
 import { openDatabase } from "./db";
 import { buildSafeAcpEnv } from "./acp/env";
@@ -35,7 +35,7 @@ import {
 import { createCronControl } from "./cron/manager";
 import { KanbanDispatcher } from "./kanban/dispatcher";
 import type { DispatcherEvent } from "./kanban/dispatcher";
-import { failTask, getLatestTaskSystemMessage, listTaskEvents, type StoredMessage, type TaskRecord } from "./kanban/state";
+import { failTask, GENERAL_PROJECT_SLUG, getLatestTaskSystemMessage, listTaskEvents, type StoredMessage, type TaskRecord } from "./kanban/state";
 import { runTaskPipeline, type ApprovalResolvedEvent } from "./kanban/worker";
 import { getTaskDiffSnapshot, type TaskDiffSnapshot } from "./kanban/worktree";
 import { redactSecrets, secretValuesOf } from "./redact";
@@ -669,16 +669,95 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
   };
 
   const activeWorkerRunners = new Map<string, { runner: AgentRunner; projectSlug: string }>();
+  let cachedUsage: ParsedUsageSnapshot | null = null;
+  let inFlightUsage: Promise<ParsedUsageSnapshot> | null = null;
+  let lastUsageRefreshAttemptAt = 0;
+  const USAGE_CACHE_TTL_MS = 120_000;
+  const USAGE_STALE_MAX_MS = 15 * 60_000;
+  const USAGE_TURN_REFRESH_MIN_MS = 60_000;
+  const startUsageFetch = (): Promise<ParsedUsageSnapshot> => {
+    if (inFlightUsage !== null) return inFlightUsage;
+    lastUsageRefreshAttemptAt = Date.now();
+    const run = fetchParsedUsage({
+      redact: (text) => redactSecrets(text, liveSecretValues),
+    })
+      .then((snap) => {
+        if (snap.ok) cachedUsage = snap;
+        return snap;
+      })
+      .finally(() => {
+        if (inFlightUsage === run) inFlightUsage = null;
+      });
+    inFlightUsage = run;
+    return run;
+  };
+  const refreshUsageInBackground = (): void => {
+    void startUsageFetch().catch(() => {
+      // Best-effort background refresh; next request retries.
+    });
+  };
+  const shouldPrewarmUsage = deps.startWsServer === startWsServer;
+  const supervisorPool = new WarmSupervisorPool({
+    cwd: homeDir,
+    getSecrets: () => liveSecretValues,
+    onLog: log,
+    createRunner: (model) =>
+      new deps.AgyAcpRunner({
+        command: liveConfig.acp.command,
+        guardrails: liveConfig.guardrails,
+        permissionPolicy: "deny_all",
+        secretValues: liveSecretValues,
+        cwd: homeDir,
+        model,
+        name: "supervisor",
+        env: withRoleMarkers(buildSafeAcpEnv(), { role: "judge", project: null }),
+        onWarning: log,
+      }),
+  });
 
   const dispatcher = new deps.KanbanDispatcher({
     db,
     config: liveConfig,
     secrets: liveSecretValues,
+    checkQuotaGate: async () => {
+      const floor = liveConfig.runtime.quotaFloorPct;
+      if (floor <= 0) return { allow: true };
+      if (cachedUsage === null) {
+        if (shouldPrewarmUsage) refreshUsageInBackground();
+        return { allow: true };
+      }
+      if (!cachedUsage.ok || cachedUsage.entries.length === 0) return { allow: true };
+      const gemini = cachedUsage.entries.filter((e) => /gemini/i.test(e.group));
+      const pool = gemini.length > 0 ? gemini : cachedUsage.entries;
+      const pcts = pool.map((e) => e.remainingPercent).filter((p): p is number => typeof p === "number");
+      if (pcts.length === 0) return { allow: true };
+      const minPct = Math.min(...pcts);
+      if (minPct < floor) {
+        return { allow: false, reason: `remaining quota ${minPct}% is below quotaFloorPct (${floor}%)` };
+      }
+      return { allow: true };
+    },
+    onQuotaGateChange: (paused, reason) => {
+      postNotice(
+        paused
+          ? `⏸ Dispatch paused: ${reason ?? "quota floor reached"}`
+          : "▶ Dispatch resumed: quota is back above quotaFloorPct",
+      );
+    },
     pipeline: async (task, opts) => {
       let cfg = liveConfig;
       let secs = liveSecrets;
       let secVals = liveSecretValues;
-      let project = cfg.projects.find((candidate) => candidate.slug === task.projectSlug);
+      const isGeneralTask = task.projectSlug === GENERAL_PROJECT_SLUG;
+      let project = isGeneralTask
+        ? {
+            slug: GENERAL_PROJECT_SLUG,
+            name: "General",
+            paths: [homeDir],
+            defaultBranch: "main",
+            skillsRepo: "read" as const,
+          }
+        : cfg.projects.find((candidate) => candidate.slug === task.projectSlug);
       if (project === undefined) {
         const reloaded = reloadConfig();
         if (reloaded.ok) {
@@ -698,30 +777,38 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
         postNotice(`✕ Task ${task.id} failed: ${reason}`);
         return { kind: "failed", reason };
       }
-      const projectGuardrails = mergeGuardrails(cfg.guardrails, project.guardrails);
-      const workerMcpServers = resolveMcpServersForRole({
-        config: cfg,
-        secrets: secs,
-        role: "worker",
-        project,
-        warn: log,
-      });
-      const judgeMcpServers = resolveMcpServersForRole({
-        config: cfg,
-        secrets: secs,
-        role: "judge",
-        project,
-        warn: log,
-      });
+      const projectGuardrails = isGeneralTask ? cfg.guardrails : mergeGuardrails(cfg.guardrails, project.guardrails);
+      const workerMcpServers = isGeneralTask
+        ? liveHubMcpServers
+        : resolveMcpServersForRole({
+            config: cfg,
+            secrets: secs,
+            role: "worker",
+            project,
+            warn: log,
+          });
+      const judgeMcpServers = isGeneralTask
+        ? []
+        : resolveMcpServersForRole({
+            config: cfg,
+            secrets: secs,
+            role: "judge",
+            project,
+            warn: log,
+          });
+      const workerModel =
+        task.complexity === "complex"
+          ? (cfg.models.complexWorker || cfg.models.worker || undefined)
+          : (cfg.models.worker || undefined);
       const workerRunner = new deps.AgyAcpRunner({
         command: cfg.acp.command,
         guardrails: projectGuardrails,
         secretValues: secVals,
         cwd: task.workspacePath ?? homeDir,
         workspaceRoot: task.workspacePath ?? undefined,
-        model: cfg.models.worker || undefined,
+        model: workerModel,
         name: "worker",
-        env: withRoleMarkers(buildSafeAcpEnv(), { role: "worker", project: task.projectSlug }),
+        env: withRoleMarkers(buildSafeAcpEnv(), { role: "worker", project: isGeneralTask ? null : task.projectSlug }),
         onWarning: log,
       });
       const judgeRunner = new deps.AgyAcpRunner({
@@ -750,37 +837,27 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
             judgeMcpServers,
             approvals: dispatcher.approvals,
             project,
+            workspaceKind: isGeneralTask ? "none" : undefined,
+            fallbackModels: cfg.models.workerFallback,
             notify: (text, _taskId, message) => postNotice(text, message),
             onActivity: (activity) => dispatcher.recordActivity(activity),
             onPersistRule: persistGuardrailRule,
             supervisor: (t, req, signal) => {
               const curCfg = liveConfig;
-              const curSecs = liveSecretValues;
               const curProject =
-                curCfg.projects.find((candidate) => candidate.slug === t.projectSlug) ??
-                curCfg.projects[0]!;
-              const curGuardrails = mergeGuardrails(curCfg.guardrails, curProject.guardrails);
-              return evaluateWithSupervisor({
-                runnerFactory: () =>
-                  new deps.AgyAcpRunner({
-                    command: curCfg.acp.command,
-                    guardrails: curGuardrails,
-                    permissionPolicy: "deny_all",
-                    secretValues: curSecs,
-                    cwd: homeDir,
-                    model:
-                      curGuardrails.supervisor.model ||
-                      curCfg.models.reflector ||
-                      curCfg.models.curator ||
-                      curCfg.models.hub ||
-                      curCfg.models.judge ||
-                      undefined,
-                    name: "supervisor",
-                    env: withRoleMarkers(buildSafeAcpEnv(), { role: "judge", project: null }),
-                    onWarning: log,
-                  }),
-                cwd: homeDir,
-                secrets: curSecs,
+                curCfg.projects.find((candidate) => candidate.slug === t.projectSlug);
+              const curGuardrails = curProject
+                ? mergeGuardrails(curCfg.guardrails, curProject.guardrails)
+                : curCfg.guardrails;
+              const supervisorModel =
+                curGuardrails.supervisor.model ||
+                curCfg.models.reflector ||
+                curCfg.models.curator ||
+                curCfg.models.hub ||
+                curCfg.models.judge ||
+                undefined;
+              return supervisorPool.evaluate({
+                model: supervisorModel,
                 timeoutMs: curGuardrails.supervisor.timeoutSec * 1000,
                 signal,
                 request: {
@@ -1006,11 +1083,13 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
     dispatcher.updateConfig?.(liveConfig);
     for (const entry of activeWorkerRunners.values()) {
       const project =
-        liveConfig.projects.find((candidate) => candidate.slug === entry.projectSlug) ??
-        liveConfig.projects[0];
-      const nextProjectGuardrails = mergeGuardrails(liveConfig.guardrails, project?.guardrails);
+        liveConfig.projects.find((candidate) => candidate.slug === entry.projectSlug);
+      const nextProjectGuardrails = project
+        ? mergeGuardrails(liveConfig.guardrails, project.guardrails)
+        : liveConfig.guardrails;
       entry.runner.updateGuardrails?.(nextProjectGuardrails);
     }
+    void supervisorPool.reset();
     scheduler?.updateSecrets?.(liveSecretValues);
     scheduler?.updateConfig?.(liveConfig);
     log(
@@ -1170,6 +1249,7 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
       () => telegram?.stop(),
       () => ws?.close(),
       () => dispatcher.stop(),
+      () => supervisorPool.close(),
       () => orchestrator.stop(),
     ];
     for (const step of steps) {
@@ -1230,6 +1310,7 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
       version: CLI_VERSION,
       executionMode: liveConfig.execution.mode,
       maxInProgress: liveConfig.runtime.maxInProgress,
+      quotaFloorPct: liveConfig.runtime.quotaFloorPct,
       guardrailsMode: liveConfig.guardrails.mode,
       models: {
         hub: liveConfig.models.hub,
@@ -1248,33 +1329,6 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
       getSkills: () =>
         listActiveHubSkills().map((s) => ({ name: s.name, description: s.description, scope: s.scope })),
     });
-    let cachedUsage: ParsedUsageSnapshot | null = null;
-    let inFlightUsage: Promise<ParsedUsageSnapshot> | null = null;
-    let lastUsageRefreshAttemptAt = 0;
-    const USAGE_CACHE_TTL_MS = 120_000;
-    const USAGE_STALE_MAX_MS = 15 * 60_000;
-    const USAGE_TURN_REFRESH_MIN_MS = 60_000;
-    const startUsageFetch = (): Promise<ParsedUsageSnapshot> => {
-      if (inFlightUsage !== null) return inFlightUsage;
-      lastUsageRefreshAttemptAt = Date.now();
-      const run = fetchParsedUsage({
-        redact: (text) => redactSecrets(text, liveSecretValues),
-      })
-        .then((snap) => {
-          if (snap.ok) cachedUsage = snap;
-          return snap;
-        })
-        .finally(() => {
-          if (inFlightUsage === run) inFlightUsage = null;
-        });
-      inFlightUsage = run;
-      return run;
-    };
-    const refreshUsageInBackground = (): void => {
-      void startUsageFetch().catch(() => {
-        // Best-effort background refresh; next request retries.
-      });
-    };
     const getUsage = async (opts?: { force?: boolean }): Promise<ParsedUsageSnapshot> => {
       if (!opts?.force && cachedUsage !== null) {
         const age = Date.now() - cachedUsage.fetchedAt;
@@ -1291,7 +1345,6 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
     };
     // Only pre-warm in real daemon runs (never spawn `agy usage` inside unit tests
     // that inject a fake `startWsServer`).
-    const shouldPrewarmUsage = deps.startWsServer === startWsServer;
     if (shouldPrewarmUsage) {
       orchestrator.subscribe((event) => {
         if (

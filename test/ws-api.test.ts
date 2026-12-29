@@ -248,6 +248,81 @@ describe("v0.5.0 Control Plane APIs & Audit CLI", () => {
       });
       expect(tooManyParallel.status).toBe(400);
 
+      // 2b. v0.6.0 quotaFloorPct & workerFallback validation + general task + complexity + manual complete
+      const badFloorLow = await fetch(`${server.url}/api/config`, {
+        method: "PATCH",
+        headers: jsonAuth,
+        body: JSON.stringify({ quotaFloorPct: -1 }),
+      });
+      expect(badFloorLow.status).toBe(400);
+      const badFloorHigh = await fetch(`${server.url}/api/config`, {
+        method: "PATCH",
+        headers: jsonAuth,
+        body: JSON.stringify({ quotaFloorPct: 96 }),
+      });
+      expect(badFloorHigh.status).toBe(400);
+      const okBudget = await fetch(`${server.url}/api/config`, {
+        method: "PATCH",
+        headers: jsonAuth,
+        body: JSON.stringify({ quotaFloorPct: 20, workerFallback: ["fallback-a", "fallback-b"] }),
+      });
+      expect(okBudget.status).toBe(200);
+      const budgetBody = (await okBudget.json()) as {
+        ok: boolean;
+        config: { runtime: { quotaFloorPct: number }; models: { workerFallback: string[] } };
+      };
+      expect(budgetBody.config.runtime.quotaFloorPct).toBe(20);
+      expect(budgetBody.config.models.workerFallback).toEqual(["fallback-a", "fallback-b"]);
+
+      const generalCreate = await fetch(`${server.url}/api/tasks`, {
+        method: "POST",
+        headers: jsonAuth,
+        body: JSON.stringify({
+          projectSlug: "general",
+          title: "WordPress banner update",
+          workflow: "gated",
+          complexity: "complex",
+        }),
+      });
+      expect(generalCreate.status).toBe(201);
+      const generalTask = ((await generalCreate.json()) as {
+        task: {
+          id: string;
+          projectSlug: string;
+          workflow: string;
+          complexity: string;
+        };
+      }).task;
+      expect(generalTask.projectSlug).toBe("general");
+      expect(generalTask.workflow).toBe("single-pass");
+      expect(generalTask.complexity).toBe("complex");
+
+      const depCreate = await fetch(`${server.url}/api/tasks`, {
+        method: "POST",
+        headers: jsonAuth,
+        body: JSON.stringify({
+          projectSlug: "general",
+          title: "Verify banner live",
+          dependsOn: [generalTask.id],
+        }),
+      });
+      expect(depCreate.status).toBe(201);
+      const depTask = ((await depCreate.json()) as { task: { id: string; status: string } }).task;
+      expect(depTask.status).toBe("todo");
+
+      const completeRes = await fetch(`${server.url}/api/tasks/${encodeURIComponent(generalTask.id)}/complete`, {
+        method: "POST",
+        headers: jsonAuth,
+        body: JSON.stringify({ summary: "Done manually in WordPress" }),
+      });
+      expect(completeRes.status).toBe(200);
+      const completed = ((await completeRes.json()) as { ok: true; task: { status: string; resultSummary: string } }).task;
+      expect(completed.status).toBe("done");
+      expect(completed.resultSummary).toBe("Done manually in WordPress");
+
+      const depAfter = await fetch(`${server.url}/api/tasks/${encodeURIComponent(depTask.id)}`, { headers: auth });
+      expect(((await depAfter.json()) as { task: { status: string } }).task.status).toBe("ready");
+
       // 3. POST / DELETE /api/permissions/rules
       const addRule = await fetch(`${server.url}/api/permissions/rules`, {
         method: "POST",

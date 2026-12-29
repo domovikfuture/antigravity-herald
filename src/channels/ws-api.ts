@@ -33,7 +33,7 @@ export interface ConfigApiSnapshot {
   profile: string;
   version: string;
   executionMode: AppConfig["execution"]["mode"];
-  runtime?: { maxInProgress: number };
+  runtime?: { maxInProgress: number; quotaFloorPct?: number };
   models: AppConfig["models"];
   availableModels: string[];
   guardrails: AppConfig["guardrails"];
@@ -59,6 +59,8 @@ export interface ConfigApiSnapshot {
 export interface ConfigPatchInput {
   executionMode?: AppConfig["execution"]["mode"];
   maxInProgress?: number;
+  quotaFloorPct?: number;
+  workerFallback?: string[];
   guardrailsMode?: GuardrailsMode;
   projectSlug?: string;
   models?: Partial<Record<ModelRole, string>>;
@@ -382,6 +384,26 @@ export async function handleExtendedApiRoute(ctx: ExtendedApiContext): Promise<R
           return json(400, { error: "invalid_max_in_progress" });
         }
         patch.maxInProgress = raw.maxInProgress;
+      }
+      if (raw.quotaFloorPct !== undefined) {
+        if (
+          typeof raw.quotaFloorPct !== "number" ||
+          !Number.isInteger(raw.quotaFloorPct) ||
+          raw.quotaFloorPct < 0 ||
+          raw.quotaFloorPct > 95
+        ) {
+          return json(400, { error: "invalid_quota_floor" });
+        }
+        patch.quotaFloorPct = raw.quotaFloorPct;
+      }
+      if (raw.workerFallback !== undefined) {
+        if (
+          !Array.isArray(raw.workerFallback) ||
+          !raw.workerFallback.every((item): item is string => typeof item === "string" && item.trim().length > 0)
+        ) {
+          return json(400, { error: "invalid_worker_fallback" });
+        }
+        patch.workerFallback = raw.workerFallback.map((item) => item.trim());
       }
       if (raw.guardrailsMode !== undefined) {
         if (typeof raw.guardrailsMode !== "string" || !(GUARDRAILS_MODES as readonly string[]).includes(raw.guardrailsMode)) {

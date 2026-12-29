@@ -138,7 +138,10 @@ export function buildDaemonWsApi(deps: BuildDaemonWsApiDeps): WsApiDeps {
       profile: cfg.profile,
       version: CLI_VERSION,
       executionMode: cfg.execution.mode,
-      runtime: { maxInProgress: cfg.runtime.maxInProgress },
+      runtime: {
+        maxInProgress: cfg.runtime.maxInProgress,
+        quotaFloorPct: cfg.runtime.quotaFloorPct,
+      },
       models: { ...cfg.models },
       availableModels: orchestrator.getAvailableModels?.() ?? [],
       guardrails: {
@@ -187,13 +190,22 @@ export function buildDaemonWsApi(deps: BuildDaemonWsApiDeps): WsApiDeps {
           exec.mode = patch.executionMode;
           root.execution = exec;
         }
-        if (patch.maxInProgress !== undefined) {
+        if (patch.maxInProgress !== undefined || patch.quotaFloorPct !== undefined) {
           const runtime =
             root.runtime !== null && typeof root.runtime === "object" && !Array.isArray(root.runtime)
               ? { ...(root.runtime as Record<string, unknown>) }
               : {};
-          runtime.maxInProgress = patch.maxInProgress;
+          if (patch.maxInProgress !== undefined) runtime.maxInProgress = patch.maxInProgress;
+          if (patch.quotaFloorPct !== undefined) runtime.quotaFloorPct = patch.quotaFloorPct;
           root.runtime = runtime;
+        }
+        if (patch.workerFallback !== undefined) {
+          const models =
+            root.models !== null && typeof root.models === "object" && !Array.isArray(root.models)
+              ? { ...(root.models as Record<string, unknown>) }
+              : {};
+          models.workerFallback = patch.workerFallback;
+          root.models = models;
         }
         if (patch.guardrailsMode !== undefined) {
           const container = rawGuardrailsContainer(root, patch.projectSlug);

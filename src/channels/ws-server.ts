@@ -9,7 +9,10 @@ import type { Database } from "bun:sqlite";
 import type { Server, ServerWebSocket } from "bun";
 import {
   cancelTask,
+  completeTaskManual,
   computeTaskMetrics,
+  GENERAL_PROJECT_SLUG,
+  type TaskComplexity,
   createTask,
   getTask,
   listMessagesSince,
@@ -71,6 +74,7 @@ export interface WsServerMeta {
   version: string;
   executionMode: string;
   maxInProgress?: number;
+  quotaFloorPct?: number;
   guardrailsMode?: string;
   models: { hub: string; worker: string; judge: string };
   availableModels?: string[];
@@ -518,6 +522,7 @@ export async function startWsServer(opts: WsServerOptions): Promise<WsServerHand
       return json(400, { error: "invalid_project" });
     }
     if (
+      projectSlug !== GENERAL_PROJECT_SLUG &&
       currentMeta !== undefined &&
       currentMeta.projects.length > 0 &&
       !currentMeta.projects.some((project) => project.slug === projectSlug)
@@ -525,12 +530,21 @@ export async function startWsServer(opts: WsServerOptions): Promise<WsServerHand
       return json(400, { error: "unknown_project" });
     }
     let workflow: TaskWorkflow;
-    if (body.workflow === undefined) {
+    if (projectSlug === GENERAL_PROJECT_SLUG) {
+      workflow = "single-pass";
+    } else if (body.workflow === undefined) {
       workflow = currentMeta?.executionMode === "single-pass" ? "single-pass" : "gated";
     } else if (body.workflow === "single-pass" || body.workflow === "gated") {
       workflow = body.workflow;
     } else {
       return json(400, { error: "invalid_workflow" });
+    }
+    let complexity: TaskComplexity = "normal";
+    if (body.complexity !== undefined) {
+      if (body.complexity !== "normal" && body.complexity !== "complex") {
+        return json(400, { error: "invalid_complexity" });
+      }
+      complexity = body.complexity;
     }
     let priority = 0;
     if (body.priority !== undefined) {
@@ -556,6 +570,7 @@ export async function startWsServer(opts: WsServerOptions): Promise<WsServerHand
         body: body.body ?? "",
         projectSlug,
         workflow,
+        complexity,
         priority,
         dependsOn,
       });
@@ -604,7 +619,7 @@ export async function startWsServer(opts: WsServerOptions): Promise<WsServerHand
 
   const postTaskAction = async (
     taskId: string,
-    action: "retry" | "cancel" | "unblock",
+    action: "retry" | "cancel" | "unblock" | "complete",
     req: Request,
   ): Promise<Response> => {
     if (!getTask(db, taskId)) return notFound();
@@ -618,6 +633,29 @@ export async function startWsServer(opts: WsServerOptions): Promise<WsServerHand
         const task = cancelTask(db, taskId, "cli");
         opts.abortTask?.(taskId);
         return json(200, { task });
+      }
+      if (action === "complete") {
+        let summary: string | undefined;
+        const rawText = await req.text();
+        if (rawText.trim().length > 0) {
+          let bodyObj: unknown;
+          try {
+            bodyObj = JSON.parse(rawText);
+          } catch {
+            return json(400, { error: "invalid_json" });
+          }
+          if (bodyObj !== null && typeof bodyObj === "object" && !Array.isArray(bodyObj)) {
+            const rawSummary = (bodyObj as { summary?: unknown }).summary;
+            if (rawSummary !== undefined) {
+              if (typeof rawSummary !== "string") return json(400, { error: "invalid_summary" });
+              summary = rawSummary;
+            }
+          }
+        }
+        opts.abortTask?.(taskId);
+        const task = completeTaskManual(db, taskId, summary, "cli");
+        wakeDispatcher();
+        return json(200, { ok: true, task });
       }
       const parsed = await readJsonBody(req, maxBodyBytes);
       if (!parsed.ok) return json(parsed.status, { error: parsed.error });
@@ -756,7 +794,7 @@ export async function startWsServer(opts: WsServerOptions): Promise<WsServerHand
         return methodNotAllowed();
       }
 
-      const taskActionMatch = /^\/api\/tasks\/([^/]+)\/(retry|cancel|unblock)$/.exec(path);
+      const taskActionMatch = /^\/api\/tasks\/([^/]+)\/(retry|cancel|unblock|complete)$/.exec(path);
       if (taskActionMatch !== null) {
         if (!isAuthorized(req)) return unauthorized();
         if (req.method !== "POST") return methodNotAllowed();
