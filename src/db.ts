@@ -152,6 +152,10 @@ ALTER TABLE tasks ADD COLUMN complexity TEXT NOT NULL DEFAULT 'normal';
 ALTER TABLE tasks ADD COLUMN wave_id TEXT;
 CREATE INDEX IF NOT EXISTS idx_tasks_wave_id ON tasks(wave_id);
 `,
+
+  // Migration 7 (v0.9.0): PR URL, saved diff/commits snapshot, worktree GC timestamp,
+  // and per-stage task_attempts table for analytics & attempt timeline.
+  "",
 ];
 
 /** Index of the FTS5 migration in `MIGRATIONS`. */
@@ -160,6 +164,8 @@ const FTS_MIGRATION = 3;
 const COMPLEXITY_MIGRATION = 4;
 /** Index of the tasks.wave_id migration in `MIGRATIONS`. */
 const WAVE_MIGRATION = 5;
+/** Index of the v0.9.0 migration in `MIGRATIONS`. */
+const V090_MIGRATION = 6;
 
 function getUserVersion(db: Database): number {
   const row = db.query<{ user_version: number }, []>("PRAGMA user_version").get();
@@ -198,6 +204,34 @@ function runMigrations(db: Database, fts5: boolean): void {
             .some((col) => col.name === "wave_id")
         ) {
           db.exec(MIGRATIONS[version]);
+        }
+      } else if (version === V090_MIGRATION) {
+        if (schemaObjectExists(db, "table", "tasks")) {
+          const cols = new Set(
+            db
+              .query<{ name: string }, []>("PRAGMA table_info(tasks)")
+              .all()
+              .map((col) => col.name),
+          );
+          if (!cols.has("pr_url")) db.exec("ALTER TABLE tasks ADD COLUMN pr_url TEXT");
+          if (!cols.has("final_diff")) db.exec("ALTER TABLE tasks ADD COLUMN final_diff TEXT");
+          if (!cols.has("final_commits_json")) db.exec("ALTER TABLE tasks ADD COLUMN final_commits_json TEXT");
+          if (!cols.has("worktree_pruned_at")) db.exec("ALTER TABLE tasks ADD COLUMN worktree_pruned_at INTEGER");
+          db.exec(`
+CREATE TABLE IF NOT EXISTS task_attempts (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  task_id     TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+  kind        TEXT NOT NULL CHECK (kind IN ('worker', 'judge', 'finalizer')),
+  attempt     INTEGER NOT NULL DEFAULT 1,
+  model       TEXT,
+  started_at  INTEGER NOT NULL,
+  finished_at INTEGER,
+  duration_ms INTEGER,
+  verdict     TEXT,
+  summary     TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_task_attempts_task_id ON task_attempts(task_id, id);
+`);
         }
       } else {
         db.exec(MIGRATIONS[version]);

@@ -1974,4 +1974,73 @@ describe("runTuiChat inline scrollback lifecycle", () => {
       db.close();
     }
   });
+
+  test("double Esc clears input after showing armed hint, and typing disarms it", async () => {
+    const db = openDatabase(":memory:");
+    const cfg = appConfigSchema.parse({ profile: "esc-test", projects: [] });
+    const orch = new HubOrchestrator({
+      db,
+      config: cfg,
+      secrets: [],
+      runnerFactory: () => {
+        throw new Error("unused");
+      },
+      cwd: "/tmp/herald-tui-tests",
+      timeouts: { acpIdleTimeoutMs: 60, approvalTimeoutMs: 5000 },
+    });
+    const token = "tui-esc-token";
+    const handle: WsServerHandle = await startWsServer({
+      port: 0,
+      token,
+      orchestrator: orch,
+      db,
+      meta: {
+        profile: "esc-test",
+        version: "0.9.0",
+        executionMode: "gated",
+        models: { hub: "", worker: "", judge: "" },
+        telegramEnabled: false,
+        projects: [],
+      },
+    });
+    const tty = createFakeTty(100, 24);
+    const runPromise = runTuiChat({
+      port: handle.port,
+      token,
+      profile: "esc-test",
+      input: tty.input as unknown as NodeJS.ReadableStream,
+      output: tty.output as unknown as NodeJS.WritableStream,
+      maxReconnectAttempts: 0,
+    });
+    try {
+      await pollUntil(() => stripAnsi(tty.getOutput()).includes("● connected"), 3000);
+      tty.input.write("draft message");
+      await pollUntil(() => stripAnsi(tty.getOutput()).includes("draft message"), 3000);
+
+      // First Esc arms the clear hint without wiping text.
+      tty.input.write("\x1b");
+      await pollUntil(() => stripAnsi(tty.getOutput()).includes("Press Esc again to clear input"), 3000);
+
+      // Typing a character cancels the armed state.
+      tty.input.write("!");
+      await pollUntil(() => stripAnsi(tty.getOutput()).includes("draft message!"), 3000);
+
+      // Single Esc again re-arms (does not clear yet).
+      let mark = tty.getOutput().length;
+      tty.input.write("\x1b");
+      await pollUntil(() => stripAnsi(tty.getOutput().slice(mark)).includes("Press Esc again to clear input"), 3000);
+
+      // Second Esc clears the editor input completely.
+      mark = tty.getOutput().length;
+      tty.input.write("\x1b");
+      await pollUntil(() => stripAnsi(tty.getOutput().slice(mark)).includes("Shift+Enter newline"), 3000);
+      expect(stripAnsi(tty.getOutput().slice(mark))).not.toContain("draft message!");
+
+      tty.input.write("/exit\r");
+      expect(await runPromise).toBe(CHAT_EXIT_OK);
+    } finally {
+      await handle.close();
+      db.close();
+    }
+  });
 });

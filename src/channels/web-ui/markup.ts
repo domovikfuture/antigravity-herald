@@ -48,7 +48,7 @@ export const WEB_UI_MARKUP = `
         <button type="button" class="seg-btn active" data-section-tab="workspace">Workspace</button>
         <button type="button" class="seg-btn" data-section-tab="studio">Memory &amp; Skills</button>
         <button type="button" class="seg-btn" data-section-tab="settings">Settings &amp; Cron</button>
-        <button type="button" class="seg-btn" data-section-tab="health">Health &amp; Logs</button>
+        <button type="button" class="seg-btn" data-section-tab="health">Analytics &amp; Health</button>
       </nav>
 
       <div class="topbar-right">
@@ -251,6 +251,11 @@ export const WEB_UI_MARKUP = `
                   <input id="setting-quota-floor" class="text-input mono" type="number" min="0" max="95" step="1" value="0" />
                   <p class="field-help">Pause new tasks when remaining Gemini quota drops below this % (0 = disabled).</p>
                 </div>
+                <div>
+                  <label class="field-label" for="setting-wt-retention">Worktree retention (hours)</label>
+                  <input id="setting-wt-retention" class="text-input mono" type="number" min="0" max="8760" step="1" value="48" />
+                  <p class="field-help">Auto-prune clean pushed/merged worktrees after done/cancelled (0 = disabled).</p>
+                </div>
               </div>
               <div class="form-grid" id="model-roles-grid"></div>
               <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;">
@@ -298,7 +303,11 @@ export const WEB_UI_MARKUP = `
           <div class="card">
             <div class="card-head">
               <h2 class="card-title">Projects &amp; worktree setup</h2>
-              <span id="projects-total-badge" class="badge badge-mono">0</span>
+              <div class="panel-actions">
+                <span id="worktrees-gc-summary" class="muted mono" style="font-size:11px"></span>
+                <button type="button" id="prune-worktrees-btn" class="btn btn-sm">Prune completed</button>
+                <span id="projects-total-badge" class="badge badge-mono">0</span>
+              </div>
             </div>
             <div id="projects-list-wrap" style="display:flex;flex-direction:column;gap:10px"></div>
             <form id="add-project-form" class="inline-form" style="margin-top:6px">
@@ -348,16 +357,38 @@ export const WEB_UI_MARKUP = `
         </div>
       </section>
 
-      <!-- Section 4: Health (Doctor) & Logs -->
-      <section id="view-health" class="page-view" aria-label="Health and Logs" hidden>
+      <!-- Section 4: Analytics, Health (Doctor) & Logs -->
+      <section id="view-health" class="page-view" aria-label="Analytics, Health and Logs" hidden>
         <div class="page-inner">
           <div class="page-head">
             <div>
-              <h1 class="page-title">Health &amp; Logs</h1>
-              <p class="page-subtitle">Run live daemon diagnostics and inspect redacted service logs.</p>
+              <h1 class="page-title">Analytics &amp; Health</h1>
+              <p class="page-subtitle">Track throughput, judge first-pass rate, approval triggers, live diagnostics, and redacted logs.</p>
             </div>
             <div class="panel-actions">
+              <div id="analytics-range-seg" class="seg-nav" role="group" aria-label="Analytics window">
+                <button type="button" class="seg-btn active" data-analytics-days="7">7d</button>
+                <button type="button" class="seg-btn" data-analytics-days="30">30d</button>
+              </div>
               <button type="button" id="doctor-run-btn" class="btn btn-primary btn-sm">Run diagnostics</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h2 class="card-title">Operational analytics</h2>
+              <span id="analytics-window-badge" class="badge badge-mono">last 7d</span>
+            </div>
+            <div id="analytics-kpis" class="overview-grid"></div>
+            <div class="two-col" style="margin-top:8px">
+              <div>
+                <div class="field-label">Daily activity</div>
+                <div id="analytics-daily-chart" class="analytics-chart"></div>
+              </div>
+              <div>
+                <div class="field-label">Top approval triggers</div>
+                <div id="analytics-top-approvals" class="table-wrap"></div>
+              </div>
             </div>
           </div>
 

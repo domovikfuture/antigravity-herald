@@ -32,6 +32,8 @@ import { openDatabase, withSqliteRetry } from "./db";
 import { checkForUpdate } from "./update-check";
 import { inspectProjectRepo } from "./project-onboard";
 import { startDemoServer } from "./demo";
+import { runHeraldMcpServer } from "./mcp-server";
+import { listManagedWorktrees, pruneEligibleWorktrees } from "./kanban/worktree-gc";
 import { formatSearchHit, loadFactDocuments, SearchError, searchFacts, searchHub, type SearchHit } from "./search";
 import {
   appendMessage,
@@ -51,6 +53,7 @@ import {
   listTasks,
   listWaves,
   retryTask,
+  setTaskPrUrl,
   unblockTask,
   type TaskStatus,
   type TaskWorkflow,
@@ -450,7 +453,7 @@ export function helpText(): string {
     "              [--complexity normal|complex|--complex] [--wave <id>] [--priority <n>] [--depends-on <a,b>]...",
     "  task list [--status <s>] [--project <slug>] [--wave <id>]",
     "  task show <id>",
-    "  task complete|done <id> [--summary <text>]   manually mark a task done",
+    "  task complete|done <id> [--summary <text>] [--pr <url>]   manually mark a task done",
     "  task retry <id> [--feedback <text>]  failed|cancelled|blocked|done -> ready (previous run cleared)",
     "  task cancel <id>          todo|ready|in_progress|waiting_approval|blocked -> cancelled",
     "  task block <id> --question <q>",
@@ -461,6 +464,9 @@ export function helpText(): string {
     "      `herald chat` / Telegram (not the task id). Needs the running daemon.",
     "  wave create --id <id> --file <path|->   atomically create a dependency DAG wave",
     "  wave list | wave show <id> | wave cancel <id>",
+    "  worktree list [--project <slug>] [--json]",
+    "  worktree prune [--dry-run] [--all] [--force] [--delete-branches] [--project <slug>] [--json]",
+    "      Inspect or safely prune completed/cancelled git worktrees under .worktrees/ (saves diff snapshot first).",
     "  project add <slug> --path <p> [--name <n>] [--default-branch <b>] [--workflow-file <f>]",
     "  project onboard <slug> [--write] [--force] [--json]",
     "  project list",
@@ -476,6 +482,8 @@ export function helpText(): string {
     "      Job definitions with kind (prompt|monitor|script), paused flag, last run, status and next run.",
     "  cron run <id>",
     "      Trigger one cron job immediately (same code path as the scheduler).",
+    "  mcp serve",
+    "      Run Herald as a stdio MCP server exposing tasks, waves, memory, and quota to external IDE agents.",
     "  mcp list [--project <slug>] [--json]",
     "  mcp add <name> --transport stdio --command <cmd> [--arg <a>]... [--env KEY=VAL]...",
     "          [--role hub|worker|judge]... [--project <slug>] [--disabled]",
@@ -1312,10 +1320,11 @@ async function cmdTask(
         }
         const id = positionals[2];
         if (id === undefined || id.length === 0) {
-          io.stderr.write(`error: missing task id (usage: task ${sub} <id> [--summary <text>])\n`);
+          io.stderr.write(`error: missing task id (usage: task ${sub} <id> [--summary <text>] [--pr <url>])\n`);
           return 1;
         }
         const summary = flags.summary?.[0]?.trim() || undefined;
+        const prUrl = flags.pr?.[0]?.trim() || undefined;
         let token = "";
         try {
           token = loadSecrets(home).DAEMON_TOKEN ?? "";
@@ -1324,6 +1333,9 @@ async function cmdTask(
         }
         if (token.length > 0) {
           try {
+            const payloadBody: Record<string, string> = {};
+            if (summary !== undefined) payloadBody.summary = summary;
+            if (prUrl !== undefined) payloadBody.prUrl = prUrl;
             const res = await (io.fetch ?? fetch)(
               `http://127.0.0.1:${config.wsPort}/api/tasks/${encodeURIComponent(id)}/complete`,
               {
@@ -1332,7 +1344,7 @@ async function cmdTask(
                   authorization: `Bearer ${token}`,
                   "content-type": "application/json",
                 },
-                body: JSON.stringify(summary !== undefined ? { summary } : {}),
+                body: JSON.stringify(payloadBody),
                 signal: AbortSignal.timeout(5_000),
               },
             );
@@ -1349,6 +1361,14 @@ async function cmdTask(
         if (before === null) {
           io.stderr.write(`error: unknown task "${id}"\n`);
           return 1;
+        }
+        if (prUrl !== undefined) {
+          try {
+            setTaskPrUrl(db, id, prUrl);
+          } catch (err) {
+            io.stderr.write(`error: ${errorMessage(err)}\n`);
+            return 1;
+          }
         }
         const task = await withSqliteRetry(() => completeTaskManual(db, id, summary, "cli"));
         printJson(io.stdout, task);
@@ -2284,6 +2304,98 @@ async function cmdWave(
 }
 
 // ---------------------------------------------------------------------------
+// worktree commands (v0.9.0)
+// ---------------------------------------------------------------------------
+
+function formatApproxBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+async function cmdWorktree(
+  io: CliIO,
+  flags: Record<string, string[]>,
+  positionals: string[],
+  home: string,
+): Promise<number> {
+  const sub = positionals[1];
+  const { config, secrets } = loadConfig(home);
+  const projectSlug = flags.project?.[0]?.trim() || undefined;
+  const asJson = flags.json !== undefined;
+  const db = openDatabase(path.join(home, "hub.db"));
+  try {
+    switch (sub) {
+      case "list": {
+        const entries = await listManagedWorktrees(db, config.projects, {
+          projectSlug,
+          retentionHours: config.runtime.worktreeRetentionHours,
+        });
+        if (asJson) {
+          printJson(io.stdout, { retentionHours: config.runtime.worktreeRetentionHours, worktrees: entries });
+          return 0;
+        }
+        if (entries.length === 0) {
+          io.stdout.write("no managed worktrees found\n");
+          return 0;
+        }
+        for (const e of entries) {
+          const flagsList = [
+            e.status,
+            e.dirty ? "dirty" : "clean",
+            e.pushedOrMerged ? "pushed/merged" : "unpushed",
+            e.eligible ? "prunable" : e.reason,
+          ].join(", ");
+          io.stdout.write(
+            `${e.taskId ?? "(orphan)"}\t${e.projectSlug}\t${formatApproxBytes(e.approxBytes)}\t[${flagsList}]\t${e.worktreePath}\n`,
+          );
+        }
+        return 0;
+      }
+      case "prune": {
+        if (isHubRole(io.env)) {
+          io.stderr.write(`error: worktree prune is reserved for the operator session (HERALD_ROLE=${currentRole(io.env)})\n`);
+          return 1;
+        }
+        const dryRun = flags["dry-run"] !== undefined;
+        const all = flags.all !== undefined;
+        const force = flags.force !== undefined;
+        const deleteBranches = flags["delete-branches"] !== undefined;
+        const res = await pruneEligibleWorktrees(db, config.projects, {
+          projectSlug,
+          retentionHours: config.runtime.worktreeRetentionHours,
+          all,
+          dryRun,
+          force,
+          deleteBranches,
+          secrets: secretValuesOf(secrets),
+        });
+        if (asJson) {
+          printJson(io.stdout, res);
+          return 0;
+        }
+        const verb = dryRun ? "would prune" : "pruned";
+        io.stdout.write(`${verb} ${res.pruned.length} worktree(s), skipped ${res.skipped.length}\n`);
+        for (const p of res.pruned) {
+          io.stdout.write(`  ${verb}: ${p.taskId ?? "(orphan)"} (${p.projectSlug}, ${formatApproxBytes(p.approxBytes)}) ${p.worktreePath}\n`);
+        }
+        return 0;
+      }
+      default: {
+        io.stderr.write(`error: unknown worktree subcommand "${sub ?? ""}" (expected list|prune)\n`);
+        return 1;
+      }
+    }
+  } catch (err) {
+    io.stderr.write(`error: ${errorMessage(err)}\n`);
+    return 1;
+  } finally {
+    db.close();
+  }
+}
+
+// ---------------------------------------------------------------------------
 // cron commands
 // ---------------------------------------------------------------------------
 
@@ -2746,7 +2858,7 @@ async function cmdReload(io: CliIO, home: string): Promise<number> {
 // mcp commands
 // ---------------------------------------------------------------------------
 
-const MCP_SUBCOMMANDS = ["list", "add", "remove", "enable", "disable"] as const;
+const MCP_SUBCOMMANDS = ["serve", "list", "add", "remove", "enable", "disable"] as const;
 const MCP_MUTATING_SUBS: ReadonlySet<string> = new Set(["add", "remove", "enable", "disable"]);
 const MCP_TRANSPORTS = ["stdio", "http", "sse"] as const;
 const MCP_SECRET_LIKE_KEY_RE = /TOKEN|SECRET|KEY|PASSWORD|AUTH/i;
@@ -2854,6 +2966,16 @@ async function cmdMcp(
       `error: unknown mcp subcommand "${sub ?? ""}" (expected ${MCP_SUBCOMMANDS.join("|")})\n`,
     );
     return 1;
+  }
+  if (sub === "serve") {
+    await runHeraldMcpServer({
+      homeDir: home,
+      input: io.stdin,
+      output: io.stdout,
+      fetchImpl: io.fetch,
+      onError: (msg) => io.stderr.write(`${msg}\n`),
+    });
+    return 0;
   }
   if (MCP_MUTATING_SUBS.has(sub) && isHubRole(io.env)) {
     io.stderr.write(`error: mcp mutations are reserved for the hub session (HERALD_ROLE=${currentRole(io.env)})\n`);
@@ -5022,6 +5144,7 @@ export const VALUE_FLAGS: ReadonlySet<string> = new Set([
   "url",
   "header",
   "role",
+  "pr",
 ]);
 
 /**
@@ -5101,6 +5224,8 @@ export async function runCli(argv: string[], io: CliIO): Promise<number> {
         return await cmdTask(io, flags, parsed.positionals, home);
       case "wave":
         return await cmdWave(io, flags, parsed.positionals, home);
+      case "worktree":
+        return await cmdWorktree(io, flags, parsed.positionals, home);
       case "project":
         return await cmdProject(io, flags, parsed.positionals, home);
       case "cron":

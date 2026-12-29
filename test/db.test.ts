@@ -143,9 +143,9 @@ describe("attachments_json migration (chat-ops spec §3.6)", () => {
     expect(versionBefore?.user_version).toBe(1);
     legacy.close();
 
-    // Opening through openDatabase applies migrations 2, 3, 4, 5 and 6.
+    // Opening through openDatabase applies migrations 2 through 7.
     const db = openDatabase(path);
-    expect(db.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version).toBe(6);
+    expect(db.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version).toBe(7);
     expect(
       db
         .query<{ name: string }, []>("PRAGMA table_info(cron_state)")
@@ -192,9 +192,9 @@ describe("attachments_json migration (chat-ops spec §3.6)", () => {
 // ---------------------------------------------------------------------------
 
 describe("cron_state.last_exit_code migration (chat-ops spec §4.1)", () => {
-  test("a fresh database is at user_version 6 and cron_state has last_exit_code", () => {
+  test("a fresh database is at user_version 7 and cron_state has last_exit_code", () => {
     const db = openDatabase(tempDbPath());
-    expect(db.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version).toBe(6);
+    expect(db.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version).toBe(7);
     const columns = db.query<{ name: string }, []>("PRAGMA table_info(cron_state)").all();
     expect(columns.some((column) => column.name === "last_exit_code")).toBe(true);
     db.close();
@@ -231,7 +231,7 @@ describe("cron_state.last_exit_code migration (chat-ops spec §4.1)", () => {
     legacy.close();
 
     const db = openDatabase(path);
-    expect(db.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version).toBe(6);
+    expect(db.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version).toBe(7);
     const columns = db.query<{ name: string }, []>("PRAGMA table_info(cron_state)").all();
     expect(columns.some((column) => column.name === "last_exit_code")).toBe(true);
     const row = db
@@ -259,9 +259,9 @@ describe("FTS5 schema (chat-ops spec §8)", () => {
   const userVersion = (db: Database): number => db.query<{ user_version: number }, []>("PRAGMA user_version").get()?.user_version ?? -1;
   const hitIds = (hits: SearchHit[]): string[] => hits.map((hit) => `${hit.kind}:${hit.id}`);
 
-  test("a fresh database has both FTS5 tables, their six triggers and user_version 6", () => {
+  test("a fresh database has both FTS5 tables, their six triggers and user_version 7", () => {
     const db = openDatabase(tempDbPath());
-    expect(userVersion(db)).toBe(6);
+    expect(userVersion(db)).toBe(7);
     const tables = schemaNames(db, "table");
     for (const table of FTS_TABLES) expect(tables).toContain(table);
     const triggers = schemaNames(db, "trigger");
@@ -288,10 +288,10 @@ describe("FTS5 schema (chat-ops spec §8)", () => {
     db.close();
   });
 
-  test("a database written without FTS5 (user_version 6, no indexes) is upgraded and backfilled on the next open", () => {
+  test("a database written without FTS5 (user_version 7, no indexes) is upgraded and backfilled on the next open", () => {
     const path = tempDbPath();
     const noFts = openDatabase(path, { fts5: false });
-    expect(userVersion(noFts)).toBe(6);
+    expect(userVersion(noFts)).toBe(7);
     expect(ftsIndexAvailable(noFts)).toBe(false);
     expect(schemaNames(noFts, "table").filter((name) => name.endsWith("_fts"))).toEqual([]);
     appendMessage(noFts, { role: "assistant", source: "telegram", content: "The judge was geo-blocked" }, 10);
@@ -300,7 +300,7 @@ describe("FTS5 schema (chat-ops spec §8)", () => {
     noFts.close();
 
     const db = openDatabase(path);
-    expect(userVersion(db)).toBe(6);
+    expect(userVersion(db)).toBe(7);
     expect(ftsIndexAvailable(db)).toBe(true);
     expect(hitIds(searchHub(db, { query: "geo-bloc" }))).toEqual(["messages:1"]);
     expect(hitIds(searchHub(db, { query: "крона" }))).toEqual([`tasks:${task.id}`]);

@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.0] — 2026-12-29
+
+Safe git worktree GC with saved diff snapshots, PR/MR integration on task cards, operational analytics + attempt history, zero-dependency `herald mcp serve`, double-`Esc` TUI input clear, and an interactive `herald demo`.
+
+### Added
+
+- **Worktree GC & saved diff snapshots** (`src/kanban/worktree-gc.ts`, `src/db.ts`, `src/daemon.ts`, `src/cli.ts`, `src/channels/ws-api.ts`): adds DB Migration 7 (`tasks.pr_url`, `tasks.final_diff`, `tasks.final_commits_json`, `tasks.worktree_pruned_at`, `task_attempts`), `runtime.worktreeRetentionHours` (default `48`, `0` disables), periodic background sweep (60s startup + every 6h), `herald worktree list|prune [--dry-run] [--all] [--force] [--delete-branches] [--project <slug>] [--json]`, `GET /api/worktrees`, `POST /api/worktrees/prune`, Web UI retention input + **Prune completed** button, and automatic snapshot fallback in `GET /api/tasks/:id/diff` (`saved snapshot` badge). Never removes dirty or unpushed/unmerged worktrees unless `--force` is passed.
+- **PR/MR integration** (`src/kanban/pr.ts`, `src/kanban/worker.ts`, `src/config.ts`, `src/channels/ws-server.ts`, `src/channels/web-ui/script-workspace.ts`): adds `projects[].prMode` (`none|draft|ready`) and `projects[].prCommand`, automatic PR URL extraction from worker output, optional post-push `gh pr create` (with `gh pr view` fallback when already open) or custom `prCommand`, strict `http:`/`https:` validation, `POST /api/tasks/:id/pr`, `--pr <url>` on `herald task complete|done`, and clickable `PR ↗` badges / **Open PR ↗** drawer buttons.
+- **Operational analytics & attempt tracking** (`src/kanban/state.ts`, `src/channels/ws-api.ts`, `src/channels/web-ui/*`): records every worker turn, judge round, and finalizer run in `task_attempts`; adds `GET /api/analytics?days=7|30`, `GET /api/tasks/:id/attempts`, compact **Attempts** pills in Task Drawer, and renames the tab to **Analytics & Health** with 4 KPI tiles, a pure-CSS daily bar chart, and top approval triggers.
+- **Herald as an MCP server (`herald mcp serve`)** (`src/mcp-server.ts`, `src/cli.ts`, `README.md`): zero-dependency stdio JSON-RPC 2.0 server proxying 10 tools (`herald_list_projects`, `herald_list_tasks`, `herald_get_task`, `herald_create_task`, `herald_create_wave`, `herald_list_waves`, `herald_cancel_task`, `herald_unblock_task`, `herald_search_memory`, `herald_get_usage`) to the running local daemon via `daemon.token`.
+- **Double-`Esc` TUI input clear** (`src/channels/tui.ts`): pressing `Esc` twice within 1 second clears non-empty composer text, showing a `Press Esc again to clear input` footer hint after the first press; typing any character disarms it.
+
+### Changed
+
+- **Interactive `herald demo`** (`src/demo.ts`): approvals now resolve once and advance the task to `done` with a demo PR link & saved diff (preventing infinite Approve clicks), newly created/unblocked/retried tasks simulate `ready` → `in_progress` → `done`, and **Prune completed** updates the worktree list live.
+
 ## [0.8.1] — 2026-12-29
 
 Public launch kit, upgraded README with live Workbench screenshots and honest ACP backend docs, and open-source community files (`SECURITY.md`, `CONTRIBUTING.md`, GitHub issue templates).

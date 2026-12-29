@@ -17,10 +17,19 @@ import {
   createApprovalRecord,
   createTask,
   createWaveTasks,
+  finishTaskAttempt,
+  getTask,
   insertTaskEvent,
+  listTasks,
   markWaitingApproval,
+  recordTaskAttemptStart,
+  resolveApprovalRecord,
+  resumeTaskFromApproval,
+  saveTaskDiffSnapshot,
+  setTaskPrUrl,
   startTask,
 } from "./kanban/state";
+import type { ManagedWorktreeEntry } from "./kanban/worktree-gc";
 import type { AgentRunner, StartSessionResult } from "./acp/runner";
 import { startWsServer } from "./channels/ws-server";
 import type {
@@ -178,8 +187,31 @@ export async function startDemoServer(opts?: { port?: number }): Promise<DemoSer
     now - 350,
   );
   startTask(db, schemaTask!.id, { branchName: "herald/pkce-api", workspacePath: homeDir }, now - 340);
+  const a1 = recordTaskAttemptStart(db, { taskId: schemaTask!.id, kind: "worker", attempt: 1, model: "demo-coder", startedAt: now - 340 });
+  finishTaskAttempt(db, a1, { finishedAt: now - 295, durationMs: 45_000, verdict: "ok", summary: "Implemented PKCE endpoint" });
+  const j1 = recordTaskAttemptStart(db, { taskId: schemaTask!.id, kind: "judge", attempt: 1, model: "demo-reviewer", startedAt: now - 294 });
+  finishTaskAttempt(db, j1, { finishedAt: now - 285, durationMs: 9_000, verdict: "CHANGES_REQUESTED", summary: "Check code_challenge_method" });
+  const a2 = recordTaskAttemptStart(db, { taskId: schemaTask!.id, kind: "worker", attempt: 2, model: "demo-coder", startedAt: now - 284 });
+  finishTaskAttempt(db, a2, { finishedAt: now - 262, durationMs: 22_000, verdict: "ok", summary: "Enforced S256 only" });
+  const j2 = recordTaskAttemptStart(db, { taskId: schemaTask!.id, kind: "judge", attempt: 2, model: "demo-reviewer", startedAt: now - 261 });
+  finishTaskAttempt(db, j2, { finishedAt: now - 252, durationMs: 9_000, verdict: "PASS", summary: "PASS" });
+  saveTaskDiffSnapshot(
+    db,
+    schemaTask!.id,
+    {
+      diff: "diff --git a/src/oauth.ts b/src/oauth.ts\n+export function verifyPkce(v: string, c: string) { return v.length > 0 && c.length > 0; }\n",
+      commits: ["a1b2c3d feat: add PKCE token exchange endpoint"],
+      prunedAt: now - 100,
+    },
+    now - 250,
+  );
+  setTaskPrUrl(db, schemaTask!.id, "https://github.com/example/api-server/pull/42", now - 250);
   completeTask(db, schemaTask!.id, "Added `/oauth/token` with 12 passing tests. Judge: PASS.", now - 250);
   startTask(db, uiTask!.id, { branchName: "herald/pkce-ui", workspacePath: homeDir }, now - 220);
+  const u1 = recordTaskAttemptStart(db, { taskId: uiTask!.id, kind: "worker", attempt: 1, model: "demo-coder", startedAt: now - 220 });
+  finishTaskAttempt(db, u1, { finishedAt: now - 120, durationMs: 100_000, verdict: "ok", summary: "Wired OAuth button" });
+  const uj1 = recordTaskAttemptStart(db, { taskId: uiTask!.id, kind: "judge", attempt: 1, model: "demo-reviewer", startedAt: now - 118 });
+  finishTaskAttempt(db, uj1, { finishedAt: now - 108, durationMs: 10_000, verdict: "PASS", summary: "PASS" });
   insertTaskEvent(db, uiTask!.id, "worker_started", { model: "demo-coder" }, now - 219);
   insertTaskEvent(db, uiTask!.id, "supervisor_allow", { tool: "read_file", path: "src/settings.tsx", reason: "Read inside worktree" }, now - 160);
   insertTaskEvent(db, uiTask!.id, "judge_verdict", { round: 1, verdict: "PASS" }, now - 40);
@@ -217,7 +249,7 @@ export async function startDemoServer(opts?: { port?: number }): Promise<DemoSer
   startTask(db, blockedTask.id, undefined, now - 280);
   blockTask(db, blockedTask.id, "Should remember-me sessions expire after 7 or 30 days?", null, now - 250);
 
-  createTask(
+  const generalTask = createTask(
     db,
     {
       projectSlug: "general",
@@ -228,6 +260,23 @@ export async function startDemoServer(opts?: { port?: number }): Promise<DemoSer
     },
     now - 90,
   );
+  const initialReadyIds = new Set<string>([generalTask.id]);
+  const scheduledTaskIds = new Set<string>();
+  const pendingTimers = new Set<ReturnType<typeof setTimeout>>();
+  let closed = false;
+
+  const scheduleDemoTimer = (fn: () => void, delayMs: number): void => {
+    const timer = setTimeout(() => {
+      pendingTimers.delete(timer);
+      if (closed) return;
+      try {
+        fn();
+      } catch {
+        // Ignore teardown race.
+      }
+    }, delayMs);
+    pendingTimers.add(timer);
+  };
 
   const orch = new HubOrchestrator({
     db,
@@ -261,12 +310,13 @@ export async function startDemoServer(opts?: { port?: number }): Promise<DemoSer
   let desktopNotifications = true;
   let maxInProgress = 2;
   let quotaFloorPct = 15;
+  let worktreeRetentionHours = 48;
 
   const makeConfigSnap = (): ConfigApiSnapshot => ({
     profile: "demo",
     version: CLI_VERSION,
     executionMode: "gated",
-    runtime: { maxInProgress, quotaFloorPct },
+    runtime: { maxInProgress, quotaFloorPct, worktreeRetentionHours },
     notifications: { desktop: desktopNotifications },
     models: { ...cfg.models },
     availableModels: ["demo-fast", "demo-coder", "demo-architect", "demo-reviewer"],
@@ -278,6 +328,7 @@ export async function startDemoServer(opts?: { port?: number }): Promise<DemoSer
         defaultBranch: "main",
         paths: ["~/projects/web-app"],
         worktreeSetup: { symlinkFiles: [".env.local"], setupCommand: "pnpm install --frozen-lockfile", timeoutSec: 300 },
+        prMode: "draft",
       },
       {
         slug: "api-server",
@@ -285,6 +336,7 @@ export async function startDemoServer(opts?: { port?: number }): Promise<DemoSer
         defaultBranch: "main",
         paths: ["~/projects/api-server"],
         worktreeSetup: { symlinkFiles: [".env"], setupCommand: "bun install --frozen-lockfile", timeoutSec: 300 },
+        prMode: "ready",
       },
     ],
     mcpServers: [],
@@ -311,12 +363,122 @@ export async function startDemoServer(opts?: { port?: number }): Promise<DemoSer
       };
     });
 
+  let demoWorktrees: ManagedWorktreeEntry[] = [
+    {
+      taskId: schemaTask!.id,
+      projectSlug: "api-server",
+      repoPath: "~/projects/api-server",
+      worktreePath: "~/projects/api-server/.worktrees/t_demo_done",
+      branchName: "herald/pkce-api",
+      status: "done",
+      completedAt: now - 250,
+      existsOnDisk: true,
+      dirty: false,
+      pushedOrMerged: true,
+      eligible: true,
+      reason: "past_retention",
+      approxBytes: 14 * 1024 * 1024,
+    },
+  ];
+
+  const simulateRunTask = (taskId: string): void => {
+    if (scheduledTaskIds.has(taskId) || closed) return;
+    const task = getTask(db, taskId);
+    if (!task || task.status !== "ready") return;
+    scheduledTaskIds.add(taskId);
+    const ts = Math.floor(Date.now() / 1000);
+    startTask(db, taskId, { branchName: `herald/demo-${taskId.slice(2, 8)}`, workspacePath: homeDir }, ts);
+    orch.postSystemMessage(`▶ [demo] Started ${taskId}: ${task.title}`);
+    scheduleDemoTimer(() => {
+      const cur = getTask(db, taskId);
+      if (!cur || cur.status !== "in_progress") return;
+      const finTs = Math.floor(Date.now() / 1000);
+      const wId = recordTaskAttemptStart(db, { taskId, kind: "worker", attempt: 1, model: "demo-coder", startedAt: ts });
+      finishTaskAttempt(db, wId, { finishedAt: finTs, durationMs: 1400, verdict: "ok", summary: "Demo run completed" });
+      if (cur.workflow === "gated") {
+        const jId = recordTaskAttemptStart(db, { taskId, kind: "judge", attempt: 1, model: "demo-reviewer", startedAt: finTs });
+        finishTaskAttempt(db, jId, { finishedAt: finTs, durationMs: 500, verdict: "PASS", summary: "PASS" });
+      }
+      saveTaskDiffSnapshot(
+        db,
+        taskId,
+        {
+          diff: `diff --git a/demo.txt b/demo.txt\n+// Demo completed: ${cur.title}\n`,
+          commits: [`d3m0000 feat: ${cur.title}`],
+        },
+        finTs,
+      );
+      completeTask(db, taskId, `Demo task finished cleanly.${cur.workflow === "gated" ? " Judge: PASS." : ""}`, finTs);
+      orch.postSystemMessage(`✓ [demo] Task ${taskId} done`);
+      scheduledTaskIds.delete(taskId);
+    }, 1500);
+  };
+
+  const wakeDemoDispatcher = (): void => {
+    const ready = listTasks(db, { status: "ready" });
+    for (const task of ready) {
+      if (initialReadyIds.has(task.id)) continue;
+      simulateRunTask(task.id);
+    }
+  };
+
+  const demoOrchestrator = Object.create(orch) as HubOrchestrator;
+  demoOrchestrator.resolveApproval = (id, allow, source = "cli", scope = "once") => {
+    const resolved = resolveApprovalRecord(db, id, allow ? "approved" : "denied", source);
+    if (resolved === null) {
+      return { ok: false, reason: "not_found" };
+    }
+    const ts = Math.floor(Date.now() / 1000);
+    if (resolved.taskId !== null) {
+      const task = getTask(db, resolved.taskId);
+      if (task && task.status === "waiting_approval") {
+        if (allow) {
+          resumeTaskFromApproval(db, resolved.taskId, "allow", ts);
+          const wId = recordTaskAttemptStart(db, { taskId: resolved.taskId, kind: "worker", attempt: 1, model: "demo-coder", startedAt: ts - 12 });
+          finishTaskAttempt(db, wId, { finishedAt: ts - 3, durationMs: 9000, verdict: "ok", summary: "Pushed staging tag" });
+          const jId = recordTaskAttemptStart(db, { taskId: resolved.taskId, kind: "judge", attempt: 1, model: "demo-reviewer", startedAt: ts - 2 });
+          finishTaskAttempt(db, jId, { finishedAt: ts, durationMs: 2000, verdict: "PASS", summary: "PASS" });
+          const demoPrUrl = "https://github.com/example/api-server/pull/43";
+          setTaskPrUrl(db, resolved.taskId, demoPrUrl, ts);
+          saveTaskDiffSnapshot(
+            db,
+            resolved.taskId,
+            {
+              diff: "diff --git a/package.json b/package.json\n-  \"version\": \"0.8.0\"\n+  \"version\": \"0.8.1\"\n",
+              commits: ["e7f8a9b chore: publish staging tag for OAuth API"],
+            },
+            ts,
+          );
+          completeTask(db, resolved.taskId, `Approved (${scope}) & shipped in demo mode. Judge: PASS.`, ts);
+          orch.postSystemMessage(`✓ [demo] Approved ${id} (${scope}) · Task ${resolved.taskId} done · PR: ${demoPrUrl}`);
+        } else {
+          resumeTaskFromApproval(db, resolved.taskId, "deny", ts);
+          blockTask(db, resolved.taskId, "Action denied by operator — provide updated instructions or retry.", null, ts);
+          orch.postSystemMessage(`✕ [demo] Denied ${id} · Task ${resolved.taskId} blocked awaiting instructions`);
+        }
+      }
+    }
+    return { ok: true };
+  };
+  demoOrchestrator.getPendingApprovalMeta = (id) => {
+    if (id === "ap_demo_push") {
+      return {
+        title: "git push origin feat/oauth-pkce",
+        kind: "tool",
+        reason: "Push touches remote branch",
+        suggestedRule: { kind: "command_prefix", pattern: "^git push origin feat/", label: "git push origin feat/*" },
+      };
+    }
+    return null;
+  };
+
   const api: WsApiDeps = {
     getConfigSnapshot: makeConfigSnap,
     patchConfig: async (patch) => {
       if (patch.guardrailsMode) guardrailsMode = patch.guardrailsMode;
       if (patch.maxInProgress !== undefined) maxInProgress = patch.maxInProgress;
       if (patch.quotaFloorPct !== undefined) quotaFloorPct = patch.quotaFloorPct;
+      if (patch.worktreeRetentionHours !== undefined) worktreeRetentionHours = patch.worktreeRetentionHours;
       if (patch.desktopNotifications !== undefined) desktopNotifications = patch.desktopNotifications;
       return {
         ok: true,
@@ -391,13 +553,28 @@ export async function startDemoServer(opts?: { port?: number }): Promise<DemoSer
         truncated: false,
       },
     ],
+    listWorktrees: async () => ({
+      retentionHours: worktreeRetentionHours,
+      worktrees: [...demoWorktrees],
+    }),
+    pruneWorktrees: async (opts) => {
+      const pruned = opts.all
+        ? demoWorktrees.filter((w) => w.status === "done" || w.status === "cancelled")
+        : demoWorktrees.filter((w) => w.eligible);
+      const skipped = demoWorktrees.filter((w) => !pruned.includes(w));
+      if (!opts.dryRun) {
+        demoWorktrees = skipped;
+      }
+      return { pruned, skipped };
+    },
     getSecretValues: () => [],
   };
 
   const ws = await startWsServer({
     port: opts?.port ?? 0,
     token,
-    orchestrator: orch,
+    orchestrator: demoOrchestrator,
+    wakeDispatcher: wakeDemoDispatcher,
     db,
     api,
     meta: {
@@ -450,10 +627,11 @@ export async function startDemoServer(opts?: { port?: number }): Promise<DemoSer
 
   const baseUrl = `http://127.0.0.1:${ws.port}/`;
   const openUrl = `${baseUrl}#token=${token}`;
-  let closed = false;
   const close = async (): Promise<void> => {
     if (closed) return;
     closed = true;
+    for (const timer of pendingTimers) clearTimeout(timer);
+    pendingTimers.clear();
     await ws.close();
     await orch.stop();
     db.close();

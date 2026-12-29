@@ -11,15 +11,18 @@ import type { Database } from "bun:sqlite";
 import {
   ConfigError,
   GUARDRAILS_MODES,
+  PROJECT_PR_MODES,
   type AppConfig,
   type GuardrailsMode,
   type McpPermissionDecision,
+  type ProjectPrMode,
   type WorktreeSetupConfig,
 } from "../config";
 
 export type ModelRole = keyof AppConfig["models"];
 import type { DoctorResult } from "../doctor";
-import { listPermissionAudit, type PermissionAuditEntry } from "../kanban/state";
+import { getAnalyticsSnapshot, listPermissionAudit, type PermissionAuditEntry } from "../kanban/state";
+import type { ManagedWorktreeEntry } from "../kanban/worktree-gc";
 import { checkDeliverableFile, describeAttachment, isImagePath, type Attachment } from "../media";
 import { redactSecrets } from "../redact";
 import type { SearchHit, SearchKind } from "../search";
@@ -34,7 +37,7 @@ export interface ConfigApiSnapshot {
   profile: string;
   version: string;
   executionMode: AppConfig["execution"]["mode"];
-  runtime?: { maxInProgress: number; quotaFloorPct?: number };
+  runtime?: { maxInProgress: number; quotaFloorPct?: number; worktreeRetentionHours?: number };
   models: AppConfig["models"];
   availableModels: string[];
   notifications?: { desktop: boolean };
@@ -46,6 +49,8 @@ export interface ConfigApiSnapshot {
     paths: string[];
     guardrails?: AppConfig["projects"][number]["guardrails"];
     worktreeSetup?: WorktreeSetupConfig;
+    prMode?: ProjectPrMode;
+    prCommand?: string;
   }>;
   mcpServers: Array<{
     name: string;
@@ -63,10 +68,13 @@ export interface ConfigPatchInput {
   executionMode?: AppConfig["execution"]["mode"];
   maxInProgress?: number;
   quotaFloorPct?: number;
+  worktreeRetentionHours?: number;
   workerFallback?: string[];
   desktopNotifications?: boolean;
   guardrailsMode?: GuardrailsMode;
   projectSlug?: string;
+  prMode?: ProjectPrMode;
+  prCommand?: string | null;
   models?: Partial<Record<ModelRole, string>>;
 }
 
@@ -197,6 +205,14 @@ export interface WsApiDeps {
   search?: (query: string, kinds: SearchKind[], limit: number) => SearchHit[];
   runDoctor?: (opts?: { force?: boolean }) => Promise<DoctorResult>;
   getLogs?: (lines: number) => LogTailItem[];
+  listWorktrees?: (projectSlug?: string) => Promise<{ retentionHours: number; worktrees: ManagedWorktreeEntry[] }>;
+  pruneWorktrees?: (opts: {
+    dryRun?: boolean;
+    all?: boolean;
+    force?: boolean;
+    deleteBranches?: boolean;
+    projectSlug?: string;
+  }) => Promise<{ pruned: ManagedWorktreeEntry[]; skipped: ManagedWorktreeEntry[] }>;
   getInboxDir?: () => string;
   getAllowedMediaRoots?: () => string[];
   getSecretValues?: () => string[];
@@ -439,6 +455,29 @@ export async function handleExtendedApiRoute(ctx: ExtendedApiContext): Promise<R
           return json(400, { error: "invalid_quota_floor" });
         }
         patch.quotaFloorPct = raw.quotaFloorPct;
+      }
+      if (raw.worktreeRetentionHours !== undefined) {
+        if (
+          typeof raw.worktreeRetentionHours !== "number" ||
+          !Number.isInteger(raw.worktreeRetentionHours) ||
+          raw.worktreeRetentionHours < 0 ||
+          raw.worktreeRetentionHours > 8760
+        ) {
+          return json(400, { error: "invalid_worktree_retention_hours" });
+        }
+        patch.worktreeRetentionHours = raw.worktreeRetentionHours;
+      }
+      if (raw.prMode !== undefined) {
+        if (typeof raw.prMode !== "string" || !(PROJECT_PR_MODES as readonly string[]).includes(raw.prMode)) {
+          return json(400, { error: "invalid_pr_mode" });
+        }
+        patch.prMode = raw.prMode as ProjectPrMode;
+      }
+      if (raw.prCommand !== undefined) {
+        if (raw.prCommand !== null && typeof raw.prCommand !== "string") {
+          return json(400, { error: "invalid_pr_command" });
+        }
+        patch.prCommand = raw.prCommand === null ? null : raw.prCommand.trim() || null;
       }
       if (raw.workerFallback !== undefined) {
         if (
@@ -811,6 +850,59 @@ export async function handleExtendedApiRoute(ctx: ExtendedApiContext): Promise<R
     const force = url.searchParams.get("refresh") === "1" || url.searchParams.get("refresh") === "true";
     const result = await api.runDoctor({ force });
     return json(200, result);
+  }
+
+  // ------------------------------------------------------- /api/analytics
+  if (pathname === "/api/analytics") {
+    if (!isAuthorized(req)) return unauthorized();
+    if (req.method !== "GET") return methodNotAllowed();
+    const daysRaw = url.searchParams.get("days");
+    let days = 7;
+    if (daysRaw !== null) {
+      if (!/^\d+$/.test(daysRaw)) return json(400, { error: "invalid_days" });
+      days = Number.parseInt(daysRaw, 10);
+    }
+    return json(200, getAnalyticsSnapshot(db, { days }));
+  }
+
+  // ------------------------------------------------------- /api/worktrees
+  if (pathname === "/api/worktrees") {
+    if (!isAuthorized(req)) return unauthorized();
+    if (req.method !== "GET") return methodNotAllowed();
+    if (!api?.listWorktrees) return unavailable("worktrees");
+    const projectSlug = url.searchParams.get("project")?.trim() || undefined;
+    return json(200, await api.listWorktrees(projectSlug));
+  }
+
+  if (pathname === "/api/worktrees/prune") {
+    if (!isAuthorized(req)) return unauthorized();
+    if (req.method !== "POST") return methodNotAllowed();
+    if (!api?.pruneWorktrees) return unavailable("worktrees");
+    let dryRun = false;
+    let all = false;
+    let force = false;
+    let deleteBranches = false;
+    let projectSlug: string | undefined;
+    const rawText = await req.text();
+    if (rawText.trim().length > 0) {
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(rawText);
+      } catch {
+        return json(400, { error: "invalid_json" });
+      }
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        const body = parsed as Record<string, unknown>;
+        if (body.dryRun === true) dryRun = true;
+        if (body.all === true) all = true;
+        if (body.force === true) force = true;
+        if (body.deleteBranches === true) deleteBranches = true;
+        if (typeof body.projectSlug === "string" && body.projectSlug.trim().length > 0) {
+          projectSlug = body.projectSlug.trim();
+        }
+      }
+    }
+    return json(200, await api.pruneWorktrees({ dryRun, all, force, deleteBranches, projectSlug }));
   }
 
   // ------------------------------------------------------- /api/logs

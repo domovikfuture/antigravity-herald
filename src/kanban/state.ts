@@ -44,6 +44,10 @@ export interface TaskRecord {
   workspacePath: string | null;
   branchName: string | null;
   baseCommit: string | null;
+  prUrl: string | null;
+  finalDiff: string | null;
+  finalCommits: string[];
+  worktreePrunedAt: number | null;
   createdAt: number;
   updatedAt: number;
   startedAt: number | null;
@@ -112,6 +116,10 @@ interface TaskRow {
   workspace_path: string | null;
   branch_name: string | null;
   base_commit: string | null;
+  pr_url?: string | null;
+  final_diff?: string | null;
+  final_commits_json?: string | null;
+  worktree_pruned_at?: number | null;
   created_at: number;
   updated_at: number;
   started_at: number | null;
@@ -179,6 +187,10 @@ function mapTaskRow(row: TaskRow): TaskRecord {
     workspacePath: row.workspace_path,
     branchName: row.branch_name,
     baseCommit: row.base_commit,
+    prUrl: row.pr_url ?? null,
+    finalDiff: row.final_diff ?? null,
+    finalCommits: parseDependencyIds(row.final_commits_json ?? "[]"),
+    worktreePrunedAt: row.worktree_pruned_at ?? null,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
     startedAt: row.started_at,
@@ -1210,4 +1222,390 @@ export function listPendingApprovals(db: Database): ApprovalRecord[] {
     .query<ApprovalRow, []>("SELECT * FROM approvals WHERE status = 'pending' ORDER BY created_at ASC, id ASC")
     .all();
   return rows.map(mapApprovalRow);
+}
+
+// ---------------------------------------------------------------------------
+// PR URL, diff snapshots, task attempts, and analytics (v0.9.0)
+// ---------------------------------------------------------------------------
+
+export const MAX_SAVED_DIFF_CHARS = 120_000;
+
+/** Strictly validates that a URL uses http: or https: (prevents javascript: XSS). */
+export function isValidHttpUrl(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) return false;
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === "http:" || parsed.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
+/** Sets or clears a task's pull/merge request URL. */
+export function setTaskPrUrl(
+  db: Database,
+  id: string,
+  prUrl: string | null,
+  nowSec?: number,
+): TaskRecord {
+  const cleaned = prUrl === null ? null : prUrl.trim();
+  if (cleaned !== null && cleaned.length > 0 && !isValidHttpUrl(cleaned)) {
+    throw new Error(`Invalid PR URL (must be http:// or https://): ${prUrl}`);
+  }
+  const value = cleaned === null || cleaned.length === 0 ? null : cleaned;
+  const now = nowSec ?? defaultNowSec();
+  const tx = db.transaction(() => {
+    loadForTransition(db, id);
+    db.run("UPDATE tasks SET pr_url = ?, updated_at = ? WHERE id = ?", [value, now, id]);
+    insertTaskEvent(db, id, "pr_linked", { prUrl: value }, now);
+  });
+  tx();
+  return getTask(db, id) as TaskRecord;
+}
+
+/** Saves a redacted diff and commit list snapshot for a task (survives worktree GC). */
+export function saveTaskDiffSnapshot(
+  db: Database,
+  id: string,
+  snapshot: { diff: string; commits: string[]; prunedAt?: number },
+  nowSec?: number,
+): TaskRecord {
+  const now = nowSec ?? defaultNowSec();
+  const cappedDiff =
+    snapshot.diff.length > MAX_SAVED_DIFF_CHARS
+      ? `${snapshot.diff.slice(0, MAX_SAVED_DIFF_CHARS)}\n... [truncated]`
+      : snapshot.diff;
+  const commitsJson = JSON.stringify(snapshot.commits);
+  const tx = db.transaction(() => {
+    loadForTransition(db, id);
+    if (snapshot.prunedAt !== undefined) {
+      db.run(
+        "UPDATE tasks SET final_diff = ?, final_commits_json = ?, worktree_pruned_at = ?, updated_at = ? WHERE id = ?",
+        [cappedDiff, commitsJson, snapshot.prunedAt, now, id],
+      );
+    } else {
+      db.run(
+        "UPDATE tasks SET final_diff = ?, final_commits_json = ?, updated_at = ? WHERE id = ?",
+        [cappedDiff, commitsJson, now, id],
+      );
+    }
+  });
+  tx();
+  return getTask(db, id) as TaskRecord;
+}
+
+/** Marks a task's worktree as pruned from disk. */
+export function markTaskWorktreePruned(db: Database, id: string, nowSec?: number): TaskRecord {
+  const now = nowSec ?? defaultNowSec();
+  const tx = db.transaction(() => {
+    loadForTransition(db, id);
+    db.run("UPDATE tasks SET worktree_pruned_at = ?, updated_at = ? WHERE id = ?", [now, now, id]);
+    insertTaskEvent(db, id, "worktree_pruned", { prunedAt: now }, now);
+  });
+  tx();
+  return getTask(db, id) as TaskRecord;
+}
+
+export type TaskAttemptKind = "worker" | "judge" | "finalizer";
+
+export interface TaskAttemptRecord {
+  id: number;
+  taskId: string;
+  kind: TaskAttemptKind;
+  attempt: number;
+  model: string | null;
+  startedAt: number;
+  finishedAt: number | null;
+  durationMs: number | null;
+  verdict: string | null;
+  summary: string | null;
+}
+
+interface TaskAttemptRow {
+  id: number;
+  task_id: string;
+  kind: string;
+  attempt: number;
+  model: string | null;
+  started_at: number;
+  finished_at: number | null;
+  duration_ms: number | null;
+  verdict: string | null;
+  summary: string | null;
+}
+
+function mapTaskAttemptRow(row: TaskAttemptRow): TaskAttemptRecord {
+  return {
+    id: row.id,
+    taskId: row.task_id,
+    kind: row.kind as TaskAttemptKind,
+    attempt: row.attempt,
+    model: row.model,
+    startedAt: row.started_at,
+    finishedAt: row.finished_at,
+    durationMs: row.duration_ms,
+    verdict: row.verdict,
+    summary: row.summary,
+  };
+}
+
+/** Inserts an in-flight task attempt row and returns its row id. */
+export function recordTaskAttemptStart(
+  db: Database,
+  input: { taskId: string; kind: TaskAttemptKind; attempt: number; model?: string | null; startedAt?: number },
+): number {
+  const startedAt = input.startedAt ?? defaultNowSec();
+  const model = input.model && input.model.trim().length > 0 ? input.model.trim() : null;
+  const result = db.run(
+    "INSERT INTO task_attempts (task_id, kind, attempt, model, started_at) VALUES (?, ?, ?, ?, ?)",
+    [input.taskId, input.kind, input.attempt, model, startedAt],
+  );
+  return Number(result.lastInsertRowid);
+}
+
+/** Completes a task attempt row with finish time, duration, verdict, and short summary. */
+export function finishTaskAttempt(
+  db: Database,
+  attemptId: number,
+  input: { finishedAt?: number; durationMs?: number | null; verdict?: string | null; summary?: string | null },
+): void {
+  const finishedAt = input.finishedAt ?? defaultNowSec();
+  const summary = input.summary === undefined || input.summary === null ? null : input.summary.slice(0, 500);
+  db.run(
+    "UPDATE task_attempts SET finished_at = ?, duration_ms = ?, verdict = ?, summary = ? WHERE id = ?",
+    [finishedAt, input.durationMs ?? null, input.verdict ?? null, summary, attemptId],
+  );
+}
+
+/** Lists all recorded worker/judge/finalizer attempts for a task in chronological order. */
+export function listTaskAttempts(db: Database, taskId: string): TaskAttemptRecord[] {
+  const table = db
+    .query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'task_attempts'")
+    .get();
+  if (!table) return [];
+  const rows = db
+    .query<TaskAttemptRow, [string]>("SELECT * FROM task_attempts WHERE task_id = ? ORDER BY id ASC")
+    .all(taskId);
+  return rows.map(mapTaskAttemptRow);
+}
+
+export interface AnalyticsSnapshot {
+  days: number;
+  since: number;
+  totals: {
+    total: number;
+    done: number;
+    failed: number;
+    blocked: number;
+    cancelled: number;
+    inProgress: number;
+    ready: number;
+    prCount: number;
+  };
+  daily: Array<{ date: string; done: number; failed: number; blocked: number }>;
+  waves: { total: number; completed: number; active: number };
+  judge: {
+    totalTasksJudged: number;
+    firstPassCount: number;
+    firstPassRatePct: number | null;
+    totalJudgeRounds: number;
+    avgRounds: number | null;
+  };
+  durations: {
+    avgTaskSec: number | null;
+    medianTaskSec: number | null;
+    sampleCount: number;
+  };
+  approvals: {
+    total: number;
+    approved: number;
+    denied: number;
+    topReasons: Array<{ label: string; count: number }>;
+  };
+}
+
+function utcDayKey(unixSec: number): string {
+  return new Date(unixSec * 1000).toISOString().slice(0, 10);
+}
+
+function normalizeApprovalLabel(preview: string): string {
+  const firstLine = (preview.split(/\r?\n/)[0] ?? "").trim();
+  if (firstLine.length === 0) return "(unknown)";
+  // Strip any leading command args after common path/command tokens for cleaner grouping
+  const compact = firstLine.replace(/\s+/g, " ");
+  return compact.length > 60 ? `${compact.slice(0, 57)}...` : compact;
+}
+
+/** Computes operational analytics for the Web UI over a rolling UTC day window. */
+export function getAnalyticsSnapshot(
+  db: Database,
+  opts?: { days?: number; now?: number },
+): AnalyticsSnapshot {
+  const rawDays = opts?.days ?? 7;
+  const days = Math.max(1, Math.min(90, Math.floor(Number.isFinite(rawDays) ? rawDays : 7)));
+  const now = opts?.now ?? defaultNowSec();
+  const todayUtcMs = Date.UTC(
+    new Date(now * 1000).getUTCFullYear(),
+    new Date(now * 1000).getUTCMonth(),
+    new Date(now * 1000).getUTCDate(),
+  );
+  const since = Math.floor(todayUtcMs / 1000) - (days - 1) * 86_400;
+
+  const dailyMap = new Map<string, { date: string; done: number; failed: number; blocked: number }>();
+  for (let i = 0; i < days; i++) {
+    const key = utcDayKey(since + i * 86_400);
+    dailyMap.set(key, { date: key, done: 0, failed: 0, blocked: 0 });
+  }
+
+  const allTasks = db
+    .query<
+      {
+        id: string;
+        status: string;
+        wave_id: string | null;
+        pr_url: string | null;
+        created_at: number;
+        updated_at: number;
+        started_at: number | null;
+        completed_at: number | null;
+      },
+      []
+    >("SELECT id, status, wave_id, pr_url, created_at, updated_at, started_at, completed_at FROM tasks")
+    .all();
+
+  const totals = {
+    total: 0,
+    done: 0,
+    failed: 0,
+    blocked: 0,
+    cancelled: 0,
+    inProgress: 0,
+    ready: 0,
+    prCount: 0,
+  };
+  const durationsSec: number[] = [];
+  const waveStatuses = new Map<string, string[]>();
+
+  for (const task of allTasks) {
+    if (task.status === "in_progress" || task.status === "waiting_approval") totals.inProgress++;
+    if (task.status === "ready" || task.status === "todo") totals.ready++;
+
+    if (task.wave_id !== null && task.wave_id.length > 0) {
+      const list = waveStatuses.get(task.wave_id) ?? [];
+      list.push(task.status);
+      waveStatuses.set(task.wave_id, list);
+    }
+
+    const refTime = task.completed_at ?? task.updated_at;
+    if (refTime < since && task.created_at < since) continue;
+    totals.total++;
+    if (task.pr_url !== null && task.pr_url.length > 0) totals.prCount++;
+
+    if (task.status === "done") {
+      totals.done++;
+      const bucket = dailyMap.get(utcDayKey(task.completed_at ?? task.updated_at));
+      if (bucket) bucket.done++;
+      if (task.started_at !== null && task.completed_at !== null && task.completed_at >= task.started_at) {
+        durationsSec.push(task.completed_at - task.started_at);
+      }
+    } else if (task.status === "failed") {
+      totals.failed++;
+      const bucket = dailyMap.get(utcDayKey(task.updated_at));
+      if (bucket) bucket.failed++;
+    } else if (task.status === "blocked") {
+      totals.blocked++;
+      const bucket = dailyMap.get(utcDayKey(task.updated_at));
+      if (bucket) bucket.blocked++;
+    } else if (task.status === "cancelled") {
+      totals.cancelled++;
+    }
+  }
+
+  let wavesCompleted = 0;
+  let wavesActive = 0;
+  for (const statuses of waveStatuses.values()) {
+    const allTerminal = statuses.every((s) => s === "done" || s === "cancelled" || s === "failed");
+    if (allTerminal) wavesCompleted++;
+    else wavesActive++;
+  }
+
+  // Judge first-pass rate from task_attempts
+  let totalTasksJudged = 0;
+  let firstPassCount = 0;
+  let totalJudgeRounds = 0;
+  const hasAttempts =
+    db
+      .query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'task_attempts'")
+      .get() !== null;
+  if (hasAttempts) {
+    const judgeRows = db
+      .query<{ task_id: string; attempt: number; verdict: string | null }, [number]>(
+        "SELECT task_id, attempt, verdict FROM task_attempts WHERE kind = 'judge' AND started_at >= ? ORDER BY task_id, id",
+      )
+      .all(since);
+    const byTask = new Map<string, Array<{ attempt: number; verdict: string | null }>>();
+    for (const row of judgeRows) {
+      totalJudgeRounds++;
+      const list = byTask.get(row.task_id) ?? [];
+      list.push({ attempt: row.attempt, verdict: row.verdict });
+      byTask.set(row.task_id, list);
+    }
+    totalTasksJudged = byTask.size;
+    for (const list of byTask.values()) {
+      const first = list[0];
+      if (first && (first.verdict ?? "").toUpperCase() === "PASS") {
+        firstPassCount++;
+      }
+    }
+  }
+
+  let avgTaskSec: number | null = null;
+  let medianTaskSec: number | null = null;
+  if (durationsSec.length > 0) {
+    durationsSec.sort((a, b) => a - b);
+    const sum = durationsSec.reduce((acc, v) => acc + v, 0);
+    avgTaskSec = Math.round(sum / durationsSec.length);
+    const mid = Math.floor(durationsSec.length / 2);
+    medianTaskSec =
+      durationsSec.length % 2 === 1
+        ? durationsSec[mid]!
+        : Math.round((durationsSec[mid - 1]! + durationsSec[mid]!) / 2);
+  }
+
+  const approvalRows = db
+    .query<{ status: string; preview: string }, [number]>(
+      "SELECT status, preview FROM approvals WHERE created_at >= ?",
+    )
+    .all(since);
+  let approved = 0;
+  let denied = 0;
+  const reasonCounts = new Map<string, number>();
+  for (const row of approvalRows) {
+    if (row.status === "approved") approved++;
+    else if (row.status === "denied") denied++;
+    const label = normalizeApprovalLabel(row.preview);
+    reasonCounts.set(label, (reasonCounts.get(label) ?? 0) + 1);
+  }
+  const topReasons = Array.from(reasonCounts.entries())
+    .map(([label, count]) => ({ label, count }))
+    .sort((a, b) => b.count - a.count || a.label.localeCompare(b.label))
+    .slice(0, 8);
+
+  return {
+    days,
+    since,
+    totals,
+    daily: Array.from(dailyMap.values()),
+    waves: { total: waveStatuses.size, completed: wavesCompleted, active: wavesActive },
+    judge: {
+      totalTasksJudged,
+      firstPassCount,
+      firstPassRatePct: totalTasksJudged > 0 ? Math.round((firstPassCount / totalTasksJudged) * 100) : null,
+      totalJudgeRounds,
+      avgRounds: totalTasksJudged > 0 ? Math.round((totalJudgeRounds / totalTasksJudged) * 10) / 10 : null,
+    },
+    durations: { avgTaskSec, medianTaskSec, sampleCount: durationsSec.length },
+    approvals: { total: approvalRows.length, approved, denied, topReasons },
+  };
 }

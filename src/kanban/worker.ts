@@ -49,22 +49,28 @@ import {
   createApprovalRecord,
   GENERAL_PROJECT_SLUG,
   failTask,
+  finishTaskAttempt,
   getApprovalRecord,
   getTask,
   insertTaskEvent,
   markWaitingApproval,
+  recordTaskAttemptStart,
   resolveApprovalRecord,
   resumeTaskFromApproval,
+  saveTaskDiffSnapshot,
   scheduleQuotaRetry,
+  setTaskPrUrl,
   setTaskSessionId,
   startTask,
   type StoredMessage,
   type TaskRecord,
   type TaskWorkflow,
 } from "./state";
+import { createOrFindPullRequest, extractPrUrl } from "./pr";
 import {
   ensureTaskWorktree,
   getDiffAndCommits,
+  getTaskDiffSnapshot,
   isInsideDirectory,
   pushBranch as pushBranchDefault,
   runWorktreeSetup,
@@ -794,6 +800,8 @@ export interface WorkerDeps {
   pushBranch?: typeof pushBranchDefault;
   /** Injectable finalizer (tests use a spy); default: defaultRunFinalizer. */
   runFinalizer?: typeof defaultRunFinalizer;
+  /** Injectable PR creator (tests use a spy); default: createOrFindPullRequest. */
+  createPr?: typeof createOrFindPullRequest;
   /** Optional AI supervisor used in `auto` mode for grey-zone permission requests. */
   supervisor?: (
     task: TaskRecord,
@@ -1304,7 +1312,37 @@ async function runPipelineInner(deps: WorkerDeps, taskInput: TaskRecord, opts: R
         : (deps.config.models.worker || "");
     if (activeWorkerModel.length > 0) triedFallbacks.add(activeWorkerModel);
 
+    let workerAttemptNum = 0;
     const runWorkerTurn = async (prompt: string): Promise<TurnOutcome> => {
+      workerAttemptNum++;
+      const attemptStartMs = Date.now();
+      let attemptId: number | null = null;
+      try {
+        attemptId = recordTaskAttemptStart(db, {
+          taskId: task.id,
+          kind: "worker",
+          attempt: workerAttemptNum,
+          model: activeWorkerModel || null,
+          startedAt: now(),
+        });
+      } catch {
+        // Attempt telemetry must never block execution.
+      }
+      const closeAttempt = (verdict: string, summary?: string): void => {
+        if (attemptId === null) return;
+        try {
+          finishTaskAttempt(db, attemptId, {
+            finishedAt: now(),
+            durationMs: Math.max(0, Date.now() - attemptStartMs),
+            verdict,
+            summary: summary ? redact(summary).slice(0, 500) : null,
+          });
+        } catch {
+          // Ignore telemetry write error.
+        }
+        attemptId = null;
+      };
+
       while (true) {
         let result: AcpTurnResult;
         try {
@@ -1326,13 +1364,26 @@ async function runPipelineInner(deps: WorkerDeps, taskInput: TaskRecord, opts: R
               }
             }
           }
+          closeAttempt(mapped.type, mapped.type === "failed" || mapped.type === "auth" ? mapped.message : mapped.type);
           return mapped;
         }
         const fresh = getTask(db, task.id);
-        if (fresh?.status === "cancelled") return { type: "stopped", reason: "cancelled" };
-        if (fresh?.status === "blocked") return { type: "agent_blocked" };
-        if (opts.signal?.aborted) return { type: "stopped", reason: "external stop" };
-        if (timedOut) return { type: "timeout" };
+        if (fresh?.status === "cancelled") {
+          closeAttempt("cancelled");
+          return { type: "stopped", reason: "cancelled" };
+        }
+        if (fresh?.status === "blocked") {
+          closeAttempt("blocked");
+          return { type: "agent_blocked" };
+        }
+        if (opts.signal?.aborted) {
+          closeAttempt("stopped", "external stop");
+          return { type: "stopped", reason: "external stop" };
+        }
+        if (timedOut) {
+          closeAttempt("timeout");
+          return { type: "timeout" };
+        }
         if (isQuotaTurnText(result.text)) {
           const nextModel = (deps.fallbackModels ?? []).find(
             (m) => m.length > 0 && !triedFallbacks.has(m),
@@ -1347,9 +1398,14 @@ async function runPipelineInner(deps: WorkerDeps, taskInput: TaskRecord, opts: R
               // Fallback model failed to apply; fall through to quota retry.
             }
           }
+          closeAttempt("quota");
           return { type: "quota" };
         }
-        if (result.cancelled) return { type: "failed", message: "Worker turn was cancelled" };
+        if (result.cancelled) {
+          closeAttempt("cancelled");
+          return { type: "failed", message: "Worker turn was cancelled" };
+        }
+        closeAttempt("ok", singleLineExcerpt(result.text, 240));
         return { type: "ok", text: result.text };
       }
     };
@@ -1415,7 +1471,12 @@ async function runPipelineInner(deps: WorkerDeps, taskInput: TaskRecord, opts: R
       }
     };
 
-    const completeAsDone = async (workerText: string, extra: string, judgeText?: string): Promise<PipelineOutcome> => {
+    const completeAsDone = async (
+      workerText: string,
+      extra: string,
+      judgeText?: string,
+      extraOpts?: { prUrl?: string | null; branchPushed?: boolean },
+    ): Promise<PipelineOutcome> => {
       // `herald task cancel` while this worker was running: the user's
       // transition wins — never resurrect the task as done. A cancel followed
       // by `task retry` re-claims the task with a new started_at, so an old
@@ -1430,14 +1491,67 @@ async function runPipelineInner(deps: WorkerDeps, taskInput: TaskRecord, opts: R
         : (await getDiffAndCommits(wt.worktreePath, wt.baseCommit, {
             preferredBaseRef: `origin/${deps.project.defaultBranch}`,
           })).commits;
+      // Save a redacted diff snapshot so the Web UI remains readable after worktree GC.
+      if (!isGeneralTask) {
+        try {
+          const snap = await getTaskDiffSnapshot(
+            wt.worktreePath,
+            deps.project.defaultBranch,
+            120_000,
+            deps.secrets,
+          );
+          if (snap.available) {
+            saveTaskDiffSnapshot(db, task.id, { diff: snap.diff, commits: snap.commits }, now());
+          }
+        } catch {
+          // Best-effort snapshot.
+        }
+      }
+
       // The FINAL summary (worker text + commits + extra, e.g. finalizer
       // stdout) must be masked before it reaches tasks.result_summary,
       // task_events.payload_json, or notify().
       const summary = redact(`${buildSummary(deps.secrets, workerText, commits)}${extra}`);
+
+      // PR URL extraction or optional post-step creation.
+      let prUrl: string | null =
+        extraOpts?.prUrl ?? extractPrUrl(extra) ?? extractPrUrl(workerText) ?? current.prUrl;
+      const shouldCreatePr =
+        prUrl === null &&
+        !isGeneralTask &&
+        (deps.project.prCommand !== undefined && deps.project.prCommand.trim().length > 0
+          ? true
+          : extraOpts?.branchPushed === true && (deps.project.prMode ?? "none") !== "none");
+      if (shouldCreatePr) {
+        const createPrFn = deps.createPr ?? createOrFindPullRequest;
+        const prRes = await createPrFn({
+          project: deps.project,
+          task,
+          worktreePath: wt.worktreePath,
+          branchName: wt.branchName,
+          summary,
+          env: buildSafeAcpEnv(),
+          secrets: deps.secrets,
+          signal: turnAbort.signal,
+        });
+        if (prRes.url) {
+          prUrl = prRes.url;
+        } else if (prRes.warning) {
+          emitActivity("finalizer", "stage", redact(prRes.warning));
+        }
+      }
+      if (prUrl !== null) {
+        try {
+          setTaskPrUrl(db, task.id, prUrl, now());
+        } catch {
+          prUrl = null;
+        }
+      }
+
       completeTask(db, task.id, summary, now());
-      notify(task.id, `Task ${task.id} done`);
+      notify(task.id, prUrl ? `Task ${task.id} done · PR: ${prUrl}` : `Task ${task.id} done`);
       opts.onStage?.("done");
-      emitActivity("done", "stage", "Task done");
+      emitActivity("done", "stage", prUrl ? `Task done · PR: ${prUrl}` : "Task done");
       await closeWorkerSession();
       // The judge text on the outcome is masked too (it reaches the reflector
       // prompt and the daemon log); the key stays absent without a judge.
@@ -1525,24 +1639,59 @@ async function runPipelineInner(deps: WorkerDeps, taskInput: TaskRecord, opts: R
         }
       };
 
+      const judgeStartMs = Date.now();
+      let judgeAttemptId: number | null = null;
+      try {
+        judgeAttemptId = recordTaskAttemptStart(db, {
+          taskId: task.id,
+          kind: "judge",
+          attempt: round,
+          model: deps.config.models.judge || null,
+          startedAt: now(),
+        });
+      } catch {
+        // Ignore telemetry error.
+      }
+      const closeJudgeAttempt = (verdict: string, summary?: string): void => {
+        if (judgeAttemptId === null) return;
+        try {
+          finishTaskAttempt(db, judgeAttemptId, {
+            finishedAt: now(),
+            durationMs: Math.max(0, Date.now() - judgeStartMs),
+            verdict,
+            summary: summary ? redact(summary).slice(0, 500) : null,
+          });
+        } catch {
+          // Ignore telemetry error.
+        }
+        judgeAttemptId = null;
+      };
+
       const firstJudge = await runJudgeOnce(judgePrompt);
-      if (!firstJudge.ok) return firstJudge.outcome;
+      if (!firstJudge.ok) {
+        closeJudgeAttempt(firstJudge.outcome.kind, firstJudge.outcome.reason);
+        return firstJudge.outcome;
+      }
       let judgeText = firstJudge.text;
       if (judgeText.trim().length === 0) {
         emitActivity("judge", "stage", "Judge returned empty output; retrying without tools");
         const retryPrompt = `${judgePrompt}\nIMPORTANT: Your previous review turn ended without output because a tool call was denied. Do NOT invoke any tools at all. Review strictly from the diff above and reply with Verdict: PASS or Verdict: CHANGES_REQUESTED.\n`;
         const retryJudge = await runJudgeOnce(retryPrompt);
-        if (!retryJudge.ok) return retryJudge.outcome;
+        if (!retryJudge.ok) {
+          closeJudgeAttempt(retryJudge.outcome.kind, retryJudge.outcome.reason);
+          return retryJudge.outcome;
+        }
         judgeText = retryJudge.text;
       }
 
       const { verdict, issues } = parseJudgeVerdict(judgeText);
+      const firstIssueLine = singleLineExcerpt(issues.split(/\r?\n/)[0] ?? "", TOOL_ACTIVITY_MAX_CHARS);
+      closeJudgeAttempt(verdict, verdict === "PASS" ? "PASS" : firstIssueLine || "CHANGES_REQUESTED");
       if (verdict === "PASS") {
         emitActivity("judge", "judge_verdict", "Verdict: PASS");
         judgeTextFinal = judgeText;
         break;
       }
-      const firstIssueLine = singleLineExcerpt(issues.split(/\r?\n/)[0] ?? "", TOOL_ACTIVITY_MAX_CHARS);
       emitActivity(
         "judge",
         "judge_verdict",
@@ -1610,6 +1759,19 @@ async function runPipelineInner(deps: WorkerDeps, taskInput: TaskRecord, opts: R
         return { kind: "stopped", reason: "cancelled" };
       }
       const runFinalizerFn = deps.runFinalizer ?? defaultRunFinalizer;
+      const finStartMs = Date.now();
+      let finAttemptId: number | null = null;
+      try {
+        finAttemptId = recordTaskAttemptStart(db, {
+          taskId: task.id,
+          kind: "finalizer",
+          attempt: 1,
+          model: null,
+          startedAt: now(),
+        });
+      } catch {
+        // Ignore telemetry error.
+      }
       const finalized = await runFinalizerFn(
         finalizerCommand,
         {
@@ -1623,6 +1785,18 @@ async function runPipelineInner(deps: WorkerDeps, taskInput: TaskRecord, opts: R
         },
         turnAbort.signal,
       );
+      if (finAttemptId !== null) {
+        try {
+          finishTaskAttempt(db, finAttemptId, {
+            finishedAt: now(),
+            durationMs: Math.max(0, Date.now() - finStartMs),
+            verdict: finalized.exitCode === 0 ? "ok" : `exit_${finalized.exitCode}`,
+            summary: redact(finalized.exitCode === 0 ? finalized.stdout : finalized.stderr).slice(0, 500),
+          });
+        } catch {
+          // Ignore telemetry error.
+        }
+      }
       if (opts.signal?.aborted || isTaskCancelled()) {
         await closeWorkerSession();
         return { kind: "stopped", reason: "cancelled" };
@@ -1639,10 +1813,15 @@ async function runPipelineInner(deps: WorkerDeps, taskInput: TaskRecord, opts: R
         emitActivity("blocked", "stage", `Finalizer command failed (exit ${finalized.exitCode})`);
         return { kind: "blocked", reason: "finalizer_failed", judgeText: redact(judgeTextFinal) };
       }
-      return await completeAsDone(workerText, `\nJudge: PASS\nFinalizer output:\n${tail(finalized.stdout, 4000)}`, judgeTextFinal);
+      return await completeAsDone(
+        workerText,
+        `\nJudge: PASS\nFinalizer output:\n${tail(finalized.stdout, 4000)}`,
+        judgeTextFinal,
+        { branchPushed: true },
+      );
     }
 
-    return await completeAsDone(workerText, "\nJudge: PASS", judgeTextFinal);
+    return await completeAsDone(workerText, "\nJudge: PASS", judgeTextFinal, { branchPushed: true });
   } finally {
     timeoutController.cancel();
   }

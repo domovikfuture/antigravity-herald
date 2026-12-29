@@ -143,7 +143,7 @@ git clone https://github.com/domovikfuture/antigravity-herald.git
 cd antigravity-herald
 bun install
 bun link                      # exposes the `herald` binary on your PATH
-herald --version              # prints {"name":"antigravity-herald","version":"0.8.1"} (version from package.json)
+herald --version              # prints {"name":"antigravity-herald","version":"0.9.0"} (version from package.json)
 ```
 
 Alternatively run it without linking: `bun run src/cli.ts <command>`.
@@ -243,10 +243,11 @@ All state-changing and listing commands print JSON to stdout; errors go to stder
 | `herald ui [--no-open]` | Open the self-contained local Web UI served by the running daemon (`http://127.0.0.1:<wsPort>/`) in your default browser. Checks `GET /health` first (exits `1` if the daemon is down) and passes `daemon.token` via the URL hash fragment (`#token=…`, never printed). With `--no-open`, skips launching the browser and prints the base URL and `<home>/daemon.token` path hint. |
 | `herald task create --project <slug\|general> --title "<t>" [--body "<b>"] [--workflow gated\|single-pass] [--complexity normal\|complex\|--complex] [--wave <id>] [--priority <n>] [--depends-on <id,id>]` | Queue a task. Use a configured project slug or `general` for non-git tasks (`single-pass`, no worktree). |
 | `herald wave create --id <id> --file <path\|->` / `list` / `show <id>` / `cancel <id>` | Atomically create, inspect, or cancel a dependency DAG wave (resolves symbolic `dependsOn` keys and rejects cycles). |
+| `herald worktree list [--project <slug>] [--json]` / `prune [--dry-run] [--all] [--force] [--delete-branches] [--project <slug>] [--json]` | Inspect or safely prune clean pushed/merged worktrees under `<repo>/.worktrees/`. Captures a redacted diff snapshot in SQLite before removing each task worktree. |
 | `herald project onboard <slug> [--write] [--force] [--json]` | Inspect a repo (read-only; never reads `.env*` contents) to suggest `worktreeSetup` and concise project facts. |
 | `herald task list [--status <s>] [--project <slug>]` | List tasks (JSON array). |
 | `herald task show <id>` | One task with its event log. |
-| `herald task complete\|done <id> [--summary "<text>"]` | Manually mark any non-terminal task `done`, cancel its pending approvals, and promote ready dependents. |
+| `herald task complete\|done <id> [--summary "<text>"] [--pr <url>]` | Manually mark any non-terminal task `done`, optionally link a PR/MR URL, cancel its pending approvals, and promote ready dependents. |
 | `herald task retry <id> [--feedback "<text>"]` | Move a `failed`, `cancelled`, `blocked` or `done` task back to `ready`, clearing the previous session/error/result; optional `--feedback` is appended to instructions and logged on the `retried` event. |
 | `herald task cancel <id>` | Move a `todo`/`ready`/`in_progress`/`waiting_approval`/`blocked` task to `cancelled` and cancel its pending approvals. A worker already running it stops at the end of its current turn. |
 | `herald task block <id> --question "<q>"` | Mark a task `blocked` with a question; the worker session is released and the question is posted to chat. |
@@ -258,6 +259,7 @@ All state-changing and listing commands print JSON to stdout; errors go to stder
 | `herald cron remove <id>` \| `herald cron pause <id>` \| `herald cron resume <id>` | Remove a job or toggle its `paused` flag — same atomic rewrite and best-effort reload. `pause` keeps the job (and its `cron_state` history) listed but unscheduled; `resume` schedules it again and persists its next run. |
 | `herald cron list` | Job definitions with their `kind` (`prompt` \| `monitor` \| `script`), `paused` flag, `project` (when set), last run, status and next run. |
 | `herald cron run <id>` | Trigger one cron job immediately (same code path as the scheduler). A `paused` job answers `skipped`. |
+| `herald mcp serve` | Run Herald as a zero-dependency stdio MCP server exposing tasks, waves, memory search, and quota usage to external IDE agents (Cursor, Claude Code, Antigravity, Windsurf). Proxies to the running local daemon via `daemon.token`. |
 | `herald mcp list [--project <slug>] [--json]` | List configured MCP servers (effective merged view when `--project` is passed), showing transport, enabled state, roles, target command/URL, and `${VAR}` placeholder status (`set` / `missing` / `blocked`) without secret values. |
 | `herald mcp add <name> --transport stdio --command <cmd> [--arg <a>]... [--env KEY=VAL]... [--role hub\|worker\|judge]... [--project <slug>] [--disabled]` | Add a `stdio` MCP server to `config.json` (profile-level, or under `projects[].mcpServers` with `--project`). Default roles: `hub`, `worker`. Warns on non-absolute commands and secret-like literal values; rejects blocked hub secret placeholders (`${TELEGRAM_BOT_TOKEN}`, `${DAEMON_TOKEN}`). Refused under `HERALD_ROLE=worker\|judge\|reflector\|curator`. |
 | `herald mcp add <name> --transport http\|sse --url <url> [--header "Name: Value"]... [--role hub\|worker\|judge]... [--project <slug>] [--disabled]` | Add an `http` or `sse` MCP server (`http://` or `https://` URL). Accepts `"Name: Value"` or `"Name=Value"` headers. Warns on `sse` (not advertised by `agy acp --stdio` by default). Refused under `HERALD_ROLE=worker\|judge\|reflector\|curator`. |
@@ -787,6 +789,23 @@ Configure [Model Context Protocol](https://modelcontextprotocol.io) servers in `
 
   Changes rewrite `config.json` atomically; restart the daemon (`herald service restart`) to apply them. Mutations are refused under `HERALD_ROLE=worker|judge|reflector|curator`.
 - **Diagnostics:** `herald doctor` (`mcp` check) checks enabled servers for missing/non-executable `stdio` binaries, warns on bare (non-absolute) `stdio` commands, flags `http`/`sse` capability mismatches against the live ACP handshake, and reports `missing` or `blocked` `${VAR}` placeholders without ever printing resolved secret values.
+
+### Use herald as an MCP server (`herald mcp serve`)
+
+Let any MCP-compatible IDE or agent (Cursor, Claude Code, Antigravity, Windsurf) delegate background Kanban tasks and waves to your running Herald daemon:
+
+```json
+{
+  "mcpServers": {
+    "herald": {
+      "command": "herald",
+      "args": ["mcp", "serve"]
+    }
+  }
+}
+```
+
+`herald mcp serve` speaks newline-delimited JSON-RPC 2.0 over stdio and proxies calls to `http://127.0.0.1:<wsPort>` using `~/.herald/daemon.token`. Exposed tools: `herald_list_projects`, `herald_list_tasks`, `herald_get_task`, `herald_create_task`, `herald_create_wave`, `herald_list_waves`, `herald_cancel_task`, `herald_unblock_task`, `herald_search_memory`, and `herald_get_usage`.
 
 ## Files and photos
 

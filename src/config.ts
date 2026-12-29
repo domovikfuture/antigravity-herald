@@ -100,6 +100,8 @@ const runtimeSchema = z
     quotaBackoffSec: positiveIntSchema.default(900),
     // Script-only cron job budget (chat-ops spec §4.1); whole process group killed on expiry.
     scriptTimeoutSec: positiveIntSchema.default(300),
+    // Automatic background worktree cleanup retention (hours after done/cancelled); 0 disables.
+    worktreeRetentionHours: z.number().int().min(0).default(48),
   })
   .prefault({});
 
@@ -256,6 +258,9 @@ const worktreeSetupSchema = z.object({
 
 export type WorktreeSetupConfig = z.infer<typeof worktreeSetupSchema>;
 
+export const PROJECT_PR_MODES = ["none", "draft", "ready"] as const;
+export type ProjectPrMode = (typeof PROJECT_PR_MODES)[number];
+
 const projectSchema = z
   .object({
     slug: z.string().min(1),
@@ -267,6 +272,8 @@ const projectSchema = z
     mcpServers: mcpServerListSchema.optional(),
     guardrails: projectGuardrailsOverrideSchema.optional(),
     worktreeSetup: worktreeSetupSchema.optional(),
+    prMode: z.enum(PROJECT_PR_MODES).optional(),
+    prCommand: z.string().min(1).optional(),
   })
   .transform((project) => ({ ...project, name: project.name ?? project.slug }));
 

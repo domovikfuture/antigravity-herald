@@ -124,6 +124,7 @@ describe("loadConfig", () => {
       approvalTimeoutSec: 1800,
       quotaBackoffSec: 900,
       scriptTimeoutSec: 300,
+      worktreeRetentionHours: 48,
     });
     expect(config.execution).toEqual({ mode: "gated", maxJudgeRounds: 2, finalizerCommand: "" });
     expect(config.guardrails.autoAllowReadInsideWorkspace).toBe(true);

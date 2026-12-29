@@ -194,11 +194,13 @@ export const WEB_UI_SCRIPT_STUDIO = String.raw`
         Promise.all([
           apiFetch("/api/config").then(function (r) { return r.ok ? r.json() : null; }).catch(function () { return null; }),
           apiFetch("/api/permissions/audit?limit=40").then(function (r) { return r.ok ? r.json() : null; }).catch(function () { return null; }),
-          apiFetch("/api/cron").then(function (r) { return r.ok ? r.json() : null; }).catch(function () { return null; })
+          apiFetch("/api/cron").then(function (r) { return r.ok ? r.json() : null; }).catch(function () { return null; }),
+          apiFetch("/api/worktrees").then(function (r) { return r.ok ? r.json() : null; }).catch(function () { return null; })
         ]).then(function (res) {
           if (res[0]) state.configData = res[0];
           if (res[1] && Array.isArray(res[1].entries)) state.auditEntries = res[1].entries;
           if (res[2] && Array.isArray(res[2].jobs)) state.cronJobs = res[2].jobs;
+          if (res[3]) state.worktreesData = res[3];
           renderSettingsView();
         });
       }
@@ -216,6 +218,24 @@ export const WEB_UI_SCRIPT_STUDIO = String.raw`
         if (quotaFloorEl) {
           var floorVal = cfg.runtime && typeof cfg.runtime.quotaFloorPct === "number" ? cfg.runtime.quotaFloorPct : 0;
           quotaFloorEl.value = String(floorVal);
+        }
+        var wtRetEl = byId("setting-wt-retention");
+        if (wtRetEl) {
+          var wtRetVal = cfg.runtime && typeof cfg.runtime.worktreeRetentionHours === "number" ? cfg.runtime.worktreeRetentionHours : 48;
+          wtRetEl.value = String(wtRetVal);
+        }
+        var wtSumEl = byId("worktrees-gc-summary");
+        if (wtSumEl) {
+          var wtList = (state.worktreesData && Array.isArray(state.worktreesData.worktrees)) ? state.worktreesData.worktrees : [];
+          var totalBytes = 0;
+          var prunable = 0;
+          for (var wi = 0; wi < wtList.length; wi += 1) {
+            totalBytes += Number(wtList[wi].approxBytes) || 0;
+            if (wtList[wi].eligible || wtList[wi].status === "done" || wtList[wi].status === "cancelled") prunable += 1;
+          }
+          var sizeLabel = totalBytes >= 1024 * 1024 ? (totalBytes / (1024 * 1024)).toFixed(1) + " MB" : Math.round(totalBytes / 1024) + " KB";
+          wtSumEl.textContent = wtList.length === 0 ? "0 worktrees" : (wtList.length + " worktree(s) &middot; " + sizeLabel).replace("&middot;", "-");
+          if (prunable > 0 && wtList.length > 0) wtSumEl.textContent = wtList.length + " worktree(s), " + prunable + " terminal (" + sizeLabel + ")";
         }
         var notifyEl = byId("setting-desktop-notify");
         if (notifyEl) {
@@ -253,6 +273,12 @@ export const WEB_UI_SCRIPT_STUDIO = String.raw`
                       '<input class="text-input mono" data-setup-symlinks value="' + escapeHtml(symlinks) + '" placeholder=".env, .env.local" /></div>' +
                     '<div><label class="field-label">One-time setup command</label>' +
                       '<input class="text-input mono" data-setup-command value="' + escapeHtml(cmd) + '" placeholder="npm ci --prefer-offline" /></div>' +
+                    '<div><label class="field-label">Auto PR mode</label>' +
+                      '<select class="select-input" data-project-pr-mode>' +
+                        '<option value="none"' + ((p.prMode || "none") === "none" ? " selected" : "") + '>none</option>' +
+                        '<option value="draft"' + (p.prMode === "draft" ? " selected" : "") + '>draft (gh pr create --draft)</option>' +
+                        '<option value="ready"' + (p.prMode === "ready" ? " selected" : "") + '>ready (gh pr create)</option>' +
+                      '</select></div>' +
                   "</div>" +
                 "</form>"
               );
@@ -406,8 +432,90 @@ export const WEB_UI_SCRIPT_STUDIO = String.raw`
         }
       }
 
-      // --- Section 4: Health (Doctor) & Logs ---
+      // --- Section 4: Analytics, Health (Doctor) & Logs ---
+      function loadAnalytics(daysOverride) {
+        var days = daysOverride || state.analyticsDays || 7;
+        state.analyticsDays = days;
+        var badge = byId("analytics-window-badge");
+        if (badge) badge.textContent = "last " + days + "d";
+        var btns = document.querySelectorAll("[data-analytics-days]");
+        for (var i = 0; i < btns.length; i += 1) {
+          btns[i].classList.toggle("active", Number(btns[i].getAttribute("data-analytics-days")) === days);
+        }
+        apiFetch("/api/analytics?days=" + encodeURIComponent(String(days)))
+          .then(function (r) { return r.ok ? r.json() : null; })
+          .then(function (data) {
+            if (data) {
+              state.analyticsData = data;
+              renderAnalyticsView();
+            }
+          })
+          .catch(function () {});
+      }
+
+      function renderAnalyticsView() {
+        var data = state.analyticsData;
+        var kpisEl = byId("analytics-kpis");
+        var chartEl = byId("analytics-daily-chart");
+        var topEl = byId("analytics-top-approvals");
+        if (!data) return;
+        if (kpisEl) {
+          var t = data.totals || {};
+          var j = data.judge || {};
+          var d = data.durations || {};
+          var a = data.approvals || {};
+          var w = data.waves || {};
+          var firstPass = j.firstPassRatePct != null ? (j.firstPassRatePct + "%") : "n/a";
+          var avgDur = d.avgTaskSec != null ? formatDurationMs(d.avgTaskSec * 1000) : "n/a";
+          kpisEl.innerHTML =
+            '<div class="stat-tile"><div class="stat-label">Completed</div><div class="stat-val">' + (t.done || 0) + '</div><div class="muted mono" style="font-size:11px">' + (t.prCount || 0) + " PR &middot; " + (w.completed || 0) + " waves</div></div>" +
+            '<div class="stat-tile"><div class="stat-label">Judge 1st-pass</div><div class="stat-val">' + escapeHtml(firstPass) + '</div><div class="muted mono" style="font-size:11px">' + (j.firstPassCount || 0) + "/" + (j.totalTasksJudged || 0) + " tasks</div></div>" +
+            '<div class="stat-tile"><div class="stat-label">Avg duration</div><div class="stat-val">' + escapeHtml(avgDur) + '</div><div class="muted mono" style="font-size:11px">median ' + escapeHtml(d.medianTaskSec != null ? formatDurationMs(d.medianTaskSec * 1000) : "n/a") + "</div></div>" +
+            '<div class="stat-tile"><div class="stat-label">Approvals</div><div class="stat-val">' + (a.total || 0) + '</div><div class="muted mono" style="font-size:11px">' + (a.approved || 0) + " ok &middot; " + (a.denied || 0) + " deny</div></div>";
+        }
+        if (chartEl) {
+          var days = Array.isArray(data.daily) ? data.daily : [];
+          var maxCount = 1;
+          for (var i = 0; i < days.length; i += 1) {
+            var sum = (days[i].done || 0) + (days[i].blocked || 0) + (days[i].failed || 0);
+            if (sum > maxCount) maxCount = sum;
+          }
+          if (days.length === 0) {
+            chartEl.innerHTML = '<div class="muted" style="padding:8px">No data yet.</div>';
+          } else {
+            chartEl.innerHTML = days.map(function (day) {
+              var doneH = day.done ? Math.max(4, Math.round((day.done / maxCount) * 72)) : 0;
+              var blkH = day.blocked ? Math.max(4, Math.round((day.blocked / maxCount) * 72)) : 0;
+              var failH = day.failed ? Math.max(4, Math.round((day.failed / maxCount) * 72)) : 0;
+              var lbl = String(day.date || "").slice(5);
+              return '<div class="analytics-col" title="' + escapeHtml(day.date + ": " + day.done + " done, " + day.blocked + " blocked, " + day.failed + " failed") + '">' +
+                '<div class="analytics-bar-stack">' +
+                  (doneH ? '<div class="analytics-seg done" style="height:' + doneH + 'px"></div>' : "") +
+                  (blkH ? '<div class="analytics-seg blocked" style="height:' + blkH + 'px"></div>' : "") +
+                  (failH ? '<div class="analytics-seg failed" style="height:' + failH + 'px"></div>' : "") +
+                "</div>" +
+                '<span class="analytics-day-lbl">' + escapeHtml(lbl) + "</span>" +
+              "</div>";
+            }).join("");
+          }
+        }
+        if (topEl) {
+          var reasons = (data.approvals && Array.isArray(data.approvals.topReasons)) ? data.approvals.topReasons : [];
+          if (reasons.length === 0) {
+            topEl.innerHTML = '<div class="muted" style="font-size:12px">No approvals in this window.</div>';
+          } else {
+            topEl.innerHTML =
+              '<table class="data-table"><thead><tr><th>Trigger</th><th style="text-align:right">Count</th></tr></thead><tbody>' +
+              reasons.map(function (r) {
+                return '<tr><td class="mono">' + escapeHtml(r.label) + '</td><td class="mono" style="text-align:right">' + r.count + "</td></tr>";
+              }).join("") +
+              "</tbody></table>";
+          }
+        }
+      }
+
       function loadHealthData(forceDoctor) {
+        loadAnalytics();
         loadLogs();
         if (state.doctorLoading) return;
         state.doctorLoading = true;
@@ -816,7 +924,7 @@ export const WEB_UI_SCRIPT_STUDIO = String.raw`
             return;
           }
           var card = e.target.closest("[data-open-task]");
-          if (card) {
+          if (card && !e.target.closest("a[data-stop-card]")) {
             openTaskDrawer(card.getAttribute("data-open-task"));
           }
         });
@@ -1175,6 +1283,8 @@ export const WEB_UI_SCRIPT_STUDIO = String.raw`
             var symRaw = form.querySelector("[data-setup-symlinks]").value;
             var cmdRaw = form.querySelector("[data-setup-command]").value.trim();
             var symlinkFiles = symRaw ? symRaw.split(",").map(function (s) { return s.trim(); }).filter(Boolean) : [];
+            var prModeEl = form.querySelector("[data-project-pr-mode]");
+            var prModeVal = prModeEl ? prModeEl.value : undefined;
             apiFetch("/api/projects/" + encodeURIComponent(slug) + "/setup", {
               method: "PATCH",
               headers: { "content-type": "application/json" },
@@ -1184,6 +1294,19 @@ export const WEB_UI_SCRIPT_STUDIO = String.raw`
               .then(function (res) {
                 if (!res.ok || !res.body.ok) { toast((res.body && res.body.error) || "Failed to save project setup.", "error"); return; }
                 state.configData = res.body.config;
+                if (prModeVal) {
+                  return apiFetch("/api/config", {
+                    method: "PATCH",
+                    headers: { "content-type": "application/json" },
+                    body: JSON.stringify({ projectSlug: slug, prMode: prModeVal })
+                  })
+                    .then(function (r2) { return r2.json().then(function (b2) { return { ok: r2.ok, body: b2 }; }); })
+                    .then(function (res2) {
+                      if (res2.ok && res2.body && res2.body.config) state.configData = res2.body.config;
+                      renderSettingsView();
+                      toast("Project setup saved.", "ok");
+                    });
+                }
                 renderSettingsView();
                 toast("Project setup saved.", "ok");
               })
@@ -1264,6 +1387,34 @@ export const WEB_UI_SCRIPT_STUDIO = String.raw`
         byId("reload-config-btn").addEventListener("click", reloadDaemonConfig);
         byId("settings-quota-btn").addEventListener("click", function () { fetchAndRenderUsage(false); });
         byId("audit-refresh-btn").addEventListener("click", loadSettingsData);
+        var pruneWtBtn = byId("prune-worktrees-btn");
+        if (pruneWtBtn) {
+          pruneWtBtn.addEventListener("click", function () {
+            pruneWtBtn.disabled = true;
+            apiFetch("/api/worktrees/prune", {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({ all: true })
+            })
+              .then(function (r) { return r.json().then(function (b) { return { ok: r.ok, body: b }; }); })
+              .then(function (res) {
+                if (!res.ok) { toast((res.body && res.body.error) || "Prune failed.", "error"); return; }
+                var n = (res.body && Array.isArray(res.body.pruned)) ? res.body.pruned.length : 0;
+                toast("Pruned " + n + " worktree(s).", "ok");
+                loadSettingsData();
+              })
+              .catch(function () { toast("Prune failed.", "error"); })
+              .finally(function () { pruneWtBtn.disabled = false; });
+          });
+        }
+        var analyticsRangeSeg = byId("analytics-range-seg");
+        if (analyticsRangeSeg) {
+          analyticsRangeSeg.addEventListener("click", function (e) {
+            var btn = e.target.closest("[data-analytics-days]");
+            if (!btn) return;
+            loadAnalytics(Number(btn.getAttribute("data-analytics-days")) || 7);
+          });
+        }
 
         byId("models-form").addEventListener("submit", function (e) {
           e.preventDefault();
@@ -1278,12 +1429,15 @@ export const WEB_UI_SCRIPT_STUDIO = String.raw`
           var floorEl = byId("setting-quota-floor");
           var rawFloor = floorEl ? Number(floorEl.value) : 0;
           var quotaFloorPct = isFinite(rawFloor) ? Math.max(0, Math.min(95, Math.round(rawFloor))) : 0;
+          var wtRetEl = byId("setting-wt-retention");
+          var rawWtRet = wtRetEl ? Number(wtRetEl.value) : 48;
+          var worktreeRetentionHours = isFinite(rawWtRet) ? Math.max(0, Math.min(8760, Math.round(rawWtRet))) : 48;
           var notifyEl = byId("setting-desktop-notify");
           var desktopNotifications = notifyEl ? Boolean(notifyEl.checked) : true;
           apiFetch("/api/config", {
             method: "PATCH",
             headers: { "content-type": "application/json" },
-            body: JSON.stringify({ executionMode: executionMode, maxInProgress: maxInProgress, quotaFloorPct: quotaFloorPct, desktopNotifications: desktopNotifications, models: models })
+            body: JSON.stringify({ executionMode: executionMode, maxInProgress: maxInProgress, quotaFloorPct: quotaFloorPct, worktreeRetentionHours: worktreeRetentionHours, desktopNotifications: desktopNotifications, models: models })
           })
             .then(function (r) { return r.json().then(function (b) { return { ok: r.ok, body: b }; }); })
             .then(function (res) {

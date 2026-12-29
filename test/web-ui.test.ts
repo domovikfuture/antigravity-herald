@@ -794,7 +794,7 @@ describe("Embedded Local Web UI", () => {
       "Kanban",
       "Memory &amp; Skills",
       "Settings &amp; Cron",
-      "Health &amp; Logs",
+      "Analytics &amp; Health",
       "In Progress",
       "Needs Attention",
       "Queue",

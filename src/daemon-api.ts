@@ -35,6 +35,7 @@ import {
 import { consolidateMemory, memorySkillIdFromLabel, rollbackMemoryFile, runConsolidateSession } from "./memory/consolidate";
 import { redactSecrets } from "./redact";
 import { inspectProjectRepo } from "./project-onboard";
+import { listManagedWorktrees, pruneEligibleWorktrees } from "./kanban/worktree-gc";
 import { loadFactDocuments, searchHub, type SearchKind } from "./search";
 import { rollbackSkill, setSkillDisabled } from "./skills/apply";
 import { pinSkill, unpinSkill } from "./skills/curator";
@@ -143,6 +144,7 @@ export function buildDaemonWsApi(deps: BuildDaemonWsApiDeps): WsApiDeps {
       runtime: {
         maxInProgress: cfg.runtime.maxInProgress,
         quotaFloorPct: cfg.runtime.quotaFloorPct,
+        worktreeRetentionHours: cfg.runtime.worktreeRetentionHours,
       },
       models: { ...cfg.models },
       availableModels: orchestrator.getAvailableModels?.() ?? [],
@@ -171,6 +173,8 @@ export function buildDaemonWsApi(deps: BuildDaemonWsApiDeps): WsApiDeps {
               },
             }
           : {}),
+        prMode: p.prMode ?? "none",
+        ...(p.prCommand !== undefined ? { prCommand: p.prCommand } : {}),
       })),
       mcpServers,
       skillsEnabled: cfg.skills.enabled,
@@ -202,14 +206,33 @@ export function buildDaemonWsApi(deps: BuildDaemonWsApiDeps): WsApiDeps {
           exec.mode = patch.executionMode;
           root.execution = exec;
         }
-        if (patch.maxInProgress !== undefined || patch.quotaFloorPct !== undefined) {
+        if (
+          patch.maxInProgress !== undefined ||
+          patch.quotaFloorPct !== undefined ||
+          patch.worktreeRetentionHours !== undefined
+        ) {
           const runtime =
             root.runtime !== null && typeof root.runtime === "object" && !Array.isArray(root.runtime)
               ? { ...(root.runtime as Record<string, unknown>) }
               : {};
           if (patch.maxInProgress !== undefined) runtime.maxInProgress = patch.maxInProgress;
           if (patch.quotaFloorPct !== undefined) runtime.quotaFloorPct = patch.quotaFloorPct;
+          if (patch.worktreeRetentionHours !== undefined) {
+            runtime.worktreeRetentionHours = patch.worktreeRetentionHours;
+          }
           root.runtime = runtime;
+        }
+        if ((patch.prMode !== undefined || patch.prCommand !== undefined) && patch.projectSlug) {
+          const projects = Array.isArray(root.projects)
+            ? (root.projects as Array<Record<string, unknown>>)
+            : [];
+          const proj = projects.find((entry) => entry && typeof entry === "object" && entry.slug === patch.projectSlug);
+          if (!proj) throw new ConfigError(`unknown project "${patch.projectSlug}"`);
+          if (patch.prMode !== undefined) proj.prMode = patch.prMode;
+          if (patch.prCommand !== undefined) {
+            if (patch.prCommand === null) delete proj.prCommand;
+            else proj.prCommand = patch.prCommand;
+          }
         }
         if (patch.workerFallback !== undefined) {
           const models =
@@ -1014,6 +1037,26 @@ export function buildDaemonWsApi(deps: BuildDaemonWsApiDeps): WsApiDeps {
     search,
     runDoctor: runDoctorCached,
     getLogs,
+    listWorktrees: async (projectSlug) => {
+      const cfg = deps.getConfig();
+      const worktrees = await listManagedWorktrees(deps.db, cfg.projects, {
+        projectSlug,
+        retentionHours: cfg.runtime.worktreeRetentionHours,
+      });
+      return { retentionHours: cfg.runtime.worktreeRetentionHours, worktrees };
+    },
+    pruneWorktrees: async (opts) => {
+      const cfg = deps.getConfig();
+      return await pruneEligibleWorktrees(deps.db, cfg.projects, {
+        projectSlug: opts.projectSlug,
+        retentionHours: cfg.runtime.worktreeRetentionHours,
+        all: opts.all,
+        dryRun: opts.dryRun,
+        force: opts.force,
+        deleteBranches: opts.deleteBranches,
+        secrets: deps.getSecretValues(),
+      });
+    },
     getInboxDir: () => path.join(homeDir, "inbox"),
     getAllowedMediaRoots: () => {
       const cfg = deps.getConfig();

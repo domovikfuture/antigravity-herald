@@ -134,6 +134,7 @@ export interface TuiState {
   attachments: Attachment[];
   scrollOffset: number;
   expandedTools?: boolean;
+  escClearArmed?: boolean;
   streamingItem?: Extract<TuiItem, { kind: "assistant" }> | null;
   picker?: TuiPickerState | null;
 }
@@ -759,16 +760,19 @@ function buildFooterLine(
     approvalActive && (state.pendingApprovals[0]?.suggestedRule ?? null) !== null;
   const hints = state.picker != null
     ? "↑/↓ select · Enter apply · Esc cancel"
-    : approvalActive
-      ? hasScopedApproval
-        ? "↑/↓ select · Enter confirm · y/s/a/n"
-        : "↑/↓ select · Enter confirm · y/n"
-      : state.expandedTools
-        ? "Shift+Enter newline · Ctrl+O tools: expanded · /help"
-        : "Shift+Enter newline · Ctrl+O tools · /help";
+    : state.escClearArmed === true
+      ? "Press Esc again to clear input"
+      : approvalActive
+        ? hasScopedApproval
+          ? "↑/↓ select · Enter confirm · y/s/a/n"
+          : "↑/↓ select · Enter confirm · y/n"
+        : state.expandedTools
+          ? "Shift+Enter newline · Ctrl+O tools: expanded · /help"
+          : "Shift+Enter newline · Ctrl+O tools · /help";
   const leftWidth = visibleWidth(left);
   if (cols >= leftWidth + hints.length + 3) {
-    return `${left}${" ".repeat(cols - leftWidth - hints.length)}${theme.dim(hints)}`;
+    const styledHints = state.escClearArmed === true ? theme.warn(hints) : theme.dim(hints);
+    return `${left}${" ".repeat(cols - leftWidth - hints.length)}${styledHints}`;
   }
   return truncateAnsi(left, cols);
 }
@@ -1116,6 +1120,17 @@ export async function runTuiChat(opts: CliChatOptions): Promise<number> {
   let slashDismissed = false;
   let approvalSelectedIndex = 0;
   let lastActiveApprovalId: string | null = null;
+  const ESC_CLEAR_WINDOW_MS = 1000;
+  let lastEscAt = 0;
+  let escClearTimer: ReturnType<typeof setTimeout> | null = null;
+  const disarmEscClear = (): void => {
+    if (escClearTimer !== null) {
+      clearTimeout(escClearTimer);
+      escClearTimer = null;
+    }
+    lastEscAt = 0;
+    state.escClearArmed = false;
+  };
 
   let lastAssistantReply: string | null = null;
   let lastTurnToolCalls: TuiToolCall[] | null = null;
@@ -2706,6 +2721,8 @@ export async function runTuiChat(opts: CliChatOptions): Promise<number> {
   };
 
   const handleKey = (key: TuiKey): void => {
+    if (key.type !== "escape") disarmEscClear();
+
     // 0. Interactive picker card (/model or /permissions) takes precedence.
     if (state.picker !== null && state.picker !== undefined) {
       const count = state.picker.options.length;
@@ -2724,6 +2741,7 @@ export async function runTuiChat(opts: CliChatOptions): Promise<number> {
         return;
       }
       if (key.type === "escape" || (key.type === "ctrl" && key.key === "c")) {
+        disarmEscClear();
         state.picker = null;
         scheduleRender();
         return;
@@ -2806,6 +2824,7 @@ export async function runTuiChat(opts: CliChatOptions): Promise<number> {
         return;
       }
       if (key.type === "escape") {
+        disarmEscClear();
         slashDismissed = true;
         scheduleRender();
         return;
@@ -2914,7 +2933,26 @@ export async function runTuiChat(opts: CliChatOptions): Promise<number> {
       case "page_down":
         break;
       case "escape":
-        if (editor.isEmpty && state.attachments.length > 0) {
+        if (!editor.isEmpty) {
+          const nowMs = Date.now();
+          if (lastEscAt > 0 && nowMs - lastEscAt <= ESC_CLEAR_WINDOW_MS) {
+            disarmEscClear();
+            editor.clear();
+            slashDismissed = false;
+            slashSelectedIndex = 0;
+            scheduleRender();
+          } else {
+            disarmEscClear();
+            lastEscAt = nowMs;
+            state.escClearArmed = true;
+            escClearTimer = setTimeout(() => {
+              disarmEscClear();
+              if (!cleanedUp) scheduleRender();
+            }, ESC_CLEAR_WINDOW_MS);
+            scheduleRender();
+          }
+        } else if (state.attachments.length > 0) {
+          disarmEscClear();
           state.attachments.length = 0;
           commitLines(formatNoticeBlock("cleared staged attachments", getSize().cols, theme, "system"));
           scheduleRender();
@@ -3165,6 +3203,7 @@ export async function runTuiChat(opts: CliChatOptions): Promise<number> {
     if (cleanedUp) return;
     cleanedUp = true;
     shutdownAbort.abort();
+    disarmEscClear();
 
     if (startupTimer !== null) {
       clearTimeout(startupTimer);

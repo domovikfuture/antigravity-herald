@@ -22,10 +22,12 @@ import {
   listMessagesSince,
   listPendingApprovals,
   listRecentMessages,
+  listTaskAttempts,
   listTaskEvents,
   listTasks,
   listWaves,
   retryTask,
+  setTaskPrUrl,
   unblockTask,
   type StoredMessage,
   type TaskRecord,
@@ -600,6 +602,7 @@ export async function startWsServer(opts: WsServerOptions): Promise<WsServerHand
       task,
       events,
       metrics: computeTaskMetrics(task, events),
+      attempts: listTaskAttempts(db, taskId),
       activity: opts.getTaskActivity?.(taskId) ?? [],
     });
   };
@@ -607,13 +610,33 @@ export async function startWsServer(opts: WsServerOptions): Promise<WsServerHand
   const getTaskDiff = async (taskId: string): Promise<Response> => {
     const task = getTask(db, taskId);
     if (!task) return notFound();
-    if (opts.getTaskDiff !== undefined) {
-      return json(200, await opts.getTaskDiff(task));
-    }
     const projects = (opts.getMeta?.() ?? opts.meta)?.projects ?? [];
     const project = projects.find((candidate) => candidate.slug === task.projectSlug);
     const defaultBranch = project?.defaultBranch ?? "main";
+    const snapshotFallback = (): Response | null => {
+      if (task.finalDiff === null) return null;
+      return json(200, {
+        available: true,
+        snapshot: true,
+        branch: task.branchName ?? null,
+        baseBranch: defaultBranch,
+        diff: task.finalDiff,
+        truncated: false,
+        commits: task.finalCommits,
+        dirtyFiles: [],
+      } satisfies TaskDiffSnapshot & { snapshot: true });
+    };
+    if (opts.getTaskDiff !== undefined) {
+      const live = await opts.getTaskDiff(task);
+      if (!live.available) {
+        const snap = snapshotFallback();
+        if (snap !== null) return snap;
+      }
+      return json(200, live);
+    }
     if (!task.workspacePath) {
+      const snap = snapshotFallback();
+      if (snap !== null) return snap;
       return json(200, {
         available: false,
         reason: "no_workspace",
@@ -625,7 +648,12 @@ export async function startWsServer(opts: WsServerOptions): Promise<WsServerHand
         dirtyFiles: [],
       } satisfies TaskDiffSnapshot);
     }
-    return json(200, await getTaskDiffSnapshot(task.workspacePath, defaultBranch));
+    const live = await getTaskDiffSnapshot(task.workspacePath, defaultBranch);
+    if (!live.available) {
+      const snap = snapshotFallback();
+      if (snap !== null) return snap;
+    }
+    return json(200, live);
   };
 
   const postTaskAction = async (
@@ -664,6 +692,7 @@ export async function startWsServer(opts: WsServerOptions): Promise<WsServerHand
       }
       if (action === "complete") {
         let summary: string | undefined;
+        let prUrl: string | undefined;
         const rawText = await req.text();
         if (rawText.trim().length > 0) {
           let bodyObj: unknown;
@@ -678,9 +707,15 @@ export async function startWsServer(opts: WsServerOptions): Promise<WsServerHand
               if (typeof rawSummary !== "string") return json(400, { error: "invalid_summary" });
               summary = rawSummary;
             }
+            const rawPr = (bodyObj as { prUrl?: unknown }).prUrl;
+            if (rawPr !== undefined && rawPr !== null) {
+              if (typeof rawPr !== "string") return json(400, { error: "invalid_pr_url" });
+              prUrl = rawPr.trim() || undefined;
+            }
           }
         }
         opts.abortTask?.(taskId);
+        if (prUrl !== undefined) setTaskPrUrl(db, taskId, prUrl);
         const task = completeTaskManual(db, taskId, summary, "cli");
         wakeDispatcher();
         return json(200, { ok: true, task });
@@ -898,6 +933,37 @@ export async function startWsServer(opts: WsServerOptions): Promise<WsServerHand
         const taskId = decodePathSegment(taskActionMatch[1]!);
         if (taskId === null) return json(400, { error: "invalid_id" });
         return await postTaskAction(taskId, taskActionMatch[2] as "retry" | "cancel" | "unblock", req);
+      }
+
+      const taskAttemptsMatch = /^\/api\/tasks\/([^/]+)\/attempts$/.exec(path);
+      if (taskAttemptsMatch !== null) {
+        if (!isAuthorized(req)) return unauthorized();
+        if (req.method !== "GET") return methodNotAllowed();
+        const taskId = decodePathSegment(taskAttemptsMatch[1]!);
+        if (taskId === null) return json(400, { error: "invalid_id" });
+        if (!getTask(db, taskId)) return notFound();
+        return json(200, { attempts: listTaskAttempts(db, taskId) });
+      }
+
+      const taskPrMatch = /^\/api\/tasks\/([^/]+)\/pr$/.exec(path);
+      if (taskPrMatch !== null) {
+        if (!isAuthorized(req)) return unauthorized();
+        if (req.method !== "POST") return methodNotAllowed();
+        const taskId = decodePathSegment(taskPrMatch[1]!);
+        if (taskId === null) return json(400, { error: "invalid_id" });
+        if (!getTask(db, taskId)) return notFound();
+        const parsed = await readJsonBody(req, maxBodyBytes);
+        if (!parsed.ok) return json(parsed.status, { error: parsed.error });
+        const rawPr = (parsed.body as { prUrl?: unknown } | null)?.prUrl;
+        if (rawPr !== null && rawPr !== undefined && typeof rawPr !== "string") {
+          return json(400, { error: "invalid_pr_url" });
+        }
+        try {
+          const task = setTaskPrUrl(db, taskId, rawPr ?? null);
+          return json(200, { ok: true, task });
+        } catch (err) {
+          return json(400, { error: errorMessage(err) });
+        }
       }
 
       const taskDiffMatch = /^\/api\/tasks\/([^/]+)\/diff$/.exec(path);

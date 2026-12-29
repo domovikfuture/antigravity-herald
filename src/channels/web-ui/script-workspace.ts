@@ -652,6 +652,9 @@ export const WEB_UI_SCRIPT_WORKSPACE = String.raw`
             var waveHtml = t.waveId
               ? '<span class="badge badge-mono">wave:' + escapeHtml(t.waveId) + "</span>"
               : "";
+            var prHtml = (typeof t.prUrl === "string" && /^https?:\/\//i.test(t.prUrl.trim()))
+              ? '<a class="badge badge-info pr-link-badge" href="' + escapeHtml(t.prUrl.trim()) + '" target="_blank" rel="noopener noreferrer" data-stop-card="1">PR &#8599;</a>'
+              : "";
             return (
               '<article class="task-card" data-open-task="' + escapeHtml(t.id) + '">' +
                 '<div class="task-card-top">' +
@@ -662,7 +665,7 @@ export const WEB_UI_SCRIPT_WORKSPACE = String.raw`
                   '<span class="badge badge-mono">' + escapeHtml(t.id) + "</span>" +
                   '<span class="badge">' + escapeHtml(t.projectSlug) + "</span>" +
                   '<span class="badge">' + escapeHtml(t.workflow) + "</span>" +
-                  complexityHtml + waveHtml + timerHtml + depsHtml + failHtml +
+                  complexityHtml + waveHtml + prHtml + timerHtml + depsHtml + failHtml +
                 "</div>" +
                 '<div class="task-card-footer">' +
                   '<span class="mono">' + escapeHtml(formatDateTime(t.updatedAt || t.createdAt)) + "</span>" +
@@ -766,6 +769,7 @@ export const WEB_UI_SCRIPT_WORKSPACE = String.raw`
         var meta = '<div class="task-badges" style="margin-bottom:6px">' +
           '<span class="badge badge-mono">' + escapeHtml(d.branch || "HEAD") + " vs " + escapeHtml(d.baseBranch || "main") + "</span>" +
           '<span class="badge badge-mono">' + commits.length + " commits</span>" +
+          (d.snapshot === true ? '<span class="badge badge-mono">saved snapshot</span>' : "") +
           (d.truncated ? '<span class="badge badge-warn">truncated</span>' : "") +
         "</div>";
         var commitsHtml = commits.length > 0
@@ -866,7 +870,22 @@ export const WEB_UI_SCRIPT_WORKSPACE = String.raw`
           actions.push('<button type="button" class="btn btn-sm" data-task-action="complete" data-task-id="' + escapeHtml(t.id) + '">Mark done</button>');
           actions.push('<button type="button" class="btn btn-danger btn-sm" data-task-action="cancel" data-task-id="' + escapeHtml(t.id) + '">Cancel task</button>');
         }
+        if (typeof t.prUrl === "string" && /^https?:\/\//i.test(t.prUrl.trim())) {
+          actions.push('<a class="btn btn-sm pr-link-badge" href="' + escapeHtml(t.prUrl.trim()) + '" target="_blank" rel="noopener noreferrer">Open PR &#8599;</a>');
+        }
         actions.push('<button type="button" class="btn btn-sm" id="drawer-followup-btn">Follow-up</button>');
+
+        var attempts = Array.isArray(state.drawerDetail.attempts) ? state.drawerDetail.attempts : [];
+        var attemptsHtml = attempts.length === 0
+          ? ""
+          : '<div class="drawer-section"><h3 class="drawer-section-title">Attempts</h3><div class="attempt-pills">' +
+            attempts.map(function (a) {
+              var dur = a.durationMs != null ? formatDurationMs(a.durationMs) : "running";
+              var v = String(a.verdict || "in_progress");
+              var cls = v === "PASS" || v === "ok" ? "badge-ok" : (v === "CHANGES_REQUESTED" || v === "timeout" || v === "quota" ? "badge-warn" : (v === "failed" || v.indexOf("exit_") === 0 ? "badge-danger" : "badge-info"));
+              return '<span class="badge badge-mono ' + cls + '">' + escapeHtml(a.kind + " #" + a.attempt) + " &middot; " + escapeHtml(dur) + " &middot; " + escapeHtml(v) + "</span>";
+            }).join("") +
+            "</div></div>";
 
         var metricsHtml = metrics
           ? '<div class="overview-grid">' +
@@ -911,6 +930,7 @@ export const WEB_UI_SCRIPT_WORKSPACE = String.raw`
             (t.body ? '<div class="drawer-section"><h3 class="drawer-section-title">Instructions</h3><div class="card"><div class="msg-body">' + renderMarkdown(t.body) + "</div></div></div>" : "") +
             (t.resultSummary ? '<div class="drawer-section"><h3 class="drawer-section-title">Result</h3><div class="card"><div class="msg-body">' + renderMarkdown(t.resultSummary) + "</div></div></div>" : "") +
             (t.errorText ? '<div class="drawer-section"><h3 class="drawer-section-title">Error</h3><div class="notice-chip notice-error">' + escapeHtml(t.errorText) + "</div></div>" : "") +
+            attemptsHtml +
             '<div class="drawer-section"><div class="card-head"><h3 class="drawer-section-title">Worktree diff</h3><button type="button" class="btn btn-xs" id="drawer-diff-refresh">Refresh diff</button></div><div id="drawer-diff-container">' + renderDiffSectionInnerHtml(state.drawerDiff) + "</div></div>" +
             '<div class="drawer-section"><h3 class="drawer-section-title">Live activity</h3><div id="drawer-activity-container">' + renderActivitySectionInnerHtml(activity) + "</div></div>" +
             '<div class="drawer-section"><h3 class="drawer-section-title">Event timeline</h3>' + eventsHtml + "</div>";

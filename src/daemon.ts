@@ -40,6 +40,7 @@ import type { DispatcherEvent } from "./kanban/dispatcher";
 import { failTask, GENERAL_PROJECT_SLUG, getLatestTaskSystemMessage, getWaveSummary, listTaskEvents, type StoredMessage, type TaskRecord } from "./kanban/state";
 import { runTaskPipeline, type ApprovalResolvedEvent } from "./kanban/worker";
 import { getTaskDiffSnapshot, type TaskDiffSnapshot } from "./kanban/worktree";
+import { pruneEligibleWorktrees } from "./kanban/worktree-gc";
 import { redactSecrets, secretValuesOf } from "./redact";
 import { renderProfileSkillsIndex } from "./skills/render";
 import { activeSkills, loadSkillCatalog } from "./skills/store";
@@ -1277,8 +1278,21 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
   // poll loop, socket or ACP process.
   let ws: WsServerHandle | null = null;
   let curatorScheduler: CuratorScheduler | null = null;
+  let gcStartupTimer: ReturnType<typeof setTimeout> | null = null;
+  let gcIntervalTimer: ReturnType<typeof setInterval> | null = null;
+  const clearGcTimers = (): void => {
+    if (gcStartupTimer !== null) {
+      clearTimeout(gcStartupTimer);
+      gcStartupTimer = null;
+    }
+    if (gcIntervalTimer !== null) {
+      clearInterval(gcIntervalTimer);
+      gcIntervalTimer = null;
+    }
+  };
   const teardown = async (): Promise<void> => {
     shuttingDown = true;
+    clearGcTimers();
     const steps: Array<() => Promise<void> | undefined> = [
       // A running reflection is aborted first (bounded wait) so its session
       // closes before the database goes away (spec §17).
@@ -1518,6 +1532,30 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
         }
       }
     }
+
+    // k2. periodic worktree GC (v0.9.0): sweeps eligible done/cancelled worktrees
+    // past runtime.worktreeRetentionHours after saving their diff snapshot.
+    const runWorktreeGc = (): void => {
+      if (shuttingDown) return;
+      const retentionHours = liveConfig.runtime.worktreeRetentionHours;
+      if (retentionHours <= 0) return;
+      void pruneEligibleWorktrees(db, liveConfig.projects, {
+        retentionHours,
+        secrets: liveSecretValues,
+      })
+        .then((res) => {
+          if (res.pruned.length > 0) {
+            log(`worktree gc: pruned ${res.pruned.length} worktree(s)`);
+          }
+        })
+        .catch((err) => {
+          log(`worktree gc failed: ${errorMessage(err)}`);
+        });
+    };
+    gcStartupTimer = setTimeout(runWorktreeGc, 60_000);
+    gcStartupTimer.unref?.();
+    gcIntervalTimer = setInterval(runWorktreeGc, 6 * 3_600_000);
+    gcIntervalTimer.unref?.();
   } catch (err) {
     await teardown();
     if (ws === null) {

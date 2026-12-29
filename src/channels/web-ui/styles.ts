@@ -1901,6 +1901,71 @@ export const WEB_UI_STYLES = `
     .toast.warn { border-left-color: var(--warn); }
     .toast.error { border-left-color: var(--danger); }
 
+    .pr-link-badge {
+      text-decoration: none;
+      cursor: pointer;
+    }
+
+    .pr-link-badge:hover {
+      filter: brightness(0.95);
+    }
+
+    .analytics-chart {
+      display: flex;
+      align-items: flex-end;
+      gap: 4px;
+      height: 112px;
+      padding: 8px 4px 4px;
+      border: 1px solid var(--border);
+      border-radius: var(--r-control);
+      background: var(--panel-2);
+      overflow-x: auto;
+    }
+
+    .analytics-col {
+      flex: 1;
+      min-width: 16px;
+      height: 100%;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: flex-end;
+      gap: 3px;
+    }
+
+    .analytics-bar-stack {
+      width: 100%;
+      max-width: 24px;
+      flex: 1;
+      display: flex;
+      flex-direction: column-reverse;
+      justify-content: flex-start;
+      gap: 1px;
+    }
+
+    .analytics-seg {
+      width: 100%;
+      border-radius: 2px;
+      min-height: 2px;
+    }
+
+    .analytics-seg.done { background: var(--ok); }
+    .analytics-seg.blocked { background: var(--warn); }
+    .analytics-seg.failed { background: var(--danger); }
+
+    .analytics-day-lbl {
+      font-size: 9px;
+      font-family: var(--font-data);
+      color: var(--muted);
+      line-height: 1;
+    }
+
+    .attempt-pills {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+
     @media (max-width: 960px) {
       .workspace {
         grid-template-columns: minmax(0, 1fr);

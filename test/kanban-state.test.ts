@@ -44,6 +44,7 @@ const EXPECTED_TABLES = [
   "messages_fts_data",
   "messages_fts_docsize",
   "messages_fts_idx",
+  "task_attempts",
   "task_events",
   "tasks",
   "tasks_fts",
@@ -95,7 +96,7 @@ describe("schema", () => {
     const db = openDatabase(":memory:");
     expect(tableNames(db).sort()).toEqual(EXPECTED_TABLES);
     expect(pragmaValue(db, "foreign_keys")).toBe(1);
-    expect(pragmaValue(db, "user_version")).toBe(6);
+    expect(pragmaValue(db, "user_version")).toBe(7);
     db.close();
   });
 

@@ -44,6 +44,60 @@ describe("startDemoServer (v0.8.0)", () => {
 
       const cfgRes = await fetch(`${demo.baseUrl}api/config`, { headers: auth });
       expect(cfgRes.status).toBe(200);
+
+      const analyticsRes = await fetch(`${demo.baseUrl}api/analytics?days=7`, { headers: auth });
+      expect(analyticsRes.status).toBe(200);
+      const analytics = (await analyticsRes.json()) as { totals: { done: number; prCount: number }; judge: { totalTasksJudged: number } };
+      expect(analytics.totals.done).toBeGreaterThanOrEqual(1);
+      expect(analytics.totals.prCount).toBeGreaterThanOrEqual(1);
+      expect(analytics.judge.totalTasksJudged).toBeGreaterThanOrEqual(1);
+
+      const wtRes = await fetch(`${demo.baseUrl}api/worktrees`, { headers: auth });
+      expect(wtRes.status).toBe(200);
+      const wt = (await wtRes.json()) as { worktrees: Array<{ eligible: boolean }> };
+      expect(wt.worktrees.length).toBeGreaterThanOrEqual(1);
+
+      // Interactive worktrees prune removes the demo worktree cleanly.
+      const pruneRes = await fetch(`${demo.baseUrl}api/worktrees/prune`, {
+        method: "POST",
+        headers: { ...auth, "content-type": "application/json" },
+        body: JSON.stringify({ all: true }),
+      });
+      expect(pruneRes.status).toBe(200);
+      const pruneBody = (await pruneRes.json()) as { pruned: unknown[] };
+      expect(pruneBody.pruned.length).toBe(1);
+      const wtAfter = (await (await fetch(`${demo.baseUrl}api/worktrees`, { headers: auth })).json()) as { worktrees: unknown[] };
+      expect(wtAfter.worktrees.length).toBe(0);
+
+      // Interactive approval resolves once, completes the task with a PR URL, and cannot loop infinitely.
+      const appRes1 = await fetch(`${demo.baseUrl}api/approvals/ap_demo_push`, {
+        method: "POST",
+        headers: { ...auth, "content-type": "application/json" },
+        body: JSON.stringify({ allow: true, scope: "once" }),
+      });
+      expect(appRes1.status).toBe(200);
+      const appBody1 = (await appRes1.json()) as { ok: boolean };
+      expect(appBody1.ok).toBe(true);
+
+      const appRes2 = await fetch(`${demo.baseUrl}api/approvals/ap_demo_push`, {
+        method: "POST",
+        headers: { ...auth, "content-type": "application/json" },
+        body: JSON.stringify({ allow: true, scope: "once" }),
+      });
+      const appBody2 = (await appRes2.json()) as { ok: boolean };
+      expect(appBody2.ok).toBe(false);
+
+      const statusAfter = (await (await fetch(`${demo.baseUrl}api/status`, { headers: auth })).json()) as {
+        counts: { waiting_approval: number };
+      };
+      expect(statusAfter.counts.waiting_approval).toBe(0);
+
+      const tasksAfter = ((await (await fetch(`${demo.baseUrl}api/tasks`, { headers: auth })).json()) as {
+        tasks: Array<{ title: string; status: string; prUrl: string | null }>;
+      }).tasks;
+      const tagTask = tasksAfter.find((t) => t.title.includes("staging release tag"));
+      expect(tagTask?.status).toBe("done");
+      expect(tagTask?.prUrl).toContain("github.com/example/api-server/pull/");
     } finally {
       await demo.close();
     }
