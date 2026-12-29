@@ -354,12 +354,25 @@ const notificationsSchema = z
   })
   .prefault({});
 
+const voiceSchema = z
+  .object({
+    enabled: z.boolean().default(true),
+    command: z.array(z.string().min(1)).min(1).optional(),
+    language: z.string().min(1).max(16).optional(),
+    recordCommand: z.array(z.string().min(1)).min(1).optional(),
+    maxDurationSec: positiveIntSchema.default(300),
+    maxBytes: z.number().int().min(1024).max(25 * 1024 * 1024).default(20 * 1024 * 1024),
+    autoSend: z.boolean().default(false),
+  })
+  .prefault({});
+
 export const appConfigSchema = z.object({
   profile: z.string().default("default"),
   wsPort: z.number().int().min(1).max(65535).default(47310),
   acp: acpSchema,
   telegram: telegramSchema,
   notifications: notificationsSchema,
+  voice: voiceSchema,
   models: modelsSchema,
   runtime: runtimeSchema,
   execution: executionSchema,
@@ -450,6 +463,7 @@ export function mergeGuardrails(
 export type SkillsConfig = AppConfig["skills"];
 export type HooksConfig = AppConfig["hooks"];
 export type MemoryConfig = AppConfig["memory"];
+export type VoiceConfig = AppConfig["voice"];
 export type ProjectConfig = AppConfig["projects"][number];
 
 // ---------------------------------------------------------------------------

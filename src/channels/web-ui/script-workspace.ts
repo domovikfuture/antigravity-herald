@@ -559,6 +559,92 @@ export const WEB_UI_SCRIPT_WORKSPACE = String.raw`
         return '<span class="' + cls + '"><span class="status-dot ' + dot + '" aria-hidden="true"></span>' + escapeHtml(status.replace(/_/g, " ")) + "</span>";
       }
 
+      function renderWaveDagSvg(tasks) {
+        if (!Array.isArray(tasks) || tasks.length < 2) return "";
+        var byIdMap = Object.create(null);
+        for (var i = 0; i < tasks.length; i += 1) byIdMap[tasks[i].id] = tasks[i];
+        var layerCache = Object.create(null);
+        var visiting = Object.create(null);
+        function getLayer(id) {
+          if (layerCache[id] !== undefined) return layerCache[id];
+          if (visiting[id]) return 0;
+          visiting[id] = true;
+          var t = byIdMap[id];
+          var maxParent = -1;
+          var deps = (t && Array.isArray(t.dependsOn)) ? t.dependsOn : [];
+          for (var j = 0; j < deps.length; j += 1) {
+            if (byIdMap[deps[j]]) {
+              var pl = getLayer(deps[j]);
+              if (pl > maxParent) maxParent = pl;
+            }
+          }
+          visiting[id] = false;
+          layerCache[id] = maxParent + 1;
+          return layerCache[id];
+        }
+        var cols = [];
+        var maxLayer = 0;
+        for (var k = 0; k < tasks.length; k += 1) {
+          var l = getLayer(tasks[k].id);
+          if (l > maxLayer) maxLayer = l;
+          if (!cols[l]) cols[l] = [];
+          cols[l].push(tasks[k]);
+        }
+        var nodeW = 152;
+        var nodeH = 44;
+        var colGap = 32;
+        var rowGap = 10;
+        var pad = 10;
+        var maxRows = 1;
+        for (var c = 0; c <= maxLayer; c += 1) {
+          if (cols[c] && cols[c].length > maxRows) maxRows = cols[c].length;
+        }
+        var svgW = pad * 2 + (maxLayer + 1) * nodeW + maxLayer * colGap;
+        var svgH = pad * 2 + maxRows * nodeH + Math.max(0, maxRows - 1) * rowGap;
+        var pos = Object.create(null);
+        for (var ci = 0; ci <= maxLayer; ci += 1) {
+          var list = cols[ci] || [];
+          for (var ri = 0; ri < list.length; ri += 1) {
+            pos[list[ri].id] = {
+              x: pad + ci * (nodeW + colGap),
+              y: pad + ri * (nodeH + rowGap)
+            };
+          }
+        }
+        var edges = [];
+        for (var ei = 0; ei < tasks.length; ei += 1) {
+          var child = tasks[ei];
+          var cPos = pos[child.id];
+          var cDeps = Array.isArray(child.dependsOn) ? child.dependsOn : [];
+          for (var di = 0; di < cDeps.length; di += 1) {
+            var parent = byIdMap[cDeps[di]];
+            if (!parent || !pos[parent.id]) continue;
+            var pPos = pos[parent.id];
+            var x1 = pPos.x + nodeW;
+            var y1 = pPos.y + nodeH / 2;
+            var x2 = cPos.x;
+            var y2 = cPos.y + nodeH / 2;
+            var mx = Math.round((x1 + x2) / 2);
+            edges.push('<path class="dag-edge' + (parent.status === "done" ? " done" : "") + '" d="M' + x1 + "," + y1 + " C" + mx + "," + y1 + " " + mx + "," + y2 + " " + x2 + "," + y2 + '"></path>');
+          }
+        }
+        var nodes = tasks.map(function (t) {
+          var p = pos[t.id];
+          var title = String(t.title || t.id);
+          if (title.length > 20) title = title.slice(0, 19) + "...";
+          var sub = (t.projectSlug || "") + " - " + String(t.status || "").replace(/_/g, " ");
+          if (sub.length > 24) sub = sub.slice(0, 23) + "...";
+          return '<g class="dag-node dag-' + escapeHtml(t.status || "ready") + '" data-open-task="' + escapeHtml(t.id) + '" role="button" tabindex="0">' +
+            '<rect class="dag-node-rect" x="' + p.x + '" y="' + p.y + '" width="' + nodeW + '" height="' + nodeH + '" rx="6"></rect>' +
+            '<circle class="dag-dot" cx="' + (p.x + 11) + '" cy="' + (p.y + 15) + '" r="3.5"></circle>' +
+            '<text class="dag-title" x="' + (p.x + 20) + '" y="' + (p.y + 19) + '">' + escapeHtml(title) + '</text>' +
+            '<text class="dag-sub" x="' + (p.x + 10) + '" y="' + (p.y + 34) + '">' + escapeHtml(sub) + '</text>' +
+          '</g>';
+        });
+        return '<div class="wave-dag-wrap"><svg class="wave-dag-svg" viewBox="0 0 ' + svgW + " " + svgH + '" width="' + svgW + '" height="' + svgH + '" role="img" aria-label="Wave dependency graph">' +
+          edges.join("") + nodes.join("") + '</svg></div>';
+      }
+
       function renderWavesBar() {
         var bar = byId("waves-bar");
         if (!bar) return;
@@ -568,9 +654,10 @@ export const WEB_UI_SCRIPT_WORKSPACE = String.raw`
           var t = state.tasks[i];
           if (!t.waveId) continue;
           if (!map[t.waveId]) {
-            map[t.waveId] = { id: t.waveId, total: 0, done: 0, failed: 0, cancelled: 0 };
+            map[t.waveId] = { id: t.waveId, total: 0, done: 0, failed: 0, cancelled: 0, tasks: [] };
             order.push(t.waveId);
           }
+          map[t.waveId].tasks.push(t);
           map[t.waveId].total += 1;
           if (t.status === "done") map[t.waveId].done += 1;
           else if (t.status === "failed") map[t.waveId].failed += 1;
@@ -588,11 +675,14 @@ export const WEB_UI_SCRIPT_WORKSPACE = String.raw`
           var finished = terminal === w.total;
           var pct = w.total > 0 ? Math.round((w.done / w.total) * 100) : 0;
           return (
-            '<div class="wave-pill-row">' +
-              '<span class="badge badge-mono">wave:' + escapeHtml(w.id) + "</span>" +
-              '<div class="wave-progress-track"><div class="wave-progress-fill" style="width:' + pct + '%"></div></div>' +
-              '<span class="mono muted">' + w.done + "/" + w.total + " done</span>" +
-              (finished ? '<span class="badge badge-ok">finished</span>' : '<button type="button" class="btn btn-xs btn-danger" data-cancel-wave="' + escapeHtml(w.id) + '">Cancel wave</button>') +
+            '<div class="wave-block">' +
+              '<div class="wave-pill-row">' +
+                '<span class="badge badge-mono">wave:' + escapeHtml(w.id) + "</span>" +
+                '<div class="wave-progress-track"><div class="wave-progress-fill" style="width:' + pct + '%"></div></div>' +
+                '<span class="mono muted">' + w.done + "/" + w.total + " done</span>" +
+                (finished ? '<span class="badge badge-ok">finished</span>' : '<button type="button" class="btn btn-xs btn-danger" data-cancel-wave="' + escapeHtml(w.id) + '">Cancel wave</button>') +
+              "</div>" +
+              renderWaveDagSvg(w.tasks) +
             "</div>"
           );
         }).join("");
@@ -878,12 +968,26 @@ export const WEB_UI_SCRIPT_WORKSPACE = String.raw`
         var attempts = Array.isArray(state.drawerDetail.attempts) ? state.drawerDetail.attempts : [];
         var attemptsHtml = attempts.length === 0
           ? ""
-          : '<div class="drawer-section"><h3 class="drawer-section-title">Attempts</h3><div class="attempt-pills">' +
+          : '<div class="drawer-section"><h3 class="drawer-section-title">Execution timeline</h3><div class="attempt-timeline">' +
             attempts.map(function (a) {
               var dur = a.durationMs != null ? formatDurationMs(a.durationMs) : "running";
               var v = String(a.verdict || "in_progress");
-              var cls = v === "PASS" || v === "ok" ? "badge-ok" : (v === "CHANGES_REQUESTED" || v === "timeout" || v === "quota" ? "badge-warn" : (v === "failed" || v.indexOf("exit_") === 0 ? "badge-danger" : "badge-info"));
-              return '<span class="badge badge-mono ' + cls + '">' + escapeHtml(a.kind + " #" + a.attempt) + " &middot; " + escapeHtml(dur) + " &middot; " + escapeHtml(v) + "</span>";
+              var tone = v === "PASS" || v === "ok" ? "ok" : (v === "CHANGES_REQUESTED" || v === "timeout" || v === "quota" ? "warn" : (v === "failed" || v.indexOf("exit_") === 0 ? "danger" : "info"));
+              var badgeCls = tone === "ok" ? "badge-ok" : (tone === "warn" ? "badge-warn" : (tone === "danger" ? "badge-danger" : "badge-info"));
+              return '<div class="attempt-step ' + tone + '">' +
+                '<span class="attempt-step-dot" aria-hidden="true"></span>' +
+                '<div class="attempt-step-head">' +
+                  '<div class="attempt-step-title">' +
+                    '<span class="mono">' + escapeHtml(a.kind + " #" + a.attempt) + '</span>' +
+                    (a.model ? '<span class="badge badge-mono">' + escapeHtml(a.model) + '</span>' : "") +
+                  '</div>' +
+                  '<div style="display:flex;align-items:center;gap:6px">' +
+                    '<span class="mono muted" style="font-size:11px">' + escapeHtml(dur) + '</span>' +
+                    '<span class="badge badge-mono ' + badgeCls + '">' + escapeHtml(v) + '</span>' +
+                  '</div>' +
+                '</div>' +
+                (a.summary ? '<div class="attempt-step-summary">' + escapeHtml(a.summary) + '</div>' : "") +
+              '</div>';
             }).join("") +
             "</div></div>";
 

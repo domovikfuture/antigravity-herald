@@ -44,6 +44,7 @@ import type { CronReloadOutcome } from "../cron/manager";
 import { errorMessage } from "../util";
 import { CLI_VERSION } from "../version";
 import { renderWebUiHtml } from "./web-ui";
+import { renderAppIconSvg, renderManifestJson, renderServiceWorkerJs } from "./web-ui/pwa";
 import { handleExtendedApiRoute, type WsApiDeps } from "./ws-api";
 
 export type {
@@ -190,7 +191,7 @@ const WEB_UI_HEADERS = {
   "x-content-type-options": "nosniff",
   "referrer-policy": "no-referrer",
   "content-security-policy":
-    "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self' ws://127.0.0.1:* ws://localhost:*; img-src 'self' data: blob:",
+    "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self' ws://127.0.0.1:* ws://localhost:* wss:; img-src 'self' data: blob:; media-src 'self' blob:",
 } as const;
 
 // ---------------------------------------------------------------------------
@@ -810,6 +811,40 @@ export async function startWsServer(opts: WsServerOptions): Promise<WsServerHand
       if (path === "/") {
         if (req.method === "GET") {
           return new Response(renderWebUiHtml(), { status: 200, headers: WEB_UI_HEADERS });
+        }
+        return methodNotAllowed();
+      }
+
+      if (path === "/manifest.webmanifest") {
+        if (req.method === "GET") {
+          return new Response(renderManifestJson(), {
+            status: 200,
+            headers: { "content-type": "application/manifest+json; charset=utf-8", "cache-control": "public, max-age=3600" },
+          });
+        }
+        return methodNotAllowed();
+      }
+
+      if (path === "/icon.svg") {
+        if (req.method === "GET") {
+          return new Response(renderAppIconSvg(), {
+            status: 200,
+            headers: { "content-type": "image/svg+xml; charset=utf-8", "cache-control": "public, max-age=86400" },
+          });
+        }
+        return methodNotAllowed();
+      }
+
+      if (path === "/sw.js") {
+        if (req.method === "GET") {
+          return new Response(renderServiceWorkerJs(), {
+            status: 200,
+            headers: {
+              "content-type": "application/javascript; charset=utf-8",
+              "cache-control": "no-cache",
+              "service-worker-allowed": "/",
+            },
+          });
         }
         return methodNotAllowed();
       }

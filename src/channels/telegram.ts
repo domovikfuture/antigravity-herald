@@ -53,7 +53,7 @@ const DEFAULT_RETRY_AFTER_S = 1;
 const LONG_MESSAGE_CHAR_LIMIT = 4000;
 /** Caption length for documents sent in longMessages "document" mode. */
 const DOCUMENT_CAPTION_CHARS = 200;
-const NON_TEXT_HINT = "Only text messages, photos and documents are supported.";
+const NON_TEXT_HINT = "Only text messages, voice/audio notes, photos and documents are supported.";
 
 /** "yyyymmdd-hhmmss" (UTC) from unix seconds — prefix of every saved file name. */
 function utcTimestamp(unixSeconds: number): string {
@@ -239,6 +239,10 @@ export interface TelegramChannelDeps {
   longMessages?: "chunk" | "document";
   /** Where inbound files are saved (spec §3.4); default `<home>/inbox`. */
   inboxDir?: string;
+  /** Optional local STT transcriber for inbound Telegram voice/audio notes (v0.9.1). */
+  transcribeVoice?: (
+    filePath: string,
+  ) => Promise<{ ok: true; text: string; backend: string } | { ok: false; error: string; hint?: string }>;
 }
 
 interface ActiveTurn {
@@ -714,8 +718,14 @@ export class TelegramChannel {
 
       const message = ctx.message;
       const text = message?.text;
-      // 3. Photos and documents are downloaded to inbox/ and handed to the
-      //    hub with their metadata (spec §3.4).
+      // 3a. Voice notes & audio files are transcribed locally and routed like text (v0.9.1).
+      if (message !== undefined && (message.voice !== undefined || message.audio !== undefined)) {
+        await this.handleVoiceMessageContext(ctx, message);
+        return;
+      }
+
+      // 3b. Photos and documents are downloaded to inbox/ and handed to the
+      //     hub with their metadata (spec §3.4).
       if (message !== undefined && (message.photo !== undefined || message.document !== undefined)) {
         await this.handleMediaMessageContext(ctx, message);
         return;
@@ -727,47 +737,118 @@ export class TelegramChannel {
         return;
       }
 
-      // 5. Commands first: they never unblock tasks.
-      const commandMatch = /^\/([A-Za-z_]+)(?:@(\S+))?/.exec(text);
-      if (commandMatch !== null) {
-        const name = commandMatch[1] as string;
-        const target = commandMatch[2];
-        if (target !== undefined) {
-          const username = this.bot.botInfo?.username;
-          if (username === undefined || target.toLowerCase() !== username.toLowerCase()) return;
-        }
-        const normalized = `/${name}${text.slice(commandMatch[0].length)}`;
-        await this.deps.orchestrator.handleUserMessage("telegram", normalized);
-        return;
-      }
-
-      // 6. Reply-to-blocked routing: match the replied-to message against
-      //    recorded question messages (newest first).
-      const reply = message?.reply_to_message;
-      if (reply !== undefined && chatId !== undefined) {
-        const taskId = this.findQuestionTask(chatId, reply.message_id);
-        if (taskId !== null) {
-          const task = getTask(this.db, taskId);
-          if (task !== null && task.status === "blocked") {
-            unblockTask(this.db, taskId, text, "telegram", this.now());
-            this.deps.wakeDispatcher?.();
-            await ctx.reply(redactSecrets(`✅ Task ${taskId} unblocked`, this.secrets));
-            void this.enqueue(async () => {
-              const html = escapeHtml(`${reply.text ?? "❓ Task question"}\n\n✅ Answered from Telegram`);
-              await this.apiEditMessageText(chatId, reply.message_id, html);
-            });
-            return;
-          }
-          const status = task?.status ?? "unknown";
-          await ctx.reply(redactSecrets(`Task ${taskId} is ${status}; the reply was ignored.`, this.secrets));
-          return;
-        }
-      }
-
-      // 7. Normal chat message through the hub orchestrator.
-      await this.deps.orchestrator.handleUserMessage("telegram", text);
+      await this.routeIncomingText(ctx, message, text);
     } catch (err) {
       this.log(redactSecrets(`telegram message handler error: ${describeError(err)}`, this.secrets));
+    }
+  }
+
+  /** Routes a text message (or transcribed voice note) through command, reply-to-blocked, or chat. */
+  private async routeIncomingText(ctx: Context, message: Message | undefined, text: string): Promise<void> {
+    const chatId = ctx.chat?.id;
+    // 5. Commands first: they never unblock tasks.
+    const commandMatch = /^\/([A-Za-z_]+)(?:@(\S+))?/.exec(text);
+    if (commandMatch !== null) {
+      const name = commandMatch[1] as string;
+      const target = commandMatch[2];
+      if (target !== undefined) {
+        const username = this.bot.botInfo?.username;
+        if (username === undefined || target.toLowerCase() !== username.toLowerCase()) return;
+      }
+      const normalized = `/${name}${text.slice(commandMatch[0].length)}`;
+      await this.deps.orchestrator.handleUserMessage("telegram", normalized);
+      return;
+    }
+
+    // 6. Reply-to-blocked routing: match the replied-to message against
+    //    recorded question messages (newest first).
+    const reply = message?.reply_to_message;
+    if (reply !== undefined && chatId !== undefined) {
+      const taskId = this.findQuestionTask(chatId, reply.message_id);
+      if (taskId !== null) {
+        const task = getTask(this.db, taskId);
+        if (task !== null && task.status === "blocked") {
+          unblockTask(this.db, taskId, text, "telegram", this.now());
+          this.deps.wakeDispatcher?.();
+          await ctx.reply(redactSecrets(`✅ Task ${taskId} unblocked`, this.secrets));
+          void this.enqueue(async () => {
+            const html = escapeHtml(`${reply.text ?? "❓ Task question"}\n\n✅ Answered from Telegram`);
+            await this.apiEditMessageText(chatId, reply.message_id, html);
+          });
+          return;
+        }
+        const status = task?.status ?? "unknown";
+        await ctx.reply(redactSecrets(`Task ${taskId} is ${status}; the reply was ignored.`, this.secrets));
+        return;
+      }
+    }
+
+    // 7. Normal chat message through the hub orchestrator.
+    await this.deps.orchestrator.handleUserMessage("telegram", text);
+  }
+
+  /** Downloads a Telegram voice/audio message, transcribes it locally, and routes the text. */
+  private async handleVoiceMessageContext(ctx: Context, message: Message): Promise<void> {
+    const voice = message.voice;
+    const audio = message.audio;
+    const fileId = voice?.file_id ?? audio?.file_id;
+    const rawName = audio?.file_name ?? (voice ? `voice_${fileId}.ogg` : `audio_${fileId}.mp3`);
+    if (!fileId) {
+      await ctx.reply(redactSecrets(NON_TEXT_HINT, this.secrets));
+      return;
+    }
+    if (!this.deps.transcribeVoice) {
+      await ctx.reply(
+        redactSecrets(
+          "⚠️ Voice transcription unavailable: install `mlx-whisper` or `whisper-cpp`, or configure `voice.command`.",
+          this.secrets,
+        ),
+      );
+      return;
+    }
+    const declaredSize = voice?.file_size ?? audio?.file_size;
+    if (typeof declaredSize === "number" && declaredSize > this.maxInboundBytes) {
+      await ctx.reply(redactSecrets(this.tooLargeLine(rawName, declaredSize), this.secrets));
+      return;
+    }
+
+    const tmpDir = path.join(path.dirname(this.inboxDir), "tmp");
+    let tempFile = "";
+    try {
+      const file = await this.callWithRetry(() => this.bot.api.getFile(fileId));
+      const remotePath = file.file_path ?? "";
+      const response = await fetch(`https://api.telegram.org/file/bot${this.bot.token}/${remotePath}`);
+      if (!response.ok) throw new Error(`download failed (${response.status})`);
+      const body = new Uint8Array(await response.arrayBuffer());
+      if (body.byteLength > this.maxInboundBytes) {
+        await ctx.reply(redactSecrets(this.tooLargeLine(rawName, body.byteLength), this.secrets));
+        return;
+      }
+      mkdirSync(tmpDir, { recursive: true, mode: 0o700 });
+      const ext = path.extname(remotePath || rawName).toLowerCase() || ".ogg";
+      tempFile = path.join(tmpDir, `tg-voice-${Date.now()}-${Math.random().toString(16).slice(2, 8)}${ext}`);
+      writeFileSync(tempFile, body, { mode: 0o600 });
+
+      const result = await this.deps.transcribeVoice(tempFile);
+      if (!result.ok) {
+        const hint = result.hint ? `\n${result.hint}` : "";
+        await ctx.reply(redactSecrets(`⚠️ Voice transcription failed: ${result.error}${hint}`, this.secrets));
+        return;
+      }
+      const transcript = result.text.trim();
+      await ctx.reply(redactSecrets(`🎙 ${transcript}`, this.secrets));
+      await this.routeIncomingText(ctx, message, transcript);
+    } catch (err) {
+      this.log(redactSecrets(`telegram voice handler error: ${describeError(err)}`, this.secrets));
+      await ctx.reply(redactSecrets(`⚠️ Voice transcription failed: ${describeError(err)}`, this.secrets));
+    } finally {
+      if (tempFile) {
+        try {
+          rmSync(tempFile, { force: true });
+        } catch {
+          // Best-effort cleanup.
+        }
+      }
     }
   }
 

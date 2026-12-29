@@ -13,7 +13,7 @@ export type TuiKey =
   | { type: "tab" }
   | { type: "escape" }
   | { type: "up" | "down" | "left" | "right" | "home" | "end" | "page_up" | "page_down" }
-  | { type: "ctrl"; key: "a" | "c" | "d" | "e" | "k" | "l" | "o" | "u" | "v" | "w" }
+  | { type: "ctrl"; key: "a" | "c" | "d" | "e" | "k" | "l" | "o" | "r" | "u" | "v" | "w" }
   | { type: "alt"; key: "y" | "n" | "up" | "down" }
   | { type: "text"; text: string };
 
@@ -448,7 +448,7 @@ export class MultiLineEditor {
 // Terminal key & bracketed-paste parser
 // ---------------------------------------------------------------------------
 
-const CTRL_KEYS = new Map<number, "a" | "c" | "d" | "e" | "k" | "l" | "o" | "u" | "v" | "w">([
+const CTRL_KEYS = new Map<number, "a" | "c" | "d" | "e" | "k" | "l" | "o" | "r" | "u" | "v" | "w">([
   [0x01, "a"],
   [0x03, "c"],
   [0x04, "d"],
@@ -456,6 +456,7 @@ const CTRL_KEYS = new Map<number, "a" | "c" | "d" | "e" | "k" | "l" | "o" | "u" 
   [0x0b, "k"],
   [0x0c, "l"],
   [0x0f, "o"],
+  [0x12, "r"],
   [0x15, "u"],
   [0x16, "v"],
   [0x17, "w"],
@@ -477,6 +478,7 @@ const KITTY_CSI_U = new Map<string, TuiKey>([
   ["107;5", { type: "ctrl", key: "k" }],
   ["108;5", { type: "ctrl", key: "l" }],
   ["111;5", { type: "ctrl", key: "o" }],
+  ["114;5", { type: "ctrl", key: "r" }],
   ["117;5", { type: "ctrl", key: "u" }],
   ["118;5", { type: "ctrl", key: "v" }],
   ["119;5", { type: "ctrl", key: "w" }],

@@ -2043,4 +2043,82 @@ describe("runTuiChat inline scrollback lifecycle", () => {
       db.close();
     }
   });
+
+  test("Ctrl+R records voice, transcribes via /api/voice/transcribe, inserts into editor, and Esc cancels", async () => {
+    const db = openDatabase(":memory:");
+    const cfg = appConfigSchema.parse({ profile: "voice-tui", projects: [] });
+    const orch = new HubOrchestrator({
+      db,
+      config: cfg,
+      secrets: [],
+      runnerFactory: () => {
+        throw new Error("unused");
+      },
+      cwd: "/tmp/herald-tui-tests",
+      timeouts: { acpIdleTimeoutMs: 60, approvalTimeoutMs: 5000 },
+    });
+    const token = "tui-voice-token";
+    const handle: WsServerHandle = await startWsServer({
+      port: 0,
+      token,
+      orchestrator: orch,
+      db,
+      api: {
+        getVoiceStatus: () => ({ enabled: true, available: true, backend: "mock", autoSend: false }),
+        transcribeVoice: async () => ({ ok: true, text: "Ship the feature", backend: "mock" }),
+      },
+      meta: {
+        profile: "voice-tui",
+        version: "0.9.1",
+        executionMode: "gated",
+        models: { hub: "", worker: "", judge: "" },
+        telegramEnabled: false,
+        projects: [],
+      },
+    });
+    const tty = createFakeTty(100, 24);
+    const runPromise = runTuiChat({
+      port: handle.port,
+      token,
+      profile: "voice-tui",
+      input: tty.input as unknown as NodeJS.ReadableStream,
+      output: tty.output as unknown as NodeJS.WritableStream,
+      maxReconnectAttempts: 0,
+      recordVoice: async ({ signal }) => {
+        await new Promise<void>((resolve) => {
+          signal.addEventListener("abort", () => resolve(), { once: true });
+        });
+        return { ok: true, audioBytes: new Uint8Array([1, 2, 3, 4]), mimeType: "audio/wav", fileName: "voice.wav" };
+      },
+    });
+    try {
+      await pollUntil(() => stripAnsi(tty.getOutput()).includes("● connected"), 3000);
+
+      // Start & cancel with Esc
+      tty.input.write("\x12"); // Ctrl+R
+      await pollUntil(() => stripAnsi(tty.getOutput()).includes("Recording"), 3000);
+      tty.input.write("\x1b"); // Esc cancels
+      await pollUntil(() => stripAnsi(tty.getOutput()).includes("voice recording cancelled"), 3000);
+
+      // Start & stop with Ctrl+R -> transcribes and fills composer
+      tty.input.write("\x12");
+      await pollUntil(() => stripAnsi(tty.getOutput()).includes("Recording"), 3000);
+      tty.input.write("\x12");
+      await pollUntil(() => stripAnsi(tty.getOutput()).includes("Ship the feature"), 3000);
+
+      // Clear transcribed text with double Esc before running /exit
+      let mark = tty.getOutput().length;
+      tty.input.write("\x1b");
+      await pollUntil(() => stripAnsi(tty.getOutput().slice(mark)).includes("Press Esc again to clear input"), 3000);
+      mark = tty.getOutput().length;
+      tty.input.write("\x1b");
+      await pollUntil(() => stripAnsi(tty.getOutput().slice(mark)).includes("Shift+Enter newline"), 3000);
+
+      tty.input.write("/exit\r");
+      expect(await runPromise).toBe(CHAT_EXIT_OK);
+    } finally {
+      await handle.close();
+      db.close();
+    }
+  });
 });

@@ -143,7 +143,7 @@ git clone https://github.com/domovikfuture/antigravity-herald.git
 cd antigravity-herald
 bun install
 bun link                      # exposes the `herald` binary on your PATH
-herald --version              # prints {"name":"antigravity-herald","version":"0.9.0"} (version from package.json)
+herald --version              # prints {"name":"antigravity-herald","version":"0.9.1"} (version from package.json)
 ```
 
 Alternatively run it without linking: `bun run src/cli.ts <command>`.
@@ -239,7 +239,7 @@ All state-changing and listing commands print JSON to stdout; errors go to stder
 | `herald reload` | Ask the running daemon (`POST /api/reload`) to atomically reload `config.json` (models, projects, MCP servers, and cron jobs) without restarting. Prints the JSON response; exits `1` when the daemon is unreachable or rejects the reload. |
 | `herald logs [--task <id>] [--lines <n>] [--json]` | Without `--task`: tail of `logs/daemon.log` and `logs/daemon.err.log` (default 100 lines). With `--task`: the task's event and chat-message timeline from `hub.db`. Every line is secret-redacted. |
 | `herald daemon` | Run the daemon in the foreground (what launchd starts). Refuses to start with zero projects (`at least one project is required — run "herald project add ..."`). |
-| `herald chat [--plain]` | Interactive terminal client connected to the running daemon; exits `1` when the daemon cannot be reached. On a TTY it opens the inline scrollback TUI (`--plain` or non-TTY uses the legacy readline REPL). Daemon-side slash commands: `/new`, `/stop`, `/usage`, `/tasks`, `/skills`, `/loop`, `/search`, `/model`, `/intake`; client-side: `/tasks`, `/ui`, `/status`, `/copy`, `/approve <approval-id>`, `/deny <approval-id>` (aliases `/a`, `/d`), `/attach <path>`, `/clear`, `/help` (TUI) and `/exit` (`/quit`, `/q`). |
+| `herald chat [--plain]` | Interactive terminal client connected to the running daemon; exits `1` when the daemon cannot be reached. On a TTY it opens the inline scrollback TUI (`--plain` or non-TTY uses the legacy readline REPL). Daemon-side slash commands: `/new`, `/stop`, `/usage`, `/tasks`, `/skills`, `/loop`, `/search`, `/model`, `/intake`; client-side: `/tasks`, `/ui`, `/status`, `/copy`, `/voice`, `/approve <approval-id>`, `/deny <approval-id>` (aliases `/a`, `/d`), `/attach <path>`, `/clear`, `/help` (TUI) and `/exit` (`/quit`, `/q`). |
 | `herald ui [--no-open]` | Open the self-contained local Web UI served by the running daemon (`http://127.0.0.1:<wsPort>/`) in your default browser. Checks `GET /health` first (exits `1` if the daemon is down) and passes `daemon.token` via the URL hash fragment (`#token=…`, never printed). With `--no-open`, skips launching the browser and prints the base URL and `<home>/daemon.token` path hint. |
 | `herald task create --project <slug\|general> --title "<t>" [--body "<b>"] [--workflow gated\|single-pass] [--complexity normal\|complex\|--complex] [--wave <id>] [--priority <n>] [--depends-on <id,id>]` | Queue a task. Use a configured project slug or `general` for non-git tasks (`single-pass`, no worktree). |
 | `herald wave create --id <id> --file <path\|->` / `list` / `show <id>` / `cancel <id>` | Atomically create, inspect, or cancel a dependency DAG wave (resolves symbolic `dependsOn` keys and rejects cycles). |
@@ -826,6 +826,40 @@ Every delivered file is recorded in the chat history as a `📎 /absolute/path` 
 **Incoming (photos and documents).** Send a photo or a document (with or without a caption) to the bot from an allowlisted user: it is downloaded (`telegram.maxInboundBytes`, default 20 MB — larger files get a `⚠️ <name> is too large …` reply and are not downloaded) and saved under `~/.herald/inbox/` as `<yyyymmdd-hhmmss>-<name>` (directory mode `0700`, file mode `0600`). The caption becomes the chat message; without a caption the message is `📎 <name> (<mime>, <size>)`. The agent sees the saved path, and images additionally reach it as image blocks — but only when the agent advertises image prompt support; otherwise the path appears in the text only.
 
 **Terminal (`/attach`).** In `herald chat`, `/attach <path>` validates a local file (regular file, ≤ 20 MB) and stages it client-side; the next message you send carries it (`📎 staged: …` confirms each stage; several `/attach` lines accumulate, and an empty line sends just the staged files). `/attach` is a client-side command — the path never travels as text. API clients (`wss://…`, `POST /api/messages`) pass an `attachments` list instead; entries pointing at missing or relative paths are rejected with `invalid_attachments`.
+
+## Voice input (Telegram, Web UI, and TUI)
+
+Herald shares one local, shell-free speech-to-text engine across all three surfaces:
+
+- **Auto-detection:** tries `mlx_whisper`, then `whisper-cli`/`whisper-cpp` (with a `ggml-*.bin` model from `WHISPER_MODEL`, `~/.herald/models/`, or `/opt/homebrew/share/whisper-cpp/`), then `whisper`.
+- **Custom STT command:** set `voice.command` in `config.json` (argv array, never run through a shell) using `{file}` and optional `{lang}` placeholders:
+
+  ```json
+  "voice": {
+    "enabled": true,
+    "command": ["/opt/homebrew/bin/mlx_whisper", "{file}", "--model", "mlx-community/whisper-small-mlx"],
+    "language": "en",
+    "autoSend": false
+  }
+  ```
+
+- **Telegram:** send a voice note or audio file from an allowlisted user. Herald downloads it to `<home>/tmp/`, transcribes locally, replies `🎙 <transcript>`, and routes it like a text message (including commands and reply-to-blocked answers).
+- **Web UI:** click **Mic** in the composer (`MediaRecorder` → `POST /api/voice/transcribe`, with automatic browser Web Speech API fallback when no local STT backend is installed).
+- **TUI:** press **`Ctrl+R`** (or run `/voice`) to record via `rec`/`sox`/`ffmpeg` (or `voice.recordCommand`). Press `Ctrl+R`/`Enter` again to stop and insert the transcript into the composer, or `Esc` to cancel.
+
+## Mobile PWA & remote access (Tailscale)
+
+The embedded Web UI ships a manifest (`/manifest.webmanifest`), icon (`/icon.svg`), and minimal service worker (`/sw.js` — **never caches `/api/*` or `/ws`**) so you can install it on your phone's home screen.
+
+Keep Herald bound to `127.0.0.1:47310` and publish it privately to your own tailnet with Tailscale Serve:
+
+```sh
+tailscale serve --bg --https=443 http://127.0.0.1:47310
+```
+
+Then open `https://<your-machine>.<tailnet>.ts.net/#token=<daemon.token>` on your phone and tap **Add to Home Screen**.
+
+> **Security:** Never use `tailscale funnel` or expose port `47310` to the public internet. Herald's loopback server is designed for private tailnet / SSH tunnel access only.
 
 Over-long assistant replies and notices can be sent as a single Markdown file instead of message chunks: set `"telegram": { "longMessages": "document" }` and anything above 4000 characters (after HTML escaping) is written to a temp `.md`, sent as a document with a 200-character caption, and deleted. Approval prompts are never converted. This also holds when a streaming preview of the reply is already on screen: the preview is edited down to the caption and the full text follows as the document (if Telegram rejects that edit, the reply falls back to the usual chunks).
 

@@ -26,6 +26,7 @@ import type { ManagedWorktreeEntry } from "../kanban/worktree-gc";
 import { checkDeliverableFile, describeAttachment, isImagePath, type Attachment } from "../media";
 import { redactSecrets } from "../redact";
 import type { SearchHit, SearchKind } from "../search";
+import type { VoiceStatusInfo } from "../stt";
 import { errorMessage } from "../util";
 import type { ConfigReloadResult, CronReloadResult } from "./ws-server";
 
@@ -216,6 +217,12 @@ export interface WsApiDeps {
   getInboxDir?: () => string;
   getAllowedMediaRoots?: () => string[];
   getSecretValues?: () => string[];
+  getVoiceStatus?: () => VoiceStatusInfo;
+  transcribeVoice?: (input: {
+    audioBytes: Uint8Array;
+    mimeType: string;
+    fileName: string;
+  }) => Promise<{ ok: true; text: string; backend: string } | { ok: false; error: string; hint?: string }>;
 }
 
 // ---------------------------------------------------------------------------
@@ -378,6 +385,42 @@ export async function handleExtendedApiRoute(ctx: ExtendedApiContext): Promise<R
         "cache-control": "private, max-age=300",
       },
     });
+  }
+
+  // ------------------------------------------------------- /api/voice/* (v0.9.1)
+  if (pathname === "/api/voice/status") {
+    if (!isAuthorized(req)) return unauthorized();
+    if (req.method !== "GET") return methodNotAllowed();
+    if (!api?.getVoiceStatus) {
+      return json(200, { enabled: false, available: false, backend: null, autoSend: false, hint: "Voice endpoint unavailable." });
+    }
+    return json(200, api.getVoiceStatus());
+  }
+
+  if (pathname === "/api/voice/transcribe") {
+    if (!isAuthorized(req)) return unauthorized();
+    if (req.method !== "POST") return methodNotAllowed();
+    if (!api?.transcribeVoice) return unavailable("voice");
+    const parsed = await readJson(req, 28 * 1024 * 1024);
+    if (!parsed.ok) return json(parsed.status, { error: parsed.error });
+    const body = parsed.body as Record<string, unknown> | null;
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
+      return json(400, { error: "invalid_body" });
+    }
+    const rawB64 = typeof body.dataBase64 === "string" ? body.dataBase64.trim() : "";
+    if (rawB64.length === 0) return json(400, { error: "empty_audio" });
+    const stripped = rawB64.replace(/^data:[^;]+;base64,/, "");
+    const buf = Buffer.from(stripped, "base64");
+    if (buf.length === 0) return json(400, { error: "empty_audio" });
+    if (buf.length > 25 * 1024 * 1024) return json(413, { error: "audio_too_large" });
+    const mimeType = typeof body.mimeType === "string" && body.mimeType.trim() ? body.mimeType.trim() : "audio/webm";
+    const fileName = typeof body.fileName === "string" && body.fileName.trim() ? body.fileName.trim() : "voice.webm";
+    const result = await api.transcribeVoice({
+      audioBytes: new Uint8Array(buf),
+      mimeType,
+      fileName,
+    });
+    return json(result.ok ? 200 : 422, result);
   }
 
   // ------------------------------------------------------- /api/uploads

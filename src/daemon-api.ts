@@ -2,7 +2,8 @@
 // TUI v3 interactive pickers, Memory & Skills Studio, Settings/Permissions/MCP/
 // Cron management, Global Search, Doctor diagnostics, and redacted Logs.
 
-import { existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import * as path from "node:path";
 import type { Database } from "bun:sqlite";
 import {
@@ -36,6 +37,7 @@ import { consolidateMemory, memorySkillIdFromLabel, rollbackMemoryFile, runConso
 import { redactSecrets } from "./redact";
 import { inspectProjectRepo } from "./project-onboard";
 import { listManagedWorktrees, pruneEligibleWorktrees } from "./kanban/worktree-gc";
+import { getVoiceStatus, transcribeAudioFile } from "./stt";
 import { loadFactDocuments, searchHub, type SearchKind } from "./search";
 import { rollbackSkill, setSkillDisabled } from "./skills/apply";
 import { pinSkill, unpinSkill } from "./skills/curator";
@@ -1067,5 +1069,38 @@ export function buildDaemonWsApi(deps: BuildDaemonWsApiDeps): WsApiDeps {
       return roots;
     },
     getSecretValues: deps.getSecretValues,
+    getVoiceStatus: () => getVoiceStatus(deps.getConfig().voice, { homeDir }),
+    transcribeVoice: async ({ audioBytes, mimeType, fileName }) => {
+      const cfg = deps.getConfig();
+      const tmpDir = path.join(homeDir, "tmp");
+      mkdirSync(tmpDir, { recursive: true, mode: 0o700 });
+      const rawExt = path.extname(fileName).toLowerCase();
+      const allowedExt = new Set([".wav", ".ogg", ".oga", ".mp3", ".m4a", ".webm", ".flac", ".opus"]);
+      const mimeExt = mimeType.includes("wav")
+        ? ".wav"
+        : mimeType.includes("ogg") || mimeType.includes("opus")
+          ? ".ogg"
+          : mimeType.includes("mp4") || mimeType.includes("m4a")
+            ? ".m4a"
+            : mimeType.includes("mpeg") || mimeType.includes("mp3")
+              ? ".mp3"
+              : ".webm";
+      const ext = allowedExt.has(rawExt) ? rawExt : mimeExt;
+      const dest = path.join(tmpDir, `voice-${Date.now()}-${randomBytes(4).toString("hex")}${ext}`);
+      writeFileSync(dest, audioBytes, { mode: 0o600 });
+      try {
+        return await transcribeAudioFile(dest, {
+          voice: cfg.voice,
+          homeDir,
+          secrets: deps.getSecretValues(),
+        });
+      } finally {
+        try {
+          rmSync(dest, { force: true });
+        } catch {
+          // Best-effort cleanup.
+        }
+      }
+    },
   };
 }

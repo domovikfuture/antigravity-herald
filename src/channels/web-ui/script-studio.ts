@@ -965,6 +965,123 @@ export const WEB_UI_SCRIPT_STUDIO = String.raw`
           e.target.value = "";
         });
 
+        var voiceBtn = byId("voice-btn");
+        if (voiceBtn) {
+          var activeRecorder = null;
+          var activeStream = null;
+          var activeSpeech = null;
+          var activeVoiceTimer = null;
+          var voiceStartedAt = 0;
+          var resetVoiceBtn = function () {
+            if (activeVoiceTimer) { clearInterval(activeVoiceTimer); activeVoiceTimer = null; }
+            if (activeStream && activeStream.getTracks) {
+              activeStream.getTracks().forEach(function (tr) { try { tr.stop(); } catch (_) {} });
+            }
+            activeStream = null;
+            activeRecorder = null;
+            activeSpeech = null;
+            voiceBtn.textContent = "Mic";
+            voiceBtn.classList.remove("btn-danger");
+          };
+          var insertTranscript = function (text) {
+            var inp = byId("composer-input");
+            var clean = String(text || "").trim();
+            if (!inp || !clean) return;
+            inp.value = inp.value.trim().length > 0 ? (inp.value + " " + clean) : clean;
+            autoResizeComposer();
+            updateSendButton();
+            inp.focus();
+            if (state.voiceStatus && state.voiceStatus.autoSend) {
+              sendMessageText(inp.value);
+              inp.value = "";
+              autoResizeComposer();
+              updateSendButton();
+            }
+          };
+          var loadVoiceStatus = function () {
+            return apiFetch("/api/voice/status")
+              .then(function (r) { return r.ok ? r.json() : null; })
+              .then(function (data) { if (data) state.voiceStatus = data; return data; })
+              .catch(function () { return null; });
+          };
+          voiceBtn.addEventListener("click", function () {
+            if (activeRecorder) { try { activeRecorder.stop(); } catch (_) { resetVoiceBtn(); } return; }
+            if (activeSpeech) { try { activeSpeech.stop(); } catch (_) { resetVoiceBtn(); } return; }
+            loadVoiceStatus().then(function (vs) {
+              if (vs && vs.available && navigator.mediaDevices && navigator.mediaDevices.getUserMedia && typeof window.MediaRecorder === "function") {
+                navigator.mediaDevices.getUserMedia({ audio: true })
+                  .then(function (stream) {
+                    activeStream = stream;
+                    var chunks = [];
+                    var rec = new window.MediaRecorder(stream);
+                    activeRecorder = rec;
+                    voiceStartedAt = Date.now();
+                    voiceBtn.textContent = "Stop 0:00";
+                    voiceBtn.classList.add("btn-danger");
+                    activeVoiceTimer = setInterval(function () {
+                      var s = Math.max(0, Math.floor((Date.now() - voiceStartedAt) / 1000));
+                      voiceBtn.textContent = "Stop " + Math.floor(s / 60) + ":" + (s % 60 < 10 ? "0" : "") + (s % 60);
+                    }, 500);
+                    rec.ondataavailable = function (ev) { if (ev.data && ev.data.size > 0) chunks.push(ev.data); };
+                    rec.onstop = function () {
+                      var mime = (rec.mimeType || "audio/webm").split(";")[0];
+                      var blob = new Blob(chunks, { type: mime });
+                      resetVoiceBtn();
+                      if (blob.size === 0) return;
+                      voiceBtn.textContent = "...";
+                      voiceBtn.disabled = true;
+                      var reader = new FileReader();
+                      reader.onloadend = function () {
+                        var dataUrl = String(reader.result || "");
+                        apiFetch("/api/voice/transcribe", {
+                          method: "POST",
+                          headers: { "content-type": "application/json" },
+                          body: JSON.stringify({ dataBase64: dataUrl, mimeType: mime, fileName: mime.indexOf("ogg") !== -1 ? "voice.ogg" : "voice.webm" })
+                        })
+                          .then(function (r) { return r.json().then(function (b) { return { ok: r.ok, body: b }; }); })
+                          .then(function (res) {
+                            if (!res.ok || !res.body || !res.body.ok) {
+                              toast((res.body && res.body.error) || "Voice transcription failed.", "error");
+                              return;
+                            }
+                            insertTranscript(res.body.text);
+                          })
+                          .catch(function () { toast("Voice transcription failed.", "error"); })
+                          .finally(function () { voiceBtn.disabled = false; voiceBtn.textContent = "Mic"; });
+                      };
+                      reader.readAsDataURL(blob);
+                    };
+                    rec.start();
+                  })
+                  .catch(function () { resetVoiceBtn(); toast("Microphone access denied.", "error"); });
+                return;
+              }
+              var SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
+              if (typeof SpeechRec === "function") {
+                try {
+                  var sr = new SpeechRec();
+                  activeSpeech = sr;
+                  sr.continuous = false;
+                  sr.interimResults = false;
+                  voiceBtn.textContent = "Stop";
+                  voiceBtn.classList.add("btn-danger");
+                  sr.onresult = function (ev) {
+                    var res = ev.results && ev.results[0] && ev.results[0][0];
+                    if (res && res.transcript) insertTranscript(res.transcript);
+                  };
+                  sr.onerror = function () { toast("Browser speech recognition error.", "warn"); resetVoiceBtn(); };
+                  sr.onend = function () { resetVoiceBtn(); };
+                  sr.start();
+                  return;
+                } catch (_) {
+                  resetVoiceBtn();
+                }
+              }
+              toast((vs && vs.hint) || "Voice unavailable: install mlx-whisper or whisper-cpp, or set voice.command.", "warn");
+            });
+          });
+        }
+
         byId("stop-btn").addEventListener("click", function () { sendMessageText("/stop"); });
 
         var comp = byId("composer-input");
@@ -1666,6 +1783,11 @@ export const WEB_UI_SCRIPT_STUDIO = String.raw`
       function bootstrap() {
         initTheme();
         bindUiEvents();
+        try {
+          if (typeof navigator !== "undefined" && "serviceWorker" in navigator && window.location && (window.location.protocol === "https:" || window.location.hostname === "127.0.0.1" || window.location.hostname === "localhost")) {
+            navigator.serviceWorker.register("/sw.js").catch(function () {});
+          }
+        } catch (_) {}
         var initialToken = "";
         try {
           var hash = String((window.location && window.location.hash) || "");

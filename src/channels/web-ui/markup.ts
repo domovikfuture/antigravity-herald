@@ -113,6 +113,7 @@ export const WEB_UI_MARKUP = `
                 <div class="composer-left-tools">
                   <input id="file-upload-input" type="file" multiple hidden />
                   <button type="button" id="attach-btn" class="btn btn-ghost btn-sm">Attach</button>
+                  <button type="button" id="voice-btn" class="btn btn-ghost btn-sm" title="Record voice note (local STT or browser speech)">Mic</button>
                   <span class="composer-hint">Enter send · Shift+Enter newline · ↑ history · Ctrl+O tools · / commands</span>
                 </div>
                 <div class="composer-right-tools">

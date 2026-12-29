@@ -574,6 +574,14 @@ export interface CliChatOptions {
   copyText?: (text: string) => Promise<boolean>;
   /** Injectable clipboard image extractor for TUI `Ctrl+V` (default: macOS osascript -> inbox PNG). */
   pasteClipboardImage?: () => Promise<string | null>;
+  /** Injectable voice recorder for TUI `Ctrl+R` / `/voice` (v0.9.1). */
+  recordVoice?: (opts: {
+    signal: AbortSignal;
+    onTick?: (elapsedSec: number) => void;
+  }) => Promise<
+    | { ok: true; audioBytes: Uint8Array; mimeType: string; fileName: string }
+    | { ok: false; error: string }
+  >;
 }
 
 /** Exit codes returned by runCliChat. */

@@ -312,6 +312,9 @@ interface HarnessOptions {
   retry429Max?: number;
   /** Log recorder (default: swallow log lines). */
   log?: (message: string) => void;
+  transcribeVoice?: (
+    filePath: string,
+  ) => Promise<{ ok: true; text: string; backend: string } | { ok: false; error: string; hint?: string }>;
 }
 
 let activeDb: Database | null = null;
@@ -353,6 +356,7 @@ function makeHarness(scripts: TurnScript[] = [], options: HarnessOptions = {}): 
       wakes.count += 1;
     },
     log: options.log ?? (() => {}), // failures are asserted via calls or the recorder
+    ...(options.transcribeVoice !== undefined ? { transcribeVoice: options.transcribeVoice } : {}),
   });
   return { db, orch, runner, channel, mock, events, wakes };
 }
@@ -569,7 +573,7 @@ describe("telegram channel", () => {
   test("non-text message from an allowlisted user gets a hint", async () => {
     const h = makeHarness([], { chatId: CHAT_ID });
     await h.channel.handleIncomingUpdate(nonTextUpdate(OWNER_ID));
-    expect(h.mock.sendMessagePayloads()).toEqual(["Only text messages, photos and documents are supported."]);
+    expect(h.mock.sendMessagePayloads()).toEqual(["Only text messages, voice/audio notes, photos and documents are supported."]);
   });
 
   test("streaming edits are throttled, final edit equals final text, no stale edits", async () => {
@@ -878,5 +882,30 @@ describe("telegram channel", () => {
     expect(await h.channel.sendNotice("second drop")).toBe(false);
     expect(await h.channel.sendNotice("third drop")).toBe(false);
     expect(logs.filter((l) => l.includes("no chat id bound yet"))).toHaveLength(1);
+  });
+
+  test("transcribes inbound voice message and routes transcript to orchestrator (v0.9.1)", async () => {
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async () => new Response(new Uint8Array([1, 2, 3]), { status: 200 })) as unknown as typeof fetch;
+    try {
+      const h = makeHarness([{ text: "queued task" }], {
+        transcribeVoice: async () => ({ ok: true, text: "Run tests on api-server", backend: "mock" }),
+      });
+      await h.channel.handleIncomingUpdate({
+        update_id: 901,
+        message: {
+          message_id: 55,
+          date: 1700000000,
+          chat: { id: OWNER_ID, type: "private", first_name: "Owner" },
+          from: { id: OWNER_ID, is_bot: false, first_name: "Owner" },
+          voice: { file_id: "vf_1", file_unique_id: "vu_1", duration: 3, file_size: 3 },
+        },
+      } as unknown as Parameters<typeof h.channel.handleIncomingUpdate>[0]);
+      await new Promise((r) => setTimeout(r, 80));
+      const payloads = h.mock.sendMessagePayloads().join("\n");
+      expect(payloads).toContain("Run tests on api-server");
+    } finally {
+      globalThis.fetch = origFetch;
+    }
   });
 });

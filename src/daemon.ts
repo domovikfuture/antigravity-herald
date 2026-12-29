@@ -41,6 +41,7 @@ import { failTask, GENERAL_PROJECT_SLUG, getLatestTaskSystemMessage, getWaveSumm
 import { runTaskPipeline, type ApprovalResolvedEvent } from "./kanban/worker";
 import { getTaskDiffSnapshot, type TaskDiffSnapshot } from "./kanban/worktree";
 import { pruneEligibleWorktrees } from "./kanban/worktree-gc";
+import { transcribeAudioFile } from "./stt";
 import { redactSecrets, secretValuesOf } from "./redact";
 import { renderProfileSkillsIndex } from "./skills/render";
 import { activeSkills, loadSkillCatalog } from "./skills/store";
@@ -1506,6 +1507,12 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
           longMessages: liveConfig.telegram.longMessages,
           inboxDir: join(homeDir, "inbox"),
           wakeDispatcher: () => dispatcher.wake(),
+          transcribeVoice: (filePath) =>
+            transcribeAudioFile(filePath, {
+              voice: liveConfig.voice,
+              homeDir,
+              secrets: liveSecretValues,
+            }),
         });
         await telegram.start();
       } catch (err) {

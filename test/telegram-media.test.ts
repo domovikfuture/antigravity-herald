@@ -802,7 +802,7 @@ describe("telegram inbound media", () => {
     await h.channel.handleIncomingUpdate(stickerUpdate(OWNER_ID));
     await sleep(50);
     expect(h.mock.sendMessagePayloads()).toEqual([
-      "Only text messages, photos and documents are supported.",
+      "Only text messages, voice/audio notes, photos and documents are supported.",
     ]);
   });
 

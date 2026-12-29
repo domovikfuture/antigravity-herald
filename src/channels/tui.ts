@@ -4,8 +4,11 @@
 // per-tool elapsed timers, and local commands (`/tasks`, `/ui`, `/status`,
 // `/copy`, `/clear`). Zero alt-screen (`\x1b[?1049h`) and zero mouse tracking.
 
+import { spawn } from "node:child_process";
+import { existsSync, readFileSync, rmSync } from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { buildRecorderArgs, detectTuiRecorder } from "../stt";
 import { isHubChatCommand, type HandleResult, type HubEvent } from "../hub/orchestrator";
 import type { ApprovalRecord, TaskRecord, TaskStatus } from "../kanban/state";
 import { formatPermissionRuleLabel, type ApprovalScope, type PermissionRuleSpec } from "../acp/permissions";
@@ -135,6 +138,7 @@ export interface TuiState {
   scrollOffset: number;
   expandedTools?: boolean;
   escClearArmed?: boolean;
+  recordingVoice?: { startedAtMs: number } | null;
   streamingItem?: Extract<TuiItem, { kind: "assistant" }> | null;
   picker?: TuiPickerState | null;
 }
@@ -152,6 +156,7 @@ export const TUI_COMMAND_CATALOG: ReadonlyArray<TuiCommandEntry> = [
   { cmd: "/ui", description: "Open Web UI in browser" },
   { cmd: "/status", description: "Show live daemon & board summary" },
   { cmd: "/copy", description: "Copy last reply to clipboard" },
+  { cmd: "/voice", description: "Record voice note and transcribe (Ctrl+R)" },
   { cmd: "/new", description: "Start fresh hub session" },
   { cmd: "/stop", description: "Cancel active turn & clear queue" },
   { cmd: "/usage", description: "Show Antigravity quota & reset times" },
@@ -758,20 +763,27 @@ function buildFooterLine(
   const left = parts.join(` ${theme.dim("·")} `);
   const hasScopedApproval =
     approvalActive && (state.pendingApprovals[0]?.suggestedRule ?? null) !== null;
+  const formatRecElapsed = (startedAtMs: number): string => {
+    const sec = Math.max(0, Math.floor((Date.now() - startedAtMs) / 1000));
+    return `${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, "0")}`;
+  };
   const hints = state.picker != null
     ? "↑/↓ select · Enter apply · Esc cancel"
-    : state.escClearArmed === true
-      ? "Press Esc again to clear input"
-      : approvalActive
-        ? hasScopedApproval
-          ? "↑/↓ select · Enter confirm · y/s/a/n"
-          : "↑/↓ select · Enter confirm · y/n"
-        : state.expandedTools
-          ? "Shift+Enter newline · Ctrl+O tools: expanded · /help"
-          : "Shift+Enter newline · Ctrl+O tools · /help";
+    : state.recordingVoice != null
+      ? `🎙 Recording ${formatRecElapsed(state.recordingVoice.startedAtMs)} · Ctrl+R / Enter to stop · Esc cancel`
+      : state.escClearArmed === true
+        ? "Press Esc again to clear input"
+        : approvalActive
+          ? hasScopedApproval
+            ? "↑/↓ select · Enter confirm · y/s/a/n"
+            : "↑/↓ select · Enter confirm · y/n"
+          : state.expandedTools
+            ? "Shift+Enter newline · Ctrl+O tools: expanded · /help"
+            : "Shift+Enter newline · Ctrl+O tools · /help";
   const leftWidth = visibleWidth(left);
   if (cols >= leftWidth + hints.length + 3) {
-    const styledHints = state.escClearArmed === true ? theme.warn(hints) : theme.dim(hints);
+    const styledHints =
+      state.recordingVoice != null || state.escClearArmed === true ? theme.warn(hints) : theme.dim(hints);
     return `${left}${" ".repeat(cols - leftWidth - hints.length)}${styledHints}`;
   }
   return truncateAnsi(left, cols);
@@ -1130,6 +1142,177 @@ export async function runTuiChat(opts: CliChatOptions): Promise<number> {
     }
     lastEscAt = 0;
     state.escClearArmed = false;
+  };
+
+  let voiceAbort: AbortController | null = null;
+  let voiceCancelled = false;
+  let voiceTickTimer: ReturnType<typeof setInterval> | null = null;
+  const stopVoiceTick = (): void => {
+    if (voiceTickTimer !== null) {
+      clearInterval(voiceTickTimer);
+      voiceTickTimer = null;
+    }
+  };
+  const defaultRecordVoice = async (recOpts: {
+    signal: AbortSignal;
+  }): Promise<
+    | { ok: true; audioBytes: Uint8Array; mimeType: string; fileName: string }
+    | { ok: false; error: string }
+  > => {
+    const spec = detectTuiRecorder();
+    if (!spec) {
+      return {
+        ok: false,
+        error: "No local microphone recorder found (install `sox` or `ffmpeg`, or set `voice.recordCommand`).",
+      };
+    }
+    const outFile = path.join(os.tmpdir(), `herald-tui-voice-${Date.now()}-${Math.random().toString(16).slice(2, 8)}.wav`);
+    const argv = buildRecorderArgs(spec, outFile);
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const child = spawn(argv[0]!, argv.slice(1), { stdio: ["ignore", "ignore", "ignore"] });
+        const onAbort = (): void => {
+          try {
+            child.kill("SIGINT");
+          } catch {
+            // Already exited.
+          }
+        };
+        recOpts.signal.addEventListener("abort", onAbort, { once: true });
+        child.on("error", (err) => {
+          recOpts.signal.removeEventListener("abort", onAbort);
+          reject(err);
+        });
+        child.on("close", () => {
+          recOpts.signal.removeEventListener("abort", onAbort);
+          resolve();
+        });
+      });
+      if (!existsSync(outFile)) {
+        return { ok: false, error: "Recording produced no audio file." };
+      }
+      const bytes = readFileSync(outFile);
+      if (bytes.byteLength === 0) {
+        return { ok: false, error: "Recording was empty." };
+      }
+      return { ok: true, audioBytes: new Uint8Array(bytes), mimeType: "audio/wav", fileName: "voice.wav" };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    } finally {
+      try {
+        rmSync(outFile, { force: true });
+      } catch {
+        // Best-effort cleanup.
+      }
+    }
+  };
+  const toggleVoiceRecording = (cancelOnly = false): void => {
+    if (voiceAbort !== null) {
+      const active = voiceAbort;
+      voiceCancelled = cancelOnly;
+      if (cancelOnly) {
+        voiceAbort = null;
+        stopVoiceTick();
+        state.recordingVoice = null;
+        active.abort();
+        commitLines(formatNoticeBlock("voice recording cancelled", getSize().cols, theme, "system"));
+        scheduleRender();
+      } else {
+        active.abort();
+      }
+      return;
+    }
+    if (cancelOnly) return;
+    const ctrl = new AbortController();
+    voiceAbort = ctrl;
+    voiceCancelled = false;
+    state.recordingVoice = { startedAtMs: Date.now() };
+    voiceTickTimer = setInterval(() => {
+      if (!cleanedUp && state.recordingVoice != null) scheduleRender();
+    }, 500);
+    scheduleRender();
+    const recorder = opts.recordVoice ?? defaultRecordVoice;
+    void recorder({ signal: ctrl.signal })
+      .then(async (rec) => {
+        if (voiceAbort !== ctrl || voiceCancelled || cleanedUp) {
+          if (voiceAbort === ctrl) {
+            stopVoiceTick();
+            voiceAbort = null;
+            state.recordingVoice = null;
+            scheduleRender();
+          }
+          return;
+        }
+        stopVoiceTick();
+        voiceAbort = null;
+        state.recordingVoice = null;
+        if (!rec.ok) {
+          commitLines(formatNoticeBlock(`voice unavailable: ${rec.error}`, getSize().cols, theme, "error"));
+          scheduleRender();
+          return;
+        }
+        state.localActivity = "Transcribing voice...";
+        state.localActivityStartedAtMs = Date.now();
+        scheduleRender();
+        try {
+          const dataBase64 = Buffer.from(rec.audioBytes).toString("base64");
+          const res = await fetch(`http://${host}:${opts.port}/api/voice/transcribe`, {
+            method: "POST",
+            headers: { ...authHeaders, "content-type": "application/json" },
+            body: JSON.stringify({ dataBase64, mimeType: rec.mimeType, fileName: rec.fileName }),
+          });
+          const body = (await res.json()) as { ok?: boolean; text?: string; error?: string; hint?: string };
+          if (!res.ok || !body.ok || !body.text) {
+            const msg = body.error || `HTTP ${res.status}`;
+            commitLines(
+              formatNoticeBlock(
+                `voice transcription failed: ${msg}${body.hint ? ` (${body.hint})` : ""}`,
+                getSize().cols,
+                theme,
+                "error",
+              ),
+            );
+            return;
+          }
+          const transcript = body.text.trim();
+          const cur = editor.value;
+          editor.setValue(cur.length > 0 ? `${cur}${cur.endsWith(" ") ? "" : " "}${transcript}` : transcript);
+          slashDismissed = false;
+          slashSelectedIndex = 0;
+          commitLines(formatNoticeBlock(`🎙 transcribed: ${transcript}`, getSize().cols, theme, "system"));
+        } catch (err) {
+          commitLines(
+            formatNoticeBlock(
+              `voice transcription failed: ${err instanceof Error ? err.message : String(err)}`,
+              getSize().cols,
+              theme,
+              "error",
+            ),
+          );
+        } finally {
+          state.localActivity = null;
+          state.localActivityStartedAtMs = null;
+          scheduleRender();
+        }
+      })
+      .catch((err: unknown) => {
+        if (voiceAbort === ctrl) {
+          stopVoiceTick();
+          voiceAbort = null;
+          state.recordingVoice = null;
+        }
+        if (!cleanedUp) {
+          commitLines(
+            formatNoticeBlock(
+              `voice recording failed: ${err instanceof Error ? err.message : String(err)}`,
+              getSize().cols,
+              theme,
+              "error",
+            ),
+          );
+          scheduleRender();
+        }
+      });
   };
 
   let lastAssistantReply: string | null = null;
@@ -2384,6 +2567,10 @@ export async function runTuiChat(opts: CliChatOptions): Promise<number> {
           await handleLocalCopy();
           break;
         }
+        if (lower === "/voice") {
+          toggleVoiceRecording(false);
+          break;
+        }
         if (isHubChatCommand(parsed.command)) {
           sendFrame({ type: "command", command: parsed.command });
         } else {
@@ -2723,6 +2910,19 @@ export async function runTuiChat(opts: CliChatOptions): Promise<number> {
   const handleKey = (key: TuiKey): void => {
     if (key.type !== "escape") disarmEscClear();
 
+    // Active voice recording intercepts Enter/Ctrl+R (stop) and Esc (cancel).
+    if (state.recordingVoice != null) {
+      if (key.type === "escape" || (key.type === "ctrl" && key.key === "c")) {
+        toggleVoiceRecording(true);
+        return;
+      }
+      if (key.type === "enter" || (key.type === "ctrl" && key.key === "r")) {
+        toggleVoiceRecording(false);
+        return;
+      }
+      return;
+    }
+
     // 0. Interactive picker card (/model or /permissions) takes precedence.
     if (state.picker !== null && state.picker !== undefined) {
       const count = state.picker.options.length;
@@ -2988,6 +3188,8 @@ export async function runTuiChat(opts: CliChatOptions): Promise<number> {
           slashDismissed = false;
           slashSelectedIndex = 0;
           scheduleRender();
+        } else if (key.key === "r") {
+          toggleVoiceRecording(false);
         } else if (key.key === "o") {
           state.expandedTools = !state.expandedTools;
           if (activeTurnItem !== null && (activeTurnItem.toolCalls?.length ?? 0) > 0) {
@@ -3203,6 +3405,12 @@ export async function runTuiChat(opts: CliChatOptions): Promise<number> {
     if (cleanedUp) return;
     cleanedUp = true;
     shutdownAbort.abort();
+    stopVoiceTick();
+    if (voiceAbort !== null) {
+      voiceCancelled = true;
+      voiceAbort.abort();
+      voiceAbort = null;
+    }
     disarmEscClear();
 
     if (startupTimer !== null) {

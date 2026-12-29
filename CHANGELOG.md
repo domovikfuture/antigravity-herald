@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.1] — 2026-12-29
+
+Local voice input across Telegram, Web UI, and TUI, visual SVG wave dependency graphs, stepped attempt timelines in the Task Drawer, and installable mobile PWA support with a Tailscale Serve guide.
+
+### Added
+
+- **Voice input across Telegram, Web UI, and TUI** (`src/stt.ts`, `src/config.ts`, `src/channels/ws-api.ts`, `src/daemon-api.ts`, `src/channels/telegram.ts`, `src/channels/tui.ts`, `src/channels/web-ui/*`): shared local shell-free STT engine auto-detecting `mlx_whisper`, `whisper-cli`/`whisper-cpp` (with automatic `ffmpeg` WAV transcoding), `whisper`, or custom `voice.command` (`{file}`/`{lang}` placeholders, `buildSafeAcpEnv()`, secret redaction). Adds `GET /api/voice/status`, `POST /api/voice/transcribe`, inbound Telegram `voice`/`audio` transcription, Web UI **Mic** button (`MediaRecorder` with Web Speech API fallback), and TUI **`Ctrl+R`** / **`/voice`** recording (`rec`/`sox`/`ffmpeg`, live footer timer, `Esc` cancel).
+- **Visual SVG wave DAG & stepped Execution Timeline** (`src/channels/web-ui/script-workspace.ts`, `src/channels/web-ui/styles.ts`): renders a cycle-safe, clickable inline SVG dependency graph above Kanban for waves with 2+ tasks, and upgrades the Task Detail Drawer attempts list into a vertical stepped **Execution timeline** showing stage, model, duration, verdict, and summary.
+- **Installable Mobile PWA & Tailscale guide** (`src/channels/web-ui/pwa.ts`, `src/channels/web-ui/index.ts`, `src/channels/web-ui/styles.ts`, `src/channels/ws-server.ts`, `README.md`): serves `/manifest.webmanifest`, `/icon.svg`, and a minimal `/sw.js` (never caches `/api/*`, `/ws`, or `/health`), adds mobile safe-area inset styles and standalone meta tags, updates CSP to allow `wss:` and `media-src blob:`, and documents private `tailscale serve` access (with explicit warning against `tailscale funnel`).
+
 ## [0.9.0] — 2026-12-29
 
 Safe git worktree GC with saved diff snapshots, PR/MR integration on task cards, operational analytics + attempt history, zero-dependency `herald mcp serve`, double-`Esc` TUI input clear, and an interactive `herald demo`.

@@ -567,6 +567,17 @@ export async function startDemoServer(opts?: { port?: number }): Promise<DemoSer
       }
       return { pruned, skipped };
     },
+    getVoiceStatus: () => ({
+      enabled: true,
+      available: true,
+      backend: "demo-stt",
+      autoSend: false,
+    }),
+    transcribeVoice: async () => ({
+      ok: true,
+      text: "Create a wave to add rate limiting and unit tests.",
+      backend: "demo-stt",
+    }),
     getSecretValues: () => [],
   };
 

@@ -745,7 +745,7 @@ describe("Embedded Local Web UI", () => {
     expect(res.headers.get("x-content-type-options")).toBe("nosniff");
     expect(res.headers.get("referrer-policy")).toBe("no-referrer");
     expect(res.headers.get("content-security-policy")).toBe(
-      "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self' ws://127.0.0.1:* ws://localhost:*; img-src 'self' data: blob:",
+      "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self' ws://127.0.0.1:* ws://localhost:* wss:; img-src 'self' data: blob:; media-src 'self' blob:",
     );
 
     const html = await res.text();
@@ -764,6 +764,22 @@ describe("Embedded Local Web UI", () => {
       const res = await fetch(`${base}/`, { method });
       expect(res.status).toBe(405);
     }
+    const manifestRes = await fetch(`${base}/manifest.webmanifest`);
+    expect(manifestRes.status).toBe(200);
+    expect(manifestRes.headers.get("content-type")).toContain("application/manifest+json");
+    const manifest = (await manifestRes.json()) as { short_name: string; display: string };
+    expect(manifest.short_name).toBe("Herald");
+    expect(manifest.display).toBe("standalone");
+
+    const iconRes = await fetch(`${base}/icon.svg`);
+    expect(iconRes.status).toBe(200);
+    expect(iconRes.headers.get("content-type")).toContain("image/svg+xml");
+
+    const swRes = await fetch(`${base}/sw.js`);
+    expect(swRes.status).toBe(200);
+    const swText = await swRes.text();
+    expect(swText).toContain("/api/");
+    expect(swText).not.toContain("caches.open");
   });
 
   test("embedded <script> has zero JavaScript syntax errors", () => {
@@ -812,6 +828,9 @@ describe("Embedded Local Web UI", () => {
       "/model",
       "/help",
       "~/.herald/daemon.token",
+      "voice-btn",
+      "wave-dag-svg",
+      "attempt-timeline",
     ]) {
       expect(html).toContain(label);
     }
