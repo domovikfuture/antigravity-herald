@@ -34,8 +34,10 @@ import { openDatabase, withSqliteRetry } from "./db";
 import { checkForUpdate } from "./update-check";
 import { inspectProjectRepo } from "./project-onboard";
 import { startDemoServer } from "./demo";
+import { exportHeraldBackup, restoreHeraldBackup } from "./backup";
 import { runHeraldMcpServer } from "./mcp-server";
 import { listManagedWorktrees, pruneEligibleWorktrees } from "./kanban/worktree-gc";
+import { formatTaskMarkdownReport, formatWaveMarkdownReport } from "./kanban/report";
 import { formatSearchHit, loadFactDocuments, SearchError, searchFacts, searchHub, type SearchHit } from "./search";
 import {
   appendMessage,
@@ -43,17 +45,20 @@ import {
   cancelTask,
   cancelWave,
   completeTaskManual,
+  computeTaskMetrics,
   countTasksStartedSince,
   createWaveTasks,
   GENERAL_PROJECT_SLUG,
   type AnalyticsSnapshot,
   type TaskComplexity,
+  type TaskMetrics,
   type WaveTaskSpec,
   createTask,
   getAnalyticsSnapshot,
   getTask,
   getWaveSummary,
   listPermissionAudit,
+  listTaskAttempts,
   listTaskEvents,
   listTasks,
   listWaves,
@@ -491,7 +496,7 @@ export function helpText(): string {
     "  task create --project <slug|general> --title <t> [--body <b>] [--workflow gated|single-pass]",
     "              [--complexity normal|complex|--complex] [--wave <id>] [--priority <n>] [--depends-on <a,b>]...",
     "  task list [--status <s>] [--project <slug>] [--wave <id>]",
-    "  task show <id>",
+    "  task show <id> [--markdown]",
     "  task complete|done <id> [--summary <text>] [--pr <url>]   manually mark a task done",
     "  task retry <id> [--feedback <text>]  failed|cancelled|blocked|done -> ready (previous run cleared)",
     "  task cancel <id>          todo|ready|in_progress|waiting_approval|blocked -> cancelled",
@@ -502,7 +507,7 @@ export function helpText(): string {
     "      Resolve a pending permission prompt; <approval-id> is the id shown in",
     "      `herald chat` / Telegram (not the task id). Needs the running daemon.",
     "  wave create --id <id> --file <path|->   atomically create a dependency DAG wave",
-    "  wave list | wave show <id> | wave cancel <id>",
+    "  wave list | wave show <id> | wave report <id> [--json] | wave cancel <id>",
     "  worktree list [--project <slug>] [--json]",
     "  worktree prune [--dry-run] [--all] [--force] [--delete-branches] [--project <slug>] [--json]",
     "      Inspect or safely prune completed/cancelled git worktrees under .worktrees/ (saves diff snapshot first).",
@@ -623,6 +628,13 @@ export function helpText(): string {
     "      per-project and per-model breakdown) directly from hub.db.",
     "  webhooks test [--json]",
     "      Send a test notification to configured Slack/Discord webhooks.",
+    "  backup [output-path] [--stdout] [--json]",
+    "      Export a portable, secret-free JSON backup bundle (config with inline webhook URLs and",
+    "      .env secrets scrubbed, persona/memory files, skills, workflows, hooks; excludes .env*,",
+    "      daemon.token, hub.db*, logs, media, symlinks). Refused under non-operator HERALD_ROLE.",
+    "  restore <file> [--force] [--dry-run] [--json]",
+    "      Validate SHA-256 checksums and restore a portable backup bundle into the hub home.",
+    "      Refuses to overwrite existing files without --force and refuses non-operator HERALD_ROLE.",
     "  service install|uninstall|start|stop|restart|status|print [--profile <p>] [--bun <path>]",
     "         [--cli <path>] [--path <dir>]... [--init launchd|systemd] [--no-app-launcher]",
     "      Manage the login service: the macOS launchd user agent (default on macOS) or",
@@ -1318,7 +1330,7 @@ async function cmdTask(
       case "show": {
         const id = positionals[2];
         if (id === undefined || id.length === 0) {
-          io.stderr.write("error: missing task id (usage: task show <id>)\n");
+          io.stderr.write("error: missing task id (usage: task show <id> [--markdown])\n");
           return 1;
         }
         const task = getTask(db, id);
@@ -1326,7 +1338,13 @@ async function cmdTask(
           io.stderr.write(`error: unknown task "${id}"\n`);
           return 1;
         }
-        printJson(io.stdout, { task, events: listTaskEvents(db, id) });
+        const events = listTaskEvents(db, id);
+        if (flags.markdown !== undefined) {
+          const attempts = listTaskAttempts(db, id);
+          io.stdout.write(formatTaskMarkdownReport(task, events, attempts));
+          return 0;
+        }
+        printJson(io.stdout, { task, events });
         return 0;
       }
       case "block": {
@@ -2648,6 +2666,28 @@ async function cmdWave(
         printJson(io.stdout, getWaveSummary(db, id));
         return 0;
       }
+      case "report": {
+        const id = positionals[2]?.trim();
+        if (!id) {
+          io.stderr.write("error: missing wave id (usage: wave report <id> [--json])\n");
+          return 1;
+        }
+        const wave = getWaveSummary(db, id);
+        if (wave.total === 0) {
+          io.stderr.write(`error: unknown wave "${id}"\n`);
+          return 1;
+        }
+        const metrics: Record<string, TaskMetrics> = {};
+        for (const t of wave.tasks) {
+          metrics[t.id] = computeTaskMetrics(t, listTaskEvents(db, t.id));
+        }
+        if (flags.json !== undefined) {
+          printJson(io.stdout, { wave, tasks: wave.tasks, metrics });
+          return 0;
+        }
+        io.stdout.write(formatWaveMarkdownReport(wave, wave.tasks, metrics));
+        return 0;
+      }
       case "cancel": {
         const id = positionals[2]?.trim();
         if (!id) {
@@ -2722,7 +2762,7 @@ async function cmdWave(
         return 0;
       }
       default: {
-        io.stderr.write(`error: unknown wave subcommand "${sub ?? ""}" (expected create|list|show|cancel)\n`);
+        io.stderr.write(`error: unknown wave subcommand "${sub ?? ""}" (expected create|list|show|report|cancel)\n`);
         return 1;
       }
     }
@@ -5720,6 +5760,10 @@ export async function runCli(argv: string[], io: CliIO): Promise<number> {
         return await cmdUsage(io, home);
       case "stats":
         return cmdStats(io, flags, home);
+      case "backup":
+        return cmdBackup(io, flags, parsed.positionals, home);
+      case "restore":
+        return cmdRestore(io, flags, parsed.positionals, home);
       case "webhooks":
         return await cmdWebhooks(io, flags, parsed.positionals, home);
       case "service":
@@ -5876,6 +5920,112 @@ function cmdStats(
       );
     }
   }
+  return 0;
+}
+
+// ---------------------------------------------------------------------------
+// backup / restore (v0.15.0)
+// ---------------------------------------------------------------------------
+
+function formatBackupTimestamp(d = new Date()): string {
+  const pad = (n: number): string => String(n).padStart(2, "0");
+  return `${d.getUTCFullYear()}${pad(d.getUTCMonth() + 1)}${pad(d.getUTCDate())}-${pad(d.getUTCHours())}${pad(d.getUTCMinutes())}${pad(d.getUTCSeconds())}`;
+}
+
+function cmdBackup(
+  io: CliIO,
+  flags: Record<string, string[]>,
+  positionals: string[],
+  home: string,
+): number {
+  if (isHubRole(io.env)) {
+    io.stderr.write(`error: backup is reserved for the operator session (HERALD_ROLE=${currentRole(io.env)})\n`);
+    return 1;
+  }
+  const bundle = exportHeraldBackup(home);
+  const serialized = `${JSON.stringify(bundle, null, 2)}\n`;
+  if (flags.stdout !== undefined) {
+    io.stdout.write(serialized);
+    return 0;
+  }
+  const cwd = io.cwd ?? process.cwd();
+  const safeProfile = bundle.profile.replace(/[^a-z0-9._-]+/gi, "-") || "default";
+  const outArg = positionals[1]?.trim();
+  const outPath = outArg
+    ? path.resolve(cwd, outArg)
+    : path.resolve(cwd, `herald-backup-${safeProfile}-${formatBackupTimestamp()}.json`);
+  mkdirSync(path.dirname(outPath), { recursive: true });
+  writeFileSync(outPath, serialized, { encoding: "utf8", mode: 0o600 });
+
+  if (flags.json !== undefined) {
+    printJson(io.stdout, {
+      ok: true,
+      path: outPath,
+      profile: bundle.profile,
+      fileCount: Object.keys(bundle.files).length,
+      redactedFields: bundle.redactedFields,
+    });
+    return 0;
+  }
+  io.stdout.write(
+    `Backup written to ${outPath} (${Object.keys(bundle.files).length} file(s), ${bundle.redactedFields.length} redacted field(s)).\n`,
+  );
+  return 0;
+}
+
+function cmdRestore(
+  io: CliIO,
+  flags: Record<string, string[]>,
+  positionals: string[],
+  home: string,
+): number {
+  if (isHubRole(io.env)) {
+    io.stderr.write(`error: restore is reserved for the operator session (HERALD_ROLE=${currentRole(io.env)})\n`);
+    return 1;
+  }
+  const fileArg = positionals[1]?.trim();
+  if (!fileArg) {
+    io.stderr.write("error: missing backup file path (usage: herald restore <file> [--force] [--dry-run] [--json])\n");
+    return 1;
+  }
+  const cwd = io.cwd ?? process.cwd();
+  const inPath = path.resolve(cwd, fileArg);
+  if (!existsSync(inPath)) {
+    io.stderr.write(`error: backup file not found: "${inPath}"\n`);
+    return 1;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileSync(inPath, "utf8"));
+  } catch (err) {
+    io.stderr.write(`error: invalid backup JSON: ${errorMessage(err)}\n`);
+    return 1;
+  }
+  const result = restoreHeraldBackup(home, parsed, {
+    force: flags.force !== undefined,
+    dryRun: flags["dry-run"] !== undefined,
+  });
+  if (!result.ok) {
+    if (flags.json !== undefined) {
+      printJson(io.stdout, result);
+    } else {
+      io.stderr.write(`error: ${result.error}\n`);
+    }
+    return 1;
+  }
+  if (flags.json !== undefined) {
+    printJson(io.stdout, result);
+    return 0;
+  }
+  if (result.dryRun) {
+    io.stdout.write(
+      `Dry run: would create ${result.wouldCreate.length} file(s), overwrite ${result.wouldOverwrite.length} file(s).\n`,
+    );
+    return 0;
+  }
+  io.stdout.write(
+    `Restored ${result.created.length} new file(s) and overwritten ${result.overwritten.length} file(s) in ${home}.\n`,
+  );
   return 0;
 }
 

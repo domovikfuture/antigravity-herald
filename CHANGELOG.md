@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.15.0] — 2026-12-30
+
+Add secret-free portable profile backup/restore (`herald backup`, `herald restore`) and PR/standup Markdown reports (`herald task show --markdown`, `herald wave report`).
+
+### Added
+
+- **Portable secret-free backup & restore (`src/backup.ts`, `src/cli.ts`, `test/backup.test.ts`, `test/cli.test.ts`)**: `herald backup [output-path] [--stdout] [--json]` exports a deterministic format-v1 JSON bundle with SHA-256 checksums per file containing `config.json` (inline `slackWebhookUrl`/`discordWebhookUrl` stripped and `.env` secret values scrubbed), `soul.md`, `user.md`, `memory.md`, `projects/*/memory.md`, and text files in `skills/`, `workflows/`, and `hooks/`. Strictly excludes `.env*`, `daemon.token`, `hub.db*`, `logs/`, `media/`, `uploads/`, `.worktrees/`, binaries, files > 1 MB, and symlinks. `herald restore <file> [--force] [--dry-run] [--json]` verifies SHA-256 checksums and rejects unsafe/forbidden paths before writing, refuses overwrites without `--force`, and refuses non-operator `HERALD_ROLE`.
+- **Markdown task & wave reports (`src/kanban/report.ts`, `src/cli.ts`, `test/cli.test.ts`)**: `herald task show <id> --markdown` prints a copy-pasteable PR/standup summary (status, workflow, duration, judge rounds, attempts table, commits, summary/error), and `herald wave report <id> [--json]` renders a wave progress table with blocked/failed notes.
+
 ## [0.14.2] — 2026-12-30
 
 Refresh the looping Workbench demo GIF (425 KB), analytics screenshot, and website OG metadata to match `v0.14.1`.

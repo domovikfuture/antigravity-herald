@@ -26,7 +26,7 @@ import {
 import type { LaunchctlRunner } from "../src/service/launchd";
 import { createRedactingSystemctlRunner, type SystemctlRunner } from "../src/service/systemd";
 import { openDatabase } from "../src/db";
-import { appendMessage, createTask, failTask, startTask } from "../src/kanban/state";
+import { appendMessage, createTask, createWaveTasks, failTask, insertTaskEvent, startTask } from "../src/kanban/state";
 import { appendMemoryFact, MEMORY_TEMPLATES, memoryContributionChars, memoryEntryLines, PROJECT_MEMORY_TEMPLATE, removeMemoryLines, type MemoryFileKind } from "../src/memory";
 import { CONSOLIDATE_SYSTEM_PROMPT_APPEND } from "../src/memory/consolidate";
 import type { AgentRunner, StartSessionOptions } from "../src/acp/runner";
@@ -4542,5 +4542,82 @@ describe("v0.13.0 CLI parity: permissions set-sandbox, stats, webhooks test", ()
     const badSub = makeIO();
     expect(await runCli(["--home", home, "webhooks", "bogus"], badSub)).toBe(1);
     expect(badSub.err()).toContain('unknown webhooks subcommand "bogus"');
+  });
+
+  test("backup and restore export/restore secret-free bundles and refuse non-operator roles", async () => {
+    const src = makeTempDir("herald-cli-bk-src-");
+    const dst = makeTempDir("herald-cli-bk-dst-");
+    writeConfig(src, {
+      profile: "ops",
+      projects: [{ slug: "demo", paths: [src] }],
+      notifications: { slackWebhookUrl: "https://hooks.slack.com/services/T1/B1/SECRET" },
+    });
+    writeFileSync(join(src, ".env"), "TELEGRAM_BOT_TOKEN=tok_secret_999\n");
+    writeFileSync(join(src, "soul.md"), "# Operator Soul\n");
+
+    const workerBk = makeIO({ env: { HERALD_ROLE: "worker" } });
+    expect(await runCli(["--home", src, "backup"], workerBk)).toBe(1);
+    expect(workerBk.err()).toContain("reserved for the operator session");
+
+    const backupPath = join(dst, "bundle.json");
+    const bkIo = makeIO();
+    expect(await runCli(["--home", src, "backup", backupPath, "--json"], bkIo)).toBe(0);
+    const bkMeta = JSON.parse(bkIo.out());
+    expect(bkMeta.ok).toBe(true);
+    expect(bkMeta.redactedFields).toContain("config.json:notifications.slackWebhookUrl");
+    const rawBundle = readFileSync(backupPath, "utf8");
+    expect(rawBundle).not.toContain("tok_secret_999");
+    expect(rawBundle).not.toContain("hooks.slack.com");
+
+    const workerRs = makeIO({ env: { HERALD_ROLE: "judge" } });
+    expect(await runCli(["--home", dst, "restore", backupPath], workerRs)).toBe(1);
+    expect(workerRs.err()).toContain("reserved for the operator session");
+
+    const dryIo = makeIO();
+    expect(await runCli(["--home", dst, "restore", backupPath, "--dry-run", "--json"], dryIo)).toBe(0);
+    expect(JSON.parse(dryIo.out()).dryRun).toBe(true);
+
+    const rsIo = makeIO();
+    expect(await runCli(["--home", dst, "restore", backupPath, "--json"], rsIo)).toBe(0);
+    expect(JSON.parse(rsIo.out()).ok).toBe(true);
+    expect(readFileSync(join(dst, "soul.md"), "utf8")).toBe("# Operator Soul\n");
+
+    const conflictIo = makeIO();
+    expect(await runCli(["--home", dst, "restore", backupPath], conflictIo)).toBe(1);
+    expect(conflictIo.err()).toContain("--force");
+  });
+
+  test("task show --markdown and wave report produce clean Markdown summaries", async () => {
+    const home = makeTempDir("herald-cli-md-");
+    writeConfig(home, { projects: [{ slug: "web", paths: [home] }] });
+    const db = openDatabase(join(home, "hub.db"));
+    let taskId = "";
+    try {
+      const [t] = createWaveTasks(db, "wave-md", [
+        { key: "api", projectSlug: "web", title: "Build report endpoint", workflow: "gated" },
+      ]);
+      taskId = t!.id;
+      insertTaskEvent(db, taskId, "judge_verdict", { round: 1, verdict: "PASS" }, Math.floor(Date.now() / 1000));
+    } finally {
+      db.close();
+    }
+
+    const taskIo = makeIO();
+    expect(await runCli(["--home", home, "task", "show", taskId, "--markdown"], taskIo)).toBe(0);
+    expect(taskIo.out()).toContain("# Build report endpoint");
+    expect(taskIo.out()).toContain("**Judge rounds:** 1");
+
+    const waveIo = makeIO();
+    expect(await runCli(["--home", home, "wave", "report", "wave-md"], waveIo)).toBe(0);
+    expect(waveIo.out()).toContain("# Wave `wave-md`");
+    expect(waveIo.out()).toContain("Build report endpoint");
+
+    const waveJson = makeIO();
+    expect(await runCli(["--home", home, "wave", "report", "wave-md", "--json"], waveJson)).toBe(0);
+    expect(JSON.parse(waveJson.out()).wave.waveId).toBe("wave-md");
+
+    const missingWave = makeIO();
+    expect(await runCli(["--home", home, "wave", "report", "no-such-wave"], missingWave)).toBe(1);
+    expect(missingWave.err()).toContain('unknown wave "no-such-wave"');
   });
 });
