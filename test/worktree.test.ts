@@ -167,6 +167,38 @@ describe("ensureTaskWorktree", () => {
     const wt = await ensureTaskWorktree({ taskId: "t_wt0005abcd", project, branchName: "feature fix me!" });
     expect(wt.branchName).toBe("feature-fix-me-");
   });
+
+  test("branches off updated origin/<defaultBranch> when local default branch is behind", async () => {
+    const { root, originPath, repoPath, baseCommit } = setupRepo();
+    const otherClone = join(root, "other");
+    expectOk(gitSync(root, ["clone", originPath, otherClone]), "clone other");
+    commitFile(otherClone, "upstream.txt", "from upstream\n", "feat: upstream commit");
+    expectOk(gitSync(otherClone, ["push", "origin", "main"]), "push other");
+    const originHead = gitSync(otherClone, ["rev-parse", "HEAD"]).stdout.trim();
+    expect(originHead).not.toBe(baseCommit);
+
+    const project = { slug: "sample", paths: [repoPath], defaultBranch: "main" };
+    const wt = await ensureTaskWorktree({ taskId: "t_wt0006origin", project });
+
+    expect(wt.baseCommit).toBe(originHead);
+    expect(gitSync(wt.worktreePath, ["rev-parse", "HEAD"]).stdout.trim()).toBe(originHead);
+    expect(existsSync(join(wt.worktreePath, "upstream.txt"))).toBe(true);
+    // Local checkout's main ref stays untouched.
+    expect(gitSync(repoPath, ["rev-parse", "main"]).stdout.trim()).toBe(baseCommit);
+  });
+
+  test("keeps local <defaultBranch> when it is ahead of origin/<defaultBranch>", async () => {
+    const { repoPath } = setupRepo();
+    commitFile(repoPath, "local-only.txt", "unpushed\n", "feat: unpushed local commit");
+    const localHead = gitSync(repoPath, ["rev-parse", "main"]).stdout.trim();
+
+    const project = { slug: "sample", paths: [repoPath], defaultBranch: "main" };
+    const wt = await ensureTaskWorktree({ taskId: "t_wt0007ahead", project });
+
+    expect(wt.baseCommit).toBe(localHead);
+    expect(gitSync(wt.worktreePath, ["rev-parse", "HEAD"]).stdout.trim()).toBe(localHead);
+    expect(existsSync(join(wt.worktreePath, "local-only.txt"))).toBe(true);
+  });
 });
 
 // ---------------------------------------------------------------------------

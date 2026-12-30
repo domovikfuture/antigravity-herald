@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.11] — 2026-12-30
+
+Send rich task completion notices with project, title, branch, PR URL, commits, and redacted final summary tail; preserve final report tails in `result_summary`; branch new worktrees from updated `origin/<defaultBranch>` when local is behind or diverged; and keep workers on (and sync/push) the active feature branch.
+
+### Fixed
+
+- **Silent task completion notices (`src/kanban/worker.ts`)**: replace bare `Task <id> done` with `formatDoneNotice()`, keeping the `Task <id> done` prefix for TUI/Web UI notice detection while adding `(<projectSlug>): <title>`, `· branch: <branch>` (with `(pushed)` in gated mode), `· PR: <url>`, up to 5 commit bullets, and a redacted final summary excerpt across TUI, Web UI, and Telegram.
+- **Truncated final reports in `result_summary` (`src/kanban/worker.ts`)**: add `extractFinalSummaryExcerpt()` and switch `buildSummary()` from head truncation to tail preservation so intermediate ACP waiting/progress chatter no longer pushes the final report out of `tasks.result_summary` or completion notifications.
+- **Stale local default branch used as worktree base (`src/kanban/worktree.ts`)**: add `resolveDefaultBaseRef()` and use it in `ensureTaskWorktree()` after `git fetch origin <defaultBranch>`, so new worktrees start from `origin/<defaultBranch>` whenever local is behind or diverged while keeping local when it is at or ahead of origin.
+- **Worker branch drift before gated push (`src/kanban/worker.ts`, `src/kanban/worktree.ts`)**: instruct workers to stay on the assigned branch unless requested otherwise, add `getCurrentWorktreeBranch()`, and sync `wt.branchName` + `tasks.branch_name` to the checked-out non-default branch before Stage 3 push and completion.
+
 ## [0.9.10] — 2026-12-30
 
 Add Web UI Voice input (STT) settings card, prevent stale defaults flashing in Settings before `/api/config` loads, add `mobile-web-app-capable` PWA meta tag, and choose locale-aware bilingual voice prompts during `herald voice setup`.

@@ -25,6 +25,8 @@ import {
   ApprovalBroker,
   buildJudgePrompt,
   buildTaskPrompt,
+  extractFinalSummaryExcerpt,
+  formatDoneNotice,
   parseJudgeVerdict,
   runTaskPipeline,
   type FinalizerContext,
@@ -1771,5 +1773,130 @@ describe("v0.6.0 general tasks and workerFallback", () => {
     const saved = getTask(h.db, task.id)!;
     expect(saved.status).toBe("done");
     expect(saved.retryAfter).toBeNull();
+  }, PIPELINE_TEST_TIMEOUT_MS);
+});
+
+describe("completion notice, summary tail preservation, and active-branch sync", () => {
+  test("extractFinalSummaryExcerpt preserves the final report when leading progress chatter is long", () => {
+    const chatter = Array.from({ length: 80 }, (_, i) => `Waiting for check step ${i + 1} to complete...`).join("\n\n");
+    const finalReport = "### Final Summary\n\nFixed duplicate purchase analytics and passed all checks.";
+    const excerpt = extractFinalSummaryExcerpt(`${chatter}\n\n${finalReport}`, 400);
+
+    expect(excerpt).toStartWith("…\n");
+    expect(excerpt).toContain(finalReport);
+    expect(excerpt).not.toContain("Waiting for check step 1 ");
+  });
+
+  test("done notification includes title, branch (pushed), PR URL, commits, and redacted summary tail", async () => {
+    const chatter = Array.from({ length: 60 }, (_, i) => `Intermediate progress line ${i + 1}`).join("\n\n");
+    const finalReport = `Finished cleanly with token=${SECRET}. PR: https://github.com/org/repo/pull/42`;
+    let workerRunner: FakeRunner | undefined;
+    const h = makeHarness({
+      mode: "gated",
+      workerScripts: [
+        [
+          {
+            kind: "text",
+            text: `${chatter}\n\n${finalReport}`,
+            before: () => commitFile(workerRunner!.lastCwd, "feature.txt", "done\n", "feat: implement feature"),
+          },
+        ],
+      ],
+      judgeScripts: [[{ kind: "text", text: "Verdict: PASS" }]],
+    });
+    workerRunner = h.runner;
+    const notices: Array<{ text: string; taskId?: string }> = [];
+    h.deps.notify = (text, taskId) => notices.push({ text, taskId });
+    const task = createTask(
+      h.db,
+      { title: "Ship rich done notice", body: "Verify completion notice.", projectSlug: "sample", workflow: "gated" },
+      1000,
+    );
+
+    const outcome = await runTaskPipeline(h.deps, task);
+    expect(outcome.kind).toBe("done");
+    expect(notices).toHaveLength(1);
+    const body = notices[0]!.text;
+    expect(body).toStartWith(
+      `Task ${task.id} done (sample): Ship rich done notice · branch: herald/${task.id} (pushed) · PR: https://github.com/org/repo/pull/42`,
+    );
+    expect(body).toContain("Finished cleanly with token=[REDACTED]");
+    expect(body).not.toContain(SECRET);
+    expect(body).toContain("Commits:\n• ");
+    expect(body).toContain("feat: implement feature");
+
+    // DB result_summary also preserves the final report tail rather than cutting it off.
+    const saved = getTask(h.db, task.id)!;
+    expect(saved.resultSummary).toContain("Finished cleanly with token=[REDACTED]");
+  }, PIPELINE_TEST_TIMEOUT_MS);
+
+  test("formatDoneNotice caps commit bullets at 5 and omits branch for general tasks", () => {
+    const text = formatDoneNotice({
+      taskId: "t_gen1",
+      projectSlug: "general",
+      title: "Audit docs",
+      isGeneralTask: true,
+      branchName: "main",
+      workerText: "All docs checked.",
+      commits: ["c1", "c2", "c3", "c4", "c5", "c6"],
+      secrets: [],
+    });
+    expect(text).toStartWith("Task t_gen1 done (general): Audit docs\n\nAll docs checked.");
+    expect(text).not.toContain("branch:");
+    expect(text).not.toContain("Commits:");
+
+    const gitText = formatDoneNotice({
+      taskId: "t_git1",
+      projectSlug: "sample",
+      title: "Multi commit",
+      isGeneralTask: false,
+      branchName: "feat/foo",
+      branchPushed: false,
+      workerText: "Done.",
+      commits: ["c1", "c2", "c3", "c4", "c5", "c6", "c7"],
+      secrets: [],
+    });
+    expect(gitText).toContain("· branch: feat/foo\n");
+    expect(gitText).not.toContain("(pushed)");
+    expect(gitText).toContain("• c5");
+    expect(gitText).not.toContain("• c6");
+    expect(gitText).toContain("• … (+2 more)");
+  });
+
+  test("gated pipeline syncs and pushes the branch the worker switched to", async () => {
+    let workerRunner: FakeRunner | undefined;
+    const h = makeHarness({
+      mode: "gated",
+      finalizerCommand: "open_pull_request.sh",
+      workerScripts: [
+        [
+          {
+            kind: "text",
+            text: "Committed on custom feature branch.",
+            before: () => {
+              expectOk(gitSync(workerRunner!.lastCwd, ["checkout", "-b", "custom-feature-branch"]), "checkout -b");
+              commitFile(workerRunner!.lastCwd, "custom.txt", "hello\n", "feat: commit on custom branch");
+            },
+          },
+        ],
+      ],
+      judgeScripts: [[{ kind: "text", text: "Verdict: PASS" }]],
+    });
+    workerRunner = h.runner;
+    const notices: Array<{ text: string; taskId?: string }> = [];
+    h.deps.notify = (text, taskId) => notices.push({ text, taskId });
+    const task = createTask(
+      h.db,
+      { title: "Switch branch test", body: "Verify active branch sync.", projectSlug: "sample", workflow: "gated" },
+      1000,
+    );
+
+    const outcome = await runTaskPipeline(h.deps, task);
+    expect(outcome.kind).toBe("done");
+    expect(h.pushCalls).toHaveLength(1);
+    expect(h.pushCalls[0]!.branchName).toBe("custom-feature-branch");
+    expect(h.finalizerCalls[0]!.ctx.branchName).toBe("custom-feature-branch");
+    expect(getTask(h.db, task.id)!.branchName).toBe("custom-feature-branch");
+    expect(notices[0]!.text).toContain("branch: custom-feature-branch (pushed)");
   }, PIPELINE_TEST_TIMEOUT_MS);
 });

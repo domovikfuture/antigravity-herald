@@ -1770,10 +1770,15 @@ describe("kanban task lifecycle notices", () => {
       dispatcher.onEvent?.({ type: "task_finished", task: { ...task, resultSummary: null }, outcome: { kind: "blocked" } });
 
       // Pre-persisted messages (recovered + worker notify) use publishMessage so no second DB row is written.
-      expect(NoticeRecordingOrchestrator.published).toEqual([
-        { id: recoveredMsg.id, taskId: null, content: "Recovered 1 task(s) after daemon restart" },
-        { id: expect.any(Number), taskId: task.id, content: `Task ${task.id} done` },
-      ]);
+      expect(NoticeRecordingOrchestrator.published).toHaveLength(2);
+      expect(NoticeRecordingOrchestrator.published[0]).toEqual({
+        id: recoveredMsg.id,
+        taskId: null,
+        content: "Recovered 1 task(s) after daemon restart",
+      });
+      expect(NoticeRecordingOrchestrator.published[1]?.taskId).toBe(task.id);
+      expect(NoticeRecordingOrchestrator.published[1]?.content).toStartWith(`Task ${task.id} done (demo): Ship notices`);
+      expect(NoticeRecordingOrchestrator.published[1]?.content).toContain("finished cleanly");
       // Events without a prior DB insert use postSystemMessage.
       expect(NoticeRecordingOrchestrator.calls).toEqual([
         { text: `▶ Task ${task.id} started (demo): Ship notices` },
@@ -1788,7 +1793,7 @@ describe("kanban task lifecycle notices", () => {
       ]);
       const allMessages = listMessagesSince(db, 0);
       expect(allMessages.filter((m) => m.content === "Recovered 1 task(s) after daemon restart")).toHaveLength(1);
-      expect(allMessages.filter((m) => m.content === `Task ${task.id} done`)).toHaveLength(1);
+      expect(allMessages.filter((m) => m.taskId === task.id && m.content.startsWith(`Task ${task.id} done`))).toHaveLength(1);
       // No duplicate direct Telegram notices when postSystemMessage/publishMessage handles broadcasting.
       expect(NoticeRecordingTelegram.notices).toEqual([]);
       expect(NoticeRecordingTelegram.questions).toEqual([
@@ -1888,13 +1893,16 @@ describe("kanban task lifecycle notices", () => {
     });
     try {
       await pollUntil(() => log.some((line) => line.includes("daemon ready")));
-      await pollUntil(() => received.some((m) => m.content === `Task ${recoveredTaskId} done`));
+      await pollUntil(() => received.some((m) => m.content.startsWith(`Task ${recoveredTaskId} done`)));
 
       const all = listMessagesSince(realDb!, 0);
       expect(all.filter((m) => m.content === "Recovered 1 task(s) after daemon restart")).toHaveLength(1);
-      expect(all.filter((m) => m.content === `Task ${recoveredTaskId} done`)).toHaveLength(1);
+      const doneInDb = all.filter((m) => m.content.startsWith(`Task ${recoveredTaskId} done`));
+      expect(doneInDb).toHaveLength(1);
+      expect(doneInDb[0]!.content).toContain("(demo): Interrupted dedup");
+      expect(doneInDb[0]!.content).toContain("finished cleanly");
       expect(received.filter((m) => m.content === "Recovered 1 task(s) after daemon restart")).toHaveLength(1);
-      expect(received.filter((m) => m.content === `Task ${recoveredTaskId} done`)).toHaveLength(1);
+      expect(received.filter((m) => m.content.startsWith(`Task ${recoveredTaskId} done`))).toHaveLength(1);
     } finally {
       process.emit("SIGTERM", "SIGTERM");
       await promise;

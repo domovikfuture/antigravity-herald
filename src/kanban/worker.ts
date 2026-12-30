@@ -69,6 +69,7 @@ import {
 import { createOrFindPullRequest, extractPrUrl } from "./pr";
 import {
   ensureTaskWorktree,
+  getCurrentWorktreeBranch,
   getDiffAndCommits,
   getTaskDiffSnapshot,
   isInsideDirectory,
@@ -96,6 +97,77 @@ function tail(text: string, max = 2000): string {
   return trimmed.length <= max ? trimmed : `…${trimmed.slice(trimmed.length - max)}`;
 }
 
+/**
+ * Returns the trailing final summary from `text` up to `maxChars` characters,
+ * snapping forward to a paragraph or line break near the start of the slice so
+ * leading intermediate progress chatter never hides the final report.
+ */
+export function extractFinalSummaryExcerpt(text: string, maxChars: number): string {
+  const trimmed = text.trim();
+  if (maxChars <= 0) return "";
+  if (trimmed.length <= maxChars) return trimmed;
+  let slice = trimmed.slice(trimmed.length - maxChars);
+  const paraIdx = slice.indexOf("\n\n");
+  if (paraIdx !== -1 && paraIdx < Math.floor(slice.length * 0.35)) {
+    slice = slice.slice(paraIdx + 2).trimStart();
+  } else {
+    const lineIdx = slice.indexOf("\n");
+    if (lineIdx !== -1 && lineIdx < Math.floor(slice.length * 0.2)) {
+      slice = slice.slice(lineIdx + 1).trimStart();
+    }
+  }
+  return `…\n${slice}`;
+}
+
+export interface DoneNoticeInput {
+  taskId: string;
+  projectSlug: string;
+  title: string;
+  isGeneralTask: boolean;
+  branchName?: string | null;
+  branchPushed?: boolean;
+  prUrl?: string | null;
+  workerText: string;
+  commits: string[];
+  secrets: string[];
+  maxBodyChars?: number;
+}
+
+/**
+ * Formats the chat/Telegram notification posted when a task finishes cleanly.
+ * Keeps the `Task <id> done` prefix so TUI renders the green check icon and
+ * both TUI/Web UI classify the message as a system notice.
+ */
+export function formatDoneNotice(opts: DoneNoticeInput): string {
+  const parts: string[] = [];
+  let header = `Task ${opts.taskId} done (${opts.projectSlug}): ${opts.title.trim()}`;
+  if (!opts.isGeneralTask && opts.branchName) {
+    header += ` · branch: ${opts.branchName}${opts.branchPushed ? " (pushed)" : ""}`;
+  }
+  if (opts.prUrl) {
+    header += ` · PR: ${opts.prUrl}`;
+  }
+  parts.push(header);
+
+  const safeSummary = extractFinalSummaryExcerpt(
+    redactSecrets(opts.workerText, opts.secrets).trim(),
+    opts.maxBodyChars ?? 1600,
+  );
+  if (safeSummary.length > 0) {
+    parts.push(safeSummary);
+  }
+
+  if (!opts.isGeneralTask && opts.commits.length > 0) {
+    const shown = opts.commits.slice(0, 5).map((c) => `• ${redactSecrets(c, opts.secrets)}`);
+    if (opts.commits.length > 5) {
+      shown.push(`• … (+${opts.commits.length - 5} more)`);
+    }
+    parts.push(`Commits:\n${shown.join("\n")}`);
+  }
+
+  return redactSecrets(parts.join("\n\n"), opts.secrets);
+}
+
 // ---------------------------------------------------------------------------
 // Prompts
 // ---------------------------------------------------------------------------
@@ -103,6 +175,7 @@ function tail(text: string, max = 2000): string {
 function defaultWorkflowInstructions(workflow: TaskWorkflow): string {
   const lines = [
     "Work only inside the workspace directory you were assigned; do not touch other checkouts.",
+    "Stay on the assigned branch already checked out in this worktree; do not create or switch to a different branch unless the task explicitly asks you to.",
     "Commit your work with English conventional commit messages (feat:, fix:, chore:, test:).",
     "Never use --no-verify and never force-push.",
     "Run the repository's quality gates (tests, typecheck, lint) before you finish.",
@@ -868,7 +941,7 @@ function resolveWorkspaceKind(task: TaskRecord, repoPath: string): "worktree" | 
 }
 
 function buildSummary(secrets: string[], workerText: string, commits: string[]): string {
-  const text = truncate(redactSecrets(workerText, secrets).trim(), 4000);
+  const text = extractFinalSummaryExcerpt(redactSecrets(workerText, secrets).trim(), 4000);
   const commitLines = commits.length > 0 ? commits.join("\n") : "(no commits)";
   // Commit messages may quote secrets (e.g. pasted tokens); mask them too.
   return `${text}\nCommits:\n${redactSecrets(commitLines, secrets)}`;
@@ -1478,6 +1551,31 @@ async function runPipelineInner(deps: WorkerDeps, taskInput: TaskRecord, opts: R
       }
     };
 
+    const syncActiveWorktreeBranch = async (): Promise<void> => {
+      if (isGeneralTask) return;
+      try {
+        const active = await getCurrentWorktreeBranch(wt.worktreePath);
+        if (
+          active !== null &&
+          active.length > 0 &&
+          active !== wt.branchName &&
+          active !== deps.project.defaultBranch &&
+          active !== "main" &&
+          active !== "master" &&
+          !active.startsWith("origin/")
+        ) {
+          wt.branchName = active;
+          try {
+            db.run("UPDATE tasks SET branch_name = ? WHERE id = ?", [active, task.id]);
+          } catch {
+            // Best-effort DB sync; never fail completion over branch metadata.
+          }
+        }
+      } catch {
+        // Best-effort branch detection.
+      }
+    };
+
     const completeAsDone = async (
       workerText: string,
       extra: string,
@@ -1493,6 +1591,7 @@ async function runPipelineInner(deps: WorkerDeps, taskInput: TaskRecord, opts: R
         await closeWorkerSession();
         return { kind: "stopped", reason: "task cancelled or re-claimed while running" };
       }
+      await syncActiveWorktreeBranch();
       const commits = isGeneralTask
         ? []
         : (await getDiffAndCommits(wt.worktreePath, wt.baseCommit, {
@@ -1556,7 +1655,21 @@ async function runPipelineInner(deps: WorkerDeps, taskInput: TaskRecord, opts: R
       }
 
       completeTask(db, task.id, summary, now());
-      notify(task.id, prUrl ? `Task ${task.id} done · PR: ${prUrl}` : `Task ${task.id} done`);
+      notify(
+        task.id,
+        formatDoneNotice({
+          taskId: task.id,
+          projectSlug: deps.project.slug,
+          title: task.title,
+          isGeneralTask,
+          branchName: wt.branchName,
+          branchPushed: extraOpts?.branchPushed,
+          prUrl,
+          workerText,
+          commits,
+          secrets: deps.secrets,
+        }),
+      );
       opts.onStage?.("done");
       emitActivity("done", "stage", prUrl ? `Task done · PR: ${prUrl}` : "Task done");
       await closeWorkerSession();
@@ -1740,6 +1853,7 @@ async function runPipelineInner(deps: WorkerDeps, taskInput: TaskRecord, opts: R
     }
     opts.onStage?.("finalizer");
     emitActivity("finalizer", "stage", "Running finalizer");
+    await syncActiveWorktreeBranch();
     const pushBranchFn = deps.pushBranch ?? pushBranchDefault;
     try {
       await pushBranchFn(wt.worktreePath, wt.branchName);

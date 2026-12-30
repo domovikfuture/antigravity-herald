@@ -256,6 +256,8 @@ export async function ensureTaskWorktree(opts: EnsureTaskWorktreeOptions): Promi
     }
   }
 
+  const baseRef = await resolveDefaultBaseRef(repoPath, opts.project.defaultBranch);
+
   const listed = await runGit(repoPath, ["worktree", "list", "--porcelain"]);
   const registered = parseWorktreeList(listed.stdout).find((entry) => samePath(entry.path, worktreePath));
 
@@ -277,7 +279,7 @@ export async function ensureTaskWorktree(opts: EnsureTaskWorktreeOptions): Promi
     } else {
       await runGitOk(
         repoPath,
-        ["worktree", "add", "--no-track", "-b", desiredBranch, worktreePath, opts.project.defaultBranch],
+        ["worktree", "add", "--no-track", "-b", desiredBranch, worktreePath, baseRef],
         "worktree add -b",
       );
     }
@@ -288,7 +290,7 @@ export async function ensureTaskWorktree(opts: EnsureTaskWorktreeOptions): Promi
   // Ensure `.worktrees/` stays untracked without touching the tracked .gitignore.
   await ensureLocalExclude(repoPath, ".worktrees/");
 
-  const baseCommit = await runGitOk(repoPath, ["rev-parse", opts.project.defaultBranch], "rev-parse default branch");
+  const baseCommit = await runGitOk(repoPath, ["rev-parse", baseRef], "rev-parse default branch");
   return {
     worktreePath,
     branchName,
@@ -296,6 +298,37 @@ export async function ensureTaskWorktree(opts: EnsureTaskWorktreeOptions): Promi
     repoPath,
     reused,
   };
+}
+
+/**
+ * Resolves the best base ref for creating a new task worktree: prefers
+ * `origin/<defaultBranch>` when the remote branch has commits local does not
+ * (behind or diverged), while keeping local `<defaultBranch>` when it is
+ * absent on origin or at/ahead of origin (preserving unpushed local commits).
+ */
+export async function resolveDefaultBaseRef(repoPath: string, defaultBranch: string): Promise<string> {
+  const remoteRef = `refs/remotes/origin/${defaultBranch}`;
+  const hasRemote = await runGit(repoPath, ["rev-parse", "--verify", "--quiet", remoteRef]);
+  if (hasRemote.exitCode !== 0) return defaultBranch;
+
+  const localRef = `refs/heads/${defaultBranch}`;
+  const hasLocal = await runGit(repoPath, ["rev-parse", "--verify", "--quiet", localRef]);
+  if (hasLocal.exitCode !== 0) return `origin/${defaultBranch}`;
+
+  const isAncestor = await runGit(repoPath, ["merge-base", "--is-ancestor", remoteRef, localRef]);
+  return isAncestor.exitCode === 0 ? defaultBranch : `origin/${defaultBranch}`;
+}
+
+/**
+ * Returns the currently checked-out branch name in `worktreePath`, or `null`
+ * when detached (`HEAD`) or unreadable.
+ */
+export async function getCurrentWorktreeBranch(worktreePath: string): Promise<string | null> {
+  const head = await runGit(worktreePath, ["rev-parse", "--abbrev-ref", "HEAD"]);
+  if (head.exitCode !== 0) return null;
+  const branch = head.stdout.trim();
+  if (branch.length === 0 || branch === "HEAD") return null;
+  return branch;
 }
 
 /** Appends a `.git/info/exclude` pattern (repo-root-relative) when missing. */
