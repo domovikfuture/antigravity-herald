@@ -94,6 +94,53 @@ describe("examples/*.config.json", () => {
 });
 
 // ---------------------------------------------------------------------------
+// Example ACP backend configs (examples/acp-backends/*.config.json)
+// ---------------------------------------------------------------------------
+
+describe("examples/acp-backends", () => {
+  const backendsDir = join(examplesDir, "acp-backends");
+  const expected = [
+    "claude-code-acp.config.json",
+    "codex-acp.config.json",
+    "gemini-cli.config.json",
+    "opencode.config.json",
+  ];
+
+  test("ships all four documented ACP backend templates and README", () => {
+    const configs = readdirSync(backendsDir)
+      .filter((name) => name.endsWith(".config.json"))
+      .sort();
+    expect(configs).toEqual(expected);
+    expect(readdirSync(backendsDir)).toContain("README.md");
+  });
+
+  for (const name of expected) {
+    test(`${name} passes schema + loadConfig, leaves models empty, and avoids unsafe flags`, () => {
+      const raw = JSON.parse(readFileSync(join(backendsDir, name), "utf8")) as Record<string, unknown>;
+      const parsed = appConfigSchema.parse(raw);
+
+      expect(raw.models).toEqual({});
+      expect(parsed.acp?.command?.length ?? 0).toBeGreaterThan(0);
+      expect(parsed.acp?.command?.join(" ") ?? "").not.toContain("--dangerously-skip-permissions");
+
+      const home = mkdtempSync(join(tmpdir(), "herald-acp-example-"));
+      tempDirs.push(home);
+      mkdirSync(home, { recursive: true });
+      writeFileSync(join(home, "config.json"), JSON.stringify(raw));
+      const loaded = loadConfig(home);
+      expect(loaded.config.acp?.command).toEqual(parsed.acp?.command);
+
+      const strings = collectStrings(raw);
+      const absolutePaths = strings.filter((value) => /^\/(Users|home)\//.test(value));
+      expect(absolutePaths.length).toBeGreaterThan(0);
+      for (const value of absolutePaths) {
+        expect(value.startsWith("/Users/your-user/")).toBe(true);
+      }
+    });
+  }
+});
+
+// ---------------------------------------------------------------------------
 // Example skills (Task 14 step 8): every shipped seed skill must load as a
 // valid skill in the catalog.
 // ---------------------------------------------------------------------------

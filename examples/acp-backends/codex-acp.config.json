@@ -1,0 +1,44 @@
+{
+  "profile": "codex",
+  "wsPort": 47310,
+  "acp": {
+    "command": ["npx", "-y", "@agentclientprotocol/codex-acp"]
+  },
+  "models": {},
+  "runtime": {
+    "maxInProgress": 1,
+    "acpIdleTimeoutSec": 900,
+    "taskTimeoutSec": 3600,
+    "approvalTimeoutSec": 1800,
+    "quotaBackoffSec": 900
+  },
+  "execution": {
+    "mode": "single-pass",
+    "maxJudgeRounds": 2,
+    "finalizerCommand": ""
+  },
+  "guardrails": {
+    "autoAllowReadInsideWorkspace": true,
+    "autoAllowSafeTools": ["read_file", "grep_search", "find_by_name"],
+    "requireApprovalPatterns": [
+      "git\\s+push.*\\b(main|master)\\b",
+      "git\\s+(?:-[^\\s]+(?:\\s+[^\\s-]+)?\\s+)*push\\b.*(?:--force(?:-with-lease|-if-includes)?|\\s-[a-zA-Z]*f[a-zA-Z]*\\b|\\s\\+[A-Za-z0-9_./:-]+)",
+      "DROP\\s+(TABLE|DATABASE)",
+      "rm\\s+-rf\\s+/"
+    ],
+    "denyPatterns": [
+      "--no-verify",
+      "git\\s+(?:-[^\\s]+(?:\\s+[^\\s-]+)?\\s+)*push\\b.*(?:--force(?:-with-lease|-if-includes)?|\\s-[a-zA-Z]*f[a-zA-Z]*\\b|\\s\\+[A-Za-z0-9_./:-]+).*\\b(?:main|master)\\b",
+      "git\\s+(?:-[^\\s]+(?:\\s+[^\\s-]+)?\\s+)*push\\b.*\\b(?:main|master)\\b.*(?:--force(?:-with-lease|-if-includes)?|\\s-[a-zA-Z]*f[a-zA-Z]*\\b|\\s\\+[A-Za-z0-9_./:-]+)",
+      "git\\s+(?:-[^\\s]+(?:\\s+[^\\s-]+)?\\s+)*push\\b.*\\s\\+(?:[^\\s]*:)?(?:main|master)\\b"
+    ]
+  },
+  "projects": [
+    {
+      "slug": "my-project",
+      "name": "My project",
+      "paths": ["/Users/your-user/src/my-project"],
+      "defaultBranch": "main"
+    }
+  ]
+}

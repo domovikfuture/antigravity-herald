@@ -530,6 +530,20 @@ export function formatAssistantBlock(
 }
 
 /**
+ * Returns a warning notice when the running daemon reports a different version
+ * than the CLI binary (e.g. after `brew upgrade herald` without restarting the service).
+ */
+export function formatVersionMismatchNotice(
+  daemonVersion: string | undefined,
+  cliVersion: string,
+): string | null {
+  const dv = daemonVersion?.trim() ?? "";
+  const cv = cliVersion.trim();
+  if (dv.length === 0 || cv.length === 0 || dv === cv) return null;
+  return `⏸ Daemon is running v${dv}, while CLI is v${cv} · run: herald service install`;
+}
+
+/**
  * Formats system/Kanban notices and errors as compact inline strips without a
  * `System:` header prefix.
  */
@@ -1156,6 +1170,7 @@ export async function runTuiChat(opts: CliChatOptions): Promise<number> {
   const alertedApprovalIds = new Set<string>();
   let lastBlockedCount = 0;
   let bannerCommitted = false;
+  let versionMismatchWarned = false;
   let historyCommitted = false;
   let historyFetched = false;
   let liveItemsCommitted = false;
@@ -1553,6 +1568,15 @@ export async function runTuiChat(opts: CliChatOptions): Promise<number> {
     commitLines([...renderWelcomeBanner(buildBannerData(), getSize().cols, theme), ""]);
   };
 
+  const maybeWarnVersionMismatch = (): void => {
+    if (cleanedUp || versionMismatchWarned) return;
+    const notice = formatVersionMismatchNotice(state.version, CLI_VERSION);
+    if (notice === null) return;
+    versionMismatchWarned = true;
+    liveItemsCommitted = true;
+    commitLines(formatNoticeBlock(notice, getSize().cols, theme, "system"));
+  };
+
   const scheduleRender = (): void => {
     if (cleanedUp || renderTimer !== null) return;
     renderTimer = setTimeout(() => {
@@ -1726,6 +1750,7 @@ export async function runTuiChat(opts: CliChatOptions): Promise<number> {
       }
       if (typeof body.version === "string" && body.version.length > 0) {
         state.version = body.version;
+        if (bannerCommitted) maybeWarnVersionMismatch();
       }
       if (typeof body.executionMode === "string" && body.executionMode.length > 0) {
         state.executionMode = body.executionMode;
@@ -2506,6 +2531,10 @@ export async function runTuiChat(opts: CliChatOptions): Promise<number> {
         ),
       );
     }
+    const mismatch = formatVersionMismatchNotice(state.version, CLI_VERSION);
+    if (mismatch !== null) {
+      commitLines(formatNoticeBlock(mismatch, getSize().cols, theme, "system"));
+    }
   };
 
   const handleLocalCopy = async (): Promise<void> => {
@@ -3093,6 +3122,7 @@ export async function runTuiChat(opts: CliChatOptions): Promise<number> {
     }
     bannerCommitted = true;
     commitBanner();
+    maybeWarnVersionMismatch();
     if (pendingHistoryMessages.length > 0) {
       const batch = pendingHistoryMessages;
       pendingHistoryMessages = [];

@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.12] — 2026-12-30
+
+Add experimental ACP backend configs with compatibility matrix, production recipes gallery, SHA-256-verified one-line installer, TUI daemon/CLI version mismatch warning, and animated Workbench demo GIF for README and website.
+
+### Added
+
+- **ACP backend templates & compatibility matrix (`examples/acp-backends/`, `README.md`)**: ready-to-copy schema-valid configs for OpenCode, Gemini CLI, Claude Code (`@agentclientprotocol/claude-agent-acp`), and Codex (`@agentclientprotocol/codex-acp`) with `models: {}` and a clear Verified (`agy`) vs Experimental matrix.
+- **Recipes gallery (`examples/recipes/README.md`)**: 5 copy-pasteable setups covering GitHub Issues → Kanban PR bot, zero-cost uptime monitoring, automated PR conflict rebasing, weekly dependency audits, and parallel feature waves.
+- **One-line standalone installer (`scripts/install.sh`, `test/install-script.test.ts`)**: POSIX `sh` installer for macOS and Linux downloading the matching GitHub Release archive, verifying `SHA256SUMS`, preserving `examples/`, and linking `herald` into `~/.local/bin` (with `--dry-run`, `--version`, `--install-dir`, `--bin-dir`).
+- **TUI daemon/CLI version mismatch warning (`src/channels/tui.ts`)**: detect when the running daemon reports a different version than the CLI binary and print an actionable `herald service install` notice on startup and `/status`.
+- **Animated demo GIF (`docs/assets/herald-demo.gif`, `website/assets/herald-demo.gif`)**: 596 KB dark-mode Workbench demo loop captured from `herald demo` (wave DAG, composer, Task Detail Drawer, live approval flow, Settings, Analytics & Health) featured at the top of `README.md`.
+
+### Changed
+
+- **Docs & website (`README.md`, `website/index.html`)**: add one-line installer tab and section, link recipes and ACP backend matrix, and update landing page version metadata to `v0.9.12`.
+
 ## [0.9.11] — 2026-12-30
 
 Send rich task completion notices with project, title, branch, PR URL, commits, and redacted final summary tail; preserve final report tails in `result_summary`; branch new worktrees from updated `origin/<defaultBranch>` when local is behind or diverged; and keep workers on (and sync/push) the active feature branch.

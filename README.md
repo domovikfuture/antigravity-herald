@@ -18,11 +18,12 @@ A Hermes-style personal agent hub for the Antigravity CLI — a Kanban of coding
 > ```
 > Opens the full Workbench Web UI with sample chat, wave progress bar, worktree diff, quota card, and approval flow backed by an offline mock ACP server.
 
-![herald Workbench Web UI (Dark mode)](docs/assets/web-ui-dark.png)
+![herald Workbench demo](docs/assets/herald-demo.gif)
 
 <details>
-<summary>More screenshots (Light mode &amp; Task Detail Drawer with worktree diff)</summary>
+<summary>Static screenshots (Dark mode, Light mode &amp; Task Detail Drawer with worktree diff)</summary>
 
+![herald Workbench Web UI (Dark mode)](docs/assets/web-ui-dark.png)
 ![herald Workbench Web UI (Light mode)](docs/assets/web-ui-light.png)
 ![herald Task Detail Drawer with worktree diff](docs/assets/web-ui-drawer.png)
 
@@ -62,6 +63,7 @@ The agent talks to the daemon through `agy acp --stdio` ([Agent Client Protocol]
 - [Multiple profiles on one Mac](#multiple-profiles-on-one-mac)
 - [Configuration reference](#configuration-reference)
 - [Custom ACP backends (experimental)](#custom-acp-backends-experimental)
+- [Recipes](#recipes)
 - [Execution modes: `gated` vs `single-pass`](#execution-modes-gated-vs-single-pass)
 - [Custom workflows and `finalizerCommand`](#custom-workflows-and-finalizercommand)
 - [Skills](#skills)
@@ -115,6 +117,14 @@ herald --version              # {"name":"antigravity-herald","version":"<version
 ```
 
 The formula puts the executable in `bin/` and the `examples/` that `herald init` reads in `$(brew --prefix)/share/herald/examples/` — the second place the executable looks for them, so `init` works straight from the Cellar. Homebrew downloads its archives with `curl`, which sets no quarantine attribute, so Gatekeeper does not stop the binary even when the release was published unsigned. `brew upgrade` brings the next release; the service registered by `herald service install` names the installed version's executable, so run `herald service install` again after an upgrade to move the daemon onto the new binary. The tap is updated by every release (see *Publishing a release*).
+
+**One-line installer (macOS and Linux).** Downloads the latest standalone release binary, verifies `SHA256SUMS`, keeps `examples/` alongside it, and symlinks `herald` into `~/.local/bin` (no Homebrew or Bun required):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/domovikfuture/antigravity-herald/main/scripts/install.sh | sh
+```
+
+Pass `--dry-run`, `--version <vX.Y.Z>`, `--install-dir <dir>`, or `--bin-dir <dir>` to customize the install (`curl ... | sh -s -- --dry-run`).
 
 **Prebuilt archive.** Every [release](https://github.com/domovikfuture/antigravity-herald/releases) carries the standalone executable for four targets — `herald-darwin-arm64.zip`, `herald-darwin-x64.zip`, `herald-linux-x64.tar.gz` and `herald-linux-arm64.tar.gz`, with `SHA256SUMS` next to them. Each holds the directory `herald-<target>/` (`herald`, `examples/`, `README.md`, `LICENSE`, `CHANGELOG.md`): unpack it anywhere and run the binary from there, `examples/` staying next to it.
 
@@ -467,17 +477,21 @@ Paths must be absolute: herald does not expand `~`. The `.env` file is a plain `
 
 ## Custom ACP backends (experimental)
 
-`herald` is built and verified against `agy acp --stdio`, which remains the default and first-class runtime. Because all agent communication uses the standard [Agent Client Protocol](https://agentclientprotocol.com) (`@agentclientprotocol/sdk`), you can point `acp.command` in `~/.herald/config.json` at any compatible stdio ACP adapter:
+`herald` is built and verified against `agy acp --stdio`, which remains the default and first-class runtime. Because all agent communication uses the standard [Agent Client Protocol](https://agentclientprotocol.com) (`@agentclientprotocol/sdk`), you can point `acp.command` in `~/.herald/config.json` at any compatible stdio ACP server or adapter. Ready-to-copy configs live in [examples/acp-backends/](examples/acp-backends/):
 
-```json
-{
-  "acp": {
-    "command": ["/abs/path/to/your-acp-adapter", "--stdio"]
-  }
-}
-```
+| Backend | Status | `acp.command` | Example config |
+| --- | --- | --- | --- |
+| **Antigravity CLI (`agy`)** | **Verified** (first-class default) | `["agy", "acp", "--stdio"]` | default (`herald init`) |
+| **OpenCode** | Experimental (community-tested via ACP) | `["opencode", "acp"]` | [opencode.config.json](examples/acp-backends/opencode.config.json) |
+| **Gemini CLI** | Experimental (community-tested via ACP) | `["gemini", "--acp"]` | [gemini-cli.config.json](examples/acp-backends/gemini-cli.config.json) |
+| **Claude Code** (ACP adapter) | Experimental (community-tested via ACP) | `["npx", "-y", "@agentclientprotocol/claude-agent-acp"]` | [claude-code-acp.config.json](examples/acp-backends/claude-code-acp.config.json) |
+| **Codex** (ACP adapter) | Experimental (community-tested via ACP) | `["npx", "-y", "@agentclientprotocol/codex-acp"]` | [codex-acp.config.json](examples/acp-backends/codex-acp.config.json) |
 
-Note that `herald` rejects `--dangerously-skip-permissions` inside `acp.command`. If you test another ACP adapter and hit compatibility quirks, please open an issue or PR with `herald doctor --json` output.
+Leave `"models": {}` empty when testing non-`agy` backends so `herald` uses the backend's default model. Note that `herald` always rejects `--dangerously-skip-permissions` inside `acp.command`. If you test another ACP adapter and hit compatibility quirks (or confirm one works), please open an issue or PR with `herald doctor --json` output.
+
+## Recipes
+
+Copy-pasteable workflows for GitHub Issues → Kanban PR bot, zero-cost uptime monitoring, automated PR conflict rebasing, weekly dependency audits, and parallel feature waves live in [examples/recipes/README.md](examples/recipes/README.md).
 
 ## Troubleshooting & FAQ
 

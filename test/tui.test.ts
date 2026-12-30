@@ -32,6 +32,7 @@ import {
   formatTerminalTabTitle,
   formatToolTree,
   formatUserBlock,
+  formatVersionMismatchNotice,
   matchSlashCommandEntries,
   matchSlashCommands,
   renderApprovalCard,
@@ -2244,6 +2245,61 @@ describe("runTuiChat inline scrollback lifecycle", () => {
       expect(afterCtrlL).toContain("\x1b[?2004h");
       expect(afterCtrlL).toContain("\x1b[>1u");
 
+      tty.input.write("/exit\r");
+      expect(await runPromise).toBe(CHAT_EXIT_OK);
+    } finally {
+      await handle.close();
+      db.close();
+    }
+  });
+
+  test("formatVersionMismatchNotice and runTuiChat warn when daemon version differs from CLI version", async () => {
+    expect(formatVersionMismatchNotice("0.9.11", "0.9.11")).toBeNull();
+    expect(formatVersionMismatchNotice("", "0.9.11")).toBeNull();
+    expect(formatVersionMismatchNotice(undefined, "0.9.11")).toBeNull();
+    expect(formatVersionMismatchNotice("0.9.10", "0.9.11")).toBe(
+      "⏸ Daemon is running v0.9.10, while CLI is v0.9.11 · run: herald service install",
+    );
+
+    const db = openDatabase(":memory:");
+    const cfg = appConfigSchema.parse({ profile: "ver-mismatch", projects: [] });
+    const orch = new HubOrchestrator({
+      db,
+      config: cfg,
+      secrets: [],
+      runnerFactory: () => {
+        throw new Error("unused");
+      },
+      cwd: "/tmp/herald-tui-tests",
+      timeouts: { acpIdleTimeoutMs: 60, approvalTimeoutMs: 5000 },
+    });
+    const token = "tui-version-mismatch-token";
+    const handle: WsServerHandle = await startWsServer({
+      port: 0,
+      token,
+      orchestrator: orch,
+      db,
+      meta: {
+        profile: "ver-mismatch",
+        version: "0.0.1-old",
+        executionMode: "gated",
+        models: { hub: "", worker: "", judge: "" },
+        telegramEnabled: false,
+        projects: [],
+      },
+    });
+    const tty = createFakeTty(100, 24);
+    const runPromise = runTuiChat({
+      port: handle.port,
+      token,
+      profile: "ver-mismatch",
+      input: tty.input as unknown as NodeJS.ReadableStream,
+      output: tty.output as unknown as NodeJS.WritableStream,
+      maxReconnectAttempts: 0,
+    });
+    try {
+      await pollUntil(() => stripAnsi(tty.getOutput()).includes("Daemon is running v0.0.1-old"), 3000);
+      expect(stripAnsi(tty.getOutput())).toContain("herald service install");
       tty.input.write("/exit\r");
       expect(await runPromise).toBe(CHAT_EXIT_OK);
     } finally {
