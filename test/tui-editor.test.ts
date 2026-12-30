@@ -456,4 +456,30 @@ describe("createKeyParser", () => {
     expect(keys).toEqual([{ type: "escape" }]);
     parser.dispose();
   });
+
+  test("handles Kitty modifier 1, event-type press suffixes, and Cyrillic Ctrl+К", () => {
+    const { keys, parser } = collectKeys();
+    parser.feed("\x1b[13;1:1u");
+    parser.feed("\x1b[1;1A");
+    parser.feed("\x1b[1;1:1A");
+    parser.feed("\x1b[1;1:3A");
+    parser.feed("\x1b[1;1B");
+    parser.feed("\x1b[1;1C");
+    parser.feed("\x1b[1;1D");
+    parser.feed("\x1b[1;1H");
+    parser.feed("\x1b[1;1F");
+    parser.feed("\x1b[1082;5u");
+    expect(keys).toEqual([
+      { type: "enter" },
+      { type: "up" },
+      { type: "up" },
+      { type: "down" },
+      { type: "right" },
+      { type: "left" },
+      { type: "home" },
+      { type: "end" },
+      { type: "ctrl", key: "r" },
+    ]);
+    parser.dispose();
+  });
 });

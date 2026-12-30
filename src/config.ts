@@ -370,6 +370,7 @@ const voiceSchema = z
   .object({
     enabled: z.boolean().default(true),
     command: z.array(z.string().min(1)).min(1).optional(),
+    model: z.string().min(1).max(200).optional(),
     language: z.string().min(1).max(16).optional(),
     recordCommand: z.array(z.string().min(1)).min(1).optional(),
     maxDurationSec: positiveIntSchema.default(300),

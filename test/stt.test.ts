@@ -165,4 +165,41 @@ describe("local STT engine (v0.9.1)", () => {
       db.close();
     }
   });
+
+  test("transcribeAudioFile passes --model to mlx_whisper (default large-v3-turbo or configured voice.model)", async () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "herald-stt-mlx-"));
+    const wavFile = path.join(dir, "note.wav");
+    writeFileSync(wavFile, Buffer.from("fake-wav-bytes"));
+    try {
+      const seen: string[][] = [];
+      const fakeRun = async (cmd: string[]) => {
+        seen.push(cmd);
+        const outDirIdx = cmd.indexOf("--output-dir");
+        const outDir = outDirIdx >= 0 ? cmd[outDirIdx + 1]! : dir;
+        writeFileSync(path.join(outDir, "note.txt"), "Привет мир");
+        return { exitCode: 0, stdout: "", stderr: "" };
+      };
+      const baseVoice = appConfigSchema.parse({}).voice;
+      const r1 = await transcribeAudioFile(wavFile, {
+        voice: { ...baseVoice, language: "ru" },
+        locateBin: (n) => (n === "mlx_whisper" ? "/usr/local/bin/mlx_whisper" : null),
+        runCommand: fakeRun,
+      });
+      expect(r1.ok).toBe(true);
+      expect(seen[0]).toContain("--model");
+      expect(seen[0]).toContain("mlx-community/whisper-large-v3-turbo");
+      expect(seen[0]).toContain("--language");
+      expect(seen[0]).toContain("ru");
+
+      const r2 = await transcribeAudioFile(wavFile, {
+        voice: { ...baseVoice, model: "mlx-community/whisper-medium" },
+        locateBin: (n) => (n === "mlx_whisper" ? "/usr/local/bin/mlx_whisper" : null),
+        runCommand: fakeRun,
+      });
+      expect(r2.ok).toBe(true);
+      expect(seen[1]).toContain("mlx-community/whisper-medium");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

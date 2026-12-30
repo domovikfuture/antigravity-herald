@@ -506,6 +506,7 @@ const CYRILLIC_TO_LATIN_KEY = new Map<number, number>([
   [1083, 107], // л -> k
   [1076, 108], // д -> l
   [1097, 111], // щ -> o
+  [1082, 114], // к -> r
   [1075, 117], // г -> u
   [1084, 118], // м -> v
   [1094, 119], // ц -> w
@@ -527,7 +528,7 @@ function parseKittyCsiU(body: string): TuiKey | null {
     if (eventType === "3") return null;
     mod = modPart.slice(0, modColon);
   }
-  const suffix = mod.length > 0 ? `;${mod}` : "";
+  const suffix = mod.length > 0 && mod !== "1" ? `;${mod}` : "";
 
   const codeParts = codePart.split(":");
   const primary = codeParts[0] ?? "";
@@ -551,27 +552,53 @@ function parseKittyCsiU(body: string): TuiKey | null {
   return null;
 }
 
+function normalizeCsiNavMod(body: string): { mod: string | null } {
+  if (body === "") return { mod: "" };
+  const parts = body.split(";");
+  if (parts.length !== 2) return { mod: null };
+  const modPart = parts[1] ?? "";
+  const colonIdx = modPart.indexOf(":");
+  if (colonIdx >= 0) {
+    const eventType = modPart.slice(colonIdx + 1);
+    if (eventType === "3") return { mod: null };
+    return { mod: modPart.slice(0, colonIdx) };
+  }
+  return { mod: modPart };
+}
+
 function parseCsi(seq: string): TuiKey | null {
   const body = seq.slice(2, -1);
   const final = seq[seq.length - 1]!;
 
   switch (final) {
-    case "A":
-      if (body === "") return { type: "up" };
-      if (body === "1;3") return { type: "alt", key: "up" };
+    case "A": {
+      const { mod } = normalizeCsiNavMod(body);
+      if (mod === "" || mod === "1") return { type: "up" };
+      if (mod === "3") return { type: "alt", key: "up" };
       return null;
-    case "B":
-      if (body === "") return { type: "down" };
-      if (body === "1;3") return { type: "alt", key: "down" };
+    }
+    case "B": {
+      const { mod } = normalizeCsiNavMod(body);
+      if (mod === "" || mod === "1") return { type: "down" };
+      if (mod === "3") return { type: "alt", key: "down" };
       return null;
-    case "C":
-      return body === "" ? { type: "right" } : null;
-    case "D":
-      return body === "" ? { type: "left" } : null;
-    case "H":
-      return body === "" ? { type: "home" } : null;
-    case "F":
-      return body === "" ? { type: "end" } : null;
+    }
+    case "C": {
+      const { mod } = normalizeCsiNavMod(body);
+      return mod === "" || mod === "1" ? { type: "right" } : null;
+    }
+    case "D": {
+      const { mod } = normalizeCsiNavMod(body);
+      return mod === "" || mod === "1" ? { type: "left" } : null;
+    }
+    case "H": {
+      const { mod } = normalizeCsiNavMod(body);
+      return mod === "" || mod === "1" ? { type: "home" } : null;
+    }
+    case "F": {
+      const { mod } = normalizeCsiNavMod(body);
+      return mod === "" || mod === "1" ? { type: "end" } : null;
+    }
     case "~":
       if (body === "1" || body === "7") return { type: "home" };
       if (body === "3") return { type: "delete" };

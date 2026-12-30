@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.7] — 2026-12-30
+
+Fix TUI dock overflow on streaming+queue redraws, footer hint width math, Kitty/iTerm2 navigation & Enter sequences, Cyrillic Ctrl+К mapping, and default `mlx_whisper` model selection.
+
+### Added
+
+- **Configurable STT model (`voice.model` in `src/config.ts`, `src/stt.ts`)**: optional `voice.model` passed via `--model` to `mlx_whisper` and `whisper`.
+
+### Fixed
+
+- **TUI dock height overflow (`src/channels/tui.ts`)**: reserve the queued-message row before sizing `streamingLines` and decrement `remaining` by `streamingLines.length` so the live dock never exceeds `maxDockRows` and scrolls the terminal on keypress.
+- **TUI footer hint display width (`src/channels/tui.ts`)**: use `visibleWidth(hints)` instead of `hints.length` when computing footer padding so emoji hints like `🎙` cannot cause a line wrap.
+- **Kitty/iTerm2 key parsing (`src/channels/tui-editor.ts`)**: handle modifier `1` and `:eventType` press suffixes on CSI navigation keys (`A`/`B`/`C`/`D`/`H`/`F`) and CSI-u sequences (`13;1:1u`), ignore `:3` key-release events, and map Cyrillic `к` (`1082`) to `Ctrl+R`.
+- **`mlx_whisper` default model (`src/stt.ts`)**: pass `--model mlx-community/whisper-large-v3-turbo` by default instead of letting `mlx_whisper` fall back to `whisper-tiny`.
+
 ## [0.9.6] — 2026-12-30
 
 Cleaner TUI footer & queue ordering, platform-aware voice setup/doctor checks, and macOS network volume TCC metadata.

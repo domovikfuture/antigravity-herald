@@ -2127,4 +2127,34 @@ describe("runTuiChat inline scrollback lifecycle", () => {
       db.close();
     }
   });
+
+  test("buildDockRows stays within maxDockRows when streaming and queued messages are both active", () => {
+    const editor = new MultiLineEditor();
+    const state: TuiState = {
+      profile: "work",
+      connected: true,
+      reconnecting: false,
+      reconnectDelayMs: 0,
+      telegramEnabled: false,
+      items: [],
+      spinnerFrame: 0,
+      scrollOffset: 0,
+      busy: true,
+      activeTool: null,
+      queuedCount: 2,
+      pendingApprovals: [],
+      attachments: [],
+      expandedTools: false,
+      streamingItem: {
+        kind: "assistant",
+        content: Array.from({ length: 30 }, (_, i) => `line ${i + 1}`).join("\n"),
+      },
+      counts: {},
+      models: { hub: "gemini", worker: "gemini", judge: "gemini" },
+    };
+    const dock = buildDockRows(state, editor, 80, 24);
+    expect(dock.lines.length).toBeLessThanOrEqual(22);
+    expect(dock.cursorRow).toBeGreaterThanOrEqual(0);
+    expect(dock.cursorRow).toBeLessThan(dock.lines.length);
+  });
 });

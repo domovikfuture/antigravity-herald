@@ -958,7 +958,7 @@ describe("publication — scripts/publish-snapshot.sh", () => {
     expect(git(bare, ["log", "-1", "--format=%s", "main"], fixture.env)).toBe(`herald ${fourthVersion} — Cron failures are reported in chat.`);
     expect(git(bare, ["tag", "-l", "--format=%(contents:subject)", `v${fourthVersion}`], fixture.env)).toBe(`herald ${fourthVersion} — Cron failures are reported in chat.`);
     expect(git(bare, ["rev-list", "--count", "main"], fixture.env)).toBe("2");
-    expect(git(bare, ["tag", "-l"], fixture.env)).toBe(`v${thirdVersion}\nv${fourthVersion}`);
+    expect(git(bare, ["tag", "-l", "--sort=version:refname"], fixture.env)).toBe(`v${thirdVersion}\nv${fourthVersion}`);
 
     // Fifth release: the CHANGELOG carries CRLF line ends — the `\r` of the
     // blank line after the heading is not the lead; the headline is the

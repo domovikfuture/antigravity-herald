@@ -345,13 +345,25 @@ export async function transcribeAudioFile(
       });
       if (!hasFilePlaceholder) cmd.push(inputPath);
     } else if (backend.kind === "mlx_whisper") {
-      cmd = [backend.binary, inputPath, "--output-format", "txt", "--output-dir", tempWorkDir];
+      const model = voice.model?.trim() || "mlx-community/whisper-large-v3-turbo";
+      cmd = [
+        backend.binary,
+        inputPath,
+        "--model",
+        model,
+        "--output-format",
+        "txt",
+        "--output-dir",
+        tempWorkDir,
+      ];
       if (lang) cmd.push("--language", lang);
     } else if (backend.kind === "whisper-cli") {
       cmd = [backend.binary, "-m", backend.modelPath!, "-f", inputPath, "-nt", "-np"];
       if (lang) cmd.push("-l", lang);
     } else {
       cmd = [backend.binary, inputPath, "--output_format", "txt", "--output_dir", tempWorkDir];
+      const model = voice.model?.trim();
+      if (model) cmd.push("--model", model);
       if (lang) cmd.push("--language", lang);
     }
 

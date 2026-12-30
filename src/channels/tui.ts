@@ -785,10 +785,11 @@ function buildFooterLine(
             ? "Ctrl+R voice · /help"
             : "/help";
   const leftWidth = visibleWidth(left);
-  if (cols >= leftWidth + hints.length + 3) {
+  const hintsWidth = visibleWidth(hints);
+  if (cols >= leftWidth + hintsWidth + 3) {
     const styledHints =
       state.recordingVoice != null || state.escClearArmed === true ? theme.warn(hints) : theme.dim(hints);
-    return `${left}${" ".repeat(cols - leftWidth - hints.length)}${styledHints}`;
+    return `${left}${" ".repeat(cols - leftWidth - hintsWidth)}${styledHints}`;
   }
   return truncateAnsi(left, cols);
 }
@@ -902,6 +903,18 @@ export function buildDockRows(
     }
   }
 
+  // Reserve a row for the queued notice before sizing streaming output.
+  const queuedLine =
+    state.busy && state.queuedCount > 0 && remaining >= 1
+      ? truncateAnsi(
+          theme.muted(`⏳ queued (#${state.queuedCount} behind active turn · /stop to cancel)`),
+          safeCols,
+        )
+      : null;
+  if (queuedLine !== null) {
+    remaining -= 1;
+  }
+
   // Active streaming reply (clamped so dock never overflows viewport height)
   const streamingLines: string[] = [];
   if (state.streamingItem != null && remaining >= 1) {
@@ -918,16 +931,12 @@ export function buildDockRows(
     } else {
       streamingLines.push(rendered[rendered.length - 1]!);
     }
+    remaining = Math.max(0, remaining - streamingLines.length);
   }
 
   const lines: string[] = [...streamingLines];
-  if (state.busy && state.queuedCount > 0 && remaining >= 1) {
-    const queuedLine = truncateAnsi(
-      theme.muted(`⏳ queued (#${state.queuedCount} behind active turn · /stop to cancel)`),
-      safeCols,
-    );
+  if (queuedLine !== null) {
     lines.push(queuedLine);
-    remaining -= 1;
   }
   lines.push(...pickerLines, ...approvalLines, ...slashLines);
   const composerFirstInputRow = lines.length + (framedComposer ? 1 : 0);
