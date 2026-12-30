@@ -2307,4 +2307,106 @@ describe("runTuiChat inline scrollback lifecycle", () => {
       db.close();
     }
   });
+
+  test("runTuiChat supports /sandbox and /budget slash commands via /api/config", async () => {
+    expect(TUI_COMMAND_CATALOG.some((e) => e.cmd === "/sandbox")).toBe(true);
+    expect(TUI_COMMAND_CATALOG.some((e) => e.cmd === "/budget")).toBe(true);
+
+    const db = openDatabase(":memory:");
+    const cfg = appConfigSchema.parse({ profile: "sb-budget", projects: [] });
+    const orch = new HubOrchestrator({
+      db,
+      config: cfg,
+      secrets: [],
+      runnerFactory: () => {
+        throw new Error("unused");
+      },
+      cwd: "/tmp/herald-tui-tests",
+      timeouts: { acpIdleTimeoutMs: 60, approvalTimeoutMs: 5000 },
+    });
+    const patches: Array<Record<string, unknown>> = [];
+    let sandboxMode: "off" | "os" = "off";
+    let maxTasksPerDay = 0;
+    const token = "tui-sb-budget-token";
+    const handle: WsServerHandle = await startWsServer({
+      port: 0,
+      token,
+      orchestrator: orch,
+      db,
+      meta: {
+        profile: "sb-budget",
+        version: "0.12.0",
+        executionMode: "gated",
+        models: { hub: "", worker: "", judge: "" },
+        telegramEnabled: false,
+        projects: [],
+      },
+      api: {
+        getConfigSnapshot: () => ({
+          profile: "sb-budget",
+          version: "0.12.0",
+          executionMode: "gated",
+          runtime: { maxInProgress: 1, maxTasksPerDay, tasksStartedToday: 3, quotaFloorPct: 0, worktreeRetentionHours: 48 },
+          models: cfg.models,
+          availableModels: [],
+          guardrails: { ...cfg.guardrails, sandbox: sandboxMode },
+          projects: [],
+          mcpServers: [],
+          skillsEnabled: true,
+        }),
+        patchConfig: async (patch) => {
+          patches.push(patch as Record<string, unknown>);
+          if (patch.guardrailsSandbox) sandboxMode = patch.guardrailsSandbox;
+          if (patch.maxTasksPerDay !== undefined) maxTasksPerDay = patch.maxTasksPerDay;
+          return {
+            ok: true,
+            config: {
+              profile: "sb-budget",
+              version: "0.12.0",
+              executionMode: "gated",
+              runtime: { maxInProgress: 1, maxTasksPerDay, tasksStartedToday: 3, quotaFloorPct: 0, worktreeRetentionHours: 48 },
+              models: cfg.models,
+              availableModels: [],
+              guardrails: { ...cfg.guardrails, sandbox: sandboxMode },
+              projects: [],
+              mcpServers: [],
+              skillsEnabled: true,
+            },
+            reload: { ok: true, reloaded: [], mcpCount: 0, projectCount: 0, cron: { ok: true, count: 0 } },
+          };
+        },
+      },
+    });
+    const tty = createFakeTty(100, 24);
+    const runPromise = runTuiChat({
+      port: handle.port,
+      token,
+      profile: "sb-budget",
+      input: tty.input as unknown as NodeJS.ReadableStream,
+      output: tty.output as unknown as NodeJS.WritableStream,
+      maxReconnectAttempts: 0,
+    });
+    try {
+      await pollUntil(() => stripAnsi(tty.getOutput()).includes("● sb-budget"), 3000);
+      tty.input.write("/sandbox\r");
+      await pollUntil(() => stripAnsi(tty.getOutput()).includes("OS sandbox: off"), 3000);
+      tty.input.write("/sandbox os\r");
+      await pollUntil(() => stripAnsi(tty.getOutput()).includes("OS sandbox set to os"), 3000);
+      tty.input.write("/sandbox bad\r");
+      await pollUntil(() => stripAnsi(tty.getOutput()).includes('invalid sandbox mode "bad"'), 3000);
+      tty.input.write("/budget\r");
+      await pollUntil(() => stripAnsi(tty.getOutput()).includes("unlimited (3 started today)"), 3000);
+      tty.input.write("/budget 20\r");
+      await pollUntil(() => stripAnsi(tty.getOutput()).includes("daily task budget set to 20/day"), 3000);
+      tty.input.write("/budget -5\r");
+      await pollUntil(() => stripAnsi(tty.getOutput()).includes('invalid daily task budget "-5"'), 3000);
+
+      expect(patches).toEqual([{ guardrailsSandbox: "os" }, { maxTasksPerDay: 20 }]);
+      tty.input.write("/exit\r");
+      expect(await runPromise).toBe(CHAT_EXIT_OK);
+    } finally {
+      await handle.close();
+      db.close();
+    }
+  });
 });

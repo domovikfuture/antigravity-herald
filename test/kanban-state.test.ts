@@ -14,6 +14,8 @@ import {
   createTask,
   createWaveTasks,
   failTask,
+  finishTaskAttempt,
+  getAnalyticsSnapshot,
   getLatestTaskSystemMessage,
   getTask,
   getWaveSummary,
@@ -23,9 +25,11 @@ import {
   listTasks,
   listWaves,
   pickNextReadyTask,
+  recordTaskAttemptStart,
   recoverInterruptedTasks,
   retryTask,
   scheduleQuotaRetry,
+  setTaskPrUrl,
   startTask,
   unblockTask,
 } from "../src/kanban/state";
@@ -680,6 +684,40 @@ describe("task waves (v0.7.0)", () => {
       expect(countTasksStartedSince(db, 100)).toBe(1);
       expect(countTasksStartedSince(db, 90)).toBe(2);
       expect(countTasksStartedSince(db, 101)).toBe(0);
+    } finally {
+      db.close();
+    }
+  });
+
+  test("getAnalyticsSnapshot aggregates byProject and byModel telemetry", () => {
+    const db = openDatabase(":memory:");
+    try {
+      const now = 1_800_000_000;
+      const t1 = createTask(db, { projectSlug: "api", title: "A1", workflow: "gated" }, now - 200);
+      startTask(db, t1.id, undefined, now - 180);
+      setTaskPrUrl(db, t1.id, "https://github.com/example/api/pull/1", now - 100);
+      completeTask(db, t1.id, "done", now - 60);
+
+      const t2 = createTask(db, { projectSlug: "web", title: "W1", workflow: "gated" }, now - 150);
+      startTask(db, t2.id, undefined, now - 140);
+      failTask(db, t2.id, "boom", now - 80);
+
+      const a1 = recordTaskAttemptStart(db, { taskId: t1.id, kind: "worker", attempt: 1, model: "coder-x", startedAt: now - 180 });
+      finishTaskAttempt(db, a1, { finishedAt: now - 120, durationMs: 60_000, verdict: "ok", summary: "ok" });
+      const a2 = recordTaskAttemptStart(db, { taskId: t1.id, kind: "judge", attempt: 1, model: "judge-y", startedAt: now - 120 });
+      finishTaskAttempt(db, a2, { finishedAt: now - 90, durationMs: 30_000, verdict: "PASS", summary: "pass" });
+      const a3 = recordTaskAttemptStart(db, { taskId: t2.id, kind: "worker", attempt: 1, model: "coder-x", startedAt: now - 140 });
+      finishTaskAttempt(db, a3, { finishedAt: now - 100, durationMs: 40_000, verdict: "failed", summary: "boom" });
+
+      const snap = getAnalyticsSnapshot(db, { days: 7, now });
+      expect(snap.byProject).toEqual([
+        { projectSlug: "api", done: 1, failed: 0, blocked: 0, prCount: 1, avgDurationSec: 120 },
+        { projectSlug: "web", done: 0, failed: 1, blocked: 0, prCount: 0, avgDurationSec: null },
+      ]);
+      expect(snap.byModel).toEqual([
+        { model: "coder-x", attempts: 2, okCount: 1, failCount: 1, avgDurationSec: 50 },
+        { model: "judge-y", attempts: 1, okCount: 1, failCount: 0, avgDurationSec: 30 },
+      ]);
     } finally {
       db.close();
     }

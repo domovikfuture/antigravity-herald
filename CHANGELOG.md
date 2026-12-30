@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.0] — 2026-12-30
+
+Add per-project and per-model operational analytics tables, `/sandbox` and `/budget` TUI slash commands, and one-click clipboard copy on the Web UI update badge including `herald service install`.
+
+### Added
+
+- **Per-project & per-model analytics (`src/kanban/state.ts`, `src/channels/web-ui/{markup.ts,script-studio.ts}`, `test/kanban-state.test.ts`)**: extend `getAnalyticsSnapshot()` with `byProject` (done/failed/blocked/PRs/avg duration) and `byModel` (attempts/OK/issues/avg duration from `task_attempts`), rendered side by side in the Web UI **Analytics & Health** view.
+- **TUI slash command parity (`src/channels/tui.ts`, `test/tui.test.ts`)**: add `/sandbox [off|os]` and `/budget [0–1000]` backed by `GET`/`PATCH /api/config` and registered in `TUI_COMMAND_CATALOG`.
+
+### Changed
+
+- **Web UI update badge UX (`src/channels/web-ui/script-studio.ts`)**: clicking the update badge copies `brew update && brew upgrade herald && herald service install` to the clipboard with a clear confirmation toast.
+- **Docs & website (`README.md`, `website/index.html`)**: document `/sandbox` and `/budget` and bump site version metadata to `v0.12.0`.
+
 ## [0.11.0] — 2026-12-30
 
 Add daily task budget guardrail (`runtime.maxTasksPerDay`), Web UI Settings controls and API for OS-level sandbox, daily budget, and Slack/Discord webhooks with `POST /api/notifications/test`, and live Desktop/Mobile QA layout polish.

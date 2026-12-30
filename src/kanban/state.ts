@@ -1432,6 +1432,21 @@ export interface AnalyticsSnapshot {
     denied: number;
     topReasons: Array<{ label: string; count: number }>;
   };
+  byProject: Array<{
+    projectSlug: string;
+    done: number;
+    failed: number;
+    blocked: number;
+    prCount: number;
+    avgDurationSec: number | null;
+  }>;
+  byModel: Array<{
+    model: string;
+    attempts: number;
+    okCount: number;
+    failCount: number;
+    avgDurationSec: number | null;
+  }>;
 }
 
 function utcDayKey(unixSec: number): string {
@@ -1471,6 +1486,7 @@ export function getAnalyticsSnapshot(
     .query<
       {
         id: string;
+        project_slug: string;
         status: string;
         wave_id: string | null;
         pr_url: string | null;
@@ -1480,7 +1496,7 @@ export function getAnalyticsSnapshot(
         completed_at: number | null;
       },
       []
-    >("SELECT id, status, wave_id, pr_url, created_at, updated_at, started_at, completed_at FROM tasks")
+    >("SELECT id, project_slug, status, wave_id, pr_url, created_at, updated_at, started_at, completed_at FROM tasks")
     .all();
 
   const totals = {
@@ -1495,6 +1511,10 @@ export function getAnalyticsSnapshot(
   };
   const durationsSec: number[] = [];
   const waveStatuses = new Map<string, string[]>();
+  const projectMap = new Map<
+    string,
+    { done: number; failed: number; blocked: number; prCount: number; durSum: number; durCount: number }
+  >();
 
   for (const task of allTasks) {
     if (task.status === "in_progress" || task.status === "waiting_approval") totals.inProgress++;
@@ -1509,26 +1529,44 @@ export function getAnalyticsSnapshot(
     const refTime = task.completed_at ?? task.updated_at;
     if (refTime < since && task.created_at < since) continue;
     totals.total++;
-    if (task.pr_url !== null && task.pr_url.length > 0) totals.prCount++;
+    const projEntry = projectMap.get(task.project_slug) ?? {
+      done: 0,
+      failed: 0,
+      blocked: 0,
+      prCount: 0,
+      durSum: 0,
+      durCount: 0,
+    };
+    if (task.pr_url !== null && task.pr_url.length > 0) {
+      totals.prCount++;
+      projEntry.prCount++;
+    }
 
     if (task.status === "done") {
       totals.done++;
+      projEntry.done++;
       const bucket = dailyMap.get(utcDayKey(task.completed_at ?? task.updated_at));
       if (bucket) bucket.done++;
       if (task.started_at !== null && task.completed_at !== null && task.completed_at >= task.started_at) {
-        durationsSec.push(task.completed_at - task.started_at);
+        const dur = task.completed_at - task.started_at;
+        durationsSec.push(dur);
+        projEntry.durSum += dur;
+        projEntry.durCount++;
       }
     } else if (task.status === "failed") {
       totals.failed++;
+      projEntry.failed++;
       const bucket = dailyMap.get(utcDayKey(task.updated_at));
       if (bucket) bucket.failed++;
     } else if (task.status === "blocked") {
       totals.blocked++;
+      projEntry.blocked++;
       const bucket = dailyMap.get(utcDayKey(task.updated_at));
       if (bucket) bucket.blocked++;
     } else if (task.status === "cancelled") {
       totals.cancelled++;
     }
+    projectMap.set(task.project_slug, projEntry);
   }
 
   let wavesCompleted = 0;
@@ -1601,6 +1639,63 @@ export function getAnalyticsSnapshot(
     .sort((a, b) => b.count - a.count || a.label.localeCompare(b.label))
     .slice(0, 8);
 
+  const byProject = Array.from(projectMap.entries())
+    .map(([projectSlug, p]) => ({
+      projectSlug,
+      done: p.done,
+      failed: p.failed,
+      blocked: p.blocked,
+      prCount: p.prCount,
+      avgDurationSec: p.durCount > 0 ? Math.round(p.durSum / p.durCount) : null,
+    }))
+    .sort((a, b) => b.done + b.failed + b.blocked - (a.done + a.failed + a.blocked) || a.projectSlug.localeCompare(b.projectSlug))
+    .slice(0, 8);
+
+  const modelMap = new Map<
+    string,
+    { attempts: number; okCount: number; failCount: number; durMsSum: number; durCount: number }
+  >();
+  if (hasAttempts) {
+    const attemptRows = db
+      .query<{ model: string | null; verdict: string | null; duration_ms: number | null }, [number]>(
+        "SELECT model, verdict, duration_ms FROM task_attempts WHERE started_at >= ?",
+      )
+      .all(since);
+    for (const row of attemptRows) {
+      const model = row.model?.trim() || "(default)";
+      const entry = modelMap.get(model) ?? { attempts: 0, okCount: 0, failCount: 0, durMsSum: 0, durCount: 0 };
+      entry.attempts++;
+      const v = (row.verdict ?? "").trim();
+      const vUp = v.toUpperCase();
+      if (vUp === "PASS" || v === "ok") {
+        entry.okCount++;
+      } else if (
+        vUp === "CHANGES_REQUESTED" ||
+        v === "failed" ||
+        v === "timeout" ||
+        v === "quota" ||
+        v.startsWith("exit_")
+      ) {
+        entry.failCount++;
+      }
+      if (typeof row.duration_ms === "number" && Number.isFinite(row.duration_ms) && row.duration_ms >= 0) {
+        entry.durMsSum += row.duration_ms;
+        entry.durCount++;
+      }
+      modelMap.set(model, entry);
+    }
+  }
+  const byModel = Array.from(modelMap.entries())
+    .map(([model, m]) => ({
+      model,
+      attempts: m.attempts,
+      okCount: m.okCount,
+      failCount: m.failCount,
+      avgDurationSec: m.durCount > 0 ? Math.round(m.durMsSum / m.durCount / 1000) : null,
+    }))
+    .sort((a, b) => b.attempts - a.attempts || a.model.localeCompare(b.model))
+    .slice(0, 8);
+
   return {
     days,
     since,
@@ -1616,5 +1711,7 @@ export function getAnalyticsSnapshot(
     },
     durations: { avgTaskSec, medianTaskSec, sampleCount: durationsSec.length },
     approvals: { total: approvalRows.length, approved, denied, topReasons },
+    byProject,
+    byModel,
   };
 }

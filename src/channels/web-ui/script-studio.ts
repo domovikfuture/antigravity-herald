@@ -570,6 +570,36 @@ export const WEB_UI_SCRIPT_STUDIO = String.raw`
               "</tbody></table>";
           }
         }
+        var byProjEl = byId("analytics-by-project");
+        if (byProjEl) {
+          var projRows = Array.isArray(data.byProject) ? data.byProject : [];
+          if (projRows.length === 0) {
+            byProjEl.innerHTML = '<div class="muted" style="font-size:12px">No project activity in this window.</div>';
+          } else {
+            byProjEl.innerHTML =
+              '<table class="data-table"><thead><tr><th>Project</th><th style="text-align:right">Done</th><th style="text-align:right">Fail</th><th style="text-align:right">Blk</th><th style="text-align:right">PRs</th><th style="text-align:right">Avg</th></tr></thead><tbody>' +
+              projRows.map(function (p) {
+                var avgLbl = p.avgDurationSec != null ? formatDurationMs(p.avgDurationSec * 1000) : "—";
+                return '<tr><td class="mono">' + escapeHtml(p.projectSlug) + '</td><td class="mono" style="text-align:right">' + p.done + '</td><td class="mono" style="text-align:right">' + p.failed + '</td><td class="mono" style="text-align:right">' + p.blocked + '</td><td class="mono" style="text-align:right">' + p.prCount + '</td><td class="mono muted" style="text-align:right">' + escapeHtml(avgLbl) + "</td></tr>";
+              }).join("") +
+              "</tbody></table>";
+          }
+        }
+        var byModelEl = byId("analytics-by-model");
+        if (byModelEl) {
+          var modelRows = Array.isArray(data.byModel) ? data.byModel : [];
+          if (modelRows.length === 0) {
+            byModelEl.innerHTML = '<div class="muted" style="font-size:12px">No attempt telemetry recorded yet.</div>';
+          } else {
+            byModelEl.innerHTML =
+              '<table class="data-table"><thead><tr><th>Model</th><th style="text-align:right">Runs</th><th style="text-align:right">OK</th><th style="text-align:right">Issues</th><th style="text-align:right">Avg</th></tr></thead><tbody>' +
+              modelRows.map(function (m) {
+                var avgLbl = m.avgDurationSec != null ? formatDurationMs(m.avgDurationSec * 1000) : "—";
+                return '<tr><td class="mono">' + escapeHtml(m.model) + '</td><td class="mono" style="text-align:right">' + m.attempts + '</td><td class="mono" style="text-align:right">' + m.okCount + '</td><td class="mono" style="text-align:right">' + m.failCount + '</td><td class="mono muted" style="text-align:right">' + escapeHtml(avgLbl) + "</td></tr>";
+              }).join("") +
+              "</tbody></table>";
+          }
+        }
       }
 
       function loadHealthData(forceDoctor) {
@@ -1484,7 +1514,15 @@ export const WEB_UI_SCRIPT_STUDIO = String.raw`
         if (updateBadgeBtn) {
           updateBadgeBtn.addEventListener("click", function () {
             var latest = updateBadgeBtn.getAttribute("data-latest-version") || "";
-            toast("Update v" + latest + ": brew update && brew upgrade herald (or npm i -g antigravity-herald@latest)", "ok");
+            var cmd = "brew update && brew upgrade herald && herald service install";
+            if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+              navigator.clipboard.writeText(cmd).then(
+                function () { toast("Update v" + latest + " command copied: " + cmd, "ok"); },
+                function () { toast("Update v" + latest + ": " + cmd, "ok"); }
+              );
+            } else {
+              toast("Update v" + latest + ": " + cmd, "ok");
+            }
           });
         }
         var chatFilterSeg = byId("chat-filter-seg");

@@ -453,6 +453,16 @@ export const WEB_UI_MARKUP = `
                 <div id="analytics-top-approvals" class="table-wrap"></div>
               </div>
             </div>
+            <div class="two-col" style="margin-top:12px">
+              <div>
+                <div class="field-label">By project</div>
+                <div id="analytics-by-project" class="table-wrap"></div>
+              </div>
+              <div>
+                <div class="field-label">By model (attempts)</div>
+                <div id="analytics-by-model" class="table-wrap"></div>
+              </div>
+            </div>
           </div>
 
           <div class="card">

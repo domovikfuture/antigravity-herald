@@ -169,6 +169,8 @@ export const TUI_COMMAND_CATALOG: ReadonlyArray<TuiCommandEntry> = [
   { cmd: "/permissions", description: "Pick or switch permission mode" },
   { cmd: "/parallel", description: "Configure max parallel Kanban tasks (1–5)" },
   { cmd: "/quota-floor", description: "Pause dispatcher when Gemini quota drops below N% (0–95)" },
+  { cmd: "/sandbox", description: "Show or toggle OS-level worker sandbox (off|os)" },
+  { cmd: "/budget", description: "Show or set daily task budget (0–1000, 0 = unlimited)" },
   { cmd: "/approve", description: "Approve pending action", needsArgs: true },
   { cmd: "/a", description: "Approve pending action (alias)", needsArgs: true },
   { cmd: "/deny", description: "Deny pending action", needsArgs: true },
@@ -2317,6 +2319,94 @@ export async function runTuiChat(opts: CliChatOptions): Promise<number> {
     scheduleRender();
   };
 
+  const handleLocalSandbox = async (arg: string): Promise<void> => {
+    const trimmed = arg.trim().toLowerCase();
+    if (trimmed.length === 0) {
+      let mode = "off";
+      try {
+        const res = await fetch(`http://${host}:${opts.port}/api/config`, { headers: authHeaders });
+        if (res.ok) {
+          const data = (await res.json()) as { guardrails?: { sandbox?: string } };
+          if (data.guardrails?.sandbox === "os" || data.guardrails?.sandbox === "off") {
+            mode = data.guardrails.sandbox;
+          }
+        }
+      } catch {
+        // Fall back to default label.
+      }
+      if (cleanedUp) return;
+      liveItemsCommitted = true;
+      commitLines(formatNoticeBlock(`OS sandbox: ${mode} · usage: /sandbox <off|os>`, getSize().cols, theme, "system"));
+      return;
+    }
+    if (trimmed !== "off" && trimmed !== "os") {
+      commitLines(formatNoticeBlock(`invalid sandbox mode "${trimmed}" (expected off or os)`, getSize().cols, theme, "error"));
+      return;
+    }
+    try {
+      const res = await fetch(`http://${host}:${opts.port}/api/config`, {
+        method: "PATCH",
+        headers: { ...authHeaders, "content-type": "application/json" },
+        body: JSON.stringify({ guardrailsSandbox: trimmed }),
+      });
+      if (cleanedUp) return;
+      const body = (await res.json()) as { ok?: boolean; error?: string };
+      if (!res.ok || !body.ok) {
+        commitLines(formatNoticeBlock(body.error ?? `failed to update sandbox (HTTP ${res.status})`, getSize().cols, theme, "error"));
+        return;
+      }
+      liveItemsCommitted = true;
+      commitLines(formatNoticeBlock(`✓ OS sandbox set to ${trimmed}`, getSize().cols, theme, "system"));
+    } catch {
+      if (!cleanedUp) commitLines(formatNoticeBlock("failed to reach daemon to update OS sandbox", getSize().cols, theme, "error"));
+    }
+  };
+
+  const handleLocalBudget = async (arg: string): Promise<void> => {
+    const trimmed = arg.trim();
+    if (trimmed.length === 0) {
+      let budget = 0;
+      let used = 0;
+      try {
+        const res = await fetch(`http://${host}:${opts.port}/api/config`, { headers: authHeaders });
+        if (res.ok) {
+          const data = (await res.json()) as { runtime?: { maxTasksPerDay?: number; tasksStartedToday?: number } };
+          if (typeof data.runtime?.maxTasksPerDay === "number") budget = data.runtime.maxTasksPerDay;
+          if (typeof data.runtime?.tasksStartedToday === "number") used = data.runtime.tasksStartedToday;
+        }
+      } catch {
+        // Fall back to defaults.
+      }
+      if (cleanedUp) return;
+      liveItemsCommitted = true;
+      const label = budget === 0 ? `unlimited (${used} started today)` : `${used}/${budget} started today`;
+      commitLines(formatNoticeBlock(`daily task budget: ${label} · usage: /budget <0–1000>`, getSize().cols, theme, "system"));
+      return;
+    }
+    const n = Number.parseInt(trimmed, 10);
+    if (!/^\d+$/.test(trimmed) || !Number.isInteger(n) || n < 0 || n > 1000) {
+      commitLines(formatNoticeBlock(`invalid daily task budget "${trimmed}" (expected integer 0–1000)`, getSize().cols, theme, "error"));
+      return;
+    }
+    try {
+      const res = await fetch(`http://${host}:${opts.port}/api/config`, {
+        method: "PATCH",
+        headers: { ...authHeaders, "content-type": "application/json" },
+        body: JSON.stringify({ maxTasksPerDay: n }),
+      });
+      if (cleanedUp) return;
+      const body = (await res.json()) as { ok?: boolean; error?: string };
+      if (!res.ok || !body.ok) {
+        commitLines(formatNoticeBlock(body.error ?? `failed to update budget (HTTP ${res.status})`, getSize().cols, theme, "error"));
+        return;
+      }
+      liveItemsCommitted = true;
+      commitLines(formatNoticeBlock(`✓ daily task budget set to ${n === 0 ? "unlimited (0)" : `${n}/day`}`, getSize().cols, theme, "system"));
+    } catch {
+      if (!cleanedUp) commitLines(formatNoticeBlock("failed to reach daemon to update daily task budget", getSize().cols, theme, "error"));
+    }
+  };
+
   const handleQuotaFloorCommand = async (arg: string): Promise<void> => {
     const trimmed = arg.trim();
     if (trimmed.length === 0) {
@@ -2677,6 +2767,14 @@ export async function runTuiChat(opts: CliChatOptions): Promise<number> {
         ) {
           const cmdWord = lower.startsWith("/quotafloor") ? "/quotafloor" : "/quota-floor";
           await handleQuotaFloorCommand(parsed.command.trim().slice(cmdWord.length));
+          break;
+        }
+        if (lower === "/sandbox" || lower.startsWith("/sandbox ")) {
+          await handleLocalSandbox(parsed.command.trim().slice("/sandbox".length));
+          break;
+        }
+        if (lower === "/budget" || lower.startsWith("/budget ")) {
+          await handleLocalBudget(parsed.command.trim().slice("/budget".length));
           break;
         }
         if (lower === "/tasks") {
