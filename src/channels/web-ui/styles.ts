@@ -2197,9 +2197,30 @@ export const WEB_UI_STYLES = `
         padding-bottom: max(var(--space-2), env(safe-area-inset-bottom));
       }
       .topbar {
+        padding: var(--space-2) var(--space-3);
         padding-top: max(var(--space-2), env(safe-area-inset-top));
         flex-wrap: wrap;
         gap: 6px;
+      }
+      .topbar-left, .topbar-center, .topbar-right {
+        flex-wrap: wrap;
+        max-width: 100%;
+      }
+      #badge-worker {
+        max-width: 100%;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .panel-header {
+        flex-wrap: wrap;
+        padding: var(--space-2) var(--space-3);
+      }
+      .panel-title-group, .panel-actions {
+        flex-wrap: wrap;
+        min-width: 0;
+      }
+      .panel-subtitle {
+        white-space: nowrap;
       }
       .btn {
         min-height: 34px;

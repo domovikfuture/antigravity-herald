@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.14.1] — 2026-12-30
+
+Fix Web UI issues found by gstack QA: dynamic toast readability dwell floor with click-to-dismiss, mobile topbar/chat header wrapping, automatic task-drawer close on section switch, and duplicate quota reset wording.
+
+### Fixed
+
+- **Toast readability & dismissal (`src/channels/web-ui/script-core.ts`, `test/web-ui.regression-1.test.ts`)**: replace fixed `3600ms` timeout with `Math.max(4000, words * 400 + 2000)` and allow clicking any toast to dismiss it immediately (`ISSUE-001`).
+- **Mobile 375px header wrapping (`src/channels/web-ui/styles.ts`)**: wrap `.topbar-left/.topbar-center/.topbar-right`, `.panel-header`, `.panel-title-group`, and `.panel-actions` inside `@media (max-width: 720px)` with ellipsis on `#badge-worker` so `Approval needed`, `Light`, and `Lock` never overlap or clip (`ISSUE-002`, `ISSUE-003`).
+- **Drawer auto-close on navigation (`src/channels/web-ui/script-studio.ts`)**: close any open Task Detail Drawer in `setSection()` when switching away from Workspace (`ISSUE-004`).
+- **Quota reset copy (`src/channels/web-ui/script-core.ts`)**: avoid `"resets resetting now"` when a quota bucket is resetting (`ISSUE-005`).
+
 ## [0.14.0] — 2026-12-30
 
 Add cross-platform system sleep prevention (`runtime.preventSleep`: `off` | `while-busy` | `always`) via `caffeinate` (macOS) and `systemd-inhibit` (Linux), switchable live from TUI, Telegram (`/sleep`), and Web UI Settings.

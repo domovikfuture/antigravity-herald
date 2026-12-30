@@ -7,6 +7,7 @@ export const WEB_UI_SCRIPT_STUDIO = String.raw`
         var allowed = { workspace: true, studio: true, settings: true, health: true };
         var next = allowed[section] ? section : "workspace";
         state.section = next;
+        if (next !== "workspace" && typeof closeDrawer === "function") closeDrawer();
         var ws = byId("workspace");
         var studio = byId("view-studio");
         var settings = byId("view-settings");

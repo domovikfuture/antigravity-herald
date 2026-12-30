@@ -176,13 +176,20 @@ export const WEB_UI_SCRIPT_CORE = String.raw`
       function toast(message, kind) {
         var region = byId("toast-region");
         if (!region) return;
+        var text = String(message || "");
         var el = document.createElement("div");
         el.className = "toast" + (kind ? " " + kind : "");
-        el.textContent = String(message || "");
-        region.appendChild(el);
-        setTimeout(function () {
+        el.textContent = text;
+        el.title = "Click to dismiss";
+        if (el.style) el.style.cursor = "pointer";
+        var dismiss = function () {
           if (el.parentNode) el.parentNode.removeChild(el);
-        }, 3600);
+        };
+        if (typeof el.addEventListener === "function") el.addEventListener("click", dismiss);
+        region.appendChild(el);
+        var words = text.trim() ? text.trim().split(/\s+/).length : 0;
+        var dwellMs = Math.max(4000, words * 400 + 2000);
+        setTimeout(dismiss, dwellMs);
       }
 
       function formatTime(sec) {
@@ -533,7 +540,7 @@ export const WEB_UI_SCRIPT_CORE = String.raw`
                 '<span class="quota-label">' + escapeHtml(label) + "</span>" +
                 '<div class="quota-bar-track"><div class="quota-bar-fill ' + tone + '" style="width:' + pct + '%"></div></div>' +
                 '<span class="quota-pct">' + pct + "%</span>" +
-                '<span class="quota-reset">' + escapeHtml(reset ? ("resets " + reset) : "") + "</span>" +
+                '<span class="quota-reset">' + escapeHtml(reset ? (reset.indexOf("resetting") === 0 ? reset : ("resets " + reset)) : "") + "</span>" +
               "</div>"
             );
           }).join("");
