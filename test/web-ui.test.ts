@@ -2413,5 +2413,13 @@ describe("Embedded Local Web UI", () => {
     expect(html).toContain('id="setting-voice-model"');
     expect(html).toContain('id="setting-voice-prompt"');
     expect(html).toContain('id="voice-status-badge"');
+
+    // 12. v0.13.0 controls: Webhook event-filter toggles
+    expect(html).toContain('id="webhook-events-seg"');
+    expect(html).toContain('data-webhook-event="done"');
+    expect(html).toContain('data-webhook-event="failed"');
+    expect(html).toContain('data-webhook-event="blocked"');
+    expect(html).toContain('data-webhook-event="approval"');
+    expect(html).toContain('data-webhook-event="wave"');
   });
 });

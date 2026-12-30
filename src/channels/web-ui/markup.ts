@@ -358,6 +358,16 @@ export const WEB_UI_MARKUP = `
               </div>
               <button type="button" id="test-webhooks-btn" class="btn btn-sm">Send test webhook</button>
             </div>
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+              <span class="field-label" style="margin:0">Events:</span>
+              <div class="seg" id="webhook-events-seg" role="group" aria-label="Webhook event filters">
+                <button type="button" data-webhook-event="done">done</button>
+                <button type="button" data-webhook-event="failed">failed</button>
+                <button type="button" data-webhook-event="blocked">blocked</button>
+                <button type="button" data-webhook-event="approval">approval</button>
+                <button type="button" data-webhook-event="wave">wave</button>
+              </div>
+            </div>
             <p class="field-help">Configure <code>SLACK_WEBHOOK_URL</code> or <code>DISCORD_WEBHOOK_URL</code> in <code>~/.herald/.env</code> (or <code>notifications.slackWebhookUrl</code> / <code>discordWebhookUrl</code> in <code>config.json</code>). URLs are never exposed to the browser.</p>
           </div>
 

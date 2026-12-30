@@ -255,6 +255,27 @@ describe("v0.5.0 Control Plane APIs & Audit CLI", () => {
         body: JSON.stringify({ quotaFloorPct: -1 }),
       });
       expect(badFloorLow.status).toBe(400);
+
+      // 2c. v0.13.0 webhookEvents PATCH validation & persistence
+      const whPatchRes = await fetch(`${server.url}/api/config`, {
+        method: "PATCH",
+        headers: jsonAuth,
+        body: JSON.stringify({ webhookEvents: ["done", "failed", "done"] }),
+      });
+      expect(whPatchRes.status).toBe(200);
+      const whPatched = (await whPatchRes.json()) as {
+        ok: boolean;
+        config: { notifications?: { webhookEvents?: string[] } };
+      };
+      expect(whPatched.ok).toBe(true);
+      expect(whPatched.config.notifications?.webhookEvents).toEqual(["done", "failed"]);
+
+      const badWhPatch = await fetch(`${server.url}/api/config`, {
+        method: "PATCH",
+        headers: jsonAuth,
+        body: JSON.stringify({ webhookEvents: ["done", "not_a_real_event"] }),
+      });
+      expect(badWhPatch.status).toBe(400);
       const badFloorHigh = await fetch(`${server.url}/api/config`, {
         method: "PATCH",
         headers: jsonAuth,

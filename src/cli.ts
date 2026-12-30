@@ -21,12 +21,14 @@ import {
   mcpServerConfigSchema,
   mergeGuardrails,
   readDaemonToken,
+  SANDBOX_MODES,
   type AppConfig,
   type GuardrailsMode,
   type McpPermissionDecision,
   type McpRole,
   type McpServerConfig,
   type ProjectConfig,
+  type SandboxMode,
 } from "./config";
 import { openDatabase, withSqliteRetry } from "./db";
 import { checkForUpdate } from "./update-check";
@@ -41,11 +43,14 @@ import {
   cancelTask,
   cancelWave,
   completeTaskManual,
+  countTasksStartedSince,
   createWaveTasks,
   GENERAL_PROJECT_SLUG,
+  type AnalyticsSnapshot,
   type TaskComplexity,
   type WaveTaskSpec,
   createTask,
+  getAnalyticsSnapshot,
   getTask,
   getWaveSummary,
   listPermissionAudit,
@@ -69,6 +74,7 @@ import { redactSecrets, secretValuesOf } from "./redact";
 import { errorMessage } from "./util";
 import { CLI_VERSION } from "./version";
 import { runCliChat } from "./channels/cli-chat";
+import { WebhookNotifier } from "./channels/webhooks";
 import {
   createRedactingLaunchctlRunner,
   installLaunchdService,
@@ -530,6 +536,7 @@ export function helpText(): string {
     "  permissions list [--project <slug>] [--json]",
     "  permissions audit [--task <id>] [--limit <n>] [--json]",
     "  permissions set-mode <auto|workspace|supervised-shell|strict> [--project <slug>]",
+    "  permissions set-sandbox <off|os> [--project <slug>]",
     "  permissions allow-path <path> [--project <slug>]",
     "  permissions remove-path <path> [--project <slug>]",
     "  permissions allow-cmd <regex> [--project <slug>]",
@@ -611,6 +618,11 @@ export function helpText(): string {
     "      HERALD_ROLE=worker|judge|reflector|curator).",
     "  usage",
     "      Show `agy usage` output (secrets redacted).",
+    "  stats [--days <1..90>] [--json]",
+    "      Show operational analytics (tasks, PRs, judge first-pass rate, durations, daily budget,",
+    "      per-project and per-model breakdown) directly from hub.db.",
+    "  webhooks test [--json]",
+    "      Send a test notification to configured Slack/Discord webhooks.",
     "  service install|uninstall|start|stop|restart|status|print [--profile <p>] [--bun <path>]",
     "         [--cli <path>] [--path <dir>]... [--init launchd|systemd] [--no-app-launcher]",
     "      Manage the login service: the macOS launchd user agent (default on macOS) or",
@@ -3633,6 +3645,7 @@ const PERMISSIONS_SUBCOMMANDS = [
   "list",
   "audit",
   "set-mode",
+  "set-sandbox",
   "allow-path",
   "remove-path",
   "allow-cmd",
@@ -3642,6 +3655,7 @@ const PERMISSIONS_SUBCOMMANDS = [
 
 const PERMISSIONS_MUTATING_SUBS = new Set<string>([
   "set-mode",
+  "set-sandbox",
   "allow-path",
   "remove-path",
   "allow-cmd",
@@ -3774,6 +3788,7 @@ async function cmdPermissions(
     }
     io.stdout.write(`Permissions${scopeTag}:\n`);
     io.stdout.write(`  mode: ${effective.mode}\n`);
+    io.stdout.write(`  sandbox: ${effective.sandbox}\n`);
     io.stdout.write(`  autoAllowReadInsideWorkspace: ${String(effective.autoAllowReadInsideWorkspace)}\n`);
     io.stdout.write(
       `  autoAllowSafeTools: ${effective.autoAllowSafeTools.length > 0 ? effective.autoAllowSafeTools.join(", ") : "(none)"}\n`,
@@ -3810,6 +3825,22 @@ async function cmdPermissions(
       container.mode = mode as GuardrailsMode;
     });
     io.stdout.write(`set guardrails mode to "${mode}"${scopeTag}\n`);
+    return await notifyDaemonReload(io, home, config.wsPort, "/api/reload");
+  }
+
+  if (sub === "set-sandbox") {
+    const sandbox = positionals[2]?.trim() ?? "";
+    if (!(SANDBOX_MODES as readonly string[]).includes(sandbox)) {
+      io.stderr.write(
+        `error: invalid sandbox "${sandbox}" (expected ${SANDBOX_MODES.join("|")})\n`,
+      );
+      return 1;
+    }
+    mutateConfig(home, (root) => {
+      const container = rawGuardrailsContainer(root, projectSlug);
+      container.sandbox = sandbox as SandboxMode;
+    });
+    io.stdout.write(`set guardrails sandbox to "${sandbox}"${scopeTag}\n`);
     return await notifyDaemonReload(io, home, config.wsPort, "/api/reload");
   }
 
@@ -5583,6 +5614,7 @@ export const VALUE_FLAGS: ReadonlySet<string> = new Set([
   "header",
   "role",
   "pr",
+  "days",
 ]);
 
 /**
@@ -5686,6 +5718,10 @@ export async function runCli(argv: string[], io: CliIO): Promise<number> {
         return await cmdCurator(io, parsed.flags, parsed.positionals, home);
       case "usage":
         return await cmdUsage(io, home);
+      case "stats":
+        return cmdStats(io, flags, home);
+      case "webhooks":
+        return await cmdWebhooks(io, flags, parsed.positionals, home);
       case "service":
         return await cmdService(io, flags, parsed.positionals, home);
       default:
@@ -5700,6 +5736,199 @@ export async function runCli(argv: string[], io: CliIO): Promise<number> {
     io.stderr.write(`error: ${errorMessage(err)}\n`);
     return 1;
   }
+}
+
+// ---------------------------------------------------------------------------
+// stats
+// ---------------------------------------------------------------------------
+
+function formatStatsDuration(sec: number | null): string {
+  if (sec === null || !Number.isFinite(sec)) return "n/a";
+  if (sec < 60) return `${Math.round(sec)}s`;
+  const mins = Math.floor(sec / 60);
+  const rem = Math.round(sec % 60);
+  if (mins < 60) return rem > 0 ? `${mins}m ${rem}s` : `${mins}m`;
+  const hrs = Math.floor(mins / 60);
+  const remMins = mins % 60;
+  return remMins > 0 ? `${hrs}h ${remMins}m` : `${hrs}h`;
+}
+
+function emptyAnalyticsSnapshot(days: number, nowSec: number): AnalyticsSnapshot {
+  const todayUtcMs = Date.UTC(
+    new Date(nowSec * 1000).getUTCFullYear(),
+    new Date(nowSec * 1000).getUTCMonth(),
+    new Date(nowSec * 1000).getUTCDate(),
+  );
+  return {
+    days,
+    since: Math.floor(todayUtcMs / 1000) - (days - 1) * 86_400,
+    totals: {
+      total: 0,
+      done: 0,
+      failed: 0,
+      blocked: 0,
+      cancelled: 0,
+      inProgress: 0,
+      ready: 0,
+      prCount: 0,
+    },
+    daily: [],
+    waves: { total: 0, completed: 0, active: 0 },
+    judge: {
+      totalTasksJudged: 0,
+      firstPassCount: 0,
+      firstPassRatePct: null,
+      totalJudgeRounds: 0,
+      avgRounds: null,
+    },
+    durations: { avgTaskSec: null, medianTaskSec: null, sampleCount: 0 },
+    approvals: { total: 0, approved: 0, denied: 0, topReasons: [] },
+    byProject: [],
+    byModel: [],
+  };
+}
+
+function cmdStats(
+  io: CliIO,
+  flags: Record<string, string[]>,
+  home: string,
+): number {
+  const rawDays = flags.days?.at(-1);
+  let days = 30;
+  if (rawDays !== undefined) {
+    if (!/^\d+$/.test(rawDays)) {
+      io.stderr.write(`error: invalid --days "${rawDays}" (expected integer 1..90)\n`);
+      return 1;
+    }
+    const parsedDays = Number.parseInt(rawDays, 10);
+    if (parsedDays < 1 || parsedDays > 90) {
+      io.stderr.write(`error: invalid --days "${rawDays}" (expected integer 1..90)\n`);
+      return 1;
+    }
+    days = parsedDays;
+  }
+
+  let maxTasksPerDay = 0;
+  try {
+    maxTasksPerDay = loadConfig(home).config.runtime.maxTasksPerDay;
+  } catch {
+    // Allow running stats offline even if config.json is absent or incomplete.
+  }
+
+  const nowDate = new Date();
+  const nowSec = Math.floor(nowDate.getTime() / 1000);
+  const startOfDaySec = Math.floor(
+    new Date(nowDate.getFullYear(), nowDate.getMonth(), nowDate.getDate()).getTime() / 1000,
+  );
+  const dbPath = path.join(home, "hub.db");
+
+  let snapshot: AnalyticsSnapshot;
+  let startedToday = 0;
+  if (existsSync(dbPath)) {
+    const db = openDatabase(dbPath);
+    try {
+      snapshot = getAnalyticsSnapshot(db, { days, now: nowSec });
+      startedToday = countTasksStartedSince(db, startOfDaySec);
+    } finally {
+      db.close();
+    }
+  } else {
+    snapshot = emptyAnalyticsSnapshot(days, nowSec);
+  }
+
+  if (flags.json !== undefined) {
+    printJson(io.stdout, {
+      ...snapshot,
+      dailyBudget: { startedToday, maxTasksPerDay },
+    });
+    return 0;
+  }
+
+  const { totals, judge, durations, byProject, byModel } = snapshot;
+  io.stdout.write(`Herald stats (last ${days}d):\n`);
+  io.stdout.write(
+    `  tasks: done=${totals.done}  failed=${totals.failed}  blocked=${totals.blocked}  prs=${totals.prCount}\n`,
+  );
+  const judgeLine =
+    judge.firstPassRatePct !== null
+      ? `${judge.firstPassRatePct}% (${judge.firstPassCount}/${judge.totalTasksJudged})`
+      : "n/a";
+  io.stdout.write(`  judge first-pass: ${judgeLine}\n`);
+  io.stdout.write(
+    `  duration: avg=${formatStatsDuration(durations.avgTaskSec)}  median=${formatStatsDuration(durations.medianTaskSec)}\n`,
+  );
+  io.stdout.write(
+    `  daily budget: ${startedToday} started today${maxTasksPerDay > 0 ? ` / ${maxTasksPerDay} max` : " (unlimited)"}\n`,
+  );
+  if (byProject.length > 0) {
+    io.stdout.write("  by project:\n");
+    for (const row of byProject.slice(0, 10)) {
+      io.stdout.write(
+        `    ${row.projectSlug}: done=${row.done} failed=${row.failed} blocked=${row.blocked} prs=${row.prCount} avg=${formatStatsDuration(row.avgDurationSec)}\n`,
+      );
+    }
+  }
+  if (byModel.length > 0) {
+    io.stdout.write("  by model:\n");
+    for (const row of byModel.slice(0, 10)) {
+      io.stdout.write(
+        `    ${row.model}: attempts=${row.attempts} ok=${row.okCount} fail=${row.failCount} avg=${formatStatsDuration(row.avgDurationSec)}\n`,
+      );
+    }
+  }
+  return 0;
+}
+
+// ---------------------------------------------------------------------------
+// webhooks
+// ---------------------------------------------------------------------------
+
+async function cmdWebhooks(
+  io: CliIO,
+  flags: Record<string, string[]>,
+  positionals: string[],
+  home: string,
+): Promise<number> {
+  const sub = positionals[1];
+  if (sub !== "test") {
+    io.stderr.write(`error: unknown webhooks subcommand "${sub ?? ""}" (expected test)\n`);
+    return 1;
+  }
+  const { config } = loadConfig(home);
+  const envSecrets = loadSecrets(home);
+  const slackWebhookUrl =
+    config.notifications.slackWebhookUrl ?? (envSecrets.SLACK_WEBHOOK_URL?.trim() || undefined);
+  const discordWebhookUrl =
+    config.notifications.discordWebhookUrl ?? (envSecrets.DISCORD_WEBHOOK_URL?.trim() || undefined);
+  const doFetch = io.fetch ?? fetch;
+  const notifier = new WebhookNotifier({
+    slackWebhookUrl,
+    discordWebhookUrl,
+    events: config.notifications.webhookEvents,
+    secrets: loadRedactionSecrets(home),
+    fetchImpl: (input, init) => doFetch(input, init),
+  });
+  if (!notifier.enabled) {
+    if (flags.json !== undefined) {
+      printJson(io.stdout, { ok: false, error: "no_webhooks_configured" });
+    } else {
+      io.stderr.write(
+        "error: no Slack or Discord webhooks configured (set SLACK_WEBHOOK_URL or DISCORD_WEBHOOK_URL in ~/.herald/.env or notifications.slackWebhookUrl/discordWebhookUrl in config.json)\n",
+      );
+    }
+    return 1;
+  }
+  const result = await notifier.sendTest();
+  if (flags.json !== undefined) {
+    printJson(io.stdout, result);
+    return result.ok ? 0 : 1;
+  }
+  if (!result.ok) {
+    io.stderr.write(`error: webhook test failed: ${result.error}\n`);
+    return 1;
+  }
+  io.stdout.write(`sent test webhook to: ${result.sent.join(", ")}\n`);
+  return 0;
 }
 
 // ---------------------------------------------------------------------------

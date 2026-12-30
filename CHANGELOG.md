@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.0] — 2026-12-30
+
+Add CLI parity for `permissions set-sandbox`, offline `stats`, and `webhooks test`, verify OS sandbox binary availability in `herald doctor`, and add Web UI webhook event-filter toggles.
+
+### Added
+
+- **CLI parity (`src/cli.ts`, `test/cli.test.ts`)**: add `herald permissions set-sandbox <off|os> [--project <slug>]` (plus `sandbox:` line in `permissions list`), offline `herald stats [--days <1..90>] [--json]` reading `hub.db` directly, and `herald webhooks test [--json]`.
+- **Doctor OS-sandbox check (`src/acp/sandbox.ts`, `src/doctor.ts`, `test/doctor.test.ts`)**: export `detectOsSandboxBackend()` and check `sandbox-exec` / `bwrap` availability inside `checkGuardrails` whenever `sandbox: "os"` is enabled globally or per project (keeps total check count at 20).
+- **Web UI webhook event-filter toggles (`src/channels/ws-api.ts`, `src/daemon-api.ts`, `src/demo.ts`, `src/channels/web-ui/{markup.ts,script-studio.ts}`)**: validate and persist `webhookEvents` via `PATCH /api/config` and expose toggle buttons (`done`, `failed`, `blocked`, `approval`, `wave`) in the **Slack & Discord webhooks** card.
+
 ## [0.12.0] — 2026-12-30
 
 Add per-project and per-model operational analytics tables, `/sandbox` and `/budget` TUI slash commands, and one-click clipboard copy on the Web UI update badge including `herald service install`.

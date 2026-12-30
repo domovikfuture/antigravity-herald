@@ -277,6 +277,16 @@ export const WEB_UI_SCRIPT_STUDIO = String.raw`
           discordBadge.textContent = dOn ? "Discord: on" : "Discord: off";
           discordBadge.className = "badge badge-mono" + (dOn ? " badge-ok" : "");
         }
+        var whEvents = (cfg.notifications && Array.isArray(cfg.notifications.webhookEvents))
+          ? cfg.notifications.webhookEvents
+          : ["done", "failed", "blocked", "approval", "wave"];
+        var whBtns = document.querySelectorAll("[data-webhook-event]");
+        for (var whi = 0; whi < whBtns.length; whi += 1) {
+          var evKind = whBtns[whi].getAttribute("data-webhook-event");
+          var evOn = whEvents.indexOf(evKind) !== -1;
+          whBtns[whi].classList.toggle("active", evOn);
+          whBtns[whi].setAttribute("aria-pressed", evOn ? "true" : "false");
+        }
         var wtRetEl = byId("setting-wt-retention");
         if (wtRetEl) {
           var wtRetVal = cfg.runtime && typeof cfg.runtime.worktreeRetentionHours === "number" ? cfg.runtime.worktreeRetentionHours : 48;
@@ -1815,6 +1825,38 @@ export const WEB_UI_SCRIPT_STUDIO = String.raw`
                 toast("OS sandbox set to " + sandbox + ".", "ok");
               })
               .catch(function () { toast("Failed to update OS sandbox.", "error"); });
+          });
+        }
+
+        var whSeg = byId("webhook-events-seg");
+        if (whSeg) {
+          var ALL_WH_EVENTS = ["done", "failed", "blocked", "approval", "wave"];
+          whSeg.addEventListener("click", function (e) {
+            var btn = e.target.closest("[data-webhook-event]");
+            if (!btn) return;
+            var ev = btn.getAttribute("data-webhook-event");
+            var cfgNow = state.configData || {};
+            var curEvents = (cfgNow.notifications && Array.isArray(cfgNow.notifications.webhookEvents))
+              ? cfgNow.notifications.webhookEvents.slice()
+              : ALL_WH_EVENTS.slice();
+            var exists = curEvents.indexOf(ev) !== -1;
+            var nextEvents = ALL_WH_EVENTS.filter(function (k) {
+              if (k === ev) return !exists;
+              return curEvents.indexOf(k) !== -1;
+            });
+            apiFetch("/api/config", {
+              method: "PATCH",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({ webhookEvents: nextEvents })
+            })
+              .then(function (r) { return r.json().then(function (b) { return { ok: r.ok, body: b }; }); })
+              .then(function (res) {
+                if (!res.ok || !res.body.ok) { toast((res.body && res.body.error) || "Could not update webhook events.", "error"); return; }
+                state.configData = res.body.config;
+                renderSettingsView();
+                toast("Webhook events updated.", "ok");
+              })
+              .catch(function () { toast("Failed to update webhook events.", "error"); });
           });
         }
 

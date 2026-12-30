@@ -309,6 +309,13 @@ export async function startDemoServer(opts?: { port?: number }): Promise<DemoSer
   let guardrailsMode = cfg.guardrails.mode;
   let guardrailsSandbox = cfg.guardrails.sandbox;
   let desktopNotifications = true;
+  let webhookEvents: Array<"done" | "failed" | "blocked" | "approval" | "wave"> = [
+    "done",
+    "failed",
+    "blocked",
+    "approval",
+    "wave",
+  ];
   let maxInProgress = 2;
   let maxTasksPerDay = 0;
   let quotaFloorPct = 15;
@@ -323,7 +330,7 @@ export async function startDemoServer(opts?: { port?: number }): Promise<DemoSer
       desktop: desktopNotifications,
       slackConfigured: false,
       discordConfigured: false,
-      webhookEvents: ["done", "failed", "blocked", "approval", "wave"],
+      webhookEvents: [...webhookEvents],
     },
     models: { ...cfg.models },
     availableModels: ["demo-fast", "demo-coder", "demo-architect", "demo-reviewer"],
@@ -489,6 +496,7 @@ export async function startDemoServer(opts?: { port?: number }): Promise<DemoSer
       if (patch.quotaFloorPct !== undefined) quotaFloorPct = patch.quotaFloorPct;
       if (patch.worktreeRetentionHours !== undefined) worktreeRetentionHours = patch.worktreeRetentionHours;
       if (patch.desktopNotifications !== undefined) desktopNotifications = patch.desktopNotifications;
+      if (patch.webhookEvents !== undefined) webhookEvents = [...patch.webhookEvents];
       return {
         ok: true,
         config: makeConfigSnap(),

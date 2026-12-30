@@ -1631,3 +1631,62 @@ describe("defaultQuickCheck", () => {
     expect(() => readFileSync(join(dir, "does-not-exist.db"))).toThrow();
   });
 });
+
+describe("guardrails OS sandbox check (v0.13.0)", () => {
+  const mockSystemdRunning: SystemdServiceState = {
+    state: "running",
+    installed: true,
+    loaded: true,
+    running: true,
+    pid: 4321,
+    enabled: true,
+    activeState: "active",
+    unit: "herald.test.service",
+    unitPath: "/home/someone/.config/systemd/user/herald.test.service",
+    isEnabled: { code: 0, stdout: "enabled\n", stderr: "" },
+    isActive: { code: 0, stdout: "active\n", stderr: "" },
+  };
+
+  test("reports sandbox os (sandbox-exec) when enabled on macOS and keeps total check count at 20", async () => {
+    const home = makeHome({ guardrails: { mode: "workspace", sandbox: "os" } });
+    const result = await runDoctor(baseOptions(home, { platform: "darwin" }));
+    expect(result.checks.length).toBe(20);
+    const check = byId(result, "guardrails");
+    expect(check.status).toBe("ok");
+    expect(check.summary).toContain("sandbox os (sandbox-exec)");
+  });
+
+  test("warns with fix hint on Linux when sandbox is os and bwrap is missing", async () => {
+    const home = makeHome({ guardrails: { mode: "workspace", sandbox: "os" } });
+    const result = await runDoctor(
+      baseOptions(home, {
+        platform: "linux",
+        env: { PATH: "/nonexistent-bin-dir" },
+        readSystemdState: async () => mockSystemdRunning,
+      }),
+    );
+    expect(result.checks.length).toBe(20);
+    const check = byId(result, "guardrails");
+    expect(check.status).toBe("warn");
+    expect(check.summary).toContain("OS sandbox enabled but unavailable");
+    expect(check.fix).toContain("bwrap");
+  });
+
+  test("reports sandbox os (bwrap) on Linux when bwrap exists on PATH", async () => {
+    const binDir = mkdtempSync(join(tmpdir(), "herald-bwrap-bin-"));
+    tempDirs.push(binDir);
+    writeFileSync(join(binDir, "bwrap"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    const home = makeHome({ guardrails: { mode: "workspace", sandbox: "os" } });
+    const result = await runDoctor(
+      baseOptions(home, {
+        platform: "linux",
+        env: { PATH: binDir },
+        readSystemdState: async () => mockSystemdRunning,
+      }),
+    );
+    expect(result.checks.length).toBe(20);
+    const check = byId(result, "guardrails");
+    expect(check.status).toBe("ok");
+    expect(check.summary).toContain("sandbox os (bwrap)");
+  });
+});

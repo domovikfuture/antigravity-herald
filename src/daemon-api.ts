@@ -275,6 +275,14 @@ export function buildDaemonWsApi(deps: BuildDaemonWsApiDeps): WsApiDeps {
           notifications.desktop = patch.desktopNotifications;
           root.notifications = notifications;
         }
+        if (patch.webhookEvents !== undefined) {
+          const notifications =
+            root.notifications !== null && typeof root.notifications === "object" && !Array.isArray(root.notifications)
+              ? { ...(root.notifications as Record<string, unknown>) }
+              : {};
+          notifications.webhookEvents = [...patch.webhookEvents];
+          root.notifications = notifications;
+        }
         if (patch.guardrailsMode !== undefined) {
           const container = rawGuardrailsContainer(root, patch.projectSlug);
           container.mode = patch.guardrailsMode;

@@ -170,6 +170,41 @@ export function buildBwrapArgs(
   return args;
 }
 
+export interface OsSandboxAvailability {
+  available: boolean;
+  backend: "sandbox-exec" | "bwrap" | "none";
+  detail: string;
+}
+
+/** Detects whether an OS-level sandbox binary is available for the target platform. */
+export function detectOsSandboxBackend(opts?: {
+  platform?: NodeJS.Platform;
+  sandboxExecPath?: string;
+  bwrapPath?: string;
+  whichFn?: (bin: string) => string | null;
+}): OsSandboxAvailability {
+  const platform = opts?.platform ?? process.platform;
+  if (platform === "darwin") {
+    const sandboxExec = opts?.sandboxExecPath ?? "/usr/bin/sandbox-exec";
+    if (existsSync(sandboxExec)) {
+      return { available: true, backend: "sandbox-exec", detail: sandboxExec };
+    }
+    return { available: false, backend: "none", detail: `${sandboxExec} not found` };
+  }
+  if (platform === "linux") {
+    if (opts?.bwrapPath !== undefined && existsSync(opts.bwrapPath)) {
+      return { available: true, backend: "bwrap", detail: opts.bwrapPath };
+    }
+    const resolve = opts?.whichFn ?? ((bin: string) => Bun.which(bin));
+    const bwrap = resolve("bwrap");
+    if (bwrap && existsSync(bwrap)) {
+      return { available: true, backend: "bwrap", detail: bwrap };
+    }
+    return { available: false, backend: "none", detail: "bwrap (bubblewrap) not found in PATH" };
+  }
+  return { available: false, backend: "none", detail: `unsupported platform ${platform}` };
+}
+
 /**
  * Wraps `command` with the platform OS-level sandbox when `cfg.mode === "os"`.
  * Gracefully falls back (with a redacted-safe warning) when the platform lacks

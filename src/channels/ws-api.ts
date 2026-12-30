@@ -13,6 +13,7 @@ import {
   GUARDRAILS_MODES,
   PROJECT_PR_MODES,
   SANDBOX_MODES,
+  WEBHOOK_EVENT_KINDS,
   type AppConfig,
   type GuardrailsMode,
   type McpPermissionDecision,
@@ -93,6 +94,7 @@ export interface ConfigPatchInput {
   worktreeRetentionHours?: number;
   workerFallback?: string[];
   desktopNotifications?: boolean;
+  webhookEvents?: WebhookEventKind[];
   guardrailsMode?: GuardrailsMode;
   guardrailsSandbox?: SandboxMode;
   projectSlug?: string;
@@ -575,6 +577,18 @@ export async function handleExtendedApiRoute(ctx: ExtendedApiContext): Promise<R
           return json(400, { error: "invalid_desktop_notifications" });
         }
         patch.desktopNotifications = raw.desktopNotifications;
+      }
+      if (raw.webhookEvents !== undefined) {
+        if (
+          !Array.isArray(raw.webhookEvents) ||
+          !raw.webhookEvents.every(
+            (item): item is WebhookEventKind =>
+              typeof item === "string" && (WEBHOOK_EVENT_KINDS as readonly string[]).includes(item),
+          )
+        ) {
+          return json(400, { error: "invalid_webhook_events" });
+        }
+        patch.webhookEvents = [...new Set(raw.webhookEvents)];
       }
       if (raw.guardrailsMode !== undefined) {
         if (typeof raw.guardrailsMode !== "string" || !(GUARDRAILS_MODES as readonly string[]).includes(raw.guardrailsMode)) {

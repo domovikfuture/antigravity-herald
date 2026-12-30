@@ -28,6 +28,7 @@ import {
 import { compareSemver, resolveNode24BinDir } from "./acp/env";
 import { formatMcpVarStatus, mergeMcpServers } from "./acp/mcp";
 import { AgyAcpRunner, extractAvailableModelIds, type AgyAcpRunnerOptions } from "./acp/runner";
+import { detectOsSandboxBackend } from "./acp/sandbox";
 
 export { extractAvailableModelIds };
 import { isStaleCellarPath } from "./service/command";
@@ -1214,11 +1215,11 @@ export function migrateLegacyForcePushGuardrails(configPath: string): boolean {
   return true;
 }
 
-function checkGuardrails(config: ReturnType<typeof loadConfig> | null): DoctorCheck {
+function checkGuardrails(opts: DoctorOptions, config: ReturnType<typeof loadConfig> | null): DoctorCheck {
   if (config === null) {
     return { id: "guardrails", label: "guardrails", status: "skip", summary: "skipped: config.json invalid" };
   }
-  const { mode, denyPatterns, requireApprovalPatterns } = config.config.guardrails;
+  const { mode, sandbox, denyPatterns, requireApprovalPatterns } = config.config.guardrails;
   if (denyPatterns.includes(LEGACY_FORCE_PUSH_DENY_PATTERN)) {
     return {
       id: "guardrails",
@@ -1234,6 +1235,31 @@ function checkGuardrails(config: ReturnType<typeof loadConfig> | null): DoctorCh
     defaultBranchDenied && featureAskGated
       ? "main/master force-push denied, feature-branch force-push requires human approval"
       : `${denyPatterns.length} deny pattern(s), ${requireApprovalPatterns.length} approval pattern(s)`;
+
+  const osSandboxRequested =
+    sandbox === "os" || config.config.projects.some((project) => project.guardrails?.sandbox === "os");
+  if (osSandboxRequested) {
+    const avail = detectOsSandboxBackend({
+      platform: (opts.platform ?? process.platform) as NodeJS.Platform,
+      whichFn: (bin) => locateOnPath(bin, opts.env),
+    });
+    if (!avail.available) {
+      return {
+        id: "guardrails",
+        label: "guardrails",
+        status: "warn",
+        summary: `mode ${mode}; OS sandbox enabled but unavailable (${avail.detail})`,
+        fix: "Install bubblewrap (bwrap) on Linux or run `herald permissions set-sandbox off` to disable OS sandboxing.",
+      };
+    }
+    return {
+      id: "guardrails",
+      label: "guardrails",
+      status: "ok",
+      summary: `mode ${mode}; ${policyNote}; sandbox os (${avail.backend})`,
+    };
+  }
+
   return {
     id: "guardrails",
     label: "guardrails",
@@ -1809,7 +1835,7 @@ export async function runDoctor(opts: DoctorOptions): Promise<DoctorResult> {
     }),
   );
   add(await guarded("config", "config.json", () => checkConfig(opts).check));
-  add(await guarded("guardrails", "guardrails", () => checkGuardrails(config)));
+  add(await guarded("guardrails", "guardrails", () => checkGuardrails(opts, config)));
   add(await guarded("projects", "projects", () => checkProjects(config)));
   add(await guarded("macos-tcc", "macOS folder access", () => checkMacosTcc(opts, config)));
   add(await guarded("cron", "cron jobs", () => checkCronJobs(config)));

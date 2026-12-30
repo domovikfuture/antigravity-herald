@@ -4405,3 +4405,142 @@ describe("voice command", () => {
     expect(nonTtyIo.out()).toContain("voice.recordCommand");
   });
 });
+
+describe("v0.13.0 CLI parity: permissions set-sandbox, stats, webhooks test", () => {
+  test("permissions set-sandbox updates global & project scope, validates values, and refuses worker role", async () => {
+    const home = makeTempDir("herald-cli-sandbox-");
+    writeConfig(home, { projects: [{ slug: "alpha", paths: [home] }] });
+
+    const setGlobal = makeIO();
+    expect(await runCli(["--home", home, "permissions", "set-sandbox", "os"], setGlobal)).toBe(0);
+    expect(setGlobal.out()).toContain('set guardrails sandbox to "os"');
+
+    const listGlobal = makeIO();
+    expect(await runCli(["--home", home, "permissions", "list"], listGlobal)).toBe(0);
+    expect(listGlobal.out()).toContain("sandbox: os");
+
+    const setProject = makeIO();
+    expect(await runCli(["--home", home, "permissions", "set-sandbox", "off", "--project", "alpha"], setProject)).toBe(0);
+    expect(setProject.out()).toContain("(project=alpha)");
+
+    const listProjectJson = makeIO();
+    expect(await runCli(["--home", home, "permissions", "list", "--project", "alpha", "--json"], listProjectJson)).toBe(0);
+    const parsed = JSON.parse(listProjectJson.out()) as { guardrails: { sandbox: string } };
+    // Monotonic merge: global "os" cannot be weakened by project "off"
+    expect(parsed.guardrails.sandbox).toBe("os");
+
+    const invalid = makeIO();
+    expect(await runCli(["--home", home, "permissions", "set-sandbox", "bogus"], invalid)).toBe(1);
+    expect(invalid.err()).toContain("invalid sandbox");
+
+    const workerRefused = makeIO({ env: { HERALD_ROLE: "worker" } });
+    expect(await runCli(["--home", home, "permissions", "set-sandbox", "off"], workerRefused)).toBe(1);
+    expect(workerRefused.err()).toContain("reserved for the hub session");
+  });
+
+  test("stats prints operational analytics offline (human & --json) and validates --days", async () => {
+    const home = makeTempDir("herald-cli-stats-");
+    writeConfig(home, {
+      projects: [{ slug: "web", paths: [home] }],
+      runtime: { maxTasksPerDay: 5 },
+    });
+
+    // Empty db path still succeeds cleanly
+    const emptyIo = makeIO();
+    expect(await runCli(["--home", home, "stats", "--days", "7"], emptyIo)).toBe(0);
+    expect(emptyIo.out()).toContain("Herald stats (last 7d):");
+    expect(emptyIo.out()).toContain("0 started today / 5 max");
+
+    // Seed tasks directly into hub.db
+    const db = openDatabase(join(home, "hub.db"));
+    try {
+      const nowSec = Math.floor(Date.now() / 1000);
+      const t1 = createTask(db, { title: "Ship feature", projectSlug: "web", workflow: "single-pass" }, nowSec - 120);
+      startTask(db, t1.id, { workspacePath: home, branchName: "feat/a" }, nowSec - 100);
+      db.query("UPDATE tasks SET status = 'done', completed_at = ?, updated_at = ? WHERE id = ?").run(
+        nowSec - 40,
+        nowSec - 40,
+        t1.id,
+      );
+      const t2 = createTask(db, { title: "Fix lint", projectSlug: "web", workflow: "single-pass" }, nowSec - 60);
+      startTask(db, t2.id, { workspacePath: home, branchName: "feat/b" }, nowSec - 50);
+      failTask(db, t2.id, "lint failed", nowSec - 10);
+    } finally {
+      db.close();
+    }
+
+    const jsonIo = makeIO();
+    expect(await runCli(["--home", home, "stats", "--days", "14", "--json"], jsonIo)).toBe(0);
+    const data = JSON.parse(jsonIo.out()) as {
+      days: number;
+      totals: { done: number; failed: number };
+      dailyBudget: { startedToday: number; maxTasksPerDay: number };
+      byProject: Array<{ projectSlug: string; done: number }>;
+    };
+    expect(data.days).toBe(14);
+    expect(data.totals.done).toBe(1);
+    expect(data.totals.failed).toBe(1);
+    expect(data.dailyBudget.startedToday).toBe(2);
+    expect(data.dailyBudget.maxTasksPerDay).toBe(5);
+    expect(data.byProject[0]?.projectSlug).toBe("web");
+
+    const textIo = makeIO();
+    expect(await runCli(["--home", home, "stats", "--days", "14"], textIo)).toBe(0);
+    expect(textIo.out()).toContain("done=1");
+    expect(textIo.out()).toContain("by project:");
+    expect(textIo.out()).toContain("web:");
+
+    const badLow = makeIO();
+    expect(await runCli(["--home", home, "stats", "--days", "0"], badLow)).toBe(1);
+    expect(badLow.err()).toContain("invalid --days");
+
+    const badHigh = makeIO();
+    expect(await runCli(["--home", home, "stats", "--days", "91"], badHigh)).toBe(1);
+    expect(badHigh.err()).toContain("invalid --days");
+  });
+
+  test("webhooks test errors when unconfigured and delivers to local Slack webhook endpoint", async () => {
+    const home = makeTempDir("herald-cli-webhooks-");
+    writeConfig(home, { projects: [{ slug: "demo", paths: [home] }] });
+
+    const uncfgIo = makeIO();
+    expect(await runCli(["--home", home, "webhooks", "test"], uncfgIo)).toBe(1);
+    expect(uncfgIo.err()).toContain("no Slack or Discord webhooks configured");
+
+    const uncfgJson = makeIO();
+    expect(await runCli(["--home", home, "webhooks", "test", "--json"], uncfgJson)).toBe(1);
+    expect(JSON.parse(uncfgJson.out())).toEqual({ ok: false, error: "no_webhooks_configured" });
+
+    let received = 0;
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch() {
+        received += 1;
+        return new Response("ok", { status: 200 });
+      },
+    });
+    try {
+      const hookUrl = `http://127.0.0.1:${server.port}/slack`;
+      writeConfig(home, {
+        projects: [{ slug: "demo", paths: [home] }],
+        notifications: { slackWebhookUrl: hookUrl },
+      });
+      const okIo = makeIO();
+      expect(await runCli(["--home", home, "webhooks", "test", "--json"], okIo)).toBe(0);
+      expect(JSON.parse(okIo.out())).toEqual({ ok: true, sent: ["slack"] });
+      expect(received).toBe(1);
+
+      const textIo = makeIO();
+      expect(await runCli(["--home", home, "webhooks", "test"], textIo)).toBe(0);
+      expect(textIo.out()).toContain("sent test webhook to: slack");
+      expect(received).toBe(2);
+    } finally {
+      server.stop(true);
+    }
+
+    const badSub = makeIO();
+    expect(await runCli(["--home", home, "webhooks", "bogus"], badSub)).toBe(1);
+    expect(badSub.err()).toContain('unknown webhooks subcommand "bogus"');
+  });
+});
