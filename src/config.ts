@@ -93,6 +93,7 @@ const modelsSchema = z
 const runtimeSchema = z
   .object({
     maxInProgress: positiveIntSchema.default(1),
+    maxTasksPerDay: z.number().int().min(0).max(1000).default(0),
     quotaFloorPct: z.number().int().min(0).max(95).default(0),
     acpIdleTimeoutSec: positiveIntSchema.default(900),
     taskTimeoutSec: positiveIntSchema.default(3600),

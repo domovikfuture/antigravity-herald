@@ -242,6 +242,41 @@ export const WEB_UI_SCRIPT_STUDIO = String.raw`
           var floorVal = cfg.runtime && typeof cfg.runtime.quotaFloorPct === "number" ? cfg.runtime.quotaFloorPct : 0;
           quotaFloorEl.value = String(floorVal);
         }
+        var maxDayEl = byId("setting-max-tasks-day");
+        if (maxDayEl) {
+          var maxDayVal = cfg.runtime && typeof cfg.runtime.maxTasksPerDay === "number" ? cfg.runtime.maxTasksPerDay : 0;
+          maxDayEl.value = String(maxDayVal);
+        }
+        var todayHintEl = byId("setting-tasks-today-hint");
+        if (todayHintEl) {
+          var startedToday = cfg.runtime && typeof cfg.runtime.tasksStartedToday === "number" ? cfg.runtime.tasksStartedToday : 0;
+          var budget = cfg.runtime && typeof cfg.runtime.maxTasksPerDay === "number" ? cfg.runtime.maxTasksPerDay : 0;
+          todayHintEl.textContent = budget > 0
+            ? startedToday + " / " + budget + " started today (0 = unlimited)."
+            : startedToday + " started today (0 = unlimited).";
+        }
+        var sbMode = (cfg.guardrails && cfg.guardrails.sandbox) || "off";
+        var sbBadge = byId("guardrails-sandbox-badge");
+        if (sbBadge) {
+          sbBadge.textContent = sbMode;
+          sbBadge.className = "badge badge-mono" + (sbMode === "os" ? " badge-ok" : "");
+        }
+        var sbBtns = document.querySelectorAll("[data-guard-sandbox]");
+        for (var sbi = 0; sbi < sbBtns.length; sbi += 1) {
+          sbBtns[sbi].classList.toggle("active", sbBtns[sbi].getAttribute("data-guard-sandbox") === sbMode);
+        }
+        var slackBadge = byId("webhook-slack-badge");
+        if (slackBadge) {
+          var sOn = Boolean(cfg.notifications && cfg.notifications.slackConfigured);
+          slackBadge.textContent = sOn ? "Slack: on" : "Slack: off";
+          slackBadge.className = "badge badge-mono" + (sOn ? " badge-ok" : "");
+        }
+        var discordBadge = byId("webhook-discord-badge");
+        if (discordBadge) {
+          var dOn = Boolean(cfg.notifications && cfg.notifications.discordConfigured);
+          discordBadge.textContent = dOn ? "Discord: on" : "Discord: off";
+          discordBadge.className = "badge badge-mono" + (dOn ? " badge-ok" : "");
+        }
         var wtRetEl = byId("setting-wt-retention");
         if (wtRetEl) {
           var wtRetVal = cfg.runtime && typeof cfg.runtime.worktreeRetentionHours === "number" ? cfg.runtime.worktreeRetentionHours : 48;
@@ -1680,6 +1715,9 @@ export const WEB_UI_SCRIPT_STUDIO = String.raw`
           var floorEl = byId("setting-quota-floor");
           var rawFloor = floorEl ? Number(floorEl.value) : 0;
           var quotaFloorPct = isFinite(rawFloor) ? Math.max(0, Math.min(95, Math.round(rawFloor))) : 0;
+          var maxDayEl = byId("setting-max-tasks-day");
+          var rawMaxDay = maxDayEl ? Number(maxDayEl.value) : 0;
+          var maxTasksPerDay = isFinite(rawMaxDay) ? Math.max(0, Math.min(1000, Math.round(rawMaxDay))) : 0;
           var wtRetEl = byId("setting-wt-retention");
           var rawWtRet = wtRetEl ? Number(wtRetEl.value) : 48;
           var worktreeRetentionHours = isFinite(rawWtRet) ? Math.max(0, Math.min(8760, Math.round(rawWtRet))) : 48;
@@ -1688,7 +1726,7 @@ export const WEB_UI_SCRIPT_STUDIO = String.raw`
           apiFetch("/api/config", {
             method: "PATCH",
             headers: { "content-type": "application/json" },
-            body: JSON.stringify({ executionMode: executionMode, maxInProgress: maxInProgress, quotaFloorPct: quotaFloorPct, worktreeRetentionHours: worktreeRetentionHours, desktopNotifications: desktopNotifications, models: models })
+            body: JSON.stringify({ executionMode: executionMode, maxInProgress: maxInProgress, maxTasksPerDay: maxTasksPerDay, quotaFloorPct: quotaFloorPct, worktreeRetentionHours: worktreeRetentionHours, desktopNotifications: desktopNotifications, models: models })
           })
             .then(function (r) { return r.json().then(function (b) { return { ok: r.ok, body: b }; }); })
             .then(function (res) {
@@ -1719,6 +1757,43 @@ export const WEB_UI_SCRIPT_STUDIO = String.raw`
             })
             .catch(function () { toast("Failed to update permission mode.", "error"); });
         });
+
+        var sbSeg = byId("guardrails-sandbox-seg");
+        if (sbSeg) {
+          sbSeg.addEventListener("click", function (e) {
+            var btn = e.target.closest("[data-guard-sandbox]");
+            if (!btn) return;
+            var sandbox = btn.getAttribute("data-guard-sandbox");
+            apiFetch("/api/config", {
+              method: "PATCH",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({ guardrailsSandbox: sandbox })
+            })
+              .then(function (r) { return r.json().then(function (b) { return { ok: r.ok, body: b }; }); })
+              .then(function (res) {
+                if (!res.ok || !res.body.ok) { toast((res.body && res.body.error) || "Could not switch OS sandbox.", "error"); return; }
+                state.configData = res.body.config;
+                renderSettingsView();
+                toast("OS sandbox set to " + sandbox + ".", "ok");
+              })
+              .catch(function () { toast("Failed to update OS sandbox.", "error"); });
+          });
+        }
+
+        var testWhBtn = byId("test-webhooks-btn");
+        if (testWhBtn) {
+          testWhBtn.addEventListener("click", function () {
+            testWhBtn.disabled = true;
+            apiFetch("/api/notifications/test", { method: "POST" })
+              .then(function (r) { return r.json().then(function (b) { return { ok: r.ok, body: b }; }); })
+              .then(function (res) {
+                if (!res.ok || !res.body.ok) { toast((res.body && res.body.error) || "Webhook test failed.", "warn"); return; }
+                toast("Test webhook sent (" + (res.body.sent || []).join(", ") + ").", "ok");
+              })
+              .catch(function () { toast("Failed to send test webhook.", "error"); })
+              .finally(function () { testWhBtn.disabled = false; });
+          });
+        }
 
         byId("add-path-form").addEventListener("submit", function (e) {
           e.preventDefault();

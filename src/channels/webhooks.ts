@@ -185,6 +185,57 @@ export class WebhookNotifier {
     await Promise.allSettled(tasks);
   }
 
+  /** Sends a test message to every configured webhook regardless of `webhookEvents` filtering. */
+  async sendTest(
+    projectSlug?: string,
+  ): Promise<{ ok: true; sent: Array<"slack" | "discord"> } | { ok: false; error: string }> {
+    if (!this.enabled) {
+      return { ok: false, error: "No Slack or Discord webhook URL configured." };
+    }
+    const event: WebhookNotificationEvent = {
+      kind: "done",
+      title: "Herald webhook test",
+      body: "Test notification sent from Herald Settings.",
+      ...(projectSlug ? { projectSlug } : {}),
+    };
+    const sent: Array<"slack" | "discord"> = [];
+    const errors: string[] = [];
+    const attempt = async (target: "slack" | "discord", url: string, payload: Record<string, unknown>) => {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+      try {
+        const res = await this.fetchImpl(url, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(payload),
+          signal: controller.signal,
+        });
+        if (res.ok) {
+          sent.push(target);
+        } else {
+          errors.push(`${target} returned HTTP ${res.status}`);
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        errors.push(redactSecrets(`${target} error: ${msg}`, this.secrets));
+      } finally {
+        clearTimeout(timer);
+      }
+    };
+    const jobs: Promise<void>[] = [];
+    if (this.slackWebhookUrl) {
+      jobs.push(attempt("slack", this.slackWebhookUrl, formatSlackWebhookPayload(event, this.secrets)));
+    }
+    if (this.discordWebhookUrl) {
+      jobs.push(attempt("discord", this.discordWebhookUrl, formatDiscordWebhookPayload(event, this.secrets)));
+    }
+    await Promise.allSettled(jobs);
+    if (sent.length === 0) {
+      return { ok: false, error: errors.join("; ") || "Webhook delivery failed." };
+    }
+    return { ok: true, sent };
+  }
+
   private async postJson(
     target: "slack" | "discord",
     url: string,

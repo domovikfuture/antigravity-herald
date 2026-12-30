@@ -118,6 +118,7 @@ describe("loadConfig", () => {
     expect(config.models.judge).toBe("");
     expect(config.runtime).toEqual({
       maxInProgress: 1,
+      maxTasksPerDay: 0,
       quotaFloorPct: 0,
       acpIdleTimeoutSec: 900,
       taskTimeoutSec: 3600,

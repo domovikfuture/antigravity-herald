@@ -47,6 +47,7 @@ import { loadSkillCatalog } from "./skills/store";
 import { readUsage } from "./skills/usage";
 import { errorMessage } from "./util";
 import { CLI_VERSION } from "./version";
+import { countTasksStartedSince } from "./kanban/state";
 import {
   describeConfigError,
   readDaemonLogs,
@@ -72,6 +73,7 @@ export interface BuildDaemonWsApiDeps {
   reloadConfig: () => ConfigReloadResult;
   reloadCron: () => CronReloadResult;
   runnerFactory?: (model: string | undefined, name: string) => AgentRunner;
+  testWebhooks?: () => Promise<{ ok: true; sent: Array<"slack" | "discord"> } | { ok: false; error: string }>;
 }
 
 function rawGuardrailsContainer(root: Record<string, unknown>, projectSlug?: string): Record<string, unknown> {
@@ -139,18 +141,31 @@ export function buildDaemonWsApi(deps: BuildDaemonWsApiDeps): WsApiDeps {
       }
     }
 
+    const dayStart = new Date();
+    dayStart.setHours(0, 0, 0, 0);
+    const tasksStartedToday = countTasksStartedSince(deps.db, Math.floor(dayStart.getTime() / 1000));
+    const slackConfigured = Boolean(cfg.notifications.slackWebhookUrl ?? secrets.SLACK_WEBHOOK_URL?.trim());
+    const discordConfigured = Boolean(cfg.notifications.discordWebhookUrl ?? secrets.DISCORD_WEBHOOK_URL?.trim());
+
     return {
       profile: cfg.profile,
       version: CLI_VERSION,
       executionMode: cfg.execution.mode,
       runtime: {
         maxInProgress: cfg.runtime.maxInProgress,
+        maxTasksPerDay: cfg.runtime.maxTasksPerDay,
+        tasksStartedToday,
         quotaFloorPct: cfg.runtime.quotaFloorPct,
         worktreeRetentionHours: cfg.runtime.worktreeRetentionHours,
       },
       models: { ...cfg.models },
       availableModels: orchestrator.getAvailableModels?.() ?? [],
-      notifications: { desktop: cfg.notifications.desktop },
+      notifications: {
+        desktop: cfg.notifications.desktop,
+        slackConfigured,
+        discordConfigured,
+        webhookEvents: [...cfg.notifications.webhookEvents],
+      },
       guardrails: {
         ...cfg.guardrails,
         autoAllowSafeTools: [...cfg.guardrails.autoAllowSafeTools],
@@ -216,6 +231,7 @@ export function buildDaemonWsApi(deps: BuildDaemonWsApiDeps): WsApiDeps {
         }
         if (
           patch.maxInProgress !== undefined ||
+          patch.maxTasksPerDay !== undefined ||
           patch.quotaFloorPct !== undefined ||
           patch.worktreeRetentionHours !== undefined
         ) {
@@ -224,6 +240,7 @@ export function buildDaemonWsApi(deps: BuildDaemonWsApiDeps): WsApiDeps {
               ? { ...(root.runtime as Record<string, unknown>) }
               : {};
           if (patch.maxInProgress !== undefined) runtime.maxInProgress = patch.maxInProgress;
+          if (patch.maxTasksPerDay !== undefined) runtime.maxTasksPerDay = patch.maxTasksPerDay;
           if (patch.quotaFloorPct !== undefined) runtime.quotaFloorPct = patch.quotaFloorPct;
           if (patch.worktreeRetentionHours !== undefined) {
             runtime.worktreeRetentionHours = patch.worktreeRetentionHours;
@@ -261,6 +278,10 @@ export function buildDaemonWsApi(deps: BuildDaemonWsApiDeps): WsApiDeps {
         if (patch.guardrailsMode !== undefined) {
           const container = rawGuardrailsContainer(root, patch.projectSlug);
           container.mode = patch.guardrailsMode;
+        }
+        if (patch.guardrailsSandbox !== undefined) {
+          const container = rawGuardrailsContainer(root, patch.projectSlug);
+          container.sandbox = patch.guardrailsSandbox;
         }
         if (patch.models !== undefined) {
           const models =
@@ -1097,6 +1118,7 @@ export function buildDaemonWsApi(deps: BuildDaemonWsApiDeps): WsApiDeps {
       return roots;
     },
     getSecretValues: deps.getSecretValues,
+    testWebhooks: deps.testWebhooks,
     getVoiceStatus: () => getVoiceStatus(deps.getConfig().voice, { homeDir }),
     transcribeVoice: async ({ audioBytes, mimeType, fileName }) => {
       const cfg = deps.getConfig();

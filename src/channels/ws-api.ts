@@ -12,10 +12,13 @@ import {
   ConfigError,
   GUARDRAILS_MODES,
   PROJECT_PR_MODES,
+  SANDBOX_MODES,
   type AppConfig,
   type GuardrailsMode,
   type McpPermissionDecision,
   type ProjectPrMode,
+  type SandboxMode,
+  type WebhookEventKind,
   type WorktreeSetupConfig,
 } from "../config";
 
@@ -38,10 +41,21 @@ export interface ConfigApiSnapshot {
   profile: string;
   version: string;
   executionMode: AppConfig["execution"]["mode"];
-  runtime?: { maxInProgress: number; quotaFloorPct?: number; worktreeRetentionHours?: number };
+  runtime?: {
+    maxInProgress: number;
+    maxTasksPerDay?: number;
+    tasksStartedToday?: number;
+    quotaFloorPct?: number;
+    worktreeRetentionHours?: number;
+  };
   models: AppConfig["models"];
   availableModels: string[];
-  notifications?: { desktop: boolean };
+  notifications?: {
+    desktop: boolean;
+    slackConfigured?: boolean;
+    discordConfigured?: boolean;
+    webhookEvents?: WebhookEventKind[];
+  };
   guardrails: AppConfig["guardrails"];
   projects: Array<{
     slug: string;
@@ -74,11 +88,13 @@ export interface ConfigApiSnapshot {
 export interface ConfigPatchInput {
   executionMode?: AppConfig["execution"]["mode"];
   maxInProgress?: number;
+  maxTasksPerDay?: number;
   quotaFloorPct?: number;
   worktreeRetentionHours?: number;
   workerFallback?: string[];
   desktopNotifications?: boolean;
   guardrailsMode?: GuardrailsMode;
+  guardrailsSandbox?: SandboxMode;
   projectSlug?: string;
   prMode?: ProjectPrMode;
   prCommand?: string | null;
@@ -198,6 +214,7 @@ export interface WsApiDeps {
   >;
   mutatePermissionRule?: (op: "add" | "remove", input: PermissionRuleMutationInput) => { ok: true; config: ConfigApiSnapshot; reload: ConfigReloadResult } | { ok: false; error: string };
   toggleMcpServer?: (name: string, enabled: boolean, projectSlug?: string) => { ok: true; config: ConfigApiSnapshot; reload: ConfigReloadResult } | { ok: false; error: string };
+  testWebhooks?: () => Promise<{ ok: true; sent: Array<"slack" | "discord"> } | { ok: false; error: string }>;
   listCronJobs?: () => CronApiJob[];
   addCronJob?: (input: {
     id: string;
@@ -499,6 +516,17 @@ export async function handleExtendedApiRoute(ctx: ExtendedApiContext): Promise<R
         }
         patch.maxInProgress = raw.maxInProgress;
       }
+      if (raw.maxTasksPerDay !== undefined) {
+        if (
+          typeof raw.maxTasksPerDay !== "number" ||
+          !Number.isInteger(raw.maxTasksPerDay) ||
+          raw.maxTasksPerDay < 0 ||
+          raw.maxTasksPerDay > 1000
+        ) {
+          return json(400, { error: "invalid_max_tasks_per_day" });
+        }
+        patch.maxTasksPerDay = raw.maxTasksPerDay;
+      }
       if (raw.quotaFloorPct !== undefined) {
         if (
           typeof raw.quotaFloorPct !== "number" ||
@@ -553,6 +581,12 @@ export async function handleExtendedApiRoute(ctx: ExtendedApiContext): Promise<R
           return json(400, { error: "invalid_guardrails_mode" });
         }
         patch.guardrailsMode = raw.guardrailsMode as GuardrailsMode;
+      }
+      if (raw.guardrailsSandbox !== undefined) {
+        if (typeof raw.guardrailsSandbox !== "string" || !(SANDBOX_MODES as readonly string[]).includes(raw.guardrailsSandbox)) {
+          return json(400, { error: "invalid_guardrails_sandbox" });
+        }
+        patch.guardrailsSandbox = raw.guardrailsSandbox as SandboxMode;
       }
       if (raw.projectSlug !== undefined) {
         if (typeof raw.projectSlug !== "string") return json(400, { error: "invalid_project_slug" });
@@ -1017,6 +1051,15 @@ export async function handleExtendedApiRoute(ctx: ExtendedApiContext): Promise<R
       lines = Math.max(1, Math.min(1000, Number.parseInt(linesRaw, 10)));
     }
     return json(200, { files: api.getLogs(lines) });
+  }
+
+  // ------------------------------------------------ /api/notifications/test
+  if (pathname === "/api/notifications/test") {
+    if (!isAuthorized(req)) return unauthorized();
+    if (req.method !== "POST") return methodNotAllowed();
+    if (!api?.testWebhooks) return unavailable("notifications");
+    const res = await api.testWebhooks();
+    return json(res.ok ? 200 : 400, res);
   }
 
   return null;

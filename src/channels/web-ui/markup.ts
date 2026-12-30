@@ -256,6 +256,11 @@ export const WEB_UI_MARKUP = `
                   <p class="field-help">Pause new tasks when remaining Gemini quota drops below this % (0 = disabled).</p>
                 </div>
                 <div>
+                  <label class="field-label" for="setting-max-tasks-day">Daily task budget</label>
+                  <input id="setting-max-tasks-day" class="text-input mono" type="number" min="0" max="1000" step="1" value="0" />
+                  <p class="field-help"><span id="setting-tasks-today-hint">0 = unlimited tasks per day.</span></p>
+                </div>
+                <div style="grid-column:1 / -1">
                   <label class="field-label" for="setting-wt-retention">Worktree retention (hours)</label>
                   <input id="setting-wt-retention" class="text-input mono" type="number" min="0" max="8760" step="1" value="48" />
                   <p class="field-help">Auto-prune clean pushed/merged worktrees after done/cancelled (0 = disabled).</p>
@@ -282,6 +287,18 @@ export const WEB_UI_MARKUP = `
                 <button type="button" class="seg-btn" data-guard-mode="strict">strict</button>
               </div>
               <p id="guardrails-mode-desc" class="field-help"></p>
+
+              <div style="margin-top:8px">
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:4px">
+                  <span class="field-label" style="margin:0">OS-level worker sandbox</span>
+                  <span id="guardrails-sandbox-badge" class="badge badge-mono">off</span>
+                </div>
+                <div id="guardrails-sandbox-seg" class="seg-nav" role="group" aria-label="OS sandbox mode">
+                  <button type="button" class="seg-btn" data-guard-sandbox="off">off</button>
+                  <button type="button" class="seg-btn" data-guard-sandbox="os">os (sandbox-exec / bwrap)</button>
+                </div>
+                <p class="field-help">Blocks worker reads of <code>~/.ssh</code>, <code>~/.aws</code>, <code>~/.gnupg</code>, and hub <code>.env</code>; limits writes to the task worktree.</p>
+              </div>
 
               <div>
                 <div class="field-label">Allowed read paths (outside workspace)</div>
@@ -330,6 +347,19 @@ export const WEB_UI_MARKUP = `
               <p class="field-help">Write the prompt in your primary spoken language so auto-detect stays accurate while keeping English terms in Latin script.</p>
             </div>
           </form>
+
+          <!-- Outgoing Webhooks (Slack & Discord) -->
+          <div class="card">
+            <div class="card-head">
+              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                <h2 class="card-title">Slack &amp; Discord webhooks</h2>
+                <span id="webhook-slack-badge" class="badge badge-mono">Slack: off</span>
+                <span id="webhook-discord-badge" class="badge badge-mono">Discord: off</span>
+              </div>
+              <button type="button" id="test-webhooks-btn" class="btn btn-sm">Send test webhook</button>
+            </div>
+            <p class="field-help">Configure <code>SLACK_WEBHOOK_URL</code> or <code>DISCORD_WEBHOOK_URL</code> in <code>~/.herald/.env</code> (or <code>notifications.slackWebhookUrl</code> / <code>discordWebhookUrl</code> in <code>config.json</code>). URLs are never exposed to the browser.</p>
+          </div>
 
           <!-- Projects & Worktree Setup -->
           <div class="card">

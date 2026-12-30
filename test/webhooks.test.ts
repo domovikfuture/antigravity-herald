@@ -120,4 +120,111 @@ describe("Slack & Discord outgoing webhooks", () => {
     ).resolves.toBeUndefined();
     expect(logs.join("\n")).not.toContain("http://127.0.0.1:1/dead");
   });
+
+  test("WebhookNotifier.sendTest bypasses webhookEvents filter and reports sent targets", async () => {
+    const empty = new WebhookNotifier({ events: ["done"], secrets: [] });
+    const emptyRes = await empty.sendTest("demo");
+    expect(emptyRes.ok).toBe(false);
+
+    const hits: string[] = [];
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(req) {
+        hits.push(new URL(req.url).pathname);
+        return new Response("ok", { status: 200 });
+      },
+    });
+    servers.push(server);
+
+    const notifier = new WebhookNotifier({
+      slackWebhookUrl: `http://127.0.0.1:${server.port}/slack`,
+      discordWebhookUrl: `http://127.0.0.1:${server.port}/discord`,
+      events: [],
+      secrets: [],
+    });
+    const res = await notifier.sendTest("demo");
+    expect(res).toEqual({ ok: true, sent: ["slack", "discord"] });
+    expect(hits.sort()).toEqual(["/discord", "/slack"]);
+  });
+
+  test("ws-api validates maxTasksPerDay, guardrailsSandbox, and POST /api/notifications/test", async () => {
+    const { openDatabase } = await import("../src/db");
+    const { appConfigSchema } = await import("../src/config");
+    const { HubOrchestrator } = await import("../src/hub/orchestrator");
+    const { startWsServer } = await import("../src/channels/ws-server");
+    const db = openDatabase(":memory:");
+    const cfg = appConfigSchema.parse({ projects: [] });
+    const orch = new HubOrchestrator({
+      db,
+      config: cfg,
+      secrets: [],
+      runnerFactory: () => {
+        throw new Error("unused");
+      },
+      cwd: "/tmp",
+    });
+    let lastPatch: Record<string, unknown> | null = null;
+    const handle = await startWsServer({
+      port: 0,
+      token: "test-tok",
+      orchestrator: orch,
+      db,
+      api: {
+        patchConfig: async (patch) => {
+          lastPatch = patch as Record<string, unknown>;
+          return {
+            ok: true,
+            config: {
+              profile: "test",
+              version: "0.11.0",
+              executionMode: "gated",
+              models: cfg.models,
+              availableModels: [],
+              guardrails: cfg.guardrails,
+              projects: [],
+              mcpServers: [],
+              skillsEnabled: true,
+            },
+            reload: { ok: true, reloaded: [], mcpCount: 0, projectCount: 0, cron: { ok: true, count: 0 } },
+          };
+        },
+        testWebhooks: async () => ({ ok: true, sent: ["slack"] }),
+      },
+    });
+    const headers = { authorization: "Bearer test-tok", "content-type": "application/json" };
+    try {
+      const badDay = await fetch(`${handle.url}/api/config`, {
+        method: "PATCH",
+        headers,
+        body: JSON.stringify({ maxTasksPerDay: 9999 }),
+      });
+      expect(badDay.status).toBe(400);
+
+      const badSb = await fetch(`${handle.url}/api/config`, {
+        method: "PATCH",
+        headers,
+        body: JSON.stringify({ guardrailsSandbox: "docker" }),
+      });
+      expect(badSb.status).toBe(400);
+
+      const okRes = await fetch(`${handle.url}/api/config`, {
+        method: "PATCH",
+        headers,
+        body: JSON.stringify({ maxTasksPerDay: 12, guardrailsSandbox: "os" }),
+      });
+      expect(okRes.status).toBe(200);
+      expect(lastPatch as unknown).toEqual({ maxTasksPerDay: 12, guardrailsSandbox: "os" });
+
+      const testRes = await fetch(`${handle.url}/api/notifications/test`, {
+        method: "POST",
+        headers,
+      });
+      expect(testRes.status).toBe(200);
+      expect(await testRes.json()).toEqual({ ok: true, sent: ["slack"] });
+    } finally {
+      await handle.close();
+      db.close();
+    }
+  });
 });

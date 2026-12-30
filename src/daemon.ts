@@ -38,7 +38,7 @@ import {
 import { createCronControl } from "./cron/manager";
 import { KanbanDispatcher } from "./kanban/dispatcher";
 import type { DispatcherEvent } from "./kanban/dispatcher";
-import { failTask, GENERAL_PROJECT_SLUG, getLatestTaskSystemMessage, getWaveSummary, listTaskEvents, type StoredMessage, type TaskRecord } from "./kanban/state";
+import { countTasksStartedSince, failTask, GENERAL_PROJECT_SLUG, getLatestTaskSystemMessage, getWaveSummary, listTaskEvents, type StoredMessage, type TaskRecord } from "./kanban/state";
 import { runTaskPipeline, type ApprovalResolvedEvent } from "./kanban/worker";
 import { getTaskDiffSnapshot, type TaskDiffSnapshot } from "./kanban/worktree";
 import { pruneEligibleWorktrees } from "./kanban/worktree-gc";
@@ -725,6 +725,18 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
     config: liveConfig,
     secrets: liveSecretValues,
     checkQuotaGate: async () => {
+      const dailyBudget = liveConfig.runtime.maxTasksPerDay;
+      if (dailyBudget > 0) {
+        const dayStart = new Date();
+        dayStart.setHours(0, 0, 0, 0);
+        const startedToday = countTasksStartedSince(db, Math.floor(dayStart.getTime() / 1000));
+        if (startedToday >= dailyBudget) {
+          return {
+            allow: false,
+            reason: `daily task budget reached (${startedToday}/${dailyBudget}); increase runtime.maxTasksPerDay or wait until tomorrow`,
+          };
+        }
+      }
       const floor = liveConfig.runtime.quotaFloorPct;
       if (floor <= 0) return { allow: true };
       if (cachedUsage === null) {
@@ -746,7 +758,7 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
       postNotice(
         paused
           ? `⏸ Dispatch paused: ${reason ?? "quota floor reached"}`
-          : "▶ Dispatch resumed: quota is back above quotaFloorPct",
+          : "▶ Dispatch resumed: quota and daily budget gates cleared",
       );
     },
     pipeline: async (task, opts) => {
@@ -1518,6 +1530,7 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
         getScheduler: () => scheduler,
         reloadConfig,
         reloadCron,
+        testWebhooks: () => webhookNotifier.sendTest(liveConfig.profile),
         runnerFactory: (model, name) =>
           new deps.AgyAcpRunner({
             command: liveConfig.acp.command,

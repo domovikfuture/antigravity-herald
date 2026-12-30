@@ -307,8 +307,10 @@ export async function startDemoServer(opts?: { port?: number }): Promise<DemoSer
     },
   ];
   let guardrailsMode = cfg.guardrails.mode;
+  let guardrailsSandbox = cfg.guardrails.sandbox;
   let desktopNotifications = true;
   let maxInProgress = 2;
+  let maxTasksPerDay = 0;
   let quotaFloorPct = 15;
   let worktreeRetentionHours = 48;
 
@@ -316,11 +318,16 @@ export async function startDemoServer(opts?: { port?: number }): Promise<DemoSer
     profile: "demo",
     version: CLI_VERSION,
     executionMode: "gated",
-    runtime: { maxInProgress, quotaFloorPct, worktreeRetentionHours },
-    notifications: { desktop: desktopNotifications },
+    runtime: { maxInProgress, maxTasksPerDay, tasksStartedToday: 2, quotaFloorPct, worktreeRetentionHours },
+    notifications: {
+      desktop: desktopNotifications,
+      slackConfigured: false,
+      discordConfigured: false,
+      webhookEvents: ["done", "failed", "blocked", "approval", "wave"],
+    },
     models: { ...cfg.models },
     availableModels: ["demo-fast", "demo-coder", "demo-architect", "demo-reviewer"],
-    guardrails: { ...cfg.guardrails, mode: guardrailsMode },
+    guardrails: { ...cfg.guardrails, mode: guardrailsMode, sandbox: guardrailsSandbox },
     projects: [
       {
         slug: "web-app",
@@ -476,7 +483,9 @@ export async function startDemoServer(opts?: { port?: number }): Promise<DemoSer
     getConfigSnapshot: makeConfigSnap,
     patchConfig: async (patch) => {
       if (patch.guardrailsMode) guardrailsMode = patch.guardrailsMode;
+      if (patch.guardrailsSandbox) guardrailsSandbox = patch.guardrailsSandbox;
       if (patch.maxInProgress !== undefined) maxInProgress = patch.maxInProgress;
+      if (patch.maxTasksPerDay !== undefined) maxTasksPerDay = patch.maxTasksPerDay;
       if (patch.quotaFloorPct !== undefined) quotaFloorPct = patch.quotaFloorPct;
       if (patch.worktreeRetentionHours !== undefined) worktreeRetentionHours = patch.worktreeRetentionHours;
       if (patch.desktopNotifications !== undefined) desktopNotifications = patch.desktopNotifications;
@@ -486,6 +495,7 @@ export async function startDemoServer(opts?: { port?: number }): Promise<DemoSer
         reload: { ok: true, reloaded: ["demo"], mcpCount: 0, projectCount: 2, cron: { ok: true, count: cronJobs.length } },
       };
     },
+    testWebhooks: async () => ({ ok: false, error: "Demo mode: configure SLACK_WEBHOOK_URL or DISCORD_WEBHOOK_URL in ~/.herald/.env." }),
     listCronJobs: () => cronJobs,
     addCronJob: async (input) => {
       cronJobs.push({

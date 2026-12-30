@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.0] — 2026-12-30
+
+Add daily task budget guardrail (`runtime.maxTasksPerDay`), Web UI Settings controls and API for OS-level sandbox, daily budget, and Slack/Discord webhooks with `POST /api/notifications/test`, and live Desktop/Mobile QA layout polish.
+
+### Added
+
+- **Daily task budget guardrail (`src/config.ts`, `src/kanban/state.ts`, `src/daemon.ts`)**: add `runtime.maxTasksPerDay` (`0..1000`, `0` = unlimited) and `countTasksStartedSince()` to pause dispatching once the daily limit of started tasks is reached, resuming automatically the next day or when raised.
+- **Web UI Settings & webhook test API (`src/channels/ws-api.ts`, `src/daemon-api.ts`, `src/channels/webhooks.ts`, `src/channels/web-ui/{markup.ts,script-studio.ts}`, `src/demo.ts`)**: configure `maxTasksPerDay` (with live `started today` counter) and `guardrails.sandbox` (`off` / `os`) directly from Settings; view Slack/Discord webhook status badges (never exposing URLs to the browser) and send a live test via `POST /api/notifications/test` (`WebhookNotifier.sendTest()`).
+
+### Fixed
+
+- **Settings grid polish & stale badge cleanup (`src/channels/web-ui/markup.ts`, `website/index.html`)**: make `Worktree retention (hours)` span the full row below `Quota floor` / `Daily task budget` (removing the orphan grid cell), and remove the outdated `v0.9.3` label from the landing page Guardrails Engine card. Verified zero console errors, zero failed requests, and zero horizontal overflow on both Desktop (`1440×900`) and Mobile (`390×844`).
+
 ## [0.10.0] — 2026-12-30
 
 Add optional OS-level worker sandbox (`sandbox-exec` / `bwrap`), Interactive Diff Review with inline comments and Request changes in the Web UI Task Detail Drawer, Slack & Discord outgoing webhook notifications, and ACP backend report issue template.

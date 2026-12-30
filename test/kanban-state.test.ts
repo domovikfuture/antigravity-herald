@@ -4,11 +4,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Database } from "bun:sqlite";
 import { getHubState, openDatabase, setHubState } from "../src/db";
+import { appConfigSchema } from "../src/config";
 import {
   appendMessage,
   blockTask,
   cancelWave,
   completeTask,
+  countTasksStartedSince,
   createTask,
   createWaveTasks,
   failTask,
@@ -24,6 +26,7 @@ import {
   recoverInterruptedTasks,
   retryTask,
   scheduleQuotaRetry,
+  startTask,
   unblockTask,
 } from "../src/kanban/state";
 import type { TaskWorkflow } from "../src/kanban/state";
@@ -655,6 +658,28 @@ describe("task waves (v0.7.0)", () => {
       expect(s2.finished).toBe(true);
       expect(s2.counts.done).toBe(1);
       expect(s2.counts.cancelled).toBe(1);
+    } finally {
+      db.close();
+    }
+  });
+
+  test("countTasksStartedSince counts only tasks started at or after sinceSec and validates maxTasksPerDay config", () => {
+    expect(appConfigSchema.parse({}).runtime.maxTasksPerDay).toBe(0);
+    expect(appConfigSchema.parse({ runtime: { maxTasksPerDay: 25 } }).runtime.maxTasksPerDay).toBe(25);
+    expect(() => appConfigSchema.parse({ runtime: { maxTasksPerDay: -1 } })).toThrow();
+    expect(() => appConfigSchema.parse({ runtime: { maxTasksPerDay: 1001 } })).toThrow();
+
+    const db = openDatabase(":memory:");
+    try {
+      const oldTask = createTask(db, { projectSlug: "p", title: "Old", workflow: "single-pass" }, 50);
+      startTask(db, oldTask.id, undefined, 90);
+      const newTask = createTask(db, { projectSlug: "p", title: "New", workflow: "single-pass" }, 100);
+      startTask(db, newTask.id, undefined, 100);
+      createTask(db, { projectSlug: "p", title: "Queued", workflow: "single-pass" }, 150);
+
+      expect(countTasksStartedSince(db, 100)).toBe(1);
+      expect(countTasksStartedSince(db, 90)).toBe(2);
+      expect(countTasksStartedSince(db, 101)).toBe(0);
     } finally {
       db.close();
     }

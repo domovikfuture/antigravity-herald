@@ -883,6 +883,15 @@ export function computeTaskMetrics(
   };
 }
 
+export function countTasksStartedSince(db: Database, sinceSec: number): number {
+  const row = db
+    .query<{ cnt: number }, [number]>(
+      "SELECT COUNT(*) AS cnt FROM tasks WHERE started_at IS NOT NULL AND started_at >= ?",
+    )
+    .get(sinceSec);
+  return row?.cnt ?? 0;
+}
+
 export interface PermissionAuditEntry {
   id: string;
   source: "supervisor" | "approval";
