@@ -119,6 +119,7 @@ import {
   type DoctorOptions,
 } from "./doctor";
 import {
+  DEFAULT_BILINGUAL_TECH_PROMPT,
   detectTuiRecorder,
   getRecorderInstallHint,
   getVoiceInstallHint,
@@ -446,13 +447,16 @@ export function helpText(): string {
     "      --template seeds config.json from examples/<name>.config.json (your flags win) and",
     "      copies the example workflow files into workflows/.",
     "  doctor [--json] [--fix]",
-    "  voice [status|setup] [--yes]",
     "      Check Bun, Node >= 24, the agy CLI + live `agy acp` handshake, config.json,",
     "      .env/daemon.token permissions, Telegram getMe, hub.db integrity, configured models,",
-    "      MCP servers, and the launchd service (the systemd user unit on Linux); prints",
-    "      actionable fixes. --fix creates missing directories, tightens private file",
+    "      MCP servers, voice input, and the launchd service (the systemd user unit on Linux);",
+    "      prints actionable fixes. --fix creates missing directories, tightens private file",
     "      permissions, migrates legacy force-push denyPatterns, and repairs stale macOS",
     "      launchd plists / TCC launcher wrapping. Exit 1 when any check fails.",
+    "  voice [status|setup|language] [--yes] [--language <auto|code>] [--prompt <text>] [--clear-prompt]",
+    "      Check local STT/recorder status, install dependencies (`mlx-whisper` + `ffmpeg`),",
+    "      or configure recognition language (`auto` for multilingual EN+RU or an ISO code like `en`/`ru`)",
+    "      and optional decoder prompt (`--prompt`) to preserve English technical terms.",
     "  demo [--port <n>] [--no-open]",
     "      Start an ephemeral offline demo Workbench with mock ACP data (no tokens or repos needed).",
     "  quickstart [--project-path <dir>] [--no-service] [--no-open] [--force]",
@@ -1032,6 +1036,7 @@ async function cmdChat(io: CliIO, flags: Record<string, string[]>, home: string)
     output: io.stdout,
     profile: config.profile,
     plain,
+    ...(config.voice.recordCommand ? { voiceRecordCommand: config.voice.recordCommand } : {}),
     openUrl: io.openUrl ?? ((url: string) => defaultOpenUrl(url, platform)),
     copyText: io.copyText ?? ((text: string) => defaultCopyText(text, platform)),
   });
@@ -1556,30 +1561,133 @@ async function cmdVoice(
   const env = io.env ?? process.env;
   const locateBin = (name: string): string | null => locateOnPath(name, env);
   let voiceCfg = appConfigSchema.parse({ projects: [] }).voice;
+  let hasConfig = false;
+  let wsPort = 47310;
   try {
-    voiceCfg = loadConfig(home).config.voice;
+    const loaded = loadConfig(home);
+    voiceCfg = loaded.config.voice;
+    wsPort = loaded.config.wsPort;
+    hasConfig = true;
   } catch {
     // Fall back to default voice settings when config.json is absent/invalid.
   }
 
-  const stt = getVoiceStatus(voiceCfg, { homeDir: home, env, locateBin });
+  const formatLangLabel = (raw?: string | null): string =>
+    raw && raw.trim().length > 0 && raw.trim().toLowerCase() !== "auto"
+      ? raw.trim().toLowerCase()
+      : "auto (multilingual)";
+
+  const normalizeVoiceLanguageArg = (
+    raw: string,
+  ): { ok: true; value: string | null } | { ok: false; error: string } => {
+    const lower = raw.trim().toLowerCase();
+    if (lower === "" || lower === "auto" || lower === "none") {
+      return { ok: true, value: null };
+    }
+    if (/^[a-z]{2,3}$/.test(lower)) {
+      return { ok: true, value: lower };
+    }
+    return {
+      ok: false,
+      error: `invalid language "${raw}" (use "auto" for multilingual or a 2–3 letter ISO code like "en", "ru")`,
+    };
+  };
+
+  const applyVoiceConfigUpdate = async (update: {
+    language?: string | null;
+    initialPrompt?: string | null;
+  }): Promise<number> => {
+    mutateConfig(home, (root) => {
+      const voice =
+        root.voice !== null && typeof root.voice === "object" && !Array.isArray(root.voice)
+          ? { ...(root.voice as Record<string, unknown>) }
+          : {};
+      if (update.language !== undefined) {
+        if (update.language === null || update.language.trim() === "") delete voice.language;
+        else voice.language = update.language.trim().toLowerCase();
+      }
+      if (update.initialPrompt !== undefined) {
+        if (update.initialPrompt === null || update.initialPrompt.trim() === "") {
+          delete voice.initialPrompt;
+        } else {
+          voice.initialPrompt = update.initialPrompt.trim();
+        }
+      }
+      root.voice = voice;
+    });
+    return await notifyDaemonReload(io, home, wsPort, "/api/reload");
+  };
+
+  const stt = getVoiceStatus(voiceCfg, { homeDir: home, env, platform, arch, locateBin });
   const recorder = detectTuiRecorder(voiceCfg, { platform, locateBin });
 
   if (action === "status") {
-    io.stdout.write(
-      [
-        `voice input: ${stt.enabled ? "enabled" : "disabled"}`,
-        `  STT backend: ${stt.available ? stt.backend : "missing"}`,
-        `  recorder:    ${recorder !== null ? recorder.kind : "missing"}`,
-      ].join("\n") + "\n",
-    );
+    const lines = [
+      `voice input: ${stt.enabled ? "enabled" : "disabled"}`,
+      `  STT backend: ${stt.available ? stt.backend : "missing"}`,
+      `  recorder:    ${recorder !== null ? recorder.kind : "missing"}`,
+      `  language:    ${formatLangLabel(voiceCfg.language)}`,
+      `  model:       ${voiceCfg.model ?? "mlx-community/whisper-large-v3-turbo (default for mlx_whisper)"}`,
+    ];
+    if (voiceCfg.initialPrompt) {
+      lines.push(`  prompt:      ${voiceCfg.initialPrompt}`);
+    }
+    io.stdout.write(lines.join("\n") + "\n");
     if (!stt.available) io.stdout.write(`  install STT: ${getVoiceInstallHint(platform, arch)}\n`);
     if (recorder === null) io.stdout.write(`  install rec: ${getRecorderInstallHint(platform)}\n`);
     return 0;
   }
 
+  if (action === "language" || action === "lang") {
+    const rawLangArg = args[1] ?? flags.language?.at(-1);
+    const hasPromptFlag = flags.prompt !== undefined;
+    const clearPrompt = flags["clear-prompt"] !== undefined;
+    if (rawLangArg === undefined && !hasPromptFlag && !clearPrompt) {
+      io.stdout.write(`voice language: ${formatLangLabel(voiceCfg.language)}\n`);
+      if (voiceCfg.initialPrompt) {
+        io.stdout.write(`voice prompt:   ${voiceCfg.initialPrompt}\n`);
+      }
+      io.stdout.write("usage: herald voice language <auto|en|ru|...> [--prompt <text> | --clear-prompt]\n");
+      return 0;
+    }
+    const update: { language?: string | null; initialPrompt?: string | null } = {};
+    if (rawLangArg !== undefined) {
+      const parsedLang = normalizeVoiceLanguageArg(rawLangArg);
+      if (!parsedLang.ok) {
+        io.stderr.write(`error: ${parsedLang.error}\n`);
+        return 2;
+      }
+      update.language = parsedLang.value;
+    }
+    if (clearPrompt) {
+      update.initialPrompt = null;
+    } else if (hasPromptFlag) {
+      const rawPrompt = (flags.prompt?.at(-1) ?? "").trim();
+      if (rawPrompt.length === 0 || rawPrompt.length > 500) {
+        io.stderr.write("error: invalid --prompt (expected 1–500 characters)\n");
+        return 2;
+      }
+      update.initialPrompt = rawPrompt;
+    }
+    if (!hasConfig) {
+      io.stderr.write(`error: config.json not found in ${home}; run "herald init" first\n`);
+      return 1;
+    }
+    if (update.language !== undefined) {
+      io.stdout.write(`set voice language to ${formatLangLabel(update.language)}\n`);
+    }
+    if (update.initialPrompt !== undefined) {
+      io.stdout.write(
+        update.initialPrompt === null
+          ? "cleared voice initialPrompt\n"
+          : `set voice initialPrompt\n`,
+      );
+    }
+    return await applyVoiceConfigUpdate(update);
+  }
+
   if (action !== "setup") {
-    io.stderr.write(`error: unknown voice action "${action}" (expected status or setup)\n`);
+    io.stderr.write(`error: unknown voice action "${action}" (expected status, setup, or language)\n`);
     return 2;
   }
 
@@ -1588,25 +1696,45 @@ async function cmdVoice(
     return 0;
   }
 
-  const askYesNo = async (question: string): Promise<boolean> => {
-    if (autoYes) return true;
-    const isTty = Boolean(process.stdin.isTTY && process.stdout.isTTY);
-    if (!isTty) return false;
-    io.stdout.write(`${question} [y/N] `);
-    const answer = await new Promise<string>((resolve) => {
+  const stdinStream = io.stdin as NodeJS.ReadableStream & { isTTY?: boolean };
+  const stdoutStream = io.stdout as NodeJS.WriteStream & { isTTY?: boolean };
+  const isTty = Boolean(stdinStream?.isTTY && stdoutStream?.isTTY);
+
+  const askLine = async (question: string): Promise<string> => {
+    io.stdout.write(question);
+    return await new Promise<string>((resolve) => {
       let buf = "";
+      let settled = false;
+      const done = (val: string): void => {
+        if (settled) return;
+        settled = true;
+        stdinStream.off?.("data", onData);
+        stdinStream.off?.("end", onEnd);
+        stdinStream.off?.("close", onEnd);
+        stdinStream.pause?.();
+        resolve(val);
+      };
       const onData = (chunk: Buffer | string): void => {
         const s = typeof chunk === "string" ? chunk : chunk.toString("utf8");
         buf += s;
         if (buf.includes("\n") || buf.includes("\r")) {
-          process.stdin.off("data", onData);
-          process.stdin.pause();
-          resolve(buf.trim());
+          done(buf.trim());
         }
       };
-      process.stdin.resume();
-      process.stdin.on("data", onData);
+      const onEnd = (): void => {
+        done(buf.trim());
+      };
+      stdinStream.resume?.();
+      stdinStream.on?.("data", onData);
+      stdinStream.on?.("end", onEnd);
+      stdinStream.on?.("close", onEnd);
     });
+  };
+
+  const askYesNo = async (question: string): Promise<boolean> => {
+    if (autoYes) return true;
+    if (!isTty) return false;
+    const answer = await askLine(`${question} [y/N] `);
     return /^y(es)?$/i.test(answer);
   };
 
@@ -1621,13 +1749,28 @@ async function cmdVoice(
   } else if (platform === "darwin" && arch === "arm64") {
     const uv = locateBin("uv");
     const pipx = locateBin("pipx");
+    const brew = locateBin("brew");
     const cmd = uv
       ? [uv, "tool", "install", "mlx-whisper"]
       : pipx
         ? [pipx, "install", "mlx-whisper"]
         : null;
     if (cmd === null) {
-      io.stdout.write(`${getVoiceInstallHint(platform, arch)}\n`);
+      if (brew && (await askYesNo("Install `uv` via Homebrew and then `mlx-whisper` (~300 MB) for local voice transcription?"))) {
+        const uvCode = runInstall([brew, "install", "uv"]);
+        if (uvCode !== 0) {
+          io.stderr.write(`error: Homebrew exited with code ${uvCode}\n`);
+          return uvCode;
+        }
+        const uvBin = locateBin("uv") ?? "uv";
+        const mlxCode = runInstall([uvBin, "tool", "install", "mlx-whisper"]);
+        if (mlxCode !== 0) {
+          io.stderr.write(`error: installer exited with code ${mlxCode}\n`);
+          return mlxCode;
+        }
+      } else {
+        io.stdout.write(`${getVoiceInstallHint(platform, arch)}\n`);
+      }
     } else if (await askYesNo("Install local voice transcription (`mlx-whisper`, ~300 MB)?")) {
       const code = runInstall(cmd);
       if (code !== 0) {
@@ -1656,6 +1799,58 @@ async function cmdVoice(
     }
   } else {
     io.stdout.write(`${getRecorderInstallHint(platform)}\n`);
+  }
+
+  // Language & mixed-language technical prompt configuration
+  const flagLang = flags.language?.at(-1);
+  const flagPrompt = flags.prompt?.at(-1);
+  const clearPromptFlag = flags["clear-prompt"] !== undefined;
+  if (flagLang !== undefined || flagPrompt !== undefined || clearPromptFlag) {
+    const update: { language?: string | null; initialPrompt?: string | null } = {};
+    if (flagLang !== undefined) {
+      const parsedLang = normalizeVoiceLanguageArg(flagLang);
+      if (!parsedLang.ok) {
+        io.stderr.write(`error: ${parsedLang.error}\n`);
+        return 2;
+      }
+      update.language = parsedLang.value;
+    }
+    if (clearPromptFlag) {
+      update.initialPrompt = null;
+    } else if (flagPrompt !== undefined) {
+      const trimmed = flagPrompt.trim();
+      if (trimmed.length === 0 || trimmed.length > 500) {
+        io.stderr.write("error: invalid --prompt (expected 1–500 characters)\n");
+        return 2;
+      }
+      update.initialPrompt = trimmed;
+    }
+    if (hasConfig) {
+      return await applyVoiceConfigUpdate(update);
+    }
+  } else if (!autoYes && isTty && hasConfig) {
+    const langAnswer = await askLine(
+      "Voice language — press Enter for auto (multilingual, e.g. EN + RU) or enter an ISO code (en, ru, de, ...): ",
+    );
+    const update: { language?: string | null; initialPrompt?: string | null } = {};
+    if (langAnswer.length > 0) {
+      const parsedLang = normalizeVoiceLanguageArg(langAnswer);
+      if (!parsedLang.ok) {
+        io.stderr.write(`error: ${parsedLang.error}\n`);
+        return 2;
+      }
+      update.language = parsedLang.value;
+    } else {
+      update.language = null;
+    }
+    if (await askYesNo("Keep English technical terms in English when dictating in another language?")) {
+      update.initialPrompt = DEFAULT_BILINGUAL_TECH_PROMPT;
+    }
+    return await applyVoiceConfigUpdate(update);
+  } else {
+    io.stdout.write(
+      `Voice language: ${formatLangLabel(voiceCfg.language)}. Change anytime: herald voice language <auto|en|ru|...>\n`,
+    );
   }
 
   return 0;

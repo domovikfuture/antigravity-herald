@@ -180,6 +180,12 @@ export function buildDaemonWsApi(deps: BuildDaemonWsApiDeps): WsApiDeps {
       })),
       mcpServers,
       skillsEnabled: cfg.skills.enabled,
+      voice: {
+        enabled: cfg.voice.enabled,
+        language: cfg.voice.language ?? null,
+        model: cfg.voice.model ?? null,
+        initialPrompt: cfg.voice.initialPrompt ?? null,
+      },
     };
   };
 
@@ -265,6 +271,28 @@ export function buildDaemonWsApi(deps: BuildDaemonWsApiDeps): WsApiDeps {
             models[role] = value;
           }
           root.models = models;
+        }
+        if (patch.voice !== undefined) {
+          const voice =
+            root.voice !== null && typeof root.voice === "object" && !Array.isArray(root.voice)
+              ? { ...(root.voice as Record<string, unknown>) }
+              : {};
+          if (patch.voice.language !== undefined) {
+            if (patch.voice.language === null || patch.voice.language.trim() === "") delete voice.language;
+            else voice.language = patch.voice.language.trim().toLowerCase();
+          }
+          if (patch.voice.model !== undefined) {
+            if (patch.voice.model === null || patch.voice.model.trim() === "") delete voice.model;
+            else voice.model = patch.voice.model.trim();
+          }
+          if (patch.voice.initialPrompt !== undefined) {
+            if (patch.voice.initialPrompt === null || patch.voice.initialPrompt.trim() === "") {
+              delete voice.initialPrompt;
+            } else {
+              voice.initialPrompt = patch.voice.initialPrompt.trim();
+            }
+          }
+          root.voice = voice;
         }
       });
 

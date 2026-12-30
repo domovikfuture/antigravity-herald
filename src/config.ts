@@ -372,6 +372,7 @@ const voiceSchema = z
     command: z.array(z.string().min(1)).min(1).optional(),
     model: z.string().min(1).max(200).optional(),
     language: z.string().min(1).max(16).optional(),
+    initialPrompt: z.string().min(1).max(500).optional(),
     recordCommand: z.array(z.string().min(1)).min(1).optional(),
     maxDurationSec: positiveIntSchema.default(300),
     maxBytes: z.number().int().min(1024).max(25 * 1024 * 1024).default(20 * 1024 * 1024),

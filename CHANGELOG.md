@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.8] — 2026-12-30
+
+Harden TUI dock rendering against glyph-width scroll jumps, add DECAWM auto-wrap protection and terminal mode recovery on `Ctrl+L`, expand Kitty/Cyrillic/Alt-Backspace key handling, finish voice gating across slash palette and `/help`, add multilingual voice language/prompt configuration (`auto`, `herald voice language`, `/voice lang`, `voice.initialPrompt`), fix `voice setup` stdin and `update_check` cache invalidation, and document voice CLI/options.
+
+### Added
+
+- **Multilingual voice language & mixed-language prompt (`src/config.ts`, `src/stt.ts`, `src/cli.ts`, `src/channels/ws-api.ts`, `src/daemon-api.ts`, `src/channels/tui.ts`)**: added `voice.initialPrompt` (passed as `--initial-prompt` / `--prompt` / `--initial_prompt`) to preserve English technical terms during mixed-language dictation, normalized `voice.language: "auto"` to auto-detection (omitting `--language` for `mlx_whisper`), added `herald voice language [auto|<code>] [--prompt <text> | --clear-prompt]`, interactive language/prompt setup in `herald voice setup`, `voice` support in `GET`/`PATCH /api/config`, and `/voice lang [auto|<code>]` in TUI.
+
+### Fixed
+
+- **TUI dock auto-wrap & glyph width protection (`src/channels/tui.ts`, `src/channels/tui-editor.ts`)**: wrap dock renders in DECAWM disable/enable (`\x1b[?7l` / `\x1b[?7h`, restored on exit), clamp every streaming line to terminal width, replace the ambiguous `🎙` recording indicator with `●`, treat VS16 emoji bases (`⚠️`, `▶️`, etc.) as width 2 in `stringDisplayWidth`, and expand raw `\t` characters to 2 spaces in `MultiLineEditor.renderViewport`.
+- **Terminal mode recovery (`src/channels/tui.ts`)**: re-emit bracketed paste, Kitty keyboard, and `modifyOtherKeys` sequences on `Ctrl+L` and `/clear` so accidental iTerm2 `Cmd+R` (Reset) can be recovered without restarting `herald chat`; evaluate `terminalModesEnable()` lazily to avoid circular-import TDZ errors.
+- **Kitty/iTerm2 key parsing (`src/channels/tui-editor.ts`)**: strip CapsLock/NumLock modifier bits (`64`/`128`) in CSI-u, navigation CSI, and `modifyOtherKeys` Enter sequences; support keypad Enter (`57414u`), modified Backspace (`127;2u`/`127;3u`/`127;5u`/`8;5u`), `\x1b\x7f` (Alt+Backspace), uppercase Cyrillic `Ctrl+К`, Cyrillic `Ctrl+О` (newline), and Cyrillic `Alt+Н`/`Alt+Т`.
+- **Voice gating, `recordCommand`, and startup race (`src/channels/tui.ts`, `src/channels/tui-banner.ts`, `src/channels/cli-chat.ts`, `src/cli.ts`)**: propagate `voice.recordCommand` into `runCliChat`/`detectTuiRecorder`, probe `/api/voice/status` on connect/reconnect instead of every 5s poll, await voice status on early `Ctrl+R` instead of racing, and hide `/voice` in the slash palette and `/voice`/`Ctrl+R` in `/help` when voice is unavailable.
+- **STT timeout & platform hint (`src/stt.ts`)**: honor explicit `platform`/`arch` options in `getVoiceStatus` and raise `DEFAULT_STT_TIMEOUT_MS` to 300s so first-time `mlx-community/whisper-large-v3-turbo` downloads do not time out.
+- **`herald voice setup` stdin handling & help text (`src/cli.ts`)**: read prompts from `io.stdin` with EOF handling (`end`/`close`) instead of hardcoded `process.stdin`, offer `brew install uv` on Apple Silicon when neither `uv` nor `pipx` is installed, and place `voice` cleanly after `doctor` in `--help`.
+- **Stale `update_check` cache (`src/update-check.ts`)**: invalidate the cached npm check immediately when `currentVersion` changes after an upgrade.
+
+### Docs
+
+- **Voice CLI & config (`README.md`)**: document `herald voice [status|setup|language]`, `voice.model`, `voice.language` (`auto` / ISO code), `voice.initialPrompt`, `/voice lang`, the `voice input` doctor check, and automatic hiding of TUI voice hints when unconfigured.
+
 ## [0.9.7] — 2026-12-30
 
 Fix TUI dock overflow on streaming+queue redraws, footer hint width math, Kitty/iTerm2 navigation & Enter sequences, Cyrillic Ctrl+К mapping, and default `mlx_whisper` model selection.

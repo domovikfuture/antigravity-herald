@@ -187,6 +187,10 @@ const KITTY_KEYBOARD_ENABLE = "\x1b[>1u";
 const KITTY_KEYBOARD_DISABLE = "\x1b[<u";
 const MODIFY_OTHER_KEYS_ENABLE = "\x1b[>4;2m";
 const MODIFY_OTHER_KEYS_DISABLE = "\x1b[>4;0m";
+const DECAWM_DISABLE = "\x1b[?7l";
+const DECAWM_ENABLE = "\x1b[?7h";
+const terminalModesEnable = (): string =>
+  `${BRACKETED_PASTE_ENABLE}${KITTY_KEYBOARD_ENABLE}${MODIFY_OTHER_KEYS_ENABLE}`;
 const SYNC_START = "\x1b[?2026h";
 const SYNC_END = "\x1b[?2026l";
 const CURSOR_HIDE = "\x1b[?25l";
@@ -211,12 +215,16 @@ const DONE_TOOL_STATUSES = new Set(["completed", "done", "failed", "cancelled", 
 export function matchSlashCommandEntries(
   input: string,
   skills: ReadonlyArray<{ name: string; description: string; scope?: string }> = [],
+  opts?: { voiceAvailable?: boolean },
 ): TuiCommandEntry[] {
   if (input.length === 0 || input.includes("\n") || !input.startsWith("/") || /\s/.test(input)) {
     return [];
   }
   const needle = input.toLowerCase();
-  const commands = TUI_COMMAND_CATALOG.filter((entry) => entry.cmd.startsWith(needle));
+  const hideVoice = opts?.voiceAvailable === false;
+  const commands = TUI_COMMAND_CATALOG.filter(
+    (entry) => (!hideVoice || entry.cmd !== "/voice") && entry.cmd.startsWith(needle),
+  );
   const seen = new Set(commands.map((c) => c.cmd.toLowerCase()));
   const skillEntries: TuiCommandEntry[] = [];
   for (const s of skills) {
@@ -774,7 +782,7 @@ function buildFooterLine(
   const hints = state.picker != null
     ? "↑/↓ select · Enter apply · Esc cancel"
     : state.recordingVoice != null
-      ? `🎙 Recording ${formatRecElapsed(state.recordingVoice.startedAtMs)} · Ctrl+R / Enter to stop · Esc cancel`
+      ? `● Recording ${formatRecElapsed(state.recordingVoice.startedAtMs)} · Ctrl+R / Enter to stop · Esc cancel`
       : state.escClearArmed === true
         ? "Press Esc again to clear input"
         : approvalActive
@@ -847,7 +855,11 @@ export function buildDockRows(
 
   // Interactive `/` slash command palette (up to 6 entries)
   const slashMatches =
-    opts.slashDismissed === true ? [] : matchSlashCommandEntries(editor.value, state.skills ?? []);
+    opts.slashDismissed === true
+      ? []
+      : matchSlashCommandEntries(editor.value, state.skills ?? [], {
+          voiceAvailable: state.voiceAvailable,
+        });
   const slashLines: string[] = [];
   if (slashMatches.length > 0 && remaining >= 1) {
     const pickerMax = Math.min(MAX_SLASH_PICKER_ROWS, remaining);
@@ -922,7 +934,7 @@ export function buildDockRows(
       expanded: opts.expandedTools ?? state.expandedTools,
       spinnerFrame: state.spinnerFrame,
       nowMs,
-    });
+    }).map((line) => truncateAnsi(line, safeCols));
     if (rendered.length <= remaining) {
       streamingLines.push(...rendered);
     } else if (remaining >= 2) {
@@ -1166,6 +1178,9 @@ export async function runTuiChat(opts: CliChatOptions): Promise<number> {
     state.escClearArmed = false;
   };
 
+  const voiceRecorderCfg = opts.voiceRecordCommand
+    ? { recordCommand: opts.voiceRecordCommand }
+    : undefined;
   let voiceAbort: AbortController | null = null;
   let voiceCancelled = false;
   let voiceTickTimer: ReturnType<typeof setInterval> | null = null;
@@ -1175,13 +1190,34 @@ export async function runTuiChat(opts: CliChatOptions): Promise<number> {
       voiceTickTimer = null;
     }
   };
+  const fetchVoiceStatus = async (): Promise<boolean> => {
+    try {
+      const vres = await fetch(`http://${host}:${opts.port}/api/voice/status`, {
+        headers: authHeaders,
+        signal: shutdownAbort.signal,
+      });
+      if (!vres.ok || cleanedUp) return false;
+      const vbody = (await vres.json()) as { available?: unknown };
+      if (cleanedUp) return false;
+      const available =
+        vbody.available === true &&
+        (Boolean(opts.recordVoice) || detectTuiRecorder(voiceRecorderCfg) !== null);
+      if (state.voiceAvailable !== available) {
+        state.voiceAvailable = available;
+        scheduleRender();
+      }
+      return available;
+    } catch {
+      return false;
+    }
+  };
   const defaultRecordVoice = async (recOpts: {
     signal: AbortSignal;
   }): Promise<
     | { ok: true; audioBytes: Uint8Array; mimeType: string; fileName: string }
     | { ok: false; error: string }
   > => {
-    const spec = detectTuiRecorder();
+    const spec = detectTuiRecorder(voiceRecorderCfg);
     if (!spec) {
       return {
         ok: false,
@@ -1245,6 +1281,24 @@ export async function runTuiChat(opts: CliChatOptions): Promise<number> {
       return;
     }
     if (cancelOnly) return;
+    if (state.voiceAvailable === undefined) {
+      void fetchVoiceStatus().then((avail) => {
+        if (cleanedUp) return;
+        if (avail) {
+          toggleVoiceRecording(false);
+        } else {
+          commitLines(
+            formatNoticeBlock(
+              "voice input is not configured — run `herald voice setup`",
+              getSize().cols,
+              theme,
+              "system",
+            ),
+          );
+        }
+      });
+      return;
+    }
     if (state.voiceAvailable !== true) {
       commitLines(
         formatNoticeBlock(
@@ -1483,7 +1537,7 @@ export async function runTuiChat(opts: CliChatOptions): Promise<number> {
     if (cleanedUp) return;
     syncTerminalTitle();
     const { text, cursorRow } = renderDockFragment();
-    output.write(`${SYNC_START}${CURSOR_HIDE}${moveDockTopSeq()}${text}${CURSOR_SHOW}${SYNC_END}`);
+    output.write(`${SYNC_START}${CURSOR_HIDE}${moveDockTopSeq()}${DECAWM_DISABLE}${text}${DECAWM_ENABLE}${CURSOR_SHOW}${SYNC_END}`);
     dockCursorRow = cursorRow;
   };
 
@@ -1491,7 +1545,7 @@ export async function runTuiChat(opts: CliChatOptions): Promise<number> {
     if (cleanedUp || lines.length === 0) return;
     const { text, cursorRow } = renderDockFragment();
     const block = `${lines.join("\n")}\n`;
-    output.write(`${SYNC_START}${CURSOR_HIDE}${moveDockTopSeq()}${block}${text}${CURSOR_SHOW}${SYNC_END}`);
+    output.write(`${SYNC_START}${CURSOR_HIDE}${moveDockTopSeq()}${block}${DECAWM_DISABLE}${text}${DECAWM_ENABLE}${CURSOR_SHOW}${SYNC_END}`);
     dockCursorRow = cursorRow;
   };
 
@@ -1523,14 +1577,14 @@ export async function runTuiChat(opts: CliChatOptions): Promise<number> {
     state.activeTool = null;
     state.activeToolStartedAtMs = null;
     stopSpinnerTimer();
-    output.write(CLEAR_SCREEN_HOME);
+    output.write(`${CLEAR_SCREEN_HOME}${terminalModesEnable()}`);
     dockCursorRow = 0;
     commitBanner();
   };
 
   const redrawScreenPreservingTurn = (): void => {
     if (cleanedUp) return;
-    output.write(CLEAR_SCREEN_HOME);
+    output.write(`${CLEAR_SCREEN_HOME}${terminalModesEnable()}`);
     dockCursorRow = 0;
     commitBanner();
   };
@@ -1716,24 +1770,6 @@ export async function runTuiChat(opts: CliChatOptions): Promise<number> {
       if (Array.isArray(body.projects)) {
         state.projects = body.projects as Array<{ slug: string; name: string; defaultBranch: string }>;
       }
-      void fetch(`http://${host}:${opts.port}/api/voice/status`, {
-        headers: authHeaders,
-        signal: shutdownAbort.signal,
-      })
-        .then(async (vres) => {
-          if (!vres.ok || cleanedUp) return;
-          const vbody = (await vres.json()) as { available?: unknown };
-          if (cleanedUp) return;
-          const available =
-            vbody.available === true && (Boolean(opts.recordVoice) || detectTuiRecorder() !== null);
-          if (state.voiceAvailable !== available) {
-            state.voiceAvailable = available;
-            scheduleRender();
-          }
-        })
-        .catch(() => {
-          // Best-effort probe; keep voiceAvailable false when unreachable.
-        });
       if (Array.isArray(body.activeTasks)) {
         state.activeTasks = body.activeTasks as TuiActiveTask[];
       }
@@ -2583,7 +2619,7 @@ export async function runTuiChat(opts: CliChatOptions): Promise<number> {
         }
         if (lower === "/help") {
           liveItemsCommitted = true;
-          commitLines([...renderHelpCard(getSize().cols, theme), ""]);
+          commitLines([...renderHelpCard(getSize().cols, theme, { voiceAvailable: state.voiceAvailable }), ""]);
           break;
         }
         if (lower === "/model") {
@@ -2642,6 +2678,93 @@ export async function runTuiChat(opts: CliChatOptions): Promise<number> {
         }
         if (lower === "/voice") {
           toggleVoiceRecording(false);
+          break;
+        }
+        if (lower.startsWith("/voice ")) {
+          const rest = parsed.command.trim().slice("/voice".length).trim();
+          const parts = rest.split(/\s+/).filter(Boolean);
+          const sub = (parts[0] ?? "").toLowerCase();
+          if (sub === "lang" || sub === "language") {
+            const arg = (parts[1] ?? "").trim().toLowerCase();
+            if (arg.length === 0) {
+              try {
+                const res = await fetch(`http://${host}:${opts.port}/api/config`, { headers: authHeaders });
+                if (cleanedUp) break;
+                if (!res.ok) {
+                  commitLines(formatNoticeBlock(`failed to read voice config (HTTP ${res.status})`, getSize().cols, theme, "error"));
+                  break;
+                }
+                const data = (await res.json()) as { voice?: { language?: string | null } };
+                const cur = data.voice?.language;
+                const label = cur && cur.toLowerCase() !== "auto" ? cur : "auto (multilingual)";
+                liveItemsCommitted = true;
+                commitLines(
+                  formatNoticeBlock(
+                    `voice language: ${label} · usage: /voice lang <auto|en|ru|...>`,
+                    getSize().cols,
+                    theme,
+                    "system",
+                  ),
+                );
+              } catch {
+                if (!cleanedUp) {
+                  commitLines(formatNoticeBlock("failed to read voice config", getSize().cols, theme, "error"));
+                }
+              }
+              break;
+            }
+            let normalizedLang: string | null;
+            if (arg === "auto" || arg === "none") {
+              normalizedLang = null;
+            } else if (/^[a-z]{2,3}$/.test(arg)) {
+              normalizedLang = arg;
+            } else {
+              commitLines(
+                formatNoticeBlock(
+                  `invalid voice language "${arg}" (use "auto" for multilingual or a 2–3 letter ISO code like "en", "ru")`,
+                  getSize().cols,
+                  theme,
+                  "error",
+                ),
+              );
+              break;
+            }
+            try {
+              const res = await fetch(`http://${host}:${opts.port}/api/config`, {
+                method: "PATCH",
+                headers: { ...authHeaders, "content-type": "application/json" },
+                body: JSON.stringify({ voice: { language: normalizedLang } }),
+              });
+              if (cleanedUp) break;
+              const body = (await res.json()) as { ok?: boolean; error?: string };
+              if (!res.ok || !body.ok) {
+                commitLines(
+                  formatNoticeBlock(
+                    `failed to update voice language: ${body.error ?? `HTTP ${res.status}`}`,
+                    getSize().cols,
+                    theme,
+                    "error",
+                  ),
+                );
+                break;
+              }
+              liveItemsCommitted = true;
+              commitLines(
+                formatNoticeBlock(
+                  `✓ voice language set to ${normalizedLang ?? "auto (multilingual)"}`,
+                  getSize().cols,
+                  theme,
+                  "system",
+                ),
+              );
+            } catch {
+              if (!cleanedUp) {
+                commitLines(formatNoticeBlock("failed to update voice language", getSize().cols, theme, "error"));
+              }
+            }
+            break;
+          }
+          commitLines(formatNoticeBlock("usage: /voice | /voice lang [auto|en|ru|...]", getSize().cols, theme, "system"));
           break;
         }
         if (isHubChatCommand(parsed.command)) {
@@ -3024,7 +3147,11 @@ export async function runTuiChat(opts: CliChatOptions): Promise<number> {
       return;
     }
 
-    const slashMatches = slashDismissed ? [] : matchSlashCommandEntries(editor.value, state.skills ?? []);
+    const slashMatches = slashDismissed
+      ? []
+      : matchSlashCommandEntries(editor.value, state.skills ?? [], {
+          voiceAvailable: state.voiceAvailable,
+        });
     const slashOpen = slashMatches.length > 0;
     const approvalCardInteractive =
       state.pendingApprovals.length > 0 && editor.value.length === 0 && !slashOpen;
@@ -3383,12 +3510,13 @@ export async function runTuiChat(opts: CliChatOptions): Promise<number> {
           startupTimer = null;
           completeStartupBanner();
         }, STARTUP_FALLBACK_MS);
-        void Promise.allSettled([fetchStatus(), fetchRecentHistory()]).then(() => {
+        void Promise.allSettled([fetchStatus(), fetchVoiceStatus(), fetchRecentHistory()]).then(() => {
           completeStartupBanner();
         });
       } else {
         scheduleRender();
         void fetchStatus();
+        void fetchVoiceStatus();
       }
     };
 
@@ -3538,7 +3666,7 @@ export async function runTuiChat(opts: CliChatOptions): Promise<number> {
           exitSeq += "\x1b]0;\x07";
           lastTerminalTitle = null;
         }
-        exitSeq += `${KITTY_KEYBOARD_DISABLE}${MODIFY_OTHER_KEYS_DISABLE}${BRACKETED_PASTE_DISABLE}${CURSOR_SHOW}${SYNC_END}`;
+        exitSeq += `${DECAWM_ENABLE}${KITTY_KEYBOARD_DISABLE}${MODIFY_OTHER_KEYS_DISABLE}${BRACKETED_PASTE_DISABLE}${CURSOR_SHOW}${SYNC_END}`;
         output.write(exitSeq);
       } catch {
         // Output may already be closed.
@@ -3554,7 +3682,7 @@ export async function runTuiChat(opts: CliChatOptions): Promise<number> {
   };
 
   try {
-    output.write(`${BRACKETED_PASTE_ENABLE}${KITTY_KEYBOARD_ENABLE}${MODIFY_OTHER_KEYS_ENABLE}`);
+    output.write(terminalModesEnable());
     terminalEntered = true;
     syncTerminalTitle();
     if (typeof input.setRawMode === "function") {

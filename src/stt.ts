@@ -45,7 +45,10 @@ export type SttCommandRunner = (
   opts: { cwd?: string; env: Record<string, string>; timeoutMs: number; signal?: AbortSignal },
 ) => Promise<SttCommandResult>;
 
-const DEFAULT_STT_TIMEOUT_MS = 120_000;
+const DEFAULT_STT_TIMEOUT_MS = 300_000;
+/** Optional decoder prompt that preserves English technical terms during mixed-language dictation. */
+export const DEFAULT_BILINGUAL_TECH_PROMPT =
+  "Mixed-language technical speech. Keep English words, acronyms, shortcuts, and identifiers in English (e.g. Herald, Git, PR, API, npm, Ctrl+R, Shift+Enter, TypeScript).";
 /** Returns a platform-aware install hint for missing local STT backends. */
 export function getVoiceInstallHint(
   platform: string = process.platform,
@@ -136,6 +139,8 @@ export function getVoiceStatus(
   opts?: {
     homeDir?: string;
     env?: Record<string, string | undefined>;
+    platform?: string;
+    arch?: string;
     locateBin?: (name: string) => string | null;
     findWhisperModel?: () => string | null;
   },
@@ -156,7 +161,7 @@ export function getVoiceStatus(
       available: false,
       backend: null,
       autoSend: voice.autoSend,
-      hint: getVoiceInstallHint(opts?.env ? (process.platform) : process.platform, process.arch),
+      hint: getVoiceInstallHint(opts?.platform ?? process.platform, opts?.arch ?? process.arch),
     };
   }
   return {
@@ -329,7 +334,10 @@ export async function transcribeAudioFile(
     }
 
     let cmd: string[];
-    const lang = voice.language?.trim();
+    const rawLang = voice.language?.trim();
+    // Normalize "auto" to undefined so whisper/mlx_whisper auto-detect language (mlx_whisper rejects `--language auto`).
+    const lang = rawLang && rawLang.toLowerCase() !== "auto" ? rawLang : undefined;
+    const initialPrompt = voice.initialPrompt?.trim() || undefined;
     if (backend.kind === "custom") {
       const template = voice.command!;
       let hasFilePlaceholder = false;
@@ -357,14 +365,17 @@ export async function transcribeAudioFile(
         tempWorkDir,
       ];
       if (lang) cmd.push("--language", lang);
+      if (initialPrompt) cmd.push("--initial-prompt", initialPrompt);
     } else if (backend.kind === "whisper-cli") {
       cmd = [backend.binary, "-m", backend.modelPath!, "-f", inputPath, "-nt", "-np"];
       if (lang) cmd.push("-l", lang);
+      if (initialPrompt) cmd.push("--prompt", initialPrompt);
     } else {
       cmd = [backend.binary, inputPath, "--output_format", "txt", "--output_dir", tempWorkDir];
       const model = voice.model?.trim();
       if (model) cmd.push("--model", model);
       if (lang) cmd.push("--language", lang);
+      if (initialPrompt) cmd.push("--initial_prompt", initialPrompt);
     }
 
     const res = await runCommand(cmd, {

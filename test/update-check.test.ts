@@ -64,6 +64,12 @@ describe("checkForUpdate", () => {
       const r4 = await checkForUpdate({ currentVersion: "0.6.1", db, fetch: fakeFetch, nowSec: () => now });
       expect(r4?.updateAvailable).toBe(false);
       expect(calls).toBe(3);
+
+      // Upgrading currentVersion invalidates the stale cached entry immediately
+      latest = "0.9.8";
+      const r5 = await checkForUpdate({ currentVersion: "0.9.7", db, fetch: fakeFetch, nowSec: () => now });
+      expect(r5).toEqual({ current: "0.9.7", latest: "0.9.8", updateAvailable: true, checkedAt: now });
+      expect(calls).toBe(4);
     } finally {
       db.close();
     }

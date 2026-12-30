@@ -63,6 +63,12 @@ export interface ConfigApiSnapshot {
     vars: Array<{ name: string; status: "set" | "missing" | "blocked" }>;
   }>;
   skillsEnabled: boolean;
+  voice?: {
+    enabled: boolean;
+    language: string | null;
+    model: string | null;
+    initialPrompt: string | null;
+  };
 }
 
 export interface ConfigPatchInput {
@@ -77,6 +83,11 @@ export interface ConfigPatchInput {
   prMode?: ProjectPrMode;
   prCommand?: string | null;
   models?: Partial<Record<ModelRole, string>>;
+  voice?: {
+    language?: string | null;
+    model?: string | null;
+    initialPrompt?: string | null;
+  };
 }
 
 export interface PermissionRuleMutationInput {
@@ -560,6 +571,52 @@ export async function handleExtendedApiRoute(ctx: ExtendedApiContext): Promise<R
           models[k as ModelRole] = v.trim();
         }
         patch.models = models;
+      }
+      if (raw.voice !== undefined) {
+        if (!raw.voice || typeof raw.voice !== "object" || Array.isArray(raw.voice)) {
+          return json(400, { error: "invalid_voice" });
+        }
+        const vraw = raw.voice as Record<string, unknown>;
+        const voicePatch: NonNullable<ConfigPatchInput["voice"]> = {};
+        if (vraw.language !== undefined) {
+          if (vraw.language === null) {
+            voicePatch.language = null;
+          } else if (typeof vraw.language === "string") {
+            const trimmed = vraw.language.trim().toLowerCase();
+            if (trimmed === "" || trimmed === "auto" || trimmed === "none") {
+              voicePatch.language = null;
+            } else if (/^[a-z]{2,3}$/.test(trimmed)) {
+              voicePatch.language = trimmed;
+            } else {
+              return json(400, { error: "invalid_voice_language" });
+            }
+          } else {
+            return json(400, { error: "invalid_voice_language" });
+          }
+        }
+        if (vraw.model !== undefined) {
+          if (vraw.model === null) {
+            voicePatch.model = null;
+          } else if (typeof vraw.model === "string") {
+            const trimmed = vraw.model.trim();
+            if (trimmed.length > 200) return json(400, { error: "invalid_voice_model" });
+            voicePatch.model = trimmed.length === 0 ? null : trimmed;
+          } else {
+            return json(400, { error: "invalid_voice_model" });
+          }
+        }
+        if (vraw.initialPrompt !== undefined) {
+          if (vraw.initialPrompt === null) {
+            voicePatch.initialPrompt = null;
+          } else if (typeof vraw.initialPrompt === "string") {
+            const trimmed = vraw.initialPrompt.trim();
+            if (trimmed.length > 500) return json(400, { error: "invalid_voice_initial_prompt" });
+            voicePatch.initialPrompt = trimmed.length === 0 ? null : trimmed;
+          } else {
+            return json(400, { error: "invalid_voice_initial_prompt" });
+          }
+        }
+        patch.voice = voicePatch;
       }
       const res = await api.patchConfig(patch);
       return json(res.ok ? 200 : 400, res);

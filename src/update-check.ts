@@ -65,6 +65,13 @@ function readCachedResult(db: Database, currentVersion: string): UpdateCheckResu
     ) {
       return null;
     }
+    if (
+      typeof parsed.current === "string" &&
+      parsed.current.trim().length > 0 &&
+      parsed.current.trim() !== currentVersion.trim()
+    ) {
+      return null;
+    }
     return {
       current: currentVersion,
       latest: parsed.latest.trim(),

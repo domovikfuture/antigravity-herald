@@ -482,4 +482,55 @@ describe("createKeyParser", () => {
     ]);
     parser.dispose();
   });
+
+  test("handles Kitty lock bits, keypad Enter, uppercase Cyrillic, Alt+Backspace, and modifyOtherKeys lock bits", () => {
+    const { keys, parser } = collectKeys();
+    parser.feed("\x1b[13;65u"); // Enter + CapsLock
+    parser.feed("\x1b[13;66u"); // Shift+Enter + CapsLock
+    parser.feed("\x1b[1;65A"); // Up + CapsLock
+    parser.feed("\x1b[1;129B"); // Down + NumLock
+    parser.feed("\x1b[114;69u"); // Ctrl+R + CapsLock
+    parser.feed("\x1b[57414u"); // Keypad Enter
+    parser.feed("\x1b[57414;2u"); // Shift + Keypad Enter
+    parser.feed("\x1b[1050;5u"); // Uppercase Cyrillic Ctrl+К
+    parser.feed("\x1b[1086;5u"); // Cyrillic Ctrl+О -> newline (Ctrl+J)
+    parser.feed("\x1b[1085;3u"); // Cyrillic Alt+Н -> alt+y
+    parser.feed("\x1b[1090;3u"); // Cyrillic Alt+Т -> alt+n
+    parser.feed("\x1b\x7f"); // Alt+Backspace -> ctrl+w
+    parser.feed("\x1b[127;3u"); // Kitty Alt+Backspace -> ctrl+w
+    parser.feed("\x1b[127;2u"); // Kitty Shift+Backspace -> backspace
+    parser.feed("\x1b[27;66;13~"); // modifyOtherKeys Shift+Enter + CapsLock
+    expect(keys).toEqual([
+      { type: "enter" },
+      { type: "newline" },
+      { type: "up" },
+      { type: "down" },
+      { type: "ctrl", key: "r" },
+      { type: "enter" },
+      { type: "newline" },
+      { type: "ctrl", key: "r" },
+      { type: "newline" },
+      { type: "alt", key: "y" },
+      { type: "alt", key: "n" },
+      { type: "ctrl", key: "w" },
+      { type: "ctrl", key: "w" },
+      { type: "backspace" },
+      { type: "newline" },
+    ]);
+    parser.dispose();
+  });
+
+  test("counts VS16 emoji sequences as width 2 and expands tabs in MultiLineEditor.renderViewport", () => {
+    expect(stringDisplayWidth("⚠️")).toBe(2);
+    expect(stringDisplayWidth("▶️")).toBe(2);
+    expect(stringDisplayWidth("a⚠️b")).toBe(4);
+
+    const editor = new MultiLineEditor();
+    editor.insertText("a\tb");
+    const vp = editor.renderViewport(20, 4);
+    expect(vp.rows).toEqual(["a  b"]);
+    expect(vp.rows[0]).not.toContain("\t");
+    expect(vp.cursorRow).toBe(0);
+    expect(vp.cursorCol).toBe(4);
+  });
 });

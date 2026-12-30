@@ -110,9 +110,19 @@ export function charDisplayWidth(ch: string): number {
 
 /** Sum of terminal display cell widths across all code points in `text`. */
 export function stringDisplayWidth(text: string): number {
+  const cps = [...text];
   let width = 0;
-  for (const ch of text) {
-    width += charDisplayWidth(ch);
+  for (let i = 0; i < cps.length; i += 1) {
+    const ch = cps[i]!;
+    const cp = ch.codePointAt(0)!;
+    const chW = charDisplayWidth(ch);
+    // VS16 (U+FE0F) promotes narrow symbol bases >= U+2000 to emoji width 2 on macOS/iTerm2.
+    if (chW === 1 && cp >= 0x2000 && cps[i + 1] === "\uFE0F") {
+      width += 2;
+      i += 1;
+      continue;
+    }
+    width += chW;
   }
   return width;
 }
@@ -390,9 +400,10 @@ export class MultiLineEditor {
       let rowWidth = 0;
 
       for (let i = 0; i < cps.length; i += 1) {
-        const ch = cps[i]!;
-        const chWidth = charDisplayWidth(ch);
-        if (rowWidth > 0 && rowWidth + chWidth > safeWidth) {
+        const rawCh = cps[i]!;
+        const piece = rawCh === "\t" ? "  " : rawCh;
+        const pieceWidth = rawCh === "\t" ? 2 : charDisplayWidth(rawCh);
+        if (rowWidth > 0 && rowWidth + pieceWidth > safeWidth) {
           allRows.push(rowText);
           rowText = "";
           rowWidth = 0;
@@ -401,8 +412,8 @@ export class MultiLineEditor {
           absCursorRow = allRows.length;
           absCursorCol = rowWidth;
         }
-        rowText += ch;
-        rowWidth += chWidth;
+        rowText += piece;
+        rowWidth += pieceWidth;
       }
 
       if (isCursorLine && this.col >= cps.length) {
@@ -468,9 +479,17 @@ const KITTY_CSI_U = new Map<string, TuiKey>([
   ["13;5", { type: "newline" }],
   ["106;5", { type: "newline" }],
   ["13", { type: "enter" }],
+  ["57414", { type: "enter" }],
+  ["57414;2", { type: "newline" }],
+  ["57414;3", { type: "newline" }],
+  ["57414;5", { type: "newline" }],
   ["27", { type: "escape" }],
   ["9", { type: "tab" }],
   ["127", { type: "backspace" }],
+  ["127;2", { type: "backspace" }],
+  ["127;3", { type: "ctrl", key: "w" }],
+  ["127;5", { type: "ctrl", key: "w" }],
+  ["8;5", { type: "ctrl", key: "w" }],
   ["97;5", { type: "ctrl", key: "a" }],
   ["99;5", { type: "ctrl", key: "c" }],
   ["100;5", { type: "ctrl", key: "d" }],
@@ -497,12 +516,13 @@ const SS3_KEYS = new Map<string, TuiKey>([
   ["F", { type: "end" }],
 ]);
 
-/** Fallback map from Russian JCuken lowercase codepoints to US-QWERTY base keys for Ctrl shortcuts. */
+/** Fallback map from Russian JCuken lowercase codepoints to US-QWERTY base keys for Ctrl/Alt shortcuts. */
 const CYRILLIC_TO_LATIN_KEY = new Map<number, number>([
   [1092, 97], // ф -> a
   [1089, 99], // с -> c
   [1074, 100], // в -> d
   [1091, 101], // у -> e
+  [1086, 106], // о -> j
   [1083, 107], // л -> k
   [1076, 108], // д -> l
   [1097, 111], // щ -> o
@@ -510,7 +530,18 @@ const CYRILLIC_TO_LATIN_KEY = new Map<number, number>([
   [1075, 117], // г -> u
   [1084, 118], // м -> v
   [1094, 119], // ц -> w
+  [1085, 121], // н -> y
+  [1090, 110], // т -> n
 ]);
+
+function stripKittyLockBits(modStr: string): string {
+  if (modStr === "") return "";
+  const n = Number.parseInt(modStr, 10);
+  if (!Number.isFinite(n) || n < 1) return modStr;
+  // Strip CapsLock (64) and NumLock (128) bits from Kitty modifier encoding.
+  const cleaned = 1 + ((n - 1) & ~(64 | 128));
+  return String(cleaned);
+}
 
 function parseKittyCsiU(body: string): TuiKey | null {
   const direct = KITTY_CSI_U.get(body);
@@ -528,6 +559,7 @@ function parseKittyCsiU(body: string): TuiKey | null {
     if (eventType === "3") return null;
     mod = modPart.slice(0, modColon);
   }
+  mod = stripKittyLockBits(mod);
   const suffix = mod.length > 0 && mod !== "1" ? `;${mod}` : "";
 
   const codeParts = codePart.split(":");
@@ -542,11 +574,14 @@ function parseKittyCsiU(body: string): TuiKey | null {
     const byBase = KITTY_CSI_U.get(`${base}${suffix}`);
     if (byBase !== undefined) return byBase;
   }
-  if (mod === "5" && primary.length > 0) {
+  if ((mod === "5" || mod === "3" || mod === "4") && primary.length > 0) {
     const cp = Number.parseInt(primary, 10);
-    const latin = Number.isFinite(cp) ? CYRILLIC_TO_LATIN_KEY.get(cp) : undefined;
-    if (latin !== undefined) {
-      return KITTY_CSI_U.get(`${latin};5`) ?? null;
+    if (Number.isFinite(cp) && cp >= 0 && cp <= 0x10ffff) {
+      const lowerCp = String.fromCodePoint(cp).toLowerCase().codePointAt(0);
+      const latin = lowerCp !== undefined ? CYRILLIC_TO_LATIN_KEY.get(lowerCp) : undefined;
+      if (latin !== undefined) {
+        return KITTY_CSI_U.get(`${latin};${mod}`) ?? null;
+      }
     }
   }
   return null;
@@ -561,9 +596,9 @@ function normalizeCsiNavMod(body: string): { mod: string | null } {
   if (colonIdx >= 0) {
     const eventType = modPart.slice(colonIdx + 1);
     if (eventType === "3") return { mod: null };
-    return { mod: modPart.slice(0, colonIdx) };
+    return { mod: stripKittyLockBits(modPart.slice(0, colonIdx)) };
   }
-  return { mod: modPart };
+  return { mod: stripKittyLockBits(modPart) };
 }
 
 function parseCsi(seq: string): TuiKey | null {
@@ -605,7 +640,22 @@ function parseCsi(seq: string): TuiKey | null {
       if (body === "4" || body === "8") return { type: "end" };
       if (body === "5") return { type: "page_up" };
       if (body === "6") return { type: "page_down" };
-      if (body === "27;2;13" || body === "27;3;13" || body === "27;5;13") return { type: "newline" };
+      if (body.startsWith("27;")) {
+        const parts = body.split(";");
+        if (parts.length === 3 && parts[0] === "27" && parts[2] === "13") {
+          const modPart = parts[1] ?? "";
+          const colonIdx = modPart.indexOf(":");
+          let rawMod = modPart;
+          if (colonIdx >= 0) {
+            if (modPart.slice(colonIdx + 1) === "3") return null;
+            rawMod = modPart.slice(0, colonIdx);
+          }
+          const cleanedMod = stripKittyLockBits(rawMod);
+          if (cleanedMod === "2" || cleanedMod === "3" || cleanedMod === "5") {
+            return { type: "newline" };
+          }
+        }
+      }
       return null;
     case "u":
       return parseKittyCsiU(body);
@@ -749,6 +799,11 @@ export function createKeyParser(
           }
           if (next === "\r" || next === "\n") {
             onKey({ type: "newline" });
+            i += 2;
+            continue;
+          }
+          if (next === "\x7f" || next === "\x08") {
+            onKey({ type: "ctrl", key: "w" });
             i += 2;
             continue;
           }

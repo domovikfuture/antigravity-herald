@@ -198,6 +198,40 @@ describe("local STT engine (v0.9.1)", () => {
       });
       expect(r2.ok).toBe(true);
       expect(seen[1]).toContain("mlx-community/whisper-medium");
+
+      // "auto" omits --language for mlx_whisper; initialPrompt forwards via --initial-prompt
+      const r3 = await transcribeAudioFile(wavFile, {
+        voice: {
+          ...baseVoice,
+          language: "auto",
+          initialPrompt: "Keep API, Git, and PR in English.",
+        },
+        locateBin: (n) => (n === "mlx_whisper" ? "/usr/local/bin/mlx_whisper" : null),
+        runCommand: fakeRun,
+      });
+      expect(r3.ok).toBe(true);
+      expect(seen[2]).not.toContain("--language");
+      expect(seen[2]).toContain("--initial-prompt");
+      expect(seen[2]).toContain("Keep API, Git, and PR in English.");
+
+      // whisper-cli forwards initialPrompt via --prompt and omits -l for "auto"
+      const r4 = await transcribeAudioFile(wavFile, {
+        voice: {
+          ...baseVoice,
+          language: "auto",
+          initialPrompt: "Keep API in English.",
+        },
+        locateBin: (n) => (n === "whisper-cli" ? "/usr/local/bin/whisper-cli" : null),
+        findWhisperModel: () => "/tmp/ggml-base.bin",
+        runCommand: async (cmd) => {
+          seen.push(cmd);
+          return { exitCode: 0, stdout: "ok", stderr: "" };
+        },
+      });
+      expect(r4.ok).toBe(true);
+      expect(seen[3]).not.toContain("-l");
+      expect(seen[3]).toContain("--prompt");
+      expect(seen[3]).toContain("Keep API in English.");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

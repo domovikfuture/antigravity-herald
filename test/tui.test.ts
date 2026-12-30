@@ -21,6 +21,7 @@ import type { AgentRunner, StartSessionResult } from "../src/acp/runner";
 import { MultiLineEditor, createKeyParser } from "../src/channels/tui-editor";
 import { CHAT_EXIT_DISCONNECTED, CHAT_EXIT_OK, formatToolCallSummary, runCliChat } from "../src/channels/cli-chat";
 import { createTheme } from "../src/channels/tui-theme";
+import { renderHelpCard } from "../src/channels/tui-banner";
 import { runCli } from "../src/cli";
 import {
   TUI_COMMAND_CATALOG,
@@ -2156,5 +2157,98 @@ describe("runTuiChat inline scrollback lifecycle", () => {
     expect(dock.lines.length).toBeLessThanOrEqual(22);
     expect(dock.cursorRow).toBeGreaterThanOrEqual(0);
     expect(dock.cursorRow).toBeLessThan(dock.lines.length);
+  });
+
+  test("gates /voice in slash palette and /help card when voiceAvailable is false", () => {
+    expect(matchSlashCommandEntries("/v", [], { voiceAvailable: false }).map((e) => e.cmd)).not.toContain("/voice");
+    expect(matchSlashCommandEntries("/v", [], { voiceAvailable: true }).map((e) => e.cmd)).toContain("/voice");
+
+    const hidden = renderHelpCard(100, plainTheme, { voiceAvailable: false }).join("\n");
+    expect(hidden).not.toContain("/voice");
+    expect(hidden).not.toContain("Ctrl+R");
+
+    const shown = renderHelpCard(100, plainTheme, { voiceAvailable: true }).join("\n");
+    expect(shown).toContain("/voice");
+    expect(shown).toContain("Ctrl+R");
+  });
+
+  test("buildDockRows clamps wide streaming lines to cols", () => {
+    const editor = new MultiLineEditor();
+    const state = makeState({
+      busy: true,
+      streamingItem: {
+        kind: "assistant",
+        streaming: true,
+        content: `\`\`\`\n${"x".repeat(120)}\n\`\`\`\n${"  ".repeat(10)}- ${"word".repeat(30)}`,
+      },
+    });
+    const dock = buildDockRows(state, editor, 60, 24, plainTheme);
+    expect(dock.lines.length).toBeLessThanOrEqual(22);
+    for (const line of dock.lines) {
+      expect(visibleWidth(line)).toBeLessThanOrEqual(60);
+    }
+  });
+
+  test("runTuiChat wraps dock renders in DECAWM disable/enable and re-enables terminal modes on Ctrl+L", async () => {
+    const db = openDatabase(":memory:");
+    const cfg = appConfigSchema.parse({ profile: "decawm-test", projects: [] });
+    const orch = new HubOrchestrator({
+      db,
+      config: cfg,
+      secrets: [],
+      runnerFactory: () => {
+        throw new Error("unused");
+      },
+      cwd: "/tmp/herald-tui-tests",
+      timeouts: { acpIdleTimeoutMs: 60, approvalTimeoutMs: 5000 },
+    });
+    const token = "tui-decawm-token";
+    const handle: WsServerHandle = await startWsServer({
+      port: 0,
+      token,
+      orchestrator: orch,
+      db,
+      api: {
+        getVoiceStatus: () => ({ enabled: true, available: true, backend: "mock", autoSend: false }),
+      },
+      meta: {
+        profile: "decawm-test",
+        version: "0.9.8",
+        executionMode: "gated",
+        models: { hub: "", worker: "", judge: "" },
+        telegramEnabled: false,
+        projects: [],
+      },
+    });
+    const tty = createFakeTty(80, 24);
+    const runPromise = runTuiChat({
+      port: handle.port,
+      token,
+      profile: "decawm-test",
+      input: tty.input as unknown as NodeJS.ReadableStream,
+      output: tty.output as unknown as NodeJS.WritableStream,
+      maxReconnectAttempts: 0,
+      voiceRecordCommand: ["/usr/bin/true", "{file}"],
+    });
+    try {
+      await pollUntil(() => stripAnsi(tty.getOutput()).includes("● decawm-test"), 3000);
+      await pollUntil(() => stripAnsi(tty.getOutput()).includes("Ctrl+R voice · /help"), 3000);
+      const initialOut = tty.getOutput();
+      expect(initialOut).toContain("\x1b[?7l");
+      expect(initialOut).toContain("\x1b[?7h");
+
+      const mark = tty.getOutput().length;
+      tty.input.write("\x0c"); // Ctrl+L redraw
+      await pollUntil(() => tty.getOutput().slice(mark).includes("\x1b[>1u"), 3000);
+      const afterCtrlL = tty.getOutput().slice(mark);
+      expect(afterCtrlL).toContain("\x1b[?2004h");
+      expect(afterCtrlL).toContain("\x1b[>1u");
+
+      tty.input.write("/exit\r");
+      expect(await runPromise).toBe(CHAT_EXIT_OK);
+    } finally {
+      await handle.close();
+      db.close();
+    }
   });
 });

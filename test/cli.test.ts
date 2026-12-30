@@ -4343,3 +4343,65 @@ describe("herald permissions", () => {
     expect(urls.every((u) => u === "http://127.0.0.1:47891/api/reload")).toBe(true);
   });
 });
+
+// ---------------------------------------------------------------------------
+// voice subcommand
+// ---------------------------------------------------------------------------
+
+describe("voice command", () => {
+  test("voice status reports STT and recorder availability, unknown action exits 2", async () => {
+    const home = makeTempDir("herald-voice-cli-");
+    writeConfig(home, { projects: [{ slug: "demo", paths: [home] }] });
+    const io = makeIO({ env: { PATH: "" }, platform: "darwin" });
+    expect(await runCli(["--home", home, "voice", "status"], io)).toBe(0);
+    expect(io.out()).toContain("voice input: enabled");
+    expect(io.out()).toContain("STT backend: missing");
+    expect(io.out()).toContain("recorder:    missing");
+    expect(io.out()).toContain("language:    auto (multilingual)");
+    expect(io.out()).toContain("model:       mlx-community/whisper-large-v3-turbo");
+    expect(io.out()).toContain("install STT:");
+    expect(io.out()).toContain("install rec:");
+
+    const badIo = makeIO();
+    expect(await runCli(["--home", home, "voice", "bogus"], badIo)).toBe(2);
+    expect(badIo.err()).toContain('unknown voice action "bogus"');
+  });
+
+  test("voice language validates codes, sets ru + prompt, and resets to auto", async () => {
+    const home = makeTempDir("herald-voice-lang-");
+    writeConfig(home, { projects: [{ slug: "demo", paths: [home] }] });
+
+    const setRuIo = makeIO({ env: { PATH: "" }, platform: "darwin" });
+    expect(await runCli(["--home", home, "voice", "language", "ru", "--prompt", "Keep API in English"], setRuIo)).toBe(0);
+    expect(setRuIo.out()).toContain("set voice language to ru");
+    expect(setRuIo.out()).toContain("set voice initialPrompt");
+
+    const statusIo = makeIO({ env: { PATH: "" }, platform: "darwin" });
+    expect(await runCli(["--home", home, "voice", "status"], statusIo)).toBe(0);
+    expect(statusIo.out()).toContain("language:    ru");
+    expect(statusIo.out()).toContain("prompt:      Keep API in English");
+
+    const setAutoIo = makeIO({ env: { PATH: "" }, platform: "darwin" });
+    expect(await runCli(["--home", home, "voice", "language", "auto", "--clear-prompt"], setAutoIo)).toBe(0);
+    expect(setAutoIo.out()).toContain("set voice language to auto (multilingual)");
+    expect(setAutoIo.out()).toContain("cleared voice initialPrompt");
+
+    const badLangIo = makeIO();
+    expect(await runCli(["--home", home, "voice", "language", "invalid-lang"], badLangIo)).toBe(2);
+    expect(badLangIo.err()).toContain("invalid language");
+  });
+
+  test("voice setup respects disabled config and prints hints without hanging on non-TTY stdin", async () => {
+    const home = makeTempDir("herald-voice-setup-");
+    writeConfig(home, { projects: [{ slug: "demo", paths: [home] }], voice: { enabled: false } });
+    const disabledIo = makeIO({ env: { PATH: "" }, platform: "darwin" });
+    expect(await runCli(["--home", home, "voice", "setup"], disabledIo)).toBe(0);
+    expect(disabledIo.out()).toContain("disabled in config.json");
+
+    writeConfig(home, { projects: [{ slug: "demo", paths: [home] }], voice: { enabled: true } });
+    const nonTtyIo = makeIO({ env: { PATH: "" }, platform: "darwin" });
+    expect(await runCli(["--home", home, "voice", "setup"], nonTtyIo)).toBe(0);
+    expect(nonTtyIo.out()).toContain("voice.command");
+    expect(nonTtyIo.out()).toContain("voice.recordCommand");
+  });
+});
