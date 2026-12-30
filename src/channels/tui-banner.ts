@@ -486,6 +486,7 @@ export function renderHelpCard(cols: number, theme: TuiTheme): string[] {
         ["/new", "Start a fresh hub session"],
         ["/stop", "Cancel the active turn and clear queued messages"],
         ["/attach <path>", "Attach a local file (or paste/drop paths, Ctrl+V image on macOS)"],
+        ["/voice", "Record voice note and transcribe (Ctrl+R)"],
         ["/copy", "Copy the last assistant reply to clipboard"],
         ["/clear", "Clear screen and reprint banner"],
       ],
@@ -518,6 +519,7 @@ export function renderHelpCard(cols: number, theme: TuiTheme): string[] {
       rows: [
         ["Enter / Shift+Enter", "Send message / insert newline (also Alt+Enter, Ctrl+J, \\+Enter)"],
         ["↑ / ↓", "Navigate input history, slash palette, or interactive pickers"],
+        ["Ctrl+R", "Start/stop voice recording (Esc cancels)"],
         ["Ctrl+O / Ctrl+L", "Toggle tool details / redraw screen"],
         ["Ctrl+V / Esc", "Paste clipboard image (macOS) / dismiss picker or clear attachments"],
         ["Ctrl+C / /exit", "Clear draft (or exit when empty) / exit Herald chat"],

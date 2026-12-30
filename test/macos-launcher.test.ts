@@ -75,6 +75,7 @@ describe("macos-launcher", () => {
     expect(xml).toContain("<key>NSDesktopFolderUsageDescription</key>");
     expect(xml).toContain("<key>NSDocumentsFolderUsageDescription</key>");
     expect(xml).toContain("<key>NSDownloadsFolderUsageDescription</key>");
+    expect(xml).toContain("<key>NSNetworkVolumesUsageDescription</key>");
     expect(xml).toContain(`<string>${MACOS_LAUNCHER_ABI_VERSION}</string>`);
   });
 

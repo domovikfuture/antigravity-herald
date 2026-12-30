@@ -83,6 +83,8 @@ export function renderMacosLauncherInfoPlist(): string {
     `  <string>Herald needs access to your Documents folder to work in repositories stored there.</string>`,
     `  <key>NSDownloadsFolderUsageDescription</key>`,
     `  <string>Herald needs access to your Downloads folder to work in repositories stored there.</string>`,
+    `  <key>NSNetworkVolumesUsageDescription</key>`,
+    `  <string>Herald needs access to network volumes when working with repositories or files stored there.</string>`,
     `</dict>`,
     `</plist>`,
     ``,

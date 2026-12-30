@@ -118,6 +118,12 @@ import {
   runDoctor,
   type DoctorOptions,
 } from "./doctor";
+import {
+  detectTuiRecorder,
+  getRecorderInstallHint,
+  getVoiceInstallHint,
+  getVoiceStatus,
+} from "./stt";
 import { findProjectByPath, findRepoRoot, loadSkillCatalog, resolveSkill, type SkillRecord } from "./skills/store";
 import { readLedger } from "./skills/ledger";
 import { readUsage, readUsageEvents, recordUsage, usageEventsPath } from "./skills/usage";
@@ -440,6 +446,7 @@ export function helpText(): string {
     "      --template seeds config.json from examples/<name>.config.json (your flags win) and",
     "      copies the example workflow files into workflows/.",
     "  doctor [--json] [--fix]",
+    "  voice [status|setup] [--yes]",
     "      Check Bun, Node >= 24, the agy CLI + live `agy acp` handshake, config.json,",
     "      .env/daemon.token permissions, Telegram getMe, hub.db integrity, configured models,",
     "      MCP servers, and the launchd service (the systemd user unit on Linux); prints",
@@ -986,6 +993,7 @@ async function cmdInit(io: CliIO, flags: Record<string, string[]>, home: string)
       serviceInit === "systemd"
         ? "Run: herald service install   (register the systemd user unit)"
         : "Run: herald service install   (register the macOS launchd user agent)",
+      "Run: herald voice setup      (optional: install local voice transcription)",
       "Run: herald chat              (open the terminal chat)",
     ],
   });
@@ -1535,6 +1543,124 @@ async function projectAdd(
 }
 
 // ---------------------------------------------------------------------------
+async function cmdVoice(
+  io: CliIO,
+  args: string[],
+  flags: Record<string, string[]>,
+  home: string,
+): Promise<number> {
+  const action = (args[0] ?? "status").toLowerCase();
+  const autoYes = flags.yes !== undefined;
+  const platform = io.platform ?? process.platform;
+  const arch = process.arch;
+  const env = io.env ?? process.env;
+  const locateBin = (name: string): string | null => locateOnPath(name, env);
+  let voiceCfg = appConfigSchema.parse({ projects: [] }).voice;
+  try {
+    voiceCfg = loadConfig(home).config.voice;
+  } catch {
+    // Fall back to default voice settings when config.json is absent/invalid.
+  }
+
+  const stt = getVoiceStatus(voiceCfg, { homeDir: home, env, locateBin });
+  const recorder = detectTuiRecorder(voiceCfg, { platform, locateBin });
+
+  if (action === "status") {
+    io.stdout.write(
+      [
+        `voice input: ${stt.enabled ? "enabled" : "disabled"}`,
+        `  STT backend: ${stt.available ? stt.backend : "missing"}`,
+        `  recorder:    ${recorder !== null ? recorder.kind : "missing"}`,
+      ].join("\n") + "\n",
+    );
+    if (!stt.available) io.stdout.write(`  install STT: ${getVoiceInstallHint(platform, arch)}\n`);
+    if (recorder === null) io.stdout.write(`  install rec: ${getRecorderInstallHint(platform)}\n`);
+    return 0;
+  }
+
+  if (action !== "setup") {
+    io.stderr.write(`error: unknown voice action "${action}" (expected status or setup)\n`);
+    return 2;
+  }
+
+  if (!stt.enabled) {
+    io.stdout.write("Voice input is disabled in config.json (`voice.enabled: false`).\n");
+    return 0;
+  }
+
+  const askYesNo = async (question: string): Promise<boolean> => {
+    if (autoYes) return true;
+    const isTty = Boolean(process.stdin.isTTY && process.stdout.isTTY);
+    if (!isTty) return false;
+    io.stdout.write(`${question} [y/N] `);
+    const answer = await new Promise<string>((resolve) => {
+      let buf = "";
+      const onData = (chunk: Buffer | string): void => {
+        const s = typeof chunk === "string" ? chunk : chunk.toString("utf8");
+        buf += s;
+        if (buf.includes("\n") || buf.includes("\r")) {
+          process.stdin.off("data", onData);
+          process.stdin.pause();
+          resolve(buf.trim());
+        }
+      };
+      process.stdin.resume();
+      process.stdin.on("data", onData);
+    });
+    return /^y(es)?$/i.test(answer);
+  };
+
+  const runInstall = (argv: string[]): number => {
+    io.stdout.write(`Running: ${argv.join(" ")}\n`);
+    const res = Bun.spawnSync(argv, { stdout: "inherit", stderr: "inherit", stdin: "inherit", env });
+    return res.exitCode ?? 1;
+  };
+
+  if (stt.available) {
+    io.stdout.write(`STT backend already installed: ${stt.backend}\n`);
+  } else if (platform === "darwin" && arch === "arm64") {
+    const uv = locateBin("uv");
+    const pipx = locateBin("pipx");
+    const cmd = uv
+      ? [uv, "tool", "install", "mlx-whisper"]
+      : pipx
+        ? [pipx, "install", "mlx-whisper"]
+        : null;
+    if (cmd === null) {
+      io.stdout.write(`${getVoiceInstallHint(platform, arch)}\n`);
+    } else if (await askYesNo("Install local voice transcription (`mlx-whisper`, ~300 MB)?")) {
+      const code = runInstall(cmd);
+      if (code !== 0) {
+        io.stderr.write(`error: installer exited with code ${code}\n`);
+        return code;
+      }
+    } else {
+      io.stdout.write(`Skipped. You can run later: ${cmd.join(" ")}\n`);
+    }
+  } else {
+    io.stdout.write(`${getVoiceInstallHint(platform, arch)}\n`);
+  }
+
+  if (recorder !== null) {
+    io.stdout.write(`Microphone recorder already installed: ${recorder.kind}\n`);
+  } else if (platform === "darwin") {
+    const brew = locateBin("brew");
+    if (brew && (await askYesNo("Install `ffmpeg` via Homebrew for microphone recording?"))) {
+      const code = runInstall([brew, "install", "ffmpeg"]);
+      if (code !== 0) {
+        io.stderr.write(`error: Homebrew exited with code ${code}\n`);
+        return code;
+      }
+    } else {
+      io.stdout.write(`${getRecorderInstallHint(platform)}\n`);
+    }
+  } else {
+    io.stdout.write(`${getRecorderInstallHint(platform)}\n`);
+  }
+
+  return 0;
+}
+
 // logs & doctor
 // ---------------------------------------------------------------------------
 
@@ -5299,6 +5425,8 @@ export async function runCli(argv: string[], io: CliIO): Promise<number> {
         return await cmdInit(io, flags, home);
       case "doctor":
         return await cmdDoctor(io, flags, home);
+      case "voice":
+        return await cmdVoice(io, parsed.positionals.slice(1), flags, home);
       case "demo":
         return await cmdDemo(io, flags);
       case "quickstart":

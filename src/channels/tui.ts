@@ -139,6 +139,7 @@ export interface TuiState {
   expandedTools?: boolean;
   escClearArmed?: boolean;
   recordingVoice?: { startedAtMs: number } | null;
+  voiceAvailable?: boolean;
   streamingItem?: Extract<TuiItem, { kind: "assistant" }> | null;
   picker?: TuiPickerState | null;
 }
@@ -701,22 +702,25 @@ function buildFooterLine(
   const spinner = SPINNER_FRAMES[Math.abs(state.spinnerFrame) % SPINNER_FRAMES.length]!;
   const parts: string[] = [];
 
-  parts.push(theme.muted(sanitizeSingleLine(state.profile)));
+  const profile = sanitizeSingleLine(state.profile);
   if (state.connected) {
-    parts.push(theme.success("● connected"));
+    parts.push(`${theme.success("●")} ${theme.muted(profile)}`);
   } else if (state.reconnecting) {
+    parts.push(theme.muted(profile));
     parts.push(theme.warn("○ reconnecting"));
   } else {
+    parts.push(theme.muted(profile));
     parts.push(theme.error("○ disconnected"));
   }
-
-  const activeCount = state.counts.in_progress ?? 0;
-  const readyCount = state.counts.ready ?? 0;
-  parts.push(theme.muted(`${activeCount}a · ${readyCount}r`));
 
   if (state.telegramEnabled) {
     parts.push(theme.success("TG"));
   }
+
+  const activeCount = state.counts.in_progress ?? 0;
+  const readyCount = state.counts.ready ?? 0;
+  if (activeCount > 0) parts.push(theme.muted(`${activeCount} active`));
+  if (readyCount > 0) parts.push(theme.muted(`${readyCount} ready`));
 
   if (state.busy) {
     const safeTool = state.activeTool !== null ? sanitizeSingleLine(state.activeTool) : "";
@@ -777,9 +781,9 @@ function buildFooterLine(
           ? hasScopedApproval
             ? "↑/↓ select · Enter confirm · y/s/a/n"
             : "↑/↓ select · Enter confirm · y/n"
-          : state.expandedTools
-            ? "Shift+Enter newline · Ctrl+O tools: expanded · /help"
-            : "Shift+Enter newline · Ctrl+O tools · /help";
+          : state.voiceAvailable === true
+            ? "Ctrl+R voice · /help"
+            : "/help";
   const leftWidth = visibleWidth(left);
   if (cols >= leftWidth + hints.length + 3) {
     const styledHints =
@@ -916,7 +920,16 @@ export function buildDockRows(
     }
   }
 
-  const lines: string[] = [...streamingLines, ...pickerLines, ...approvalLines, ...slashLines];
+  const lines: string[] = [...streamingLines];
+  if (state.busy && state.queuedCount > 0 && remaining >= 1) {
+    const queuedLine = truncateAnsi(
+      theme.muted(`⏳ queued (#${state.queuedCount} behind active turn · /stop to cancel)`),
+      safeCols,
+    );
+    lines.push(queuedLine);
+    remaining -= 1;
+  }
+  lines.push(...pickerLines, ...approvalLines, ...slashLines);
   const composerFirstInputRow = lines.length + (framedComposer ? 1 : 0);
 
   if (framedComposer) {
@@ -1223,6 +1236,17 @@ export async function runTuiChat(opts: CliChatOptions): Promise<number> {
       return;
     }
     if (cancelOnly) return;
+    if (state.voiceAvailable !== true) {
+      commitLines(
+        formatNoticeBlock(
+          "voice input is not configured — run `herald voice setup`",
+          getSize().cols,
+          theme,
+          "system",
+        ),
+      );
+      return;
+    }
     const ctrl = new AbortController();
     voiceAbort = ctrl;
     voiceCancelled = false;
@@ -1317,6 +1341,21 @@ export async function runTuiChat(opts: CliChatOptions): Promise<number> {
 
   let lastAssistantReply: string | null = null;
   let lastTurnToolCalls: TuiToolCall[] | null = null;
+  const pendingQueuedMessages: Array<{ content: string; files: string[] }> = [];
+  const flushPendingQueuedMessage = (): void => {
+    const next = pendingQueuedMessages.shift();
+    if (!next) return;
+    liveItemsCommitted = true;
+    commitLines([
+      ...formatUserBlock(
+        { source: "cli", content: next.content, ...(next.files.length > 0 ? { files: next.files } : {}) },
+        getSize().cols,
+        theme,
+      ),
+      "",
+    ]);
+    commitInlineImages(next.files, Math.min(32, getSize().cols - 4));
+  };
   let watchedTaskId: string | null = null;
 
   let ws: WebSocket | null = null;
@@ -1578,7 +1617,9 @@ export async function runTuiChat(opts: CliChatOptions): Promise<number> {
     if (text.length > 0) {
       liveItemsCommitted = true;
       commitLines(formatNoticeBlock(text, getSize().cols, theme, "error"));
-    } else {
+    }
+    flushPendingQueuedMessage();
+    if (text.length === 0) {
       scheduleRender();
     }
   };
@@ -1666,6 +1707,24 @@ export async function runTuiChat(opts: CliChatOptions): Promise<number> {
       if (Array.isArray(body.projects)) {
         state.projects = body.projects as Array<{ slug: string; name: string; defaultBranch: string }>;
       }
+      void fetch(`http://${host}:${opts.port}/api/voice/status`, {
+        headers: authHeaders,
+        signal: shutdownAbort.signal,
+      })
+        .then(async (vres) => {
+          if (!vres.ok || cleanedUp) return;
+          const vbody = (await vres.json()) as { available?: unknown };
+          if (cleanedUp) return;
+          const available =
+            vbody.available === true && (Boolean(opts.recordVoice) || detectTuiRecorder() !== null);
+          if (state.voiceAvailable !== available) {
+            state.voiceAvailable = available;
+            scheduleRender();
+          }
+        })
+        .catch(() => {
+          // Best-effort probe; keep voiceAvailable false when unreachable.
+        });
       if (Array.isArray(body.activeTasks)) {
         state.activeTasks = body.activeTasks as TuiActiveTask[];
       }
@@ -1830,6 +1889,11 @@ export async function runTuiChat(opts: CliChatOptions): Promise<number> {
     }
     state.attachments.length = 0;
     const files = attachments.map((a) => a.path);
+    if (state.busy) {
+      pendingQueuedMessages.push({ content, files });
+      scheduleRender();
+      return;
+    }
     liveItemsCommitted = true;
     commitLines([
       ...formatUserBlock(
@@ -2767,6 +2831,7 @@ export async function runTuiChat(opts: CliChatOptions): Promise<number> {
             commitInlineImages(inlineImages, Math.min(48, getSize().cols - 4));
           }
         }
+        flushPendingQueuedMessage();
         void fetchStatus();
         return;
       }
@@ -2850,6 +2915,7 @@ export async function runTuiChat(opts: CliChatOptions): Promise<number> {
         activeTurnItem = null;
         activeTurnId = null;
         activeTurnTrailing = [];
+        pendingQueuedMessages.length = 0;
         activeTurnEnding = false;
         if (turnErrorTimer !== null) {
           clearTimeout(turnErrorTimer);
@@ -3333,19 +3399,7 @@ export async function runTuiChat(opts: CliChatOptions): Promise<number> {
         } else if (result.ok && typeof result.queued === "number") {
           const waiting = state.busy ? result.queued : Math.max(0, result.queued - 1);
           state.queuedCount = waiting;
-          if (state.busy && waiting > 0) {
-            liveItemsCommitted = true;
-            commitLines(
-              formatNoticeBlock(
-                `⏳ queued (#${waiting} behind active turn · /stop to cancel)`,
-                getSize().cols,
-                theme,
-                "system",
-              ),
-            );
-          } else {
-            scheduleRender();
-          }
+          scheduleRender();
         }
       } else if (frame.type === "error") {
         commitLines(

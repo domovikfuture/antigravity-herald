@@ -449,8 +449,9 @@ describe("buildDockRows", () => {
     expect(joined).toContain("❯ /tasks");
     expect(joined).toContain("Show Kanban board summary");
     expect(joined).toContain("│ › /t");
-    expect(joined).toContain("demo-profile");
-    expect(joined).toContain("● connected");
+    expect(joined).toContain("● demo-profile · TG · 2 active · 3 ready");
+    expect(joined).not.toContain("Shift+Enter newline");
+    expect(joined).not.toContain("Ctrl+O tools");
     expect(built.cursorRow).toBeGreaterThanOrEqual(0);
     expect(built.cursorRow).toBeLessThan(built.lines.length);
     expect(built.cursorCol).toBe(4 + 2 + 1); // "│ › " + "/t" + 1-based col
@@ -1013,7 +1014,7 @@ describe("runTuiChat inline scrollback lifecycle", () => {
     });
 
     try {
-      await pollUntil(() => stripAnsi(tty.getOutput()).includes("● connected"), 3000);
+      await pollUntil(() => stripAnsi(tty.getOutput()).includes("● default"), 3000);
       let sawTurnError = false;
       const unsub = orch.subscribe((ev) => {
         if (ev.type === "turn_error") sawTurnError = true;
@@ -1135,7 +1136,7 @@ describe("runTuiChat inline scrollback lifecycle", () => {
     });
 
     try {
-      await pollUntil(() => stripAnsi(tty.getOutput()).includes("● connected"), 3000);
+      await pollUntil(() => stripAnsi(tty.getOutput()).includes("● default"), 3000);
       tty.input.write(`/attach ${filePath}\r`);
       await pollUntil(() => stripAnsi(tty.getOutput()).includes("📎1"), 3000);
 
@@ -1234,7 +1235,7 @@ describe("runTuiChat inline scrollback lifecycle", () => {
     });
 
     try {
-      await pollUntil(() => stripAnsi(tty.getOutput()).includes("● connected"), 3000);
+      await pollUntil(() => stripAnsi(tty.getOutput()).includes("● default"), 3000);
       tty.input.write("/exit\r");
       expect(await runPromise).toBe(CHAT_EXIT_OK);
       expect(tty.input.isRaw).toBe(false);
@@ -1321,7 +1322,7 @@ describe("runTuiChat inline scrollback lifecycle", () => {
     });
 
     try {
-      await pollUntil(() => stripAnsi(tty.getOutput()).includes("● connected"), 3000);
+      await pollUntil(() => stripAnsi(tty.getOutput()).includes("● default"), 3000);
       tty.input.write(`/task watch ${task.id}\r`);
       await pollUntil(() => stripAnsi(tty.getOutput()).includes("initial check"), 3000);
       expect(stripAnsi(tty.getOutput())).toContain(`watching ${task.id}`);
@@ -1438,7 +1439,7 @@ describe("runTuiChat inline scrollback lifecycle", () => {
     });
 
     try {
-      await pollUntil(() => stripAnsi(tty.getOutput()).includes("● connected"), 3000);
+      await pollUntil(() => stripAnsi(tty.getOutput()).includes("● default"), 3000);
       // Bracketed paste of the PNG path should auto-stage it instead of typing it as a slash command.
       tty.input.write(`\x1b[200~${pngPath}\x1b[201~`);
       await pollUntil(() => stripAnsi(tty.getOutput()).includes("attached: pasted.png"), 3000);
@@ -1521,7 +1522,7 @@ describe("runTuiChat inline scrollback lifecycle", () => {
     });
 
     try {
-      await pollUntil(() => stripAnsi(tty.getOutput()).includes("● connected"), 3000);
+      await pollUntil(() => stripAnsi(tty.getOutput()).includes("● default"), 3000);
       tty.input.write("/usage\r");
       await pollUntil(() => stripAnsi(tty.getOutput()).includes("Checking quota"), 3000);
       // Typing /usage a second time while in-flight must not trigger a duplicate fetch.
@@ -1662,7 +1663,7 @@ describe("runTuiChat inline scrollback lifecycle", () => {
     });
 
     try {
-      await pollUntil(() => stripAnsi(tty.getOutput()).includes("● connected"), 3000);
+      await pollUntil(() => stripAnsi(tty.getOutput()).includes("● tui-v3-test"), 3000);
 
       // 1. /help renders bordered Herald Help card
       tty.input.write("/help\r");
@@ -1862,7 +1863,7 @@ describe("runTuiChat inline scrollback lifecycle", () => {
     });
 
     try {
-      await pollUntil(() => stripAnsi(tty.getOutput()).includes("● connected"), 3000);
+      await pollUntil(() => stripAnsi(tty.getOutput()).includes("● tab-test"), 3000);
       await pollUntil(() => tty.getOutput().includes("\x1b]0;herald · tab-test\x07"), 3000);
       const task = createTask(db, { projectSlug: "demo", title: "need approval", body: "b", workflow: "gated" }, 1);
       const ap = createApprovalRecord(db, { id: "a_tab1", taskId: task.id, preview: "echo hi" });
@@ -1959,14 +1960,19 @@ describe("runTuiChat inline scrollback lifecycle", () => {
       maxReconnectAttempts: 0,
     });
     try {
-      await pollUntil(() => stripAnsi(tty.getOutput()).includes("● connected"), 3000);
+      await pollUntil(() => stripAnsi(tty.getOutput()).includes("● queue-test"), 3000);
       tty.input.write("first long turn\r");
       await turnStarted;
-      await pollUntil(() => stripAnsi(tty.getOutput()).includes("first long turn"), 3000);
+      await pollUntil(() => stripAnsi(tty.getOutput()).includes("thinking…"), 3000);
       tty.input.write("second queued turn\r");
       await pollUntil(() => stripAnsi(tty.getOutput()).includes("queued (#1 behind active turn"), 3000);
       finishFirstTurn();
       await pollUntil(() => stripAnsi(tty.getOutput()).includes("reply 2"), 3000);
+      const outPlain = stripAnsi(tty.getOutput());
+      const reply1Idx = outPlain.lastIndexOf("reply 1");
+      const secondMsgIdx = outPlain.lastIndexOf("second queued turn");
+      expect(reply1Idx).toBeGreaterThan(-1);
+      expect(secondMsgIdx).toBeGreaterThan(reply1Idx);
       tty.input.write("/exit\r");
       expect(await runPromise).toBe(CHAT_EXIT_OK);
     } finally {
@@ -2013,7 +2019,7 @@ describe("runTuiChat inline scrollback lifecycle", () => {
       maxReconnectAttempts: 0,
     });
     try {
-      await pollUntil(() => stripAnsi(tty.getOutput()).includes("● connected"), 3000);
+      await pollUntil(() => stripAnsi(tty.getOutput()).includes("● esc-test"), 3000);
       tty.input.write("draft message");
       await pollUntil(() => stripAnsi(tty.getOutput()).includes("draft message"), 3000);
 
@@ -2033,7 +2039,7 @@ describe("runTuiChat inline scrollback lifecycle", () => {
       // Second Esc clears the editor input completely.
       mark = tty.getOutput().length;
       tty.input.write("\x1b");
-      await pollUntil(() => stripAnsi(tty.getOutput().slice(mark)).includes("Shift+Enter newline"), 3000);
+      await pollUntil(() => stripAnsi(tty.getOutput().slice(mark)).includes("/help"), 3000);
       expect(stripAnsi(tty.getOutput().slice(mark))).not.toContain("draft message!");
 
       tty.input.write("/exit\r");
@@ -2092,7 +2098,7 @@ describe("runTuiChat inline scrollback lifecycle", () => {
       },
     });
     try {
-      await pollUntil(() => stripAnsi(tty.getOutput()).includes("● connected"), 3000);
+      await pollUntil(() => stripAnsi(tty.getOutput()).includes("● voice-tui"), 3000);
 
       // Start & cancel with Esc
       tty.input.write("\x12"); // Ctrl+R
@@ -2112,7 +2118,7 @@ describe("runTuiChat inline scrollback lifecycle", () => {
       await pollUntil(() => stripAnsi(tty.getOutput().slice(mark)).includes("Press Esc again to clear input"), 3000);
       mark = tty.getOutput().length;
       tty.input.write("\x1b");
-      await pollUntil(() => stripAnsi(tty.getOutput().slice(mark)).includes("Shift+Enter newline"), 3000);
+      await pollUntil(() => stripAnsi(tty.getOutput().slice(mark)).includes("Ctrl+R voice · /help"), 3000);
 
       tty.input.write("/exit\r");
       expect(await runPromise).toBe(CHAT_EXIT_OK);

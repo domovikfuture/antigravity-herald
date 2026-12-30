@@ -61,6 +61,7 @@ import { readCuratorState } from "./skills/curator";
 import { listFrontmatterKeys } from "./skills/frontmatter";
 import { readLedger } from "./skills/ledger";
 import { loadSkillCatalog, type SkillProblem, type SkillRecord, type SkillRoot } from "./skills/store";
+import { detectTuiRecorder, getRecorderInstallHint, getVoiceInstallHint, getVoiceStatus } from "./stt";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -1648,6 +1649,49 @@ function suggestModelId(configured: string, available: readonly string[]): strin
  * Check #17 (`models`): validates all 6 configured model roles against the
  * model list reported by the ACP handshake.
  */
+/** Checks local STT backend and TUI microphone recorder availability. */
+export function checkVoice(opts: DoctorOptions, config: AppConfig | null): DoctorCheck {
+  if (config === null) {
+    return { id: "voice", label: "voice input", status: "skip", summary: "skipped: config.json invalid" };
+  }
+  if (!config.voice.enabled) {
+    return { id: "voice", label: "voice input", status: "skip", summary: "disabled in config.json" };
+  }
+  const platform = opts.platform ?? process.platform;
+  const arch = process.arch;
+  const env = opts.env ?? process.env;
+  const locateBin = (name: string) => locateOnPath(name, env);
+  const stt = getVoiceStatus(config.voice, { homeDir: opts.homeDir, env, locateBin });
+  const recorder = detectTuiRecorder(config.voice, { platform, locateBin });
+
+  if (stt.available && recorder !== null) {
+    return {
+      id: "voice",
+      label: "voice input",
+      status: "ok",
+      summary: `STT: ${stt.backend}, recorder: ${recorder.kind}`,
+    };
+  }
+
+  const missing: string[] = [];
+  const fixes: string[] = [];
+  if (!stt.available) {
+    missing.push("no local STT backend");
+    fixes.push(getVoiceInstallHint(platform, arch));
+  }
+  if (recorder === null) {
+    missing.push("no microphone recorder");
+    fixes.push(getRecorderInstallHint(platform));
+  }
+  return {
+    id: "voice",
+    label: "voice input",
+    status: "warn",
+    summary: missing.join("; "),
+    fix: fixes.join(" "),
+  };
+}
+
 export function checkModels(config: AppConfig | null, acpModels: unknown): DoctorCheck {
   if (config === null) {
     return { id: "models", label: "configured models", status: "skip", summary: "skipped: config.json invalid" };
@@ -1791,6 +1835,9 @@ export async function runDoctor(opts: DoctorOptions): Promise<DoctorResult> {
     await guarded("mcp", "MCP servers", () =>
       checkMcp(opts, config?.config ?? null, secretRecord, acpMcpCapabilities),
     ),
+  );
+  add(
+    await guarded("voice", "voice input", () => checkVoice(opts, config?.config ?? null)),
   );
   add(
     await guarded("models", "configured models", () => checkModels(config?.config ?? null, acpModels)),

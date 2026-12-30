@@ -46,8 +46,27 @@ export type SttCommandRunner = (
 ) => Promise<SttCommandResult>;
 
 const DEFAULT_STT_TIMEOUT_MS = 120_000;
-const INSTALL_HINT =
-  "Install `mlx-whisper` or `whisper-cpp` (with a ggml-*.bin model), or configure `voice.command` in config.json.";
+/** Returns a platform-aware install hint for missing local STT backends. */
+export function getVoiceInstallHint(
+  platform: string = process.platform,
+  arch: string = process.arch,
+): string {
+  if (platform === "darwin" && arch === "arm64") {
+    return "Run `uv tool install mlx-whisper` (or `pipx install mlx-whisper`) for fast Apple Silicon transcription, install `whisper-cpp` (with a ggml-*.bin model), or configure `voice.command` in config.json.";
+  }
+  if (platform === "darwin") {
+    return "Install `whisper-cpp` (with a ggml-*.bin model) or `pipx install openai-whisper`, or configure `voice.command` in config.json.";
+  }
+  return "Install `whisper-cpp` (with a ggml-*.bin model) or `openai-whisper`, or configure `voice.command` in config.json.";
+}
+
+/** Returns a platform-aware install hint for missing CLI microphone recorders. */
+export function getRecorderInstallHint(platform: string = process.platform): string {
+  if (platform === "darwin") {
+    return "Install `ffmpeg` (`brew install ffmpeg`) or `sox` (`brew install sox`), or set `voice.recordCommand` in config.json.";
+  }
+  return "Install `ffmpeg` or `sox`, or set `voice.recordCommand` in config.json.";
+}
 
 function defaultFindWhisperModel(
   homeDir: string | undefined,
@@ -137,7 +156,7 @@ export function getVoiceStatus(
       available: false,
       backend: null,
       autoSend: voice.autoSend,
-      hint: INSTALL_HINT,
+      hint: getVoiceInstallHint(opts?.env ? (process.platform) : process.platform, process.arch),
     };
   }
   return {
@@ -275,7 +294,11 @@ export async function transcribeAudioFile(
     findWhisperModel: opts.findWhisperModel,
   });
   if (!backend) {
-    return { ok: false, error: "No local speech-to-text backend found.", hint: INSTALL_HINT };
+    return {
+      ok: false,
+      error: "No local speech-to-text backend found.",
+      hint: getVoiceInstallHint(),
+    };
   }
 
   const safeEnv = buildSafeAcpEnv();

@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.6] — 2026-12-30
+
+Cleaner TUI footer & queue ordering, platform-aware voice setup/doctor checks, and macOS network volume TCC metadata.
+
+### Added
+
+- **`herald voice status` & `herald voice setup [--yes]` (`src/cli.ts`)**: checks local STT backend and microphone recorder availability and offers one-step installation on Apple Silicon (`uv tool install mlx-whisper` / `pipx install mlx-whisper` and `brew install ffmpeg`). Added `herald voice setup` to `herald init` `nextSteps`.
+- **Voice input check in `herald doctor` (`src/doctor.ts`, `src/stt.ts`)**: reports `ok`, `skip` (when disabled), or `warn` with platform-aware install hints (`getVoiceInstallHint`, `getRecorderInstallHint`).
+- **macOS network volume TCC description (`src/service/macos-launcher.ts`)**: added `NSNetworkVolumesUsageDescription` to `Herald.app` `Info.plist`.
+
+### Changed
+
+- **TUI footer & `/help` (`src/channels/tui.ts`, `src/channels/tui-banner.ts`)**: simplified the left status line to `● <profile>` (showing `active` / `ready` counts only when non-zero, and `reconnecting` / `disconnected` only on disconnect), replaced `Shift+Enter newline · Ctrl+O tools` with `Ctrl+R voice · /help` (hidden automatically when voice input is unavailable), gated `/voice` and `Ctrl+R` when voice is not configured, and documented `/voice` + `Ctrl+R` in `/help`.
+
+### Fixed
+
+- **TUI queued message ordering (`src/channels/tui.ts`)**: messages sent while a turn is active are now held in `pendingQueuedMessages` and committed to scrollback after the active turn finishes instead of appearing above its reply; the `queued (#N behind active turn · /stop to cancel)` notice now renders in the live dock and clears cleanly on `/stop`.
+
 ## [0.9.5] — 2026-12-29
 
 Vibrant aurora & prismatic website upgrade with a scroll-morphing particle constellation canvas, live Patchbay architecture schematic with SMIL traveling light packets, pointer-tracking spotlights, safe DOM syntax highlighting, and tightened WCAG AA contrast.
