@@ -810,6 +810,10 @@ describe("hub orchestrator", () => {
     // Still the last paragraph (spec §3.7).
     expect(prompt.endsWith(`\n${MEDIA_PROTOCOL_LINE}\n`)).toBe(true);
     expect(prompt).toContain("plan-before-queue");
+    expect(prompt).toContain("coordinator-first");
+    expect(prompt).toContain("--complex");
+    expect(prompt).toContain("project add");
+    expect(prompt).toContain("root-cause-and-diff-review");
     expect(prompt).toContain("--no-verify");
     expect(prompt).toContain("daemon.token");
     expect(prompt).toContain("worktrees");

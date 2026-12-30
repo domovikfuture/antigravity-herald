@@ -106,6 +106,8 @@ function defaultWorkflowInstructions(workflow: TaskWorkflow): string {
     "Commit your work with English conventional commit messages (feat:, fix:, chore:, test:).",
     "Never use --no-verify and never force-push.",
     "Run the repository's quality gates (tests, typecheck, lint) before you finish.",
+    "For bug fixes, trace the underlying root cause (not just the first symptom), check sibling call sites and platform/UI edge cases, and add targeted regression tests.",
+    "Before finishing, inspect your full `git diff` line by line for stray edits, dead or redundant code, CLI help / README drift, and make sure every new command or option is tested.",
   ];
   if (workflow === "gated") {
     lines.push(
@@ -204,7 +206,12 @@ export function buildJudgePrompt(input: JudgePromptInput): string {
     "Worker final report:",
     truncate(input.workerText, 4000),
     "",
-    "Review the change set for correctness, regressions, security issues, and missing quality gates.",
+    "Review the change set strictly for correctness, regressions, security issues, and missing quality gates:",
+    "- Root cause: does the fix address the real root cause (not just one symptom), including edge cases and sibling call sites?",
+    "- Tests: are all new commands, options, and bug fixes covered by focused regression tests?",
+    "- Diff hygiene: no stray edits, dead/redundant code, broken CLI `--help` formatting, or unintended file changes.",
+    "- User surface & docs: if CLI commands, flags, config keys, or user-visible behavior changed, are help text and README/CHANGELOG updated?",
+    "- Security: no secret leaks, shell injection, or skipped quality gates.",
     "Answer with a verdict line exactly in one of these forms:",
     "Verdict: PASS",
     "Verdict: CHANGES_REQUESTED",

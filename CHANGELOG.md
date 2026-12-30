@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.9] — 2026-12-30
+
+Strengthen hub coordinator-first guardrails and add root-cause, test, diff-hygiene, docs, and security checklists to worker and judge prompts.
+
+### Changed
+
+- **Coordinator-first hub system prompt (`src/hub/prompt.ts`)**: instruct the hub chat session to delegate bugfixes, features, refactors, and releases to Kanban tasks (`--complex` for tricky bugs, UI/TUI/terminal/concurrency, or architecture) instead of editing repositories ad-hoc on a lighter hub model, register unlisted repositories via `project add` first, and follow root-cause analysis + line-by-line `git diff` review whenever making explicitly requested inline edits.
+- **Worker & judge quality checklists (`src/kanban/worker.ts`)**: require workers to trace root causes, check sibling call sites, add regression tests, and inspect their full `git diff` for stray edits / dead code / `--help` & README drift; give judges an explicit 5-point checklist (root cause, tests, diff hygiene, user surface & docs, security).
+
 ## [0.9.8] — 2026-12-30
 
 Harden TUI dock rendering against glyph-width scroll jumps, add DECAWM auto-wrap protection and terminal mode recovery on `Ctrl+L`, expand Kitty/Cyrillic/Alt-Backspace key handling, finish voice gating across slash palette and `/help`, add multilingual voice language/prompt configuration (`auto`, `herald voice language`, `/voice lang`, `voice.initialPrompt`), fix `voice setup` stdin and `update_check` cache invalidation, and document voice CLI/options.

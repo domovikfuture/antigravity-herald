@@ -23,6 +23,7 @@ import {
 import {
   APPROVAL_ROW_POLL_MS,
   ApprovalBroker,
+  buildJudgePrompt,
   buildTaskPrompt,
   parseJudgeVerdict,
   runTaskPipeline,
@@ -411,6 +412,29 @@ describe("prompt builders", () => {
     expect(fallback).toContain("--no-verify");
     expect(fallback).toContain("herald task block");
     expect(fallback).toContain("never force-push");
+    expect(fallback).toContain("underlying root cause");
+    expect(fallback).toContain("inspect your full");
+    db.close();
+  });
+
+  test("buildJudgePrompt includes the strict review checklist and verdict instructions", () => {
+    const db = openDatabase(":memory:");
+    const task = makeTask(db, "gated");
+    const prompt = buildJudgePrompt({
+      task,
+      diff: "diff --git a/src/a.ts b/src/a.ts\n+export const x = 1;\n",
+      commits: ["abc1234 fix: sample"],
+      dirtyFiles: [],
+      repoChecks: [{ command: "bun test", exitCode: 0, output: "1 pass" }],
+      workerText: "done",
+    });
+    expect(prompt).toContain("Root cause:");
+    expect(prompt).toContain("Tests:");
+    expect(prompt).toContain("Diff hygiene:");
+    expect(prompt).toContain("User surface & docs:");
+    expect(prompt).toContain("Security:");
+    expect(prompt).toContain("Verdict: PASS");
+    expect(prompt).toContain("Verdict: CHANGES_REQUESTED");
     db.close();
   });
 });

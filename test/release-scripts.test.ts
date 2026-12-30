@@ -898,7 +898,7 @@ describe("publication — scripts/publish-snapshot.sh", () => {
     expect(second.exitCode).toBe(0);
     expect(second.stdout).toContain(`pushed main and v${nextVersion} to ${bare}`);
     expect(git(bare, ["rev-list", "--count", "main"], fixture.env)).toBe("2");
-    expect(git(bare, ["tag", "-l"], fixture.env)).toBe(`v${packageVersion}\nv${nextVersion}`);
+    expect(git(bare, ["tag", "-l", "--sort=version:refname"], fixture.env)).toBe(`v${packageVersion}\nv${nextVersion}`);
     expect(git(bare, ["rev-parse", `v${packageVersion}^{commit}`], fixture.env)).toBe(firstCommit);
     expect(git(bare, ["rev-parse", "main^"], fixture.env)).toBe(firstCommit);
     expect(git(bare, ["log", "-1", "--format=%s", "main"], fixture.env)).toBe(`herald ${nextVersion} — A docs change.`);

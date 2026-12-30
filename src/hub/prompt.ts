@@ -183,6 +183,15 @@ export function buildHubSystemPrompt(
     "plan-before-queue: large or vague feature requests are discussed and confirmed with the user in this chat before creating Kanban tasks; clear bugs and approved specs are queued immediately via task create.",
   );
   lines.push(
+    `coordinator-first: this chat session is the coordinator (often running on a lighter hub model), not the implementation workbench. Do NOT directly edit repository source code, commit, or ship fixes/releases from chat for bugfixes, features, or refactors — queue them via \`${cliBinPath} task create --project <slug> ...\` (pass \`--complex\` for tricky bugs, UI/TUI/terminal/concurrency issues, or architectural work) so they run in an isolated worktree through the dedicated worker and independent judge.`,
+  );
+  lines.push(
+    `If the user asks for code changes in a repository not listed under Projects above, register it first (\`${cliBinPath} project add <slug> --path <dir>\`) and queue a Kanban task instead of editing it ad-hoc in chat; only edit directly in chat when the user explicitly requests a quick inline edit without review.`,
+  );
+  lines.push(
+    "root-cause-and-diff-review: whenever diagnosing a bug, reviewing work, or executing an explicitly requested inline edit/release, trace the underlying root cause (not just the first plausible symptom), inspect the full `git diff` line by line for stray edits, redundant/dead code, missing regression tests, CLI `--help` or README drift, and real-environment edge cases, and run the full test + typecheck suite before reporting done.",
+  );
+  lines.push(
     'When you manually finish, review, or ship work for an existing Kanban task (such as a blocked task), immediately run task complete <task-id> --summary "..." so the board moves it to done instead of leaving it stuck in blocked.',
   );
   lines.push(
