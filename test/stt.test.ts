@@ -256,5 +256,7 @@ describe("local STT engine (v0.9.1)", () => {
     expect(defaultBilingualPromptForLanguage("auto", { LANG: "en_US.UTF-8" })).toBe(
       DEFAULT_BILINGUAL_TECH_PROMPT,
     );
+    expect(DEFAULT_BILINGUAL_TECH_PROMPT).toContain("?");
+    expect(DEFAULT_RU_BILINGUAL_TECH_PROMPT).toContain("?");
   });
 });

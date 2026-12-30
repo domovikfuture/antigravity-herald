@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.16.0] — 2026-12-30
+
+Add `herald_stats` and `herald_sleep` MCP tools, fix demo task judge-round metrics (`ISSUE-006`), and improve Whisper default bilingual question punctuation prompts.
+
+### Added
+
+- **MCP server tool parity (`src/mcp-server.ts`, `test/mcp-server.test.ts`)**: expose `herald_stats` (`GET /api/analytics?days=...`) and `herald_sleep` (read/set `runtime.preventSleep`: `off` | `while-busy` | `always` via `/api/config`) to external MCP clients.
+
+### Fixed
+
+- **Demo task judge-round metrics (`src/demo.ts`, `test/demo.test.ts`)**: seed `worker_started` and two `judge_verdict` task events for the completed PKCE task so the Task Detail Drawer reports `JUDGE ROUNDS: 2` matching its two timeline judge attempts (`ISSUE-006`).
+- **Voice question-mark punctuation hints (`src/stt.ts`, `test/stt.test.ts`)**: add natural punctuation and `?` question examples to `DEFAULT_BILINGUAL_TECH_PROMPT` and `DEFAULT_RU_BILINGUAL_TECH_PROMPT` so Whisper better preserves question marks on spoken questions.
+
 ## [0.15.0] — 2026-12-30
 
 Add secret-free portable profile backup/restore (`herald backup`, `herald restore`) and PR/standup Markdown reports (`herald task show --markdown`, `herald wave report`).

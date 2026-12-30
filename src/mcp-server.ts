@@ -150,6 +150,30 @@ export const HERALD_MCP_TOOLS: readonly McpToolDefinition[] = [
       },
     },
   },
+  {
+    name: "herald_stats",
+    description: "Get operational analytics (tasks, PRs, judge first-pass rate, durations, per-project and per-model breakdown).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        days: { type: "integer", minimum: 1, maximum: 365, description: "Lookback window in days (default 7)." },
+      },
+    },
+  },
+  {
+    name: "herald_sleep",
+    description: "Read or update system sleep prevention mode (off, while-busy, or always) on the running Herald daemon.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        mode: {
+          type: "string",
+          enum: ["off", "while-busy", "always"],
+          description: "Optional new preventSleep mode. Omit to read the current mode and active inhibitor status.",
+        },
+      },
+    },
+  },
 ];
 
 export interface HeraldMcpServerOptions {
@@ -375,6 +399,44 @@ export function createHeraldMcpHandler(opts: HeraldMcpServerOptions) {
         const refresh = args.refresh === true ? "?refresh=1" : "";
         const res = await daemonFetch(`/api/usage${refresh}`);
         return res.ok ? textResult(res.data) : textResult(res.error, true);
+      }
+      case "herald_stats": {
+        const rawDays = args.days;
+        let days = 7;
+        if (rawDays !== undefined) {
+          if (typeof rawDays !== "number" || !Number.isInteger(rawDays) || rawDays < 1 || rawDays > 365) {
+            return textResult("days must be an integer between 1 and 365", true);
+          }
+          days = rawDays;
+        }
+        const res = await daemonFetch(`/api/analytics?days=${days}`);
+        return res.ok ? textResult(res.data) : textResult(res.error, true);
+      }
+      case "herald_sleep": {
+        const mode = args.mode;
+        if (mode === undefined) {
+          const res = await daemonFetch("/api/config");
+          if (!res.ok) return textResult(res.error, true);
+          const runtime = ((res.data ?? {}) as { runtime?: { preventSleep?: string; sleepInhibitorActive?: boolean } }).runtime;
+          return textResult({
+            preventSleep: runtime?.preventSleep ?? "off",
+            sleepInhibitorActive: Boolean(runtime?.sleepInhibitorActive),
+          });
+        }
+        if (mode !== "off" && mode !== "while-busy" && mode !== "always") {
+          return textResult("mode must be one of: off, while-busy, always", true);
+        }
+        const res = await daemonFetch("/api/config", { method: "PATCH", body: { preventSleep: mode } });
+        if (!res.ok) return textResult(res.error, true);
+        const cfgObj = (res.data ?? {}) as {
+          config?: { runtime?: { preventSleep?: string; sleepInhibitorActive?: boolean } };
+          runtime?: { preventSleep?: string; sleepInhibitorActive?: boolean };
+        };
+        const runtime = cfgObj.config?.runtime ?? cfgObj.runtime;
+        return textResult({
+          preventSleep: runtime?.preventSleep ?? mode,
+          sleepInhibitorActive: Boolean(runtime?.sleepInhibitorActive),
+        });
       }
       default:
         throw Object.assign(new Error(`Unknown tool: ${name}`), { code: -32602 });

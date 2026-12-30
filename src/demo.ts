@@ -195,6 +195,9 @@ export async function startDemoServer(opts?: { port?: number }): Promise<DemoSer
   finishTaskAttempt(db, a2, { finishedAt: now - 262, durationMs: 22_000, verdict: "ok", summary: "Enforced S256 only" });
   const j2 = recordTaskAttemptStart(db, { taskId: schemaTask!.id, kind: "judge", attempt: 2, model: "demo-reviewer", startedAt: now - 261 });
   finishTaskAttempt(db, j2, { finishedAt: now - 252, durationMs: 9_000, verdict: "PASS", summary: "PASS" });
+  insertTaskEvent(db, schemaTask!.id, "worker_started", { model: "demo-coder" }, now - 340);
+  insertTaskEvent(db, schemaTask!.id, "judge_verdict", { round: 1, verdict: "CHANGES_REQUESTED" }, now - 285);
+  insertTaskEvent(db, schemaTask!.id, "judge_verdict", { round: 2, verdict: "PASS" }, now - 252);
   saveTaskDiffSnapshot(
     db,
     schemaTask!.id,

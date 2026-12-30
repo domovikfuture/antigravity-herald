@@ -19,27 +19,40 @@ describe("herald mcp serve", () => {
       },
       cwd: "/tmp",
     });
-    const ws = await startWsServer({
-      port: 0,
-      token: "mcp-secret-tok",
-      orchestrator: orch,
-      db,
-      api: {
-        getConfigSnapshot: () => ({
-          profile: "mcp-test",
-          version: "0.9.0",
-          executionMode: "gated",
-          models: { hub: "", worker: "", complexWorker: "", workerFallback: [], judge: "", reflector: "", curator: "" },
-          availableModels: [],
-          guardrails: cfg.guardrails,
-          projects: [{ slug: "web", name: "web", defaultBranch: "main", paths: ["/tmp"], prMode: "none" }],
-          mcpServers: [],
-          skillsEnabled: true,
-        }),
-        search: (q) => [{ kind: "facts", id: "f1", title: "Repo fact", excerpt: `matched ${q}` }],
-      },
-      meta: { profile: "mcp-test", version: "0.9.0", executionMode: "gated", models: { hub: "", worker: "", judge: "" }, telegramEnabled: false, projects: [{ slug: "web", name: "web", defaultBranch: "main" }] },
-    });
+      const cfgState = {
+        profile: "mcp-test",
+        version: "0.16.0",
+        executionMode: "gated" as const,
+        runtime: { maxInProgress: 2, preventSleep: "off" as "off" | "while-busy" | "always", sleepInhibitorActive: false },
+        models: { hub: "", worker: "", complexWorker: "", workerFallback: [], judge: "", reflector: "", curator: "" },
+        availableModels: [],
+        guardrails: cfg.guardrails,
+        projects: [{ slug: "web", name: "web", defaultBranch: "main", paths: ["/tmp"], prMode: "none" as const }],
+        mcpServers: [],
+        skillsEnabled: true,
+      };
+      const ws = await startWsServer({
+        port: 0,
+        token: "mcp-secret-tok",
+        orchestrator: orch,
+        db,
+        api: {
+          getConfigSnapshot: () => ({ ...cfgState, runtime: { ...cfgState.runtime } }),
+          patchConfig: async (patch) => {
+            if (patch.preventSleep) {
+              cfgState.runtime.preventSleep = patch.preventSleep;
+              cfgState.runtime.sleepInhibitorActive = patch.preventSleep === "always";
+            }
+            return {
+              ok: true as const,
+              config: { ...cfgState, runtime: { ...cfgState.runtime } },
+              reload: { ok: true, reloaded: ["runtime"], mcpCount: 0, projectCount: 1, cron: { ok: true, count: 0 } },
+            };
+          },
+          search: (q) => [{ kind: "facts", id: "f1", title: "Repo fact", excerpt: `matched ${q}` }],
+        },
+        meta: { profile: "mcp-test", version: "0.16.0", executionMode: "gated", models: { hub: "", worker: "", judge: "" }, telegramEnabled: false, projects: [{ slug: "web", name: "web", defaultBranch: "main" }] },
+      });
 
     try {
       const handle = createHeraldMcpHandler({
@@ -77,8 +90,22 @@ describe("herald mcp serve", () => {
       const search = await handle({ jsonrpc: "2.0", id: 6, method: "tools/call", params: { name: "herald_search_memory", arguments: { query: "oauth" } } });
       expect(JSON.stringify(search)).toContain("matched oauth");
 
+      // Stats
+      const stats = await handle({ jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "herald_stats", arguments: { days: 14 } } });
+      const statsJson = JSON.parse((stats as { result: { content: Array<{ text: string }> } }).result.content[0]!.text);
+      expect(statsJson.days).toBe(14);
+
+      // Sleep read, set, and invalid mode
+      const sleepRead = await handle({ jsonrpc: "2.0", id: 8, method: "tools/call", params: { name: "herald_sleep", arguments: {} } });
+      expect(JSON.stringify(sleepRead)).toContain("off");
+      const sleepSet = await handle({ jsonrpc: "2.0", id: 9, method: "tools/call", params: { name: "herald_sleep", arguments: { mode: "always" } } });
+      expect(JSON.stringify(sleepSet)).toContain("always");
+      expect(JSON.stringify(sleepSet)).toContain("true");
+      const sleepBad = await handle({ jsonrpc: "2.0", id: 10, method: "tools/call", params: { name: "herald_sleep", arguments: { mode: "bogus" } } });
+      expect((sleepBad as { result: { isError?: boolean } }).result.isError).toBe(true);
+
       // Unknown method -> -32601
-      const badMethod = await handle({ jsonrpc: "2.0", id: 7, method: "nope/foo" });
+      const badMethod = await handle({ jsonrpc: "2.0", id: 11, method: "nope/foo" });
       expect((badMethod as { error: { code: number } }).error.code).toBe(-32601);
     } finally {
       await ws.close();

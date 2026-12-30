@@ -33,9 +33,17 @@ describe("startDemoServer (v0.8.0)", () => {
 
       const tasksRes = await fetch(`${demo.baseUrl}api/tasks`, { headers: auth });
       expect(tasksRes.status).toBe(200);
-      const tasks = ((await tasksRes.json()) as { tasks: Array<{ waveId: string | null }> }).tasks;
+      const tasks = ((await tasksRes.json()) as { tasks: Array<{ id: string; title: string; waveId: string | null }> }).tasks;
       expect(tasks.length).toBe(5);
       expect(tasks.filter((t) => t.waveId === "wave-auth").length).toBe(2);
+
+      // Regression ISSUE-006: schemaTask has 2 judge attempts and must report judgeRounds === 2.
+      const schemaTask = tasks.find((t) => t.title.includes("PKCE token exchange"));
+      expect(schemaTask).toBeDefined();
+      const schemaDetailRes = await fetch(`${demo.baseUrl}api/tasks/${schemaTask!.id}`, { headers: auth });
+      expect(schemaDetailRes.status).toBe(200);
+      const schemaDetail = (await schemaDetailRes.json()) as { metrics: { judgeRounds: number } };
+      expect(schemaDetail.metrics.judgeRounds).toBe(2);
 
       const wavesRes = await fetch(`${demo.baseUrl}api/waves`, { headers: auth });
       expect(wavesRes.status).toBe(200);

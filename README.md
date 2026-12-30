@@ -835,7 +835,7 @@ Let any MCP-compatible IDE or agent (Cursor, Claude Code, Antigravity, Windsurf)
 }
 ```
 
-`herald mcp serve` speaks newline-delimited JSON-RPC 2.0 over stdio and proxies calls to `http://127.0.0.1:<wsPort>` using `~/.herald/daemon.token`. Exposed tools: `herald_list_projects`, `herald_list_tasks`, `herald_get_task`, `herald_create_task`, `herald_create_wave`, `herald_list_waves`, `herald_cancel_task`, `herald_unblock_task`, `herald_search_memory`, and `herald_get_usage`.
+`herald mcp serve` speaks newline-delimited JSON-RPC 2.0 over stdio and proxies calls to `http://127.0.0.1:<wsPort>` using `~/.herald/daemon.token`. Exposed tools: `herald_list_projects`, `herald_list_tasks`, `herald_get_task`, `herald_create_task`, `herald_create_wave`, `herald_list_waves`, `herald_cancel_task`, `herald_unblock_task`, `herald_search_memory`, and `herald_get_usage`, `herald_stats`, `herald_sleep`.
 
 ## Files and photos
 

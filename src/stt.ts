@@ -46,12 +46,12 @@ export type SttCommandRunner = (
 ) => Promise<SttCommandResult>;
 
 const DEFAULT_STT_TIMEOUT_MS = 300_000;
-/** Optional decoder prompt that preserves English technical terms during mixed-language dictation. */
+/** Optional decoder prompt that preserves English technical terms and natural question punctuation. */
 export const DEFAULT_BILINGUAL_TECH_PROMPT =
-  "Mixed-language technical speech. Keep English words, acronyms, shortcuts, and identifiers in English (e.g. Herald, Git, PR, API, npm, Ctrl+R, Shift+Enter, TypeScript).";
-/** Russian-lead bilingual decoder prompt so auto-detect keeps Russian in Cyrillic while preserving English terms. */
+  "Mixed-language technical speech. Keep English words, acronyms, shortcuts, and identifiers in English (e.g. Herald, Git, PR, API, npm, Ctrl+R, Shift+Enter, TypeScript). Preserve natural punctuation and question marks for questions: Are the tests passing? Is the PR ready?";
+/** Russian-lead bilingual decoder prompt so auto-detect keeps Russian in Cyrillic while preserving English terms and question punctuation. */
 export const DEFAULT_RU_BILINGUAL_TECH_PROMPT =
-  "Смешанная русско-английская техническая речь. Английские слова, термины и названия пиши латиницей: Herald, Git, PR, pull request, GitHub, API, npm, Ctrl+R, Shift+Enter, iTerm2, TypeScript.";
+  "Смешанная русско-английская техническая речь. Английские слова, термины и названия пиши латиницей: Herald, Git, PR, pull request, GitHub, API, npm, Ctrl+R, Shift+Enter, iTerm2, TypeScript. Сохраняй естественную пунктуацию и ставь вопросительный знак в вопросах: тесты проходят? PR готов?";
 
 /** Selects a default bilingual decoder prompt matching the configured language or runtime locale. */
 export function defaultBilingualPromptForLanguage(
