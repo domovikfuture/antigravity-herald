@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.14.2] — 2026-12-30
+
+Refresh the looping Workbench demo GIF (425 KB), analytics screenshot, and website OG metadata to match `v0.14.1`.
+
+### Changed
+
+- **Visual assets & website metadata (`docs/assets/herald-demo.gif`, `website/assets/herald-demo.gif`, `website/assets/workbench-analytics.png`, `website/index.html`)**: rebuild the 4-frame looping demo GIF (Workspace, Interactive Diff Review, OS sandbox + `/sleep`, and per-project/model analytics) and refresh website meta/OG/Twitter descriptions.
+
 ## [0.14.1] — 2026-12-30
 
 Fix Web UI issues found by gstack QA: dynamic toast readability dwell floor with click-to-dismiss, mobile topbar/chat header wrapping, automatic task-drawer close on section switch, and duplicate quota reset wording.
