@@ -49,6 +49,24 @@ const DEFAULT_STT_TIMEOUT_MS = 300_000;
 /** Optional decoder prompt that preserves English technical terms during mixed-language dictation. */
 export const DEFAULT_BILINGUAL_TECH_PROMPT =
   "Mixed-language technical speech. Keep English words, acronyms, shortcuts, and identifiers in English (e.g. Herald, Git, PR, API, npm, Ctrl+R, Shift+Enter, TypeScript).";
+/** Russian-lead bilingual decoder prompt so auto-detect keeps Russian in Cyrillic while preserving English terms. */
+export const DEFAULT_RU_BILINGUAL_TECH_PROMPT =
+  "Смешанная русско-английская техническая речь. Английские слова, термины и названия пиши латиницей: Herald, Git, PR, pull request, GitHub, API, npm, Ctrl+R, Shift+Enter, iTerm2, TypeScript.";
+
+/** Selects a default bilingual decoder prompt matching the configured language or runtime locale. */
+export function defaultBilingualPromptForLanguage(
+  language?: string | null,
+  env?: Record<string, string | undefined>,
+): string {
+  const norm = language?.trim().toLowerCase() ?? "";
+  if (norm === "ru") return DEFAULT_RU_BILINGUAL_TECH_PROMPT;
+  if (norm === "" || norm === "auto") {
+    const e = env ?? (process.env as Record<string, string | undefined>);
+    const locale = (e.LC_ALL || e.LC_MESSAGES || e.LANG || "").trim().toLowerCase();
+    if (locale.startsWith("ru")) return DEFAULT_RU_BILINGUAL_TECH_PROMPT;
+  }
+  return DEFAULT_BILINGUAL_TECH_PROMPT;
+}
 /** Returns a platform-aware install hint for missing local STT backends. */
 export function getVoiceInstallHint(
   platform: string = process.platform,

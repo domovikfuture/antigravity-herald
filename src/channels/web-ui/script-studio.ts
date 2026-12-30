@@ -195,12 +195,14 @@ export const WEB_UI_SCRIPT_STUDIO = String.raw`
           apiFetch("/api/config").then(function (r) { return r.ok ? r.json() : null; }).catch(function () { return null; }),
           apiFetch("/api/permissions/audit?limit=40").then(function (r) { return r.ok ? r.json() : null; }).catch(function () { return null; }),
           apiFetch("/api/cron").then(function (r) { return r.ok ? r.json() : null; }).catch(function () { return null; }),
-          apiFetch("/api/worktrees").then(function (r) { return r.ok ? r.json() : null; }).catch(function () { return null; })
+          apiFetch("/api/worktrees").then(function (r) { return r.ok ? r.json() : null; }).catch(function () { return null; }),
+          apiFetch("/api/voice/status").then(function (r) { return r.ok ? r.json() : null; }).catch(function () { return null; })
         ]).then(function (res) {
           if (res[0]) state.configData = res[0];
           if (res[1] && Array.isArray(res[1].entries)) state.auditEntries = res[1].entries;
           if (res[2] && Array.isArray(res[2].jobs)) state.cronJobs = res[2].jobs;
           if (res[3]) state.worktreesData = res[3];
+          if (res[4]) state.voiceStatus = res[4];
           renderSettingsView();
         });
       }
@@ -208,7 +210,28 @@ export const WEB_UI_SCRIPT_STUDIO = String.raw`
       function renderSettingsView() {
         renderSettingsQuota();
         var cfg = state.configData;
-        if (!cfg) return;
+        var loadingEl = byId("settings-loading");
+        var contentEl = byId("settings-content");
+        if (!cfg) {
+          if (loadingEl) loadingEl.hidden = false;
+          if (contentEl) contentEl.hidden = true;
+          return;
+        }
+        if (loadingEl) loadingEl.hidden = true;
+        if (contentEl) contentEl.hidden = false;
+
+        var voiceLangEl = byId("setting-voice-language");
+        if (voiceLangEl) voiceLangEl.value = (cfg.voice && cfg.voice.language) ? cfg.voice.language : "auto";
+        var voiceModelEl = byId("setting-voice-model");
+        if (voiceModelEl) voiceModelEl.value = (cfg.voice && cfg.voice.model) ? cfg.voice.model : "";
+        var voicePromptEl = byId("setting-voice-prompt");
+        if (voicePromptEl) voicePromptEl.value = (cfg.voice && cfg.voice.initialPrompt) ? cfg.voice.initialPrompt : "";
+        var voiceBadgeEl = byId("voice-status-badge");
+        if (voiceBadgeEl && state.voiceStatus) {
+          if (!state.voiceStatus.enabled) voiceBadgeEl.textContent = "disabled";
+          else if (state.voiceStatus.available) voiceBadgeEl.textContent = state.voiceStatus.backend || "ready";
+          else voiceBadgeEl.textContent = "not configured";
+        }
 
         var execSel = byId("setting-exec-mode");
         if (execSel) execSel.value = cfg.executionMode || "gated";
@@ -1530,6 +1553,38 @@ export const WEB_UI_SCRIPT_STUDIO = String.raw`
             var btn = e.target.closest("[data-analytics-days]");
             if (!btn) return;
             loadAnalytics(Number(btn.getAttribute("data-analytics-days")) || 7);
+          });
+        }
+
+        var voiceForm = byId("voice-form");
+        if (voiceForm) {
+          voiceForm.addEventListener("submit", function (e) {
+            e.preventDefault();
+            var saveBtn = byId("save-voice-btn");
+            if (saveBtn) saveBtn.disabled = true;
+            var langVal = byId("setting-voice-language").value.trim();
+            var modelVal = byId("setting-voice-model").value.trim();
+            var promptVal = byId("setting-voice-prompt").value.trim();
+            apiFetch("/api/config", {
+              method: "PATCH",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({
+                voice: {
+                  language: langVal.length > 0 ? langVal : null,
+                  model: modelVal.length > 0 ? modelVal : null,
+                  initialPrompt: promptVal.length > 0 ? promptVal : null
+                }
+              })
+            })
+              .then(function (r) { return r.json().then(function (b) { return { ok: r.ok, body: b }; }); })
+              .then(function (res) {
+                if (!res.ok || !res.body.ok) { toast((res.body && res.body.error) || "Could not save voice settings.", "error"); return; }
+                state.configData = res.body.config;
+                renderSettingsView();
+                toast("Voice settings saved.", "ok");
+              })
+              .catch(function () { toast("Could not save voice settings.", "error"); })
+              .finally(function () { if (saveBtn) saveBtn.disabled = false; });
           });
         }
 

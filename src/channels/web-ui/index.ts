@@ -15,6 +15,7 @@ const WEB_UI_HTML =
   '  <meta charset="utf-8">\n' +
   '  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">\n' +
   '  <meta name="theme-color" content="#0f1218">\n' +
+  '  <meta name="mobile-web-app-capable" content="yes">\n' +
   '  <meta name="apple-mobile-web-app-capable" content="yes">\n' +
   '  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">\n' +
   '  <meta name="apple-mobile-web-app-title" content="Herald">\n' +

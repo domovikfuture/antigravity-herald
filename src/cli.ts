@@ -119,7 +119,7 @@ import {
   type DoctorOptions,
 } from "./doctor";
 import {
-  DEFAULT_BILINGUAL_TECH_PROMPT,
+  defaultBilingualPromptForLanguage,
   detectTuiRecorder,
   getRecorderInstallHint,
   getVoiceInstallHint,
@@ -1844,7 +1844,7 @@ async function cmdVoice(
       update.language = null;
     }
     if (await askYesNo("Keep English technical terms in English when dictating in another language?")) {
-      update.initialPrompt = DEFAULT_BILINGUAL_TECH_PROMPT;
+      update.initialPrompt = defaultBilingualPromptForLanguage(update.language, env);
     }
     return await applyVoiceConfigUpdate(update);
   } else {

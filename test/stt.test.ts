@@ -7,7 +7,10 @@ import { openDatabase } from "../src/db";
 import { HubOrchestrator } from "../src/hub/orchestrator";
 import { startWsServer } from "../src/channels/ws-server";
 import {
+  DEFAULT_BILINGUAL_TECH_PROMPT,
+  DEFAULT_RU_BILINGUAL_TECH_PROMPT,
   buildRecorderArgs,
+  defaultBilingualPromptForLanguage,
   detectSttBackend,
   detectTuiRecorder,
   getVoiceStatus,
@@ -235,5 +238,23 @@ describe("local STT engine (v0.9.1)", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  test("defaultBilingualPromptForLanguage picks Russian-lead prompt for ru or ru_* locale", () => {
+    expect(defaultBilingualPromptForLanguage("ru", { LANG: "en_US.UTF-8" })).toBe(
+      DEFAULT_RU_BILINGUAL_TECH_PROMPT,
+    );
+    expect(defaultBilingualPromptForLanguage("auto", { LANG: "ru_RU.UTF-8" })).toBe(
+      DEFAULT_RU_BILINGUAL_TECH_PROMPT,
+    );
+    expect(defaultBilingualPromptForLanguage(null, { LC_ALL: "ru_BY.UTF-8" })).toBe(
+      DEFAULT_RU_BILINGUAL_TECH_PROMPT,
+    );
+    expect(defaultBilingualPromptForLanguage("en", { LANG: "ru_RU.UTF-8" })).toBe(
+      DEFAULT_BILINGUAL_TECH_PROMPT,
+    );
+    expect(defaultBilingualPromptForLanguage("auto", { LANG: "en_US.UTF-8" })).toBe(
+      DEFAULT_BILINGUAL_TECH_PROMPT,
+    );
   });
 });

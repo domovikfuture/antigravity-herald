@@ -2371,5 +2371,15 @@ describe("Embedded Local Web UI", () => {
     expect(html).toContain("data-cancel-wave");
     expect(html).toContain('id="add-cron-form"');
     expect(html).toContain("data-cron-remove");
+
+    // 11. v0.9.10 QA fixes: PWA meta tag, Settings loading guard, Voice input (STT) card
+    expect(html).toContain('<meta name="mobile-web-app-capable" content="yes">');
+    expect(html).toContain('id="settings-loading"');
+    expect(html).toContain('id="settings-content"');
+    expect(html).toContain('id="voice-form"');
+    expect(html).toContain('id="setting-voice-language"');
+    expect(html).toContain('id="setting-voice-model"');
+    expect(html).toContain('id="setting-voice-prompt"');
+    expect(html).toContain('id="voice-status-badge"');
   });
 });

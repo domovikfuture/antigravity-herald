@@ -222,6 +222,9 @@ export const WEB_UI_MARKUP = `
             <div id="settings-quota-body" class="muted">Click "Check quota" to load current 5-hour and weekly limits.</div>
           </div>
 
+          <div id="settings-loading" class="card muted" style="font-size:13px">Loading configuration…</div>
+          <div id="settings-content" style="display:flex;flex-direction:column;gap:14px" hidden>
+
           <div class="two-col">
             <!-- Models & Execution -->
             <form id="models-form" class="card">
@@ -300,6 +303,34 @@ export const WEB_UI_MARKUP = `
             </div>
           </div>
 
+          <!-- Voice Input (STT) -->
+          <form id="voice-form" class="card">
+            <div class="card-head">
+              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                <h2 class="card-title">Voice input (STT)</h2>
+                <span id="voice-status-badge" class="badge badge-mono">checking…</span>
+              </div>
+              <button type="submit" id="save-voice-btn" class="btn btn-primary btn-sm">Save voice</button>
+            </div>
+            <div class="form-grid">
+              <div>
+                <label class="field-label" for="setting-voice-language">Language</label>
+                <input id="setting-voice-language" class="text-input mono" maxlength="16" placeholder="auto" />
+                <p class="field-help">Use <code>auto</code> (multilingual) or a 2–3 letter ISO code (<code>en</code>, <code>ru</code>, <code>de</code>…).</p>
+              </div>
+              <div>
+                <label class="field-label" for="setting-voice-model">STT model (optional)</label>
+                <input id="setting-voice-model" class="text-input mono" maxlength="200" placeholder="mlx-community/whisper-large-v3-turbo" />
+                <p class="field-help">Passed via <code>--model</code> to <code>mlx_whisper</code> / <code>whisper</code>.</p>
+              </div>
+            </div>
+            <div>
+              <label class="field-label" for="setting-voice-prompt">Initial prompt (optional, max 500 chars)</label>
+              <textarea id="setting-voice-prompt" class="text-input mono" rows="2" maxlength="500" placeholder="Write in your main spoken language with English technical terms embedded (e.g. Herald, Git, PR, API)."></textarea>
+              <p class="field-help">Write the prompt in your primary spoken language so auto-detect stays accurate while keeping English terms in Latin script.</p>
+            </div>
+          </form>
+
           <!-- Projects & Worktree Setup -->
           <div class="card">
             <div class="card-head">
@@ -354,6 +385,7 @@ export const WEB_UI_MARKUP = `
               <input id="cron-add-text" class="text-input mono" style="flex:1;min-width:180px" placeholder="Instruction or shell command" required />
               <button type="submit" class="btn btn-sm">+ Add job</button>
             </form>
+          </div>
           </div>
         </div>
       </section>

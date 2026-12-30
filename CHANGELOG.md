@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.10] — 2026-12-30
+
+Add Web UI Voice input (STT) settings card, prevent stale defaults flashing in Settings before `/api/config` loads, add `mobile-web-app-capable` PWA meta tag, and choose locale-aware bilingual voice prompts during `herald voice setup`.
+
+### Added
+
+- **Web UI Voice input (STT) card (`src/channels/web-ui/markup.ts`, `src/channels/web-ui/script-studio.ts`)**: configure `voice.language`, `voice.model`, and `voice.initialPrompt` directly from Settings & Automation with live backend status badge.
+- **Locale-aware bilingual voice prompt (`src/stt.ts`, `src/cli.ts`)**: `defaultBilingualPromptForLanguage()` picks a Russian-lead bilingual prompt (`DEFAULT_RU_BILINGUAL_TECH_PROMPT`) for `ru` or `auto` under `ru_*` locales so Whisper auto-detect keeps Russian in Cyrillic while preserving English technical terms in Latin script.
+
+### Fixed
+
+- **Settings loading flash (`src/channels/web-ui/markup.ts`, `src/channels/web-ui/script-studio.ts`)**: show a loading placeholder until `/api/config` arrives instead of briefly rendering hardcoded defaults (`1 (sequential)`, `workspace`, `0` projects).
+- **Deprecated PWA meta warning (`src/channels/web-ui/index.ts`)**: add `<meta name="mobile-web-app-capable" content="yes">` alongside the Apple tag to silence Chromium's deprecation warning.
+
 ## [0.9.9] — 2026-12-30
 
 Strengthen hub coordinator-first guardrails and add root-cause, test, diff-hygiene, docs, and security checklists to worker and judge prompts.
