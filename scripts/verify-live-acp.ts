@@ -81,6 +81,7 @@ function assert(condition: unknown, message: string): asserts condition {
 
 const GUARDRAILS: GuardrailsConfig = {
   mode: "workspace",
+  sandbox: "off",
   autoAllowReadInsideWorkspace: true,
   autoAllowSafeTools: ["read_file", "grep_search", "find_by_name"],
   allowedReadPaths: [],

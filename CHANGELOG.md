@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.0] — 2026-12-30
+
+Add optional OS-level worker sandbox (`sandbox-exec` / `bwrap`), Interactive Diff Review with inline comments and Request changes in the Web UI Task Detail Drawer, Slack & Discord outgoing webhook notifications, and ACP backend report issue template.
+
+### Added
+
+- **Optional OS-level worker sandbox (`src/acp/sandbox.ts`, `src/config.ts`, `src/acp/runner.ts`, `src/daemon.ts`, `test/sandbox.test.ts`)**: set `guardrails.sandbox: "os"` (global or monotonic per-project override) to wrap non-general coding workers in macOS Seatbelt (`/usr/bin/sandbox-exec`) or Linux `bwrap` — denying reads of `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.kube`, `~/.docker`, `~/.config/gcloud`, `~/.netrc`, and hub `.env`/`daemon.token`, while restricting writes to the task worktree, `.git`, temp dirs, and standard runtime caches. Verified live against the macOS Seatbelt kernel.
+- **Interactive Diff Review in Web UI (`src/channels/web-ui/{script-core.ts,script-workspace.ts,script-studio.ts,styles.ts}`)**: changed-file summary pills with `+N -M` stats and jump-to-file links, per-line `+` inline comment buttons, queued review comment tray with focus preservation, and one-click **Request changes** submitting formatted feedback via `POST /api/tasks/:id/retry`.
+- **Slack & Discord outgoing webhooks (`src/channels/webhooks.ts`, `src/config.ts`, `src/daemon.ts`, `test/webhooks.test.ts`)**: configure `notifications.slackWebhookUrl` / `discordWebhookUrl` (or `SLACK_WEBHOOK_URL` / `DISCORD_WEBHOOK_URL` in `.env`) and `notifications.webhookEvents` (`done`, `failed`, `blocked`, `approval`, `wave`). Webhook URLs and secrets are redacted from payloads and error logs; delivery failures never crash the daemon.
+- **ACP Backend Report template (`.github/ISSUE_TEMPLATE/acp_backend_report.md`)**: structured issue template for community reports on OpenCode, Gemini CLI, Claude Code ACP, and Codex ACP.
+
+### Changed
+
+- **Docs & landing page (`README.md`, `website/index.html`)**: document `guardrails.sandbox`, Slack/Discord webhooks, and Interactive Diff Review; update website metadata to `v0.10.0`.
+
 ## [0.9.12] — 2026-12-30
 
 Add experimental ACP backend configs with compatibility matrix, production recipes gallery, SHA-256-verified one-line installer, TUI daemon/CLI version mismatch warning, and animated Workbench demo GIF for README and website.

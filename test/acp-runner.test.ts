@@ -27,6 +27,7 @@ import { MAX_IMAGE_PROMPT_BYTES } from "../src/media";
 /** Guardrails mirrored from the permissions test suite. */
 const baseGuardrails: GuardrailsConfig = {
   mode: "workspace",
+  sandbox: "off",
   autoAllowReadInsideWorkspace: true,
   autoAllowSafeTools: ["read_file", "grep_search", "find_by_name"],
   allowedReadPaths: [],

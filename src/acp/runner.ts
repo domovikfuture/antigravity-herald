@@ -27,6 +27,7 @@ import { redactSecrets, redactSecretsDeep } from "../redact";
 import { CLI_VERSION } from "../version";
 import { buildSafeAcpEnv } from "./env";
 import { filterMcpServersByCapabilities } from "./mcp";
+import { wrapCommandWithOsSandbox, type OsSandboxConfig } from "./sandbox";
 import {
   evaluatePermissionRequest,
   evaluateReadOnlyPermission,
@@ -562,6 +563,8 @@ export interface AgyAcpRunnerOptions {
   stderrTailBytes?: number;
   /** Diagnostics label; default "agy-acp". */
   name?: string;
+  /** Optional OS-level process sandbox wrapping the spawned ACP child. */
+  sandbox?: OsSandboxConfig;
   /** Optional callback for redacted non-fatal warnings (e.g. skipped MCP servers). */
   onWarning?: (msg: string) => void;
 }
@@ -1218,7 +1221,15 @@ export class AgyAcpRunner implements AgentRunner {
 
   /** Spawns the child, connects the ACP client, and runs the initialize handshake. */
   private async spawnAndInitialize(deferred: Deferred<acp.ClientContext>): Promise<void> {
-    const command = this.options.command ?? DEFAULT_COMMAND;
+    const rawCommand = this.options.command ?? DEFAULT_COMMAND;
+    let command = rawCommand;
+    if (this.options.sandbox?.mode === "os") {
+      const wrapped = wrapCommandWithOsSandbox(rawCommand, this.options.sandbox);
+      if (wrapped.warning) {
+        this.options.onWarning?.(redactSecrets(wrapped.warning, this.options.secretValues ?? []));
+      }
+      command = wrapped.command;
+    }
     try {
       const child = spawn(command[0]!, command.slice(1), {
         detached: true,

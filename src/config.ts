@@ -115,6 +115,8 @@ const executionSchema = z
 
 export const GUARDRAILS_MODES = ["auto", "workspace", "strict", "supervised-shell"] as const;
 export type GuardrailsMode = (typeof GUARDRAILS_MODES)[number];
+export const SANDBOX_MODES = ["off", "os"] as const;
+export type SandboxMode = (typeof SANDBOX_MODES)[number];
 export type McpPermissionDecision = "allow" | "ask" | "deny";
 
 const mcpPermissionDecisionSchema = z.enum(["allow", "ask", "deny"]);
@@ -145,6 +147,7 @@ export const DEFAULT_REQUIRE_APPROVAL_PATTERNS: readonly string[] = [
 const guardrailsSchema = z
   .object({
     mode: z.enum(GUARDRAILS_MODES).default("workspace"),
+    sandbox: z.enum(SANDBOX_MODES).default("off"),
     autoAllowReadInsideWorkspace: z.boolean().default(true),
     autoAllowSafeTools: z.array(z.string()).default(["read_file", "grep_search", "find_by_name"]),
     allowedReadPaths: z.array(z.string().min(1)).default([]),
@@ -162,6 +165,7 @@ const guardrailsSchema = z
 
 const projectGuardrailsOverrideSchema = z.object({
   mode: z.enum(GUARDRAILS_MODES).optional(),
+  sandbox: z.enum(SANDBOX_MODES).optional(),
   autoAllowReadInsideWorkspace: z.boolean().optional(),
   autoAllowSafeTools: z.array(z.string()).optional(),
   allowedReadPaths: z.array(z.string().min(1)).optional(),
@@ -360,9 +364,20 @@ const memorySchema = z
   })
   .prefault({});
 
+export const WEBHOOK_EVENT_KINDS = ["done", "failed", "blocked", "approval", "wave"] as const;
+export type WebhookEventKind = (typeof WEBHOOK_EVENT_KINDS)[number];
+
+const webhookUrlSchema = z
+  .string()
+  .url()
+  .refine((u) => /^https?:\/\//i.test(u), { message: "webhook URL must use http:// or https://" });
+
 const notificationsSchema = z
   .object({
     desktop: z.boolean().default(true),
+    slackWebhookUrl: webhookUrlSchema.optional(),
+    discordWebhookUrl: webhookUrlSchema.optional(),
+    webhookEvents: z.array(z.enum(WEBHOOK_EVENT_KINDS)).default([...WEBHOOK_EVENT_KINDS]),
   })
   .prefault({});
 
@@ -456,6 +471,7 @@ export function mergeGuardrails(
   }
   return {
     mode: override.mode ?? base.mode,
+    sandbox: base.sandbox === "os" || override.sandbox === "os" ? "os" : "off",
     autoAllowReadInsideWorkspace:
       override.autoAllowReadInsideWorkspace ?? base.autoAllowReadInsideWorkspace,
     autoAllowSafeTools: unionStrings(base.autoAllowSafeTools, override.autoAllowSafeTools),

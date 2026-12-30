@@ -91,6 +91,8 @@ export const WEB_UI_SCRIPT_CORE = String.raw`
         drawerFocusUnblock: false,
         unblockDrafts: Object.create(null),
         retryFeedbackDrafts: Object.create(null),
+        diffComments: Object.create(null),
+        activeDiffCommentTarget: null,
         chatFilter: (function () {
           try {
             var saved = localStorage.getItem("herald.chatFilter");
@@ -588,20 +590,113 @@ export const WEB_UI_SCRIPT_CORE = String.raw`
         return '<article class="msg quota-card">' + head + renderUsageCardInnerHtml(data) + "</article>";
       }
 
-      function renderDiffLinesHtml(diffText) {
+      function parseDiffFilesSummary(diffText) {
         var lines = String(diffText || "").split("\n");
-        return lines.map(function (line) {
+        var files = [];
+        var current = null;
+        for (var i = 0; i < lines.length; i += 1) {
+          var line = lines[i];
+          if (line.indexOf("diff --git ") === 0) {
+            var m = /^diff --git a\/(.+?) b\/(.+)$/.exec(line);
+            var fname = m ? m[2] : line.slice(11).trim();
+            current = { file: fname, adds: 0, dels: 0, anchorId: "diff-file-" + files.length };
+            files.push(current);
+          } else if (line.indexOf("+++ b/") === 0 && !current) {
+            current = { file: line.slice(6).trim(), adds: 0, dels: 0, anchorId: "diff-file-" + files.length };
+            files.push(current);
+          } else if (current && line.indexOf("+++") !== 0 && line.indexOf("---") !== 0) {
+            if (line.charAt(0) === "+") current.adds += 1;
+            else if (line.charAt(0) === "-") current.dels += 1;
+          }
+        }
+        return files;
+      }
+
+      function formatDiffReviewFeedback(comments, generalNote) {
+        var list = Array.isArray(comments) ? comments : [];
+        var note = String(generalNote || "").trim();
+        var parts = [];
+        if (list.length > 0) {
+          parts.push("Diff review comments:");
+          for (var i = 0; i < list.length; i += 1) {
+            var c = list[i];
+            if (!c || !c.comment) continue;
+            var loc = (c.file || "file") + (c.line ? ":" + c.line : "");
+            var snippet = c.code ? " (\`" + String(c.code).trim().slice(0, 80) + "\`)" : "";
+            parts.push("- \`" + loc + "\`" + snippet + ": " + String(c.comment).trim());
+          }
+        }
+        if (note) {
+          parts.push(note);
+        }
+        return parts.join("\n\n");
+      }
+
+      function renderDiffLinesHtml(diffText, opts) {
+        var interactive = Boolean(opts && opts.interactive);
+        var lines = String(diffText || "").split("\n");
+        var files = interactive ? parseDiffFilesSummary(diffText) : [];
+        var fileIndex = -1;
+        var currentFile = "";
+        var newLine = 0;
+        var bodyHtml = lines.map(function (line) {
           var cls = "diff-line";
-          if (line.indexOf("+++") === 0 || line.indexOf("---") === 0 || line.indexOf("diff --git") === 0 || line.indexOf("index ") === 0) {
+          var isCode = false;
+          var lineAttr = "";
+          var anchorAttr = "";
+          if (line.indexOf("diff --git ") === 0) {
+            cls += " diff-meta";
+            fileIndex += 1;
+            var gm = /^diff --git a\/(.+?) b\/(.+)$/.exec(line);
+            currentFile = gm ? gm[2] : line.slice(11).trim();
+            newLine = 0;
+            if (interactive && fileIndex >= 0) anchorAttr = ' id="diff-file-' + fileIndex + '"';
+          } else if (line.indexOf("+++ b/") === 0) {
+            cls += " diff-meta";
+            if (!currentFile) currentFile = line.slice(6).trim();
+          } else if (line.indexOf("+++") === 0 || line.indexOf("---") === 0 || line.indexOf("index ") === 0) {
             cls += " diff-meta";
           } else if (line.indexOf("@@") === 0) {
             cls += " diff-hunk";
+            var hm = /\+(\d+)/.exec(line);
+            newLine = hm ? parseInt(hm[1], 10) : 0;
           } else if (line.charAt(0) === "+") {
             cls += " diff-add";
+            isCode = true;
+            lineAttr = newLine > 0 ? String(newLine) : "";
+            if (newLine > 0) newLine += 1;
           } else if (line.charAt(0) === "-") {
             cls += " diff-del";
+            isCode = true;
+            lineAttr = newLine > 0 ? String(newLine) : "";
+          } else {
+            isCode = currentFile.length > 0 && line.length > 0;
+            lineAttr = newLine > 0 ? String(newLine) : "";
+            if (newLine > 0) newLine += 1;
           }
-          return '<div class="' + cls + '">' + escapeHtml(line) + "</div>";
+          if (interactive && isCode) {
+            var codePreview = line.length > 120 ? line.slice(0, 120) : line;
+            return '<div class="' + cls + ' diff-line-row"' + anchorAttr + '>' +
+              '<button type="button" class="diff-comment-btn" title="Comment on this line" ' +
+                'data-diff-file="' + escapeHtml(currentFile || "diff") + '" ' +
+                'data-diff-line="' + escapeHtml(lineAttr) + '" ' +
+                'data-diff-code="' + escapeHtml(codePreview) + '">+</button>' +
+              '<span class="diff-line-text">' + escapeHtml(line) + '</span>' +
+            '</div>';
+          }
+          return '<div class="' + cls + '"' + anchorAttr + '>' + escapeHtml(line) + "</div>";
         }).join("");
+
+        if (interactive && files.length > 0) {
+          var pills = '<div class="diff-files-bar">' + files.map(function (f) {
+            return '<button type="button" class="diff-file-pill" data-diff-file-jump="' + escapeHtml(f.anchorId) + '">' +
+              '<span class="mono">' + escapeHtml(f.file) + '</span>' +
+              '<span class="diff-stat-add">+' + f.adds + '</span>' +
+              '<span class="diff-stat-del">-' + f.dels + '</span>' +
+            '</button>';
+          }).join("") + '</div>';
+          return pills + bodyHtml;
+        }
+        return bodyHtml;
       }
 `;

@@ -24,6 +24,7 @@ import { HubOrchestrator, type HubSource } from "./hub/orchestrator";
 import type { HubWorkflowText } from "./hub/prompt";
 import { TelegramChannel } from "./channels/telegram";
 import { DesktopNotifier } from "./channels/desktop-notify";
+import { WebhookNotifier } from "./channels/webhooks";
 import { checkForUpdate, type UpdateCheckResult } from "./update-check";
 import { startWsServer, type ConfigReloadResult, type CronReloadResult, type WsServerHandle } from "./channels/ws-server";
 import { buildDaemonWsApi } from "./daemon-api";
@@ -804,12 +805,25 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
         task.complexity === "complex"
           ? (cfg.models.complexWorker || cfg.models.worker || undefined)
           : (cfg.models.worker || undefined);
+      const repoPath = project.paths[0];
+      const taskWorktreePath =
+        task.workspacePath ?? (repoPath ? join(repoPath, ".worktrees", task.id) : homeDir);
+      const workerSandbox =
+        !isGeneralTask && projectGuardrails.sandbox === "os" && repoPath
+          ? {
+              mode: "os" as const,
+              workspaceRoot: taskWorktreePath,
+              extraWritePaths: [join(repoPath, ".worktrees"), join(repoPath, ".git")],
+              homeDir,
+            }
+          : undefined;
       const workerRunner = new deps.AgyAcpRunner({
         command: cfg.acp.command,
         guardrails: projectGuardrails,
         secretValues: secVals,
         cwd: task.workspacePath ?? homeDir,
         workspaceRoot: task.workspacePath ?? undefined,
+        sandbox: workerSandbox,
         model: workerModel,
         name: "worker",
         env: withRoleMarkers(buildSafeAcpEnv(), { role: "worker", project: isGeneralTask ? null : task.projectSlug }),
@@ -935,6 +949,18 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
   const desktopNotifier = new DesktopNotifier({
     isEnabled: () => liveConfig.notifications.desktop && process.env.HERALD_DISABLE_DESKTOP_NOTIFY !== "1",
   });
+  const resolveWebhookUrls = (cfg: AppConfig, secs: Record<string, string>) => ({
+    slackWebhookUrl: cfg.notifications.slackWebhookUrl ?? (secs.SLACK_WEBHOOK_URL?.trim() || undefined),
+    discordWebhookUrl: cfg.notifications.discordWebhookUrl ?? (secs.DISCORD_WEBHOOK_URL?.trim() || undefined),
+  });
+  const initialWebhooks = resolveWebhookUrls(liveConfig, liveSecrets);
+  const webhookNotifier = new WebhookNotifier({
+    slackWebhookUrl: initialWebhooks.slackWebhookUrl,
+    discordWebhookUrl: initialWebhooks.discordWebhookUrl,
+    events: liveConfig.notifications.webhookEvents,
+    secrets: liveSecretValues,
+    log,
+  });
   let cachedUpdate: UpdateCheckResult | null = null;
   if (process.env.HERALD_DISABLE_UPDATE_CHECK !== "1") {
     void checkForUpdate({ currentVersion: CLI_VERSION, db })
@@ -964,12 +990,29 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
             `Herald · Done (${event.task.projectSlug})`,
             event.task.title,
           );
+          void webhookNotifier.notify({
+            kind: "done",
+            title: `Task ${event.task.id} done (${event.task.projectSlug}): ${event.task.title}`,
+            body: event.task.resultSummary ?? event.task.title,
+            projectSlug: event.task.projectSlug,
+            taskId: event.task.id,
+            branchName: event.task.branchName,
+            prUrl: event.task.prUrl,
+          });
         } else if (outcome.kind === "failed") {
           void desktopNotifier.notify(
             `failed:${event.task.id}`,
             `Herald · Failed (${event.task.projectSlug})`,
             event.task.title,
           );
+          void webhookNotifier.notify({
+            kind: "failed",
+            title: `Task ${event.task.id} failed (${event.task.projectSlug}): ${event.task.title}`,
+            body: event.task.errorText ?? event.task.resultSummary ?? "Task failed",
+            projectSlug: event.task.projectSlug,
+            taskId: event.task.id,
+            branchName: event.task.branchName,
+          });
         } else if (outcome.kind === "blocked") {
           const question = event.task.resultSummary;
           void desktopNotifier.notify(
@@ -977,6 +1020,14 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
             `Herald · Blocked (${event.task.projectSlug})`,
             `${event.task.title}: ${question ?? "needs input"}`,
           );
+          void webhookNotifier.notify({
+            kind: "blocked",
+            title: `Task ${event.task.id} blocked (${event.task.projectSlug}): ${event.task.title}`,
+            body: question ?? "Needs input",
+            projectSlug: event.task.projectSlug,
+            taskId: event.task.id,
+            branchName: event.task.branchName,
+          });
           void telegram?.sendTaskQuestion(event.task.id, question ?? "");
           const blockedMsg =
             question !== null && typeof orchestratorRef?.publishMessage === "function"
@@ -1004,6 +1055,11 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
           const msg = `🏁 Wave ${waveSummary.waveId} finished: ${waveSummary.counts.done} done, ${waveSummary.counts.failed} failed, ${waveSummary.counts.cancelled} cancelled`;
           postNotice(msg);
           void desktopNotifier.notify(`wave:${waveSummary.waveId}`, `Herald · Wave ${waveSummary.waveId}`, msg);
+          void webhookNotifier.notify({
+            kind: "wave",
+            title: `Wave ${waveSummary.waveId} finished`,
+            body: msg,
+          });
         }
       }
       reflectionHook.onTaskFinished(event.task, event.outcome);
@@ -1125,6 +1181,13 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
     orchestratorRef?.updateSecrets?.(liveSecretValues);
     orchestratorRef?.updateConfig?.(liveConfig, liveHubMcpServers);
     telegram?.updateSecrets(liveSecretValues);
+    const nextWebhooks = resolveWebhookUrls(liveConfig, liveSecrets);
+    webhookNotifier.updateConfig({
+      slackWebhookUrl: nextWebhooks.slackWebhookUrl,
+      discordWebhookUrl: nextWebhooks.discordWebhookUrl,
+      events: liveConfig.notifications.webhookEvents,
+      secrets: liveSecretValues,
+    });
     dispatcher.updateSecrets?.(liveSecretValues);
     dispatcher.updateConfig?.(liveConfig);
     for (const entry of activeWorkerRunners.values()) {
@@ -1243,6 +1306,12 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
         "Herald · Approval needed",
         event.approval.title || event.approval.preview,
       );
+      void webhookNotifier.notify({
+        kind: "approval",
+        title: `Approval needed (${event.approval.approvalId})`,
+        body: event.approval.title || event.approval.preview,
+        taskId: event.approval.taskId ?? undefined,
+      });
     }
   });
 

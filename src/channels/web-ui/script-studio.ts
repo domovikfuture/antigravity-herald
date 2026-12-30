@@ -1265,6 +1265,62 @@ export const WEB_UI_SCRIPT_STUDIO = String.raw`
             });
             return;
           }
+          var commentBtn = e.target.closest(".diff-comment-btn");
+          if (commentBtn && state.drawerTaskId) {
+            state.activeDiffCommentTarget = {
+              taskId: state.drawerTaskId,
+              file: commentBtn.getAttribute("data-diff-file") || "diff",
+              line: commentBtn.getAttribute("data-diff-line") || "",
+              code: commentBtn.getAttribute("data-diff-code") || ""
+            };
+            var dSlot = byId("drawer-diff-container");
+            if (dSlot) dSlot.innerHTML = renderDiffSectionInnerHtml(state.drawerDiff);
+            var inp = byId("diff-inline-comment-input");
+            if (inp && typeof inp.focus === "function") inp.focus();
+            return;
+          }
+          if (e.target.closest("#diff-inline-cancel-btn")) {
+            state.activeDiffCommentTarget = null;
+            var cSlot = byId("drawer-diff-container");
+            if (cSlot) cSlot.innerHTML = renderDiffSectionInnerHtml(state.drawerDiff);
+            return;
+          }
+          var removeCommentBtn = e.target.closest("[data-remove-diff-comment]");
+          if (removeCommentBtn && state.drawerTaskId) {
+            var rIdx = parseInt(removeCommentBtn.getAttribute("data-remove-diff-comment"), 10);
+            var curList = state.diffComments[state.drawerTaskId] || [];
+            if (!isNaN(rIdx) && rIdx >= 0 && rIdx < curList.length) {
+              curList.splice(rIdx, 1);
+              var rmSlot = byId("drawer-diff-container");
+              if (rmSlot) rmSlot.innerHTML = renderDiffSectionInnerHtml(state.drawerDiff);
+            }
+            return;
+          }
+          if (e.target.closest("#diff-request-changes-btn") && state.drawerTaskId) {
+            var rcTaskId = state.drawerTaskId;
+            var rcList = state.diffComments[rcTaskId] || [];
+            var generalEl = byId("retry-feedback-input");
+            var generalNote = generalEl ? generalEl.value.trim() : "";
+            var combined = formatDiffReviewFeedback(rcList, generalNote);
+            if (combined) {
+              runTaskAction(rcTaskId, "retry", { feedback: combined }).then(function (ok) {
+                if (ok) {
+                  delete state.diffComments[rcTaskId];
+                  delete state.retryFeedbackDrafts[rcTaskId];
+                  state.activeDiffCommentTarget = null;
+                }
+              });
+            }
+            return;
+          }
+          var jumpBtn = e.target.closest("[data-diff-file-jump]");
+          if (jumpBtn) {
+            var targetEl = byId(jumpBtn.getAttribute("data-diff-file-jump"));
+            if (targetEl && typeof targetEl.scrollIntoView === "function") {
+              targetEl.scrollIntoView({ behavior: "smooth", block: "start" });
+            }
+            return;
+          }
           var ta = e.target.closest("[data-task-action]");
           if (ta) runTaskAction(ta.getAttribute("data-task-id"), ta.getAttribute("data-task-action"));
         });
@@ -1285,12 +1341,35 @@ export const WEB_UI_SCRIPT_STUDIO = String.raw`
                 if (ok && state.unblockDrafts) delete state.unblockDrafts[taskId];
               });
             }
+          } else if (e.target && e.target.id === "diff-inline-comment-form" && state.drawerTaskId && state.activeDiffCommentTarget) {
+            e.preventDefault();
+            var dTaskId = state.drawerTaskId;
+            var dInput = byId("diff-inline-comment-input");
+            var dText = dInput ? dInput.value.trim() : "";
+            if (dText) {
+              if (!Array.isArray(state.diffComments[dTaskId])) state.diffComments[dTaskId] = [];
+              state.diffComments[dTaskId].push({
+                file: state.activeDiffCommentTarget.file,
+                line: state.activeDiffCommentTarget.line,
+                code: state.activeDiffCommentTarget.code,
+                comment: dText
+              });
+              state.activeDiffCommentTarget = null;
+              var slotAfter = byId("drawer-diff-container");
+              if (slotAfter) slotAfter.innerHTML = renderDiffSectionInnerHtml(state.drawerDiff);
+            }
           } else if (e.target && e.target.id === "retry-feedback-form" && state.drawerTaskId) {
             e.preventDefault();
             var rTaskId = state.drawerTaskId;
             var fb = byId("retry-feedback-input").value.trim();
-            runTaskAction(rTaskId, "retry", fb ? { feedback: fb } : undefined).then(function (ok) {
-              if (ok && state.retryFeedbackDrafts) delete state.retryFeedbackDrafts[rTaskId];
+            var pendingComments = (state.diffComments && state.diffComments[rTaskId]) || [];
+            var finalFeedback = formatDiffReviewFeedback(pendingComments, fb);
+            runTaskAction(rTaskId, "retry", finalFeedback ? { feedback: finalFeedback } : undefined).then(function (ok) {
+              if (ok) {
+                if (state.retryFeedbackDrafts) delete state.retryFeedbackDrafts[rTaskId];
+                if (state.diffComments) delete state.diffComments[rTaskId];
+                state.activeDiffCommentTarget = null;
+              }
             });
           }
         });

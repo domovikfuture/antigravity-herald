@@ -1647,7 +1647,7 @@ describe("Embedded Local Web UI", () => {
         "clearInterval",
         "setTimeout",
         "clearTimeout",
-        `${runtimeSlice}\nreturn { state, GROUPS, SLASH_COMMANDS, isSystemNotice, filterSlashCommands, formatDurationMs, formatElapsedSec, renderTranscript, renderKanban, renderHeader, renderOverview, renderApprovals, handleHubEvent, sendMessageText, updateLiveTimers, lockSession, renderDiffLinesHtml, renderDiffSectionInnerHtml, renderActivitySectionInnerHtml, renderDrawer, updateDrawerActivityDom, recordTaskActivity, loadTaskDiff, closeDrawer };`,
+        `${runtimeSlice}\nreturn { state, GROUPS, SLASH_COMMANDS, isSystemNotice, filterSlashCommands, formatDurationMs, formatElapsedSec, renderTranscript, renderKanban, renderHeader, renderOverview, renderApprovals, handleHubEvent, sendMessageText, updateLiveTimers, lockSession, parseDiffFilesSummary, formatDiffReviewFeedback, renderDiffLinesHtml, renderDiffSectionInnerHtml, renderActivitySectionInnerHtml, renderDrawer, updateDrawerActivityDom, recordTaskActivity, loadTaskDiff, closeDrawer };`,
       )(
         mockDocument,
         mockWindow,
@@ -1704,7 +1704,12 @@ describe("Embedded Local Web UI", () => {
         sendMessageText: (text: string) => Promise<void>;
         updateLiveTimers: () => void;
         lockSession: (msg?: string) => void;
-        renderDiffLinesHtml: (diffText: string) => string;
+        parseDiffFilesSummary: (diffText: string) => Array<{ file: string; adds: number; dels: number; anchorId: string }>;
+        formatDiffReviewFeedback: (
+          comments: Array<{ file: string; line?: string; code?: string; comment: string }>,
+          generalNote?: string,
+        ) => string;
+        renderDiffLinesHtml: (diffText: string, opts?: { interactive?: boolean }) => string;
         renderDiffSectionInnerHtml: (task: Record<string, unknown>) => string;
         renderActivitySectionInnerHtml: (taskId: string) => string;
         renderDrawer: () => void;
@@ -1729,6 +1734,33 @@ describe("Embedded Local Web UI", () => {
       expect(api.isSystemNotice({ taskId: null, content: "Quota exhausted until tomorrow" })).toBe(true);
       expect(api.isSystemNotice({ taskId: null, content: "Turn failed: timeout" })).toBe(true);
       expect(api.isSystemNotice({ taskId: null, content: "Normal model reply" })).toBe(false);
+
+      // 2b. Interactive diff review helpers
+      const sampleDiff = [
+        "diff --git a/src/oauth.ts b/src/oauth.ts",
+        "index 111..222 100644",
+        "--- a/src/oauth.ts",
+        "+++ b/src/oauth.ts",
+        "@@ -10,2 +10,3 @@ export function verify()",
+        " const a = 1;",
+        "-return a === b;",
+        "+return timingSafeEqual(a, b);",
+      ].join("\n");
+      const summary = api.parseDiffFilesSummary(sampleDiff);
+      expect(summary).toEqual([{ file: "src/oauth.ts", adds: 1, dels: 1, anchorId: "diff-file-0" }]);
+      const interactiveHtml = api.renderDiffLinesHtml(sampleDiff, { interactive: true });
+      expect(interactiveHtml).toContain("diff-files-bar");
+      expect(interactiveHtml).toContain("src/oauth.ts");
+      expect(interactiveHtml).toContain('data-diff-file="src/oauth.ts"');
+      expect(interactiveHtml).toContain('data-diff-line="11"');
+      const feedback = api.formatDiffReviewFeedback(
+        [{ file: "src/oauth.ts", line: "11", code: "+return timingSafeEqual(a, b);", comment: "Guard empty buffers" }],
+        "Also add a unit test.",
+      );
+      expect(feedback).toContain("Diff review comments:");
+      expect(feedback).toContain("`src/oauth.ts:11`");
+      expect(feedback).toContain("Guard empty buffers");
+      expect(feedback).toContain("Also add a unit test.");
 
       // 3. Slash command catalog & client-side /help without POST /api/messages
       expect(api.SLASH_COMMANDS.map((c) => c.cmd)).toEqual([

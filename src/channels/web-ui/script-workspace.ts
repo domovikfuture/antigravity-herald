@@ -868,7 +868,41 @@ export const WEB_UI_SCRIPT_WORKSPACE = String.raw`
         if (!d.diff || !d.diff.trim()) {
           return meta + commitsHtml + '<div class="muted">Working tree is clean relative to base branch.</div>';
         }
-        return meta + commitsHtml + '<div class="diff-box">' + renderDiffLinesHtml(d.diff) + "</div>";
+        var activeTask = state.drawerDetail && state.drawerDetail.task;
+        var canReview = Boolean(activeTask && RETRYABLE[activeTask.status]);
+        var comments = (activeTask && state.diffComments && Array.isArray(state.diffComments[activeTask.id]))
+          ? state.diffComments[activeTask.id]
+          : [];
+        var inlineTarget = (activeTask && state.activeDiffCommentTarget && state.activeDiffCommentTarget.taskId === activeTask.id)
+          ? state.activeDiffCommentTarget
+          : null;
+        var inlineEditorHtml = inlineTarget
+          ? '<form id="diff-inline-comment-form" class="diff-inline-editor">' +
+              '<div class="muted mono" style="font-size:11px;margin-bottom:4px">Comment on ' + escapeHtml(inlineTarget.file + (inlineTarget.line ? ":" + inlineTarget.line : "")) + '</div>' +
+              '<textarea id="diff-inline-comment-input" class="textarea-input" rows="2" required placeholder="What should change here?"></textarea>' +
+              '<div style="display:flex;justify-content:flex-end;gap:6px;margin-top:6px">' +
+                '<button type="button" class="btn btn-xs" id="diff-inline-cancel-btn">Cancel</button>' +
+                '<button type="submit" class="btn btn-primary btn-xs">Add comment</button>' +
+              '</div>' +
+            '</form>'
+          : "";
+        var reviewTrayHtml = comments.length > 0 && canReview
+          ? '<div class="diff-review-tray">' +
+              '<div class="diff-review-head">' +
+                '<span class="mono" style="font-size:11px;font-weight:600">' + comments.length + ' inline review comment' + (comments.length === 1 ? "" : "s") + '</span>' +
+                '<button type="button" class="btn btn-primary btn-xs" id="diff-request-changes-btn">Request changes (' + comments.length + ')</button>' +
+              '</div>' +
+              '<div class="diff-review-list">' +
+                comments.map(function (c, idx) {
+                  return '<div class="diff-review-item">' +
+                    '<div><span class="mono badge badge-mono">' + escapeHtml(c.file + (c.line ? ":" + c.line : "")) + '</span> ' + escapeHtml(c.comment) + '</div>' +
+                    '<button type="button" class="btn btn-ghost btn-xs" data-remove-diff-comment="' + idx + '">Remove</button>' +
+                  '</div>';
+                }).join("") +
+              '</div>' +
+            '</div>'
+          : "";
+        return meta + commitsHtml + reviewTrayHtml + inlineEditorHtml + '<div class="diff-box">' + renderDiffLinesHtml(d.diff, { interactive: canReview }) + "</div>";
       }
 
       function loadTaskDiff(taskId) {
@@ -921,7 +955,9 @@ export const WEB_UI_SCRIPT_WORKSPACE = String.raw`
         var prevRetry = byId("retry-feedback-input");
         var hadFocus = Boolean(prevInput && document.activeElement === prevInput);
         var hadRetryFocus = Boolean(prevRetry && document.activeElement === prevRetry);
-        var activeEl = hadFocus ? prevInput : (hadRetryFocus ? prevRetry : null);
+        var prevInline = byId("diff-inline-comment-input");
+        var hadInlineFocus = Boolean(prevInline && document.activeElement === prevInline);
+        var activeEl = hadFocus ? prevInput : (hadRetryFocus ? prevRetry : (hadInlineFocus ? prevInline : null));
         var selStart = activeEl ? activeEl.selectionStart : null;
         var selEnd = activeEl ? activeEl.selectionEnd : null;
         if (prevInput && prevTaskId === t.id) {
@@ -942,9 +978,9 @@ export const WEB_UI_SCRIPT_WORKSPACE = String.raw`
 
         // Preserve active textarea DOM completely while the user is actively typing
         // so background refreshes never wipe input, lose IME composition, or blur focus.
-        if (((hadFocus && t.status === "blocked") || (hadRetryFocus && RETRYABLE[t.status])) && drawerBody && prevTaskId === t.id) {
+        if (((hadFocus && t.status === "blocked") || (hadRetryFocus && RETRYABLE[t.status]) || hadInlineFocus) && drawerBody && prevTaskId === t.id) {
           var diffEl = byId("drawer-diff-container");
-          if (diffEl) diffEl.innerHTML = renderDiffSectionInnerHtml(state.drawerDiff);
+          if (diffEl && !hadInlineFocus) diffEl.innerHTML = renderDiffSectionInnerHtml(state.drawerDiff);
           var actEl = byId("drawer-activity-container");
           if (actEl) actEl.innerHTML = renderActivitySectionInnerHtml(activity);
           return;

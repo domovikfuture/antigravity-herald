@@ -33,6 +33,7 @@ import {
 /** Guardrails used by every test; clone/override per test as needed. */
 const baseGuardrails: GuardrailsConfig = {
   mode: "workspace",
+  sandbox: "off",
   autoAllowReadInsideWorkspace: true,
   autoAllowSafeTools: ["read_file", "grep_search", "find_by_name"],
   allowedReadPaths: [],

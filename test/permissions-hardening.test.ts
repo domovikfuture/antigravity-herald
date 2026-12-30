@@ -19,6 +19,7 @@ import {
 
 const guardrails: GuardrailsConfig = {
   mode: "workspace",
+  sandbox: "off",
   autoAllowReadInsideWorkspace: true,
   autoAllowSafeTools: ["read_file", "grep_search", "find_by_name"],
   allowedReadPaths: [],
