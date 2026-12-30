@@ -73,6 +73,7 @@ export interface BuildDaemonWsApiDeps {
   reloadConfig: () => ConfigReloadResult;
   reloadCron: () => CronReloadResult;
   runnerFactory?: (model: string | undefined, name: string) => AgentRunner;
+  getSleepStatus?: () => { active: boolean };
   testWebhooks?: () => Promise<{ ok: true; sent: Array<"slack" | "discord"> } | { ok: false; error: string }>;
 }
 
@@ -156,6 +157,8 @@ export function buildDaemonWsApi(deps: BuildDaemonWsApiDeps): WsApiDeps {
         maxTasksPerDay: cfg.runtime.maxTasksPerDay,
         tasksStartedToday,
         quotaFloorPct: cfg.runtime.quotaFloorPct,
+        preventSleep: cfg.runtime.preventSleep,
+        sleepInhibitorActive: deps.getSleepStatus?.().active ?? false,
         worktreeRetentionHours: cfg.runtime.worktreeRetentionHours,
       },
       models: { ...cfg.models },
@@ -233,6 +236,7 @@ export function buildDaemonWsApi(deps: BuildDaemonWsApiDeps): WsApiDeps {
           patch.maxInProgress !== undefined ||
           patch.maxTasksPerDay !== undefined ||
           patch.quotaFloorPct !== undefined ||
+          patch.preventSleep !== undefined ||
           patch.worktreeRetentionHours !== undefined
         ) {
           const runtime =
@@ -242,6 +246,7 @@ export function buildDaemonWsApi(deps: BuildDaemonWsApiDeps): WsApiDeps {
           if (patch.maxInProgress !== undefined) runtime.maxInProgress = patch.maxInProgress;
           if (patch.maxTasksPerDay !== undefined) runtime.maxTasksPerDay = patch.maxTasksPerDay;
           if (patch.quotaFloorPct !== undefined) runtime.quotaFloorPct = patch.quotaFloorPct;
+          if (patch.preventSleep !== undefined) runtime.preventSleep = patch.preventSleep;
           if (patch.worktreeRetentionHours !== undefined) {
             runtime.worktreeRetentionHours = patch.worktreeRetentionHours;
           }

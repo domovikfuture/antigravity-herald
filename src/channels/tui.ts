@@ -10,6 +10,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { buildRecorderArgs, detectTuiRecorder } from "../stt";
 import { isHubChatCommand, type HandleResult, type HubEvent } from "../hub/orchestrator";
+import { parsePreventSleepArg } from "../service/sleep-inhibitor";
 import type { ApprovalRecord, TaskRecord, TaskStatus } from "../kanban/state";
 import { formatPermissionRuleLabel, type ApprovalScope, type PermissionRuleSpec } from "../acp/permissions";
 import type { ParsedUsageSnapshot } from "../acp/usage";
@@ -171,6 +172,7 @@ export const TUI_COMMAND_CATALOG: ReadonlyArray<TuiCommandEntry> = [
   { cmd: "/quota-floor", description: "Pause dispatcher when Gemini quota drops below N% (0–95)" },
   { cmd: "/sandbox", description: "Show or toggle OS-level worker sandbox (off|os)" },
   { cmd: "/budget", description: "Show or set daily task budget (0–1000, 0 = unlimited)" },
+  { cmd: "/sleep", description: "Prevent Mac/Linux sleep (off | while-busy | always)" },
   { cmd: "/approve", description: "Approve pending action", needsArgs: true },
   { cmd: "/a", description: "Approve pending action (alias)", needsArgs: true },
   { cmd: "/deny", description: "Deny pending action", needsArgs: true },
@@ -2407,6 +2409,66 @@ export async function runTuiChat(opts: CliChatOptions): Promise<number> {
     }
   };
 
+  const handleLocalSleep = async (arg: string): Promise<void> => {
+    const trimmed = arg.trim();
+    if (trimmed.length === 0) {
+      let mode = "off";
+      let active = false;
+      try {
+        const res = await fetch(`http://${host}:${opts.port}/api/config`, { headers: authHeaders });
+        if (res.ok) {
+          const data = (await res.json()) as {
+            runtime?: { preventSleep?: string; sleepInhibitorActive?: boolean };
+          };
+          if (typeof data.runtime?.preventSleep === "string") mode = data.runtime.preventSleep;
+          active = Boolean(data.runtime?.sleepInhibitorActive);
+        }
+      } catch {
+        // Fall back to defaults.
+      }
+      if (cleanedUp) return;
+      liveItemsCommitted = true;
+      commitLines(
+        formatNoticeBlock(
+          `sleep prevention: ${mode}${active ? " (awake lock active)" : ""} · usage: /sleep off|while-busy|always`,
+          getSize().cols,
+          theme,
+          "system",
+        ),
+      );
+      return;
+    }
+    const mode = parsePreventSleepArg(trimmed);
+    if (mode === null) {
+      commitLines(
+        formatNoticeBlock(
+          `invalid sleep mode "${trimmed}" (expected off, while-busy, or always; aliases: on, busy)`,
+          getSize().cols,
+          theme,
+          "error",
+        ),
+      );
+      return;
+    }
+    try {
+      const res = await fetch(`http://${host}:${opts.port}/api/config`, {
+        method: "PATCH",
+        headers: { ...authHeaders, "content-type": "application/json" },
+        body: JSON.stringify({ preventSleep: mode }),
+      });
+      if (cleanedUp) return;
+      const body = (await res.json()) as { ok?: boolean; error?: string };
+      if (!res.ok || !body.ok) {
+        commitLines(formatNoticeBlock(body.error ?? `failed to update sleep mode (HTTP ${res.status})`, getSize().cols, theme, "error"));
+        return;
+      }
+      liveItemsCommitted = true;
+      commitLines(formatNoticeBlock(`✓ sleep prevention set to ${mode}`, getSize().cols, theme, "system"));
+    } catch {
+      if (!cleanedUp) commitLines(formatNoticeBlock("failed to reach daemon to update sleep mode", getSize().cols, theme, "error"));
+    }
+  };
+
   const handleQuotaFloorCommand = async (arg: string): Promise<void> => {
     const trimmed = arg.trim();
     if (trimmed.length === 0) {
@@ -2775,6 +2837,10 @@ export async function runTuiChat(opts: CliChatOptions): Promise<number> {
         }
         if (lower === "/budget" || lower.startsWith("/budget ")) {
           await handleLocalBudget(parsed.command.trim().slice("/budget".length));
+          break;
+        }
+        if (lower === "/sleep" || lower.startsWith("/sleep ")) {
+          await handleLocalSleep(parsed.command.trim().slice("/sleep".length));
           break;
         }
         if (lower === "/tasks") {

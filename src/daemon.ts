@@ -11,7 +11,7 @@ import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { Bot } from "grammy";
 import type { Database } from "bun:sqlite";
-import { ConfigError, loadConfig, mergeGuardrails, type AppConfig } from "./config";
+import { ConfigError, loadConfig, mergeGuardrails, type AppConfig, type PreventSleepMode } from "./config";
 import type { PermissionRuleSpec } from "./acp/permissions";
 import { WarmSupervisorPool } from "./acp/supervisor";
 import { mutateConfig } from "./config-store";
@@ -38,7 +38,7 @@ import {
 import { createCronControl } from "./cron/manager";
 import { KanbanDispatcher } from "./kanban/dispatcher";
 import type { DispatcherEvent } from "./kanban/dispatcher";
-import { countTasksStartedSince, failTask, GENERAL_PROJECT_SLUG, getLatestTaskSystemMessage, getWaveSummary, listTaskEvents, type StoredMessage, type TaskRecord } from "./kanban/state";
+import { countTasksStartedSince, failTask, GENERAL_PROJECT_SLUG, getLatestTaskSystemMessage, getWaveSummary, listTaskEvents, listTasks, type StoredMessage, type TaskRecord } from "./kanban/state";
 import { runTaskPipeline, type ApprovalResolvedEvent } from "./kanban/worker";
 import { getTaskDiffSnapshot, type TaskDiffSnapshot } from "./kanban/worktree";
 import { pruneEligibleWorktrees } from "./kanban/worktree-gc";
@@ -53,6 +53,7 @@ import { renderUserMemoryAppendix } from "./hub/prompt";
 import { withRoleMarkers, withoutRoleMarkers } from "./skills/roles";
 import { describeReflection, reflectOnTask, type ReflectionInput, type ReflectionOutcome } from "./skills/learn";
 import { CuratorScheduler } from "./skills/curator";
+import { SleepInhibitor } from "./service/sleep-inhibitor";
 import { createHookDispatcher, type HookDispatcher, type HookEventName } from "./hooks";
 import { errorMessage } from "./util";
 import { CLI_VERSION } from "./version";
@@ -617,6 +618,14 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
 
   // b. database
   const db = deps.openDatabase(join(homeDir, "hub.db"));
+  const sleepInhibitor = new SleepInhibitor({ mode: liveConfig.runtime.preventSleep, log });
+  const syncActiveTasksSleep = (): void => {
+    try {
+      sleepInhibitor.setActiveTasks(listTasks(db, { status: "in_progress" }).length);
+    } catch {
+      // Best-effort during teardown.
+    }
+  };
 
   // c. runner factory. The runner spawns `agy acp --stdio`; the hub model is
   // applied per session through `session/set_config_option` (the agent ignores
@@ -987,12 +996,15 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
 
   dispatcher.onEvent = (event: DispatcherEvent) => {
     if (event.type === "recovered") {
+      syncActiveTasksSleep();
       fire("task_recovered", buildTaskRecoveredPayload(event.tasks));
       postNotice(event.message?.content ?? `Recovered ${event.tasks.length} interrupted task(s) -> ready`, event.message);
     } else if (event.type === "task_started") {
+      syncActiveTasksSleep();
       fire("task_started", buildTaskStartedPayload(event.task));
       postNotice(`▶ Task ${event.task.id} started (${event.task.projectSlug}): ${event.task.title}`);
     } else if (event.type === "task_finished") {
+      syncActiveTasksSleep();
       fire("task_finished", buildTaskFinishedPayload(event.task, event.outcome));
       if (event.outcome && !Array.isArray(event.outcome)) {
         const outcome = event.outcome as { kind?: string };
@@ -1213,6 +1225,7 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
     void supervisorPool.reset();
     scheduler?.updateSecrets?.(liveSecretValues);
     scheduler?.updateConfig?.(liveConfig);
+    sleepInhibitor.setMode(liveConfig.runtime.preventSleep);
     log(
       `config reloaded: projects=${liveConfig.projects.length} mcp=${liveMcpCount} cron=${cronResult.count}`,
     );
@@ -1285,6 +1298,26 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
         return { ok: false, error: redactSecrets(errorMessage(err), liveSecretValues) };
       }
     },
+    getSleepStatus: () => sleepInhibitor.getStatus(),
+    setPreventSleep: (mode: PreventSleepMode) => {
+      try {
+        const next = mutateConfig(homeDir, (root) => {
+          const runtime =
+            root.runtime !== null && typeof root.runtime === "object" && !Array.isArray(root.runtime)
+              ? { ...(root.runtime as Record<string, unknown>) }
+              : {};
+          runtime.preventSleep = mode;
+          root.runtime = runtime;
+        });
+        liveConfig = next;
+        sleepInhibitor.setMode(mode);
+        orchestratorRef?.updateConfig?.(liveConfig, liveHubMcpServers);
+        const st = sleepInhibitor.getStatus();
+        return { ok: true as const, active: st.active, backend: st.backend };
+      } catch (err) {
+        return { ok: false as const, error: redactSecrets(errorMessage(err), liveSecretValues) };
+      }
+    },
     // `/loop` (chat-ops spec §5.3): mutateConfig + the live scheduler above.
     cron: createCronControl({ homeDir, db, reload: applyCronJobs }),
     // `/search` (chat-ops spec §8): the FTS5 index over this daemon's database;
@@ -1310,8 +1343,12 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
   };
   dispatcher.approvals.onResolved = onApprovalResolved;
   orchestrator.approvalBroker.onResolved = onApprovalResolved;
-  orchestrator.subscribe((event) => {
-    if (event.type === "approval_needed") {
+  const unsubscribeSleep = orchestrator.subscribe((event) => {
+    if (event.type === "turn_started") {
+      sleepInhibitor.setHubBusy(true);
+    } else if (event.type === "turn_completed" || event.type === "turn_error") {
+      sleepInhibitor.setHubBusy(false);
+    } else if (event.type === "approval_needed") {
       fire("approval_needed", buildApprovalNeededPayload(event.approval));
       void desktopNotifier.notify(
         `approval:${event.approval.approvalId}`,
@@ -1375,6 +1412,8 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
   const teardown = async (): Promise<void> => {
     shuttingDown = true;
     clearGcTimers();
+    unsubscribeSleep();
+    sleepInhibitor.stop();
     const steps: Array<() => Promise<void> | undefined> = [
       // A running reflection is aborted first (bounded wait) so its session
       // closes before the database goes away (spec §17).
@@ -1530,6 +1569,7 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
         getScheduler: () => scheduler,
         reloadConfig,
         reloadCron,
+        getSleepStatus: () => sleepInhibitor.getStatus(),
         testWebhooks: () => webhookNotifier.sendTest(liveConfig.profile),
         runnerFactory: (model, name) =>
           new deps.AgyAcpRunner({

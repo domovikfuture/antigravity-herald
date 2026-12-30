@@ -11,12 +11,14 @@ import type { Database } from "bun:sqlite";
 import {
   ConfigError,
   GUARDRAILS_MODES,
+  PREVENT_SLEEP_MODES,
   PROJECT_PR_MODES,
   SANDBOX_MODES,
   WEBHOOK_EVENT_KINDS,
   type AppConfig,
   type GuardrailsMode,
   type McpPermissionDecision,
+  type PreventSleepMode,
   type ProjectPrMode,
   type SandboxMode,
   type WebhookEventKind,
@@ -47,6 +49,8 @@ export interface ConfigApiSnapshot {
     maxTasksPerDay?: number;
     tasksStartedToday?: number;
     quotaFloorPct?: number;
+    preventSleep?: PreventSleepMode;
+    sleepInhibitorActive?: boolean;
     worktreeRetentionHours?: number;
   };
   models: AppConfig["models"];
@@ -91,6 +95,7 @@ export interface ConfigPatchInput {
   maxInProgress?: number;
   maxTasksPerDay?: number;
   quotaFloorPct?: number;
+  preventSleep?: PreventSleepMode;
   worktreeRetentionHours?: number;
   workerFallback?: string[];
   desktopNotifications?: boolean;
@@ -528,6 +533,15 @@ export async function handleExtendedApiRoute(ctx: ExtendedApiContext): Promise<R
           return json(400, { error: "invalid_max_tasks_per_day" });
         }
         patch.maxTasksPerDay = raw.maxTasksPerDay;
+      }
+      if (raw.preventSleep !== undefined) {
+        if (
+          typeof raw.preventSleep !== "string" ||
+          !(PREVENT_SLEEP_MODES as readonly string[]).includes(raw.preventSleep)
+        ) {
+          return json(400, { error: "invalid_prevent_sleep" });
+        }
+        patch.preventSleep = raw.preventSleep as PreventSleepMode;
       }
       if (raw.quotaFloorPct !== undefined) {
         if (

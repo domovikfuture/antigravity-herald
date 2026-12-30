@@ -271,6 +271,18 @@ export const WEB_UI_MARKUP = `
                 <input id="setting-desktop-notify" type="checkbox" checked />
                 <span>macOS desktop notifications for approvals, blocks, and completions</span>
               </label>
+              <div style="margin-top:6px">
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:4px">
+                  <span class="field-label" style="margin:0">Prevent system sleep (macOS / Linux)</span>
+                  <span id="runtime-sleep-badge" class="badge badge-mono">off</span>
+                </div>
+                <div id="runtime-sleep-seg" class="seg-nav" role="group" aria-label="Prevent system sleep mode">
+                  <button type="button" class="seg-btn" data-prevent-sleep="off">off</button>
+                  <button type="button" class="seg-btn" data-prevent-sleep="while-busy">while-busy</button>
+                  <button type="button" class="seg-btn" data-prevent-sleep="always">always</button>
+                </div>
+                <p class="field-help">Uses <code>caffeinate -i</code> (macOS) or <code>systemd-inhibit</code> (Linux) so Telegram and workers keep running when the display turns off. Also switchable via <code>/sleep</code> in TUI &amp; Telegram.</p>
+              </div>
               <p class="field-help">Leave a model blank to use the active ACP agent default.</p>
             </form>
 

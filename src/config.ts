@@ -90,11 +90,15 @@ const modelsSchema = z
   })
   .prefault({});
 
+export const PREVENT_SLEEP_MODES = ["off", "while-busy", "always"] as const;
+export type PreventSleepMode = (typeof PREVENT_SLEEP_MODES)[number];
+
 const runtimeSchema = z
   .object({
     maxInProgress: positiveIntSchema.default(1),
     maxTasksPerDay: z.number().int().min(0).max(1000).default(0),
     quotaFloorPct: z.number().int().min(0).max(95).default(0),
+    preventSleep: z.enum(PREVENT_SLEEP_MODES).default("off"),
     acpIdleTimeoutSec: positiveIntSchema.default(900),
     taskTimeoutSec: positiveIntSchema.default(3600),
     approvalTimeoutSec: positiveIntSchema.default(1800),

@@ -255,6 +255,19 @@ export const WEB_UI_SCRIPT_STUDIO = String.raw`
             ? startedToday + " / " + budget + " started today (0 = unlimited)."
             : startedToday + " started today (0 = unlimited).";
         }
+        var sleepMode = (cfg.runtime && cfg.runtime.preventSleep) || "off";
+        var sleepActive = Boolean(cfg.runtime && cfg.runtime.sleepInhibitorActive);
+        var sleepBadge = byId("runtime-sleep-badge");
+        if (sleepBadge) {
+          sleepBadge.textContent = sleepMode + (sleepActive ? " · awake" : "");
+          sleepBadge.className = "badge badge-mono" + (sleepMode !== "off" ? " badge-ok" : "");
+        }
+        var sleepBtns = document.querySelectorAll("[data-prevent-sleep]");
+        for (var sli = 0; sli < sleepBtns.length; sli += 1) {
+          var isSlActive = sleepBtns[sli].getAttribute("data-prevent-sleep") === sleepMode;
+          sleepBtns[sli].classList.toggle("active", isSlActive);
+          sleepBtns[sli].setAttribute("aria-pressed", isSlActive ? "true" : "false");
+        }
         var sbMode = (cfg.guardrails && cfg.guardrails.sandbox) || "off";
         var sbBadge = byId("guardrails-sandbox-badge");
         if (sbBadge) {
@@ -1805,6 +1818,28 @@ export const WEB_UI_SCRIPT_STUDIO = String.raw`
             })
             .catch(function () { toast("Failed to update permission mode.", "error"); });
         });
+
+        var sleepSeg = byId("runtime-sleep-seg");
+        if (sleepSeg) {
+          sleepSeg.addEventListener("click", function (e) {
+            var btn = e.target.closest("[data-prevent-sleep]");
+            if (!btn) return;
+            var mode = btn.getAttribute("data-prevent-sleep");
+            apiFetch("/api/config", {
+              method: "PATCH",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({ preventSleep: mode })
+            })
+              .then(function (r) { return r.json().then(function (b) { return { ok: r.ok, body: b }; }); })
+              .then(function (res) {
+                if (!res.ok || !res.body.ok) { toast((res.body && res.body.error) || "Could not update sleep prevention.", "error"); return; }
+                state.configData = res.body.config;
+                renderSettingsView();
+                toast("Sleep prevention set to " + mode + ".", "ok");
+              })
+              .catch(function () { toast("Failed to update sleep prevention.", "error"); });
+          });
+        }
 
         var sbSeg = byId("guardrails-sandbox-seg");
         if (sbSeg) {

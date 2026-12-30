@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.14.0] — 2026-12-30
+
+Add cross-platform system sleep prevention (`runtime.preventSleep`: `off` | `while-busy` | `always`) via `caffeinate` (macOS) and `systemd-inhibit` (Linux), switchable live from TUI, Telegram (`/sleep`), and Web UI Settings.
+
+### Added
+
+- **Cross-platform sleep inhibitor (`src/service/sleep-inhibitor.ts`, `src/config.ts`, `test/sleep-inhibitor.test.ts`)**: add `runtime.preventSleep` (`"off"` default, zero overhead when off; `"while-busy"` keeps the machine awake during hub turns or active worker tasks; `"always"` prevents idle sleep while the daemon runs) backed by `/usr/bin/caffeinate -i -w <pid>` on macOS and `systemd-inhibit` on Linux.
+- **Unified `/sleep` control across Telegram, TUI, and Web UI (`src/hub/orchestrator.ts`, `src/daemon.ts`, `src/channels/tui.ts`, `src/channels/ws-api.ts`, `src/daemon-api.ts`, `src/demo.ts`, `src/channels/web-ui/{markup.ts,script-studio.ts}`)**: switch between `off`, `while-busy`, and `always` (aliases `on`, `busy`) live from Telegram, TUI, or Web UI **Settings & Cron** with persisted config and active awake-lock indicator.
+
+### Fixed
+
+- **Doctor macOS sandbox test on Linux CI (`test/doctor.test.ts`)**: guard the real `/usr/bin/sandbox-exec` availability test with `test.skipIf(process.platform !== "darwin")` so Ubuntu CI runners pass cleanly.
+
 ## [0.13.0] — 2026-12-30
 
 Add CLI parity for `permissions set-sandbox`, offline `stats`, and `webhooks test`, verify OS sandbox binary availability in `herald doctor`, and add Web UI webhook event-filter toggles.

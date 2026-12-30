@@ -2421,5 +2421,12 @@ describe("Embedded Local Web UI", () => {
     expect(html).toContain('data-webhook-event="blocked"');
     expect(html).toContain('data-webhook-event="approval"');
     expect(html).toContain('data-webhook-event="wave"');
+
+    // 13. v0.14.0 controls: Prevent system sleep segmented buttons
+    expect(html).toContain('id="runtime-sleep-seg"');
+    expect(html).toContain('id="runtime-sleep-badge"');
+    expect(html).toContain('data-prevent-sleep="off"');
+    expect(html).toContain('data-prevent-sleep="while-busy"');
+    expect(html).toContain('data-prevent-sleep="always"');
   });
 });

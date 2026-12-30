@@ -448,6 +448,7 @@ Each OS user has exactly one `~/.herald/` and one daemon; `runtime.maxInProgress
 | `models.workerFallback` | `[]` | Ordered fallback worker model ids tried once each via `setModel()` when a worker hits a quota error before entering quota backoff. |
 | `runtime.maxInProgress` | `1` | Parallel worker sessions. |
 | `runtime.maxTasksPerDay` | `0` | Hard daily task budget (counts tasks started since local midnight; `0` = unlimited). Pauses queue dispatch once reached and resumes automatically the next day (or when raised). Configurable via Web UI **Settings & Cron** or TUI `/budget [0–1000]`. |
+| `runtime.preventSleep` | `"off"` | Prevent OS idle sleep while Herald runs (`"off"` \| `"while-busy"` \| `"always"`). Uses `caffeinate -i -w <pid>` on macOS and `systemd-inhibit` on Linux so Telegram and workers keep running when the display turns off. Switchable from **Web UI Settings**, **TUI** (`/sleep off\|while-busy\|always`), and **Telegram** (`/sleep off\|while-busy\|always`, aliases `on`, `busy`). |
 | `runtime.quotaFloorPct` | `0` | Integer `0..95` (`0` = disabled). Pauses dispatching new tasks when remaining Gemini quota drops below this percentage. Configurable via Web UI **Settings & Cron** or TUI `/quota-floor [0–95]`. |
 | `runtime.acpIdleTimeoutSec` | `900` | Hub ACP session is reaped after this idle period. |
 | `runtime.taskTimeoutSec` | `3600` | Hard budget for one task run. |

@@ -2327,6 +2327,7 @@ describe("runTuiChat inline scrollback lifecycle", () => {
     const patches: Array<Record<string, unknown>> = [];
     let sandboxMode: "off" | "os" = "off";
     let maxTasksPerDay = 0;
+    let preventSleep: "off" | "while-busy" | "always" = "off";
     const token = "tui-sb-budget-token";
     const handle: WsServerHandle = await startWsServer({
       port: 0,
@@ -2346,7 +2347,7 @@ describe("runTuiChat inline scrollback lifecycle", () => {
           profile: "sb-budget",
           version: "0.12.0",
           executionMode: "gated",
-          runtime: { maxInProgress: 1, maxTasksPerDay, tasksStartedToday: 3, quotaFloorPct: 0, worktreeRetentionHours: 48 },
+          runtime: { maxInProgress: 1, maxTasksPerDay, tasksStartedToday: 3, quotaFloorPct: 0, preventSleep, sleepInhibitorActive: preventSleep === "always", worktreeRetentionHours: 48 },
           models: cfg.models,
           availableModels: [],
           guardrails: { ...cfg.guardrails, sandbox: sandboxMode },
@@ -2358,13 +2359,14 @@ describe("runTuiChat inline scrollback lifecycle", () => {
           patches.push(patch as Record<string, unknown>);
           if (patch.guardrailsSandbox) sandboxMode = patch.guardrailsSandbox;
           if (patch.maxTasksPerDay !== undefined) maxTasksPerDay = patch.maxTasksPerDay;
+          if (patch.preventSleep !== undefined) preventSleep = patch.preventSleep;
           return {
             ok: true,
             config: {
               profile: "sb-budget",
               version: "0.12.0",
               executionMode: "gated",
-              runtime: { maxInProgress: 1, maxTasksPerDay, tasksStartedToday: 3, quotaFloorPct: 0, worktreeRetentionHours: 48 },
+              runtime: { maxInProgress: 1, maxTasksPerDay, tasksStartedToday: 3, quotaFloorPct: 0, preventSleep, sleepInhibitorActive: preventSleep === "always", worktreeRetentionHours: 48 },
               models: cfg.models,
               availableModels: [],
               guardrails: { ...cfg.guardrails, sandbox: sandboxMode },
@@ -2400,8 +2402,21 @@ describe("runTuiChat inline scrollback lifecycle", () => {
       await pollUntil(() => stripAnsi(tty.getOutput()).includes("daily task budget set to 20/day"), 3000);
       tty.input.write("/budget -5\r");
       await pollUntil(() => stripAnsi(tty.getOutput()).includes('invalid daily task budget "-5"'), 3000);
+      tty.input.write("/sleep\r");
+      await pollUntil(() => stripAnsi(tty.getOutput()).includes("sleep prevention: off"), 3000);
+      tty.input.write("/sleep always\r");
+      await pollUntil(() => stripAnsi(tty.getOutput()).includes("sleep prevention set to always"), 3000);
+      tty.input.write("/sleep busy\r");
+      await pollUntil(() => stripAnsi(tty.getOutput()).includes("sleep prevention set to while-busy"), 3000);
+      tty.input.write("/sleep nope\r");
+      await pollUntil(() => stripAnsi(tty.getOutput()).includes('invalid sleep mode "nope"'), 3000);
 
-      expect(patches).toEqual([{ guardrailsSandbox: "os" }, { maxTasksPerDay: 20 }]);
+      expect(patches).toEqual([
+        { guardrailsSandbox: "os" },
+        { maxTasksPerDay: 20 },
+        { preventSleep: "always" },
+        { preventSleep: "while-busy" },
+      ]);
       tty.input.write("/exit\r");
       expect(await runPromise).toBe(CHAT_EXIT_OK);
     } finally {

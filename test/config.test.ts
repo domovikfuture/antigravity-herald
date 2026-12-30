@@ -120,6 +120,7 @@ describe("loadConfig", () => {
       maxInProgress: 1,
       maxTasksPerDay: 0,
       quotaFloorPct: 0,
+      preventSleep: "off",
       acpIdleTimeoutSec: 900,
       taskTimeoutSec: 3600,
       approvalTimeoutSec: 1800,

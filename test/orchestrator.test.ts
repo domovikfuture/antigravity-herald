@@ -693,7 +693,7 @@ describe("hub orchestrator", () => {
     expect(unknown).toEqual({ ok: false, reason: "unknown_command" });
     // The hint lists every implemented command, so it can never go stale.
     expect(
-      messageEvents(h.events).some((message) => message.content === "Unknown command: frobnicate. Known: /new, /stop, /usage, /tasks, /skills, /loop, /search, /model, /intake"),
+      messageEvents(h.events).some((message) => message.content === "Unknown command: frobnicate. Known: /new, /stop, /usage, /tasks, /skills, /loop, /search, /model, /intake, /sleep"),
     ).toBe(true);
 
     // Active skills invoked as /<name> resolve via resolveSlashSkill, keep chat clean,
@@ -1043,8 +1043,40 @@ describe("hub orchestrator", () => {
 // ---------------------------------------------------------------------------
 
 describe("hub skills injection", () => {
-  test("CHAT_COMMANDS pins the nine implemented slash commands", () => {
-    expect([...HubOrchestrator.CHAT_COMMANDS]).toEqual(["new", "stop", "usage", "tasks", "skills", "loop", "search", "model", "intake"]);
+  test("CHAT_COMMANDS pins the ten implemented slash commands", () => {
+    expect([...HubOrchestrator.CHAT_COMMANDS]).toEqual(["new", "stop", "usage", "tasks", "skills", "loop", "search", "model", "intake", "sleep"]);
+  });
+
+  test("/sleep reads status, validates args, updates via aliases, and works from telegram source", async () => {
+    let sleepMode: "off" | "while-busy" | "always" = "off";
+    const h = makeHarness([], {
+      getSleepStatus: () => ({ mode: sleepMode, active: sleepMode === "always", backend: sleepMode === "always" ? "caffeinate" : "none" }),
+      setPreventSleep: (mode) => {
+        sleepMode = mode;
+        return { ok: true as const, active: mode === "always", backend: mode === "always" ? "caffeinate" : "none" };
+      },
+    });
+
+    const showRes = await h.orch.handleCommand("telegram", "/sleep");
+    expect(showRes.ok).toBe(true);
+    expect(h.events.some((e) => e.type === "message" && e.message.content.includes("Sleep prevention: off"))).toBe(true);
+
+    const badRes = await h.orch.handleCommand("telegram", "/sleep bogus");
+    expect(badRes.ok).toBe(false);
+    expect(badRes.reason).toBe("invalid");
+
+    const onRes = await h.orch.handleCommand("telegram", "/sleep on");
+    expect(onRes.ok).toBe(true);
+    expect<string>(sleepMode).toBe("always");
+    expect(h.events.some((e) => e.type === "message" && e.message.content.includes("Sleep prevention set to always"))).toBe(true);
+
+    const busyRes = await h.orch.handleCommand("cli", "/sleep busy");
+    expect(busyRes.ok).toBe(true);
+    expect<string>(sleepMode).toBe("while-busy");
+
+    const offRes = await h.orch.handleCommand("telegram", "/sleep off");
+    expect(offRes.ok).toBe(true);
+    expect<string>(sleepMode).toBe("off");
   });
 
   test("/intake returns usage when empty and queues a wave-planning turn when given a goal", async () => {

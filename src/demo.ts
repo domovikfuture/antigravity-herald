@@ -319,13 +319,22 @@ export async function startDemoServer(opts?: { port?: number }): Promise<DemoSer
   let maxInProgress = 2;
   let maxTasksPerDay = 0;
   let quotaFloorPct = 15;
+  let preventSleep: "off" | "while-busy" | "always" = "off";
   let worktreeRetentionHours = 48;
 
   const makeConfigSnap = (): ConfigApiSnapshot => ({
     profile: "demo",
     version: CLI_VERSION,
     executionMode: "gated",
-    runtime: { maxInProgress, maxTasksPerDay, tasksStartedToday: 2, quotaFloorPct, worktreeRetentionHours },
+    runtime: {
+      maxInProgress,
+      maxTasksPerDay,
+      tasksStartedToday: 2,
+      quotaFloorPct,
+      preventSleep,
+      sleepInhibitorActive: preventSleep === "always",
+      worktreeRetentionHours,
+    },
     notifications: {
       desktop: desktopNotifications,
       slackConfigured: false,
@@ -494,6 +503,7 @@ export async function startDemoServer(opts?: { port?: number }): Promise<DemoSer
       if (patch.maxInProgress !== undefined) maxInProgress = patch.maxInProgress;
       if (patch.maxTasksPerDay !== undefined) maxTasksPerDay = patch.maxTasksPerDay;
       if (patch.quotaFloorPct !== undefined) quotaFloorPct = patch.quotaFloorPct;
+      if (patch.preventSleep !== undefined) preventSleep = patch.preventSleep;
       if (patch.worktreeRetentionHours !== undefined) worktreeRetentionHours = patch.worktreeRetentionHours;
       if (patch.desktopNotifications !== undefined) desktopNotifications = patch.desktopNotifications;
       if (patch.webhookEvents !== undefined) webhookEvents = [...patch.webhookEvents];

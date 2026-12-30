@@ -4,7 +4,8 @@
 
 import type { Database } from "bun:sqlite";
 import type * as acp from "@agentclientprotocol/sdk";
-import type { AppConfig } from "../config";
+import type { AppConfig, PreventSleepMode } from "../config";
+import { parsePreventSleepArg } from "../service/sleep-inhibitor";
 import { getHubState, setHubState } from "../db";
 import { redactSecrets, redactSecretsDeep } from "../redact";
 import { appendMessage, listTasks, type StoredMessage } from "../kanban/state";
@@ -41,7 +42,7 @@ import {
 
 export type HubSource = "cli" | "telegram";
 export type HubApprovalPending = ApprovalPending;
-export type HubCommand = "new" | "stop" | "usage" | "tasks" | "skills" | "loop" | "search" | "model";
+export type HubCommand = "new" | "stop" | "usage" | "tasks" | "skills" | "loop" | "search" | "model" | "intake" | "sleep";
 
 export type HubEvent =
   | { type: "message"; message: StoredMessage; files?: string[] }
@@ -128,6 +129,11 @@ export interface HubDeps {
   onPersistRule?: (rule: PermissionRuleSpec) => void | Promise<void>;
   /** Optional persistence hook for `/model <id>` (called after live ACP switch succeeds). */
   setHubModel?: (modelId: string) => Promise<{ ok: boolean; error?: string }> | { ok: boolean; error?: string };
+  /** Optional system sleep inhibitor callbacks for `/sleep`. */
+  getSleepStatus?: () => { mode: PreventSleepMode; active: boolean; backend: string };
+  setPreventSleep?: (
+    mode: PreventSleepMode,
+  ) => { ok: true; active: boolean; backend: string } | { ok: false; error: string };
   /** Optional resolver for `/<skill-name>` slash invocations against the active skill catalog. */
   resolveSlashSkill?: (name: string) => {
     id: string;
@@ -907,7 +913,7 @@ export class HubOrchestrator {
    * the switch in handleCommand; exported so the README test derives the
    * documented list from the implementation.
    */
-  static readonly CHAT_COMMANDS: readonly string[] = ["new", "stop", "usage", "tasks", "skills", "loop", "search", "model", "intake"];
+  static readonly CHAT_COMMANDS: readonly string[] = ["new", "stop", "usage", "tasks", "skills", "loop", "search", "model", "intake", "sleep"];
 
   private suggestClosestSlashTarget(name: string): string | null {
     const needle = name.toLowerCase();
@@ -1005,6 +1011,8 @@ export class HubOrchestrator {
         return this.commandModel(cmd);
       case "intake":
         return this.commandIntake(source, cmd);
+      case "sleep":
+        return this.commandSleep(cmd);
       default: {
         const skillRes = this.resolveSkillCommand(source, cmd);
         if (skillRes !== null) return skillRes;
@@ -1042,6 +1050,41 @@ export class HubOrchestrator {
     const queued = this.queue.length;
     this.kickPump();
     return { ok: true, messageId: message.id, queued };
+  }
+
+  private commandSleep(cmd: string): HandleResult {
+    const arg = stripCommandWord(cmd).trim();
+    if (arg.length === 0) {
+      const status = this.deps.getSleepStatus?.() ?? {
+        mode: this.config.runtime.preventSleep,
+        active: false,
+        backend: "none",
+      };
+      this.postSystemMessage(
+        `Sleep prevention: ${status.mode}${status.active ? ` (active via ${status.backend})` : " (idle)"} · usage: /sleep off|while-busy|always`,
+      );
+      return { ok: true, command: "sleep" };
+    }
+    const mode = parsePreventSleepArg(arg);
+    if (mode === null) {
+      this.postSystemMessage(
+        `Invalid sleep mode "${arg}". Expected: off, while-busy, or always (aliases: on, busy).`,
+      );
+      return { ok: false, command: "sleep", reason: "invalid" };
+    }
+    if (!this.deps.setPreventSleep) {
+      this.postSystemMessage("Sleep prevention control is unavailable in this session.");
+      return { ok: false, command: "sleep", reason: "invalid" };
+    }
+    const res = this.deps.setPreventSleep(mode);
+    if (!res.ok) {
+      this.postSystemMessage(`Failed to set sleep prevention: ${redactSecrets(res.error, this.secrets)}`);
+      return { ok: false, command: "sleep", reason: "invalid" };
+    }
+    this.postSystemMessage(
+      `✓ Sleep prevention set to ${mode}${res.active ? ` (Mac/Linux sleep inhibited via ${res.backend})` : " (system can sleep when idle)"}`,
+    );
+    return { ok: true, command: "sleep" };
   }
 
   private dropQueue(): number {

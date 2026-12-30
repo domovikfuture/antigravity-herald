@@ -1647,14 +1647,17 @@ describe("guardrails OS sandbox check (v0.13.0)", () => {
     isActive: { code: 0, stdout: "active\n", stderr: "" },
   };
 
-  test("reports sandbox os (sandbox-exec) when enabled on macOS and keeps total check count at 20", async () => {
-    const home = makeHome({ guardrails: { mode: "workspace", sandbox: "os" } });
-    const result = await runDoctor(baseOptions(home, { platform: "darwin" }));
-    expect(result.checks.length).toBe(20);
-    const check = byId(result, "guardrails");
-    expect(check.status).toBe("ok");
-    expect(check.summary).toContain("sandbox os (sandbox-exec)");
-  });
+  test.skipIf(process.platform !== "darwin")(
+    "reports sandbox os (sandbox-exec) when enabled on macOS and keeps total check count at 20",
+    async () => {
+      const home = makeHome({ guardrails: { mode: "workspace", sandbox: "os" } });
+      const result = await runDoctor(baseOptions(home, { platform: "darwin" }));
+      expect(result.checks.length).toBe(20);
+      const check = byId(result, "guardrails");
+      expect(check.status).toBe("ok");
+      expect(check.summary).toContain("sandbox os (sandbox-exec)");
+    },
+  );
 
   test("warns with fix hint on Linux when sandbox is os and bwrap is missing", async () => {
     const home = makeHome({ guardrails: { mode: "workspace", sandbox: "os" } });

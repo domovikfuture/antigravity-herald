@@ -276,6 +276,27 @@ describe("v0.5.0 Control Plane APIs & Audit CLI", () => {
         body: JSON.stringify({ webhookEvents: ["done", "not_a_real_event"] }),
       });
       expect(badWhPatch.status).toBe(400);
+
+      // 2d. v0.14.0 preventSleep PATCH validation & persistence
+      const sleepPatchRes = await fetch(`${server.url}/api/config`, {
+        method: "PATCH",
+        headers: jsonAuth,
+        body: JSON.stringify({ preventSleep: "while-busy" }),
+      });
+      expect(sleepPatchRes.status).toBe(200);
+      const sleepPatched = (await sleepPatchRes.json()) as {
+        ok: boolean;
+        config: { runtime?: { preventSleep?: string } };
+      };
+      expect(sleepPatched.ok).toBe(true);
+      expect(sleepPatched.config.runtime?.preventSleep).toBe("while-busy");
+
+      const badSleepPatch = await fetch(`${server.url}/api/config`, {
+        method: "PATCH",
+        headers: jsonAuth,
+        body: JSON.stringify({ preventSleep: "forever" }),
+      });
+      expect(badSleepPatch.status).toBe(400);
       const badFloorHigh = await fetch(`${server.url}/api/config`, {
         method: "PATCH",
         headers: jsonAuth,
