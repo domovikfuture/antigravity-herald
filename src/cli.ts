@@ -32,6 +32,7 @@ import {
 } from "./config";
 import { openDatabase, withSqliteRetry } from "./db";
 import { checkForUpdate } from "./update-check";
+import { runUpgrade } from "./upgrade";
 import { inspectProjectRepo } from "./project-onboard";
 import { startDemoServer } from "./demo";
 import { exportHeraldBackup, restoreHeraldBackup } from "./backup";
@@ -475,8 +476,12 @@ export function helpText(): string {
     "      worktreeSetup & facts, install the background service, and open the Web UI.",
     "  uninstall [--purge] [--yes]",
     "      Remove the background service (launchd/systemd). Pass --purge --yes to also delete <home>.",
-    "  update",
+    "  update [--json]",
     "      Check npm for a newer antigravity-herald release and print upgrade commands.",
+    "  upgrade [--check] [--dry-run] [--force] [--no-restart] [--target-version <v>] [--json]",
+    "      Detect install method (Homebrew or standalone release archive), verify SHA-256",
+    "      checksums for standalone updates, upgrade Herald, and restart the login service.",
+    "      Refuses to mutate source checkouts and refuses non-operator HERALD_ROLE.",
     "  reload",
     "      Ask the running daemon to atomically reload config.json (models, projects, MCP",
     "      servers, and cron jobs) without restarting. Prints the JSON response; exit 1 if",
@@ -5703,22 +5708,64 @@ export async function runCli(argv: string[], io: CliIO): Promise<number> {
       case "update": {
         const res = await checkForUpdate({ currentVersion: CLI_VERSION, fetch: io.fetch, force: true });
         if (res === null) {
-          io.stderr.write("error: could not reach npm registry to check for updates\n");
+          if (flags.json !== undefined) {
+            printJson(io.stdout, { ok: false, error: "registry_unreachable" });
+          } else {
+            io.stderr.write("error: could not reach npm registry to check for updates\n");
+          }
           return 1;
+        }
+        if (flags.json !== undefined) {
+          printJson(io.stdout, res);
+          return 0;
         }
         if (res.updateAvailable) {
           io.stdout.write(
             [
               `Update available: v${res.current} -> v${res.latest}`,
-              "  Homebrew: brew update && brew upgrade herald",
+              "  Upgrade:  herald upgrade",
+              "  Homebrew: brew update && brew upgrade domovikfuture/tap/herald",
               "  npm:      npm install -g antigravity-herald@latest",
-              "  Then restart your daemon: herald service install",
+              "  Then restart your daemon: herald service restart",
               "",
             ].join("\n"),
           );
         } else {
           io.stdout.write(`herald is up to date (v${res.current})\n`);
         }
+        return 0;
+      }
+      case "upgrade": {
+        if (isHubRole(io.env)) {
+          io.stderr.write(`error: upgrade is reserved for the operator session (HERALD_ROLE=${currentRole(io.env)})\n`);
+          return 1;
+        }
+        const res = await runUpgrade({
+          currentVersion: CLI_VERSION,
+          targetVersion: flags["target-version"]?.at(-1)?.trim() || undefined,
+          dryRun: flags["dry-run"] !== undefined,
+          checkOnly: flags.check !== undefined,
+          force: flags.force !== undefined,
+          noRestart: flags["no-restart"] !== undefined,
+          fetch: io.fetch,
+          secrets: loadRedactionSecrets(home),
+        });
+        if (flags.json !== undefined) {
+          printJson(io.stdout, res);
+          return res.ok ? 0 : 1;
+        }
+        if (!res.ok) {
+          io.stderr.write(`error: ${res.message}\n`);
+          if (res.hint) io.stderr.write(`hint: ${res.hint}\n`);
+          return 1;
+        }
+        io.stdout.write(`${res.message}\n`);
+        if (res.plannedCommands && res.status === "dry-run") {
+          for (const cmd of res.plannedCommands) {
+            io.stdout.write(`  plan: ${cmd.join(" ")}\n`);
+          }
+        }
+        if (res.hint) io.stdout.write(`hint: ${res.hint}\n`);
         return 0;
       }
       case "reload":

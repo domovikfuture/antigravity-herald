@@ -53,6 +53,15 @@ describe("startDemoServer (v0.8.0)", () => {
       const cfgRes = await fetch(`${demo.baseUrl}api/config`, { headers: auth });
       expect(cfgRes.status).toBe(200);
 
+      const updCheckRes = await fetch(`${demo.baseUrl}api/update-check`, {
+        method: "POST",
+        headers: auth,
+      });
+      expect(updCheckRes.status).toBe(200);
+      const updCheck = (await updCheckRes.json()) as { ok: boolean; update: { updateAvailable: boolean; current: string } };
+      expect(updCheck.ok).toBe(true);
+      expect(updCheck.update.updateAvailable).toBe(false);
+
       const analyticsRes = await fetch(`${demo.baseUrl}api/analytics?days=7`, { headers: auth });
       expect(analyticsRes.status).toBe(200);
       const analytics = (await analyticsRes.json()) as { totals: { done: number; prCount: number }; judge: { totalTasksJudged: number } };

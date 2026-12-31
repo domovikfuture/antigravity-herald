@@ -1571,6 +1571,13 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
         reloadCron,
         getSleepStatus: () => sleepInhibitor.getStatus(),
         testWebhooks: () => webhookNotifier.sendTest(liveConfig.profile),
+        checkForUpdate: async () => {
+          const res = await checkForUpdate({ currentVersion: CLI_VERSION, db, force: true });
+          if (res) {
+            cachedUpdate = res.updateAvailable ? res : null;
+          }
+          return res;
+        },
         runnerFactory: (model, name) =>
           new deps.AgyAcpRunner({
             command: liveConfig.acp.command,

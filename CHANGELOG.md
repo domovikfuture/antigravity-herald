@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.17.0] — 2026-12-31
+
+Add one-command `herald upgrade` (Homebrew & SHA-256-verified standalone), Web UI `Check for updates` button (`POST /api/update-check`), and an embedded 25s H.264 demo walkthrough video on the website.
+
+### Added
+
+- **One-command self-upgrade (`src/upgrade.ts`, `src/cli.ts`, `test/upgrade.test.ts`, `test/cli.test.ts`)**: `herald upgrade [--check] [--dry-run] [--force] [--no-restart] [--target-version <v>] [--json]` detects Homebrew, standalone GitHub Release archives (`herald-darwin-*.zip` / `herald-linux-*.tar.gz` verified against `SHA256SUMS`), and source checkouts (refusing to mutate git checkouts). Restarts the login service after upgrading unless `--no-restart` is set, prints actionable ownership hints on Homebrew permission errors, and refuses non-operator `HERALD_ROLE`.
+- **`herald update --json` (`src/cli.ts`)**: outputs structured `UpdateCheckResult` JSON and recommends `herald upgrade` first.
+- **Web UI `Check for updates` (`src/channels/ws-api.ts`, `src/daemon-api.ts`, `src/daemon.ts`, `src/demo.ts`, `src/channels/web-ui/markup.ts`, `src/channels/web-ui/script-studio.ts`)**: adds bearer-gated `POST /api/update-check`, a `Check for updates` button in Settings, and updates `#update-badge` click-to-copy to `herald upgrade`.
+- **Website demo walkthrough video (`website/assets/herald-demo.mp4`, `website/index.html`)**: embedded 25.5s `1280×800` H.264 (`843 KB`, `yuv420p`, `+faststart`) walkthrough covering Workspace, Judge timeline (`JUDGE ROUNDS: 2`), Worktree diff, Settings (`/sleep` + `Check for updates`), and Analytics.
+
 ## [0.16.0] — 2026-12-30
 
 Add `herald_stats` and `herald_sleep` MCP tools, fix demo task judge-round metrics (`ISSUE-006`), and improve Whisper default bilingual question punctuation prompts.

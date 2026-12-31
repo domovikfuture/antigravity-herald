@@ -92,6 +92,7 @@ describe("checkForUpdate", () => {
     expect(code).toBe(0);
     expect(io.out()).toContain("Update available:");
     expect(io.out()).toContain("v9.9.9");
-    expect(io.out()).toContain("brew upgrade herald");
+    expect(io.out()).toContain("herald upgrade");
+    expect(io.out()).toContain("brew upgrade domovikfuture/tap/herald");
   });
 });

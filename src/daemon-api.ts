@@ -20,6 +20,7 @@ import { jobKind, formatInterval } from "./cron/manager";
 import type { CronScheduler } from "./cron/scheduler";
 import { runDoctor, type DoctorResult } from "./doctor";
 import type { HubOrchestrator } from "./hub/orchestrator";
+import type { UpdateCheckResult } from "./update-check";
 import {
   createProjectMemoryFile,
   isMemoryFileKind,
@@ -75,6 +76,7 @@ export interface BuildDaemonWsApiDeps {
   runnerFactory?: (model: string | undefined, name: string) => AgentRunner;
   getSleepStatus?: () => { active: boolean };
   testWebhooks?: () => Promise<{ ok: true; sent: Array<"slack" | "discord"> } | { ok: false; error: string }>;
+  checkForUpdate?: () => Promise<UpdateCheckResult | null>;
 }
 
 function rawGuardrailsContainer(root: Record<string, unknown>, projectSlug?: string): Record<string, unknown> {
@@ -1132,6 +1134,7 @@ export function buildDaemonWsApi(deps: BuildDaemonWsApiDeps): WsApiDeps {
     },
     getSecretValues: deps.getSecretValues,
     testWebhooks: deps.testWebhooks,
+    checkForUpdate: deps.checkForUpdate,
     getVoiceStatus: () => getVoiceStatus(deps.getConfig().voice, { homeDir }),
     transcribeVoice: async ({ audioBytes, mimeType, fileName }) => {
       const cfg = deps.getConfig();

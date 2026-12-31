@@ -1538,7 +1538,7 @@ export const WEB_UI_SCRIPT_STUDIO = String.raw`
         if (updateBadgeBtn) {
           updateBadgeBtn.addEventListener("click", function () {
             var latest = updateBadgeBtn.getAttribute("data-latest-version") || "";
-            var cmd = "brew update && brew upgrade herald && herald service install";
+            var cmd = "herald upgrade";
             if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
               navigator.clipboard.writeText(cmd).then(
                 function () { toast("Update v" + latest + " command copied: " + cmd, "ok"); },
@@ -1547,6 +1547,39 @@ export const WEB_UI_SCRIPT_STUDIO = String.raw`
             } else {
               toast("Update v" + latest + ": " + cmd, "ok");
             }
+          });
+        }
+        var checkUpdatesBtn = byId("btn-check-updates");
+        if (checkUpdatesBtn) {
+          checkUpdatesBtn.addEventListener("click", function () {
+            checkUpdatesBtn.disabled = true;
+            var origLabel = checkUpdatesBtn.textContent;
+            checkUpdatesBtn.textContent = "Checking...";
+            apiFetch("/api/update-check", { method: "POST" })
+              .then(function (r) { return r.json().then(function (b) { return { ok: r.ok, body: b }; }); })
+              .then(function (res) {
+                var u = res && res.ok && res.body && res.body.update;
+                if (!u) {
+                  toast("Could not check for updates right now.", "error");
+                  return;
+                }
+                if (u.updateAvailable && u.latest) {
+                  var upd = byId("update-badge");
+                  if (upd) {
+                    upd.hidden = false;
+                    upd.textContent = "Update v" + u.latest;
+                    upd.setAttribute("data-latest-version", u.latest);
+                  }
+                  toast("Update available: v" + u.current + " -> v" + u.latest + ". Run herald upgrade.", "ok");
+                } else {
+                  toast("Herald is up to date (v" + (u.current || "") + ").", "ok");
+                }
+              })
+              .catch(function () { toast("Update check failed (offline or registry unreachable).", "error"); })
+              .finally(function () {
+                checkUpdatesBtn.disabled = false;
+                checkUpdatesBtn.textContent = origLabel || "Check for updates";
+              });
           });
         }
         var chatFilterSeg = byId("chat-filter-seg");

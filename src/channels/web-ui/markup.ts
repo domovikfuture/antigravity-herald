@@ -284,6 +284,10 @@ export const WEB_UI_MARKUP = `
                 <p class="field-help">Uses <code>caffeinate -i</code> (macOS) or <code>systemd-inhibit</code> (Linux) so Telegram and workers keep running when the display turns off. Also switchable via <code>/sleep</code> in TUI &amp; Telegram.</p>
               </div>
               <p class="field-help">Leave a model blank to use the active ACP agent default.</p>
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:8px;padding-top:10px;border-top:1px solid var(--border);">
+                <span class="field-help" style="margin:0">Check npm for a newer Herald release (<code>herald upgrade</code>).</span>
+                <button type="button" id="btn-check-updates" class="btn btn-sm">Check for updates</button>
+              </div>
             </form>
 
             <!-- Guardrails & Permission Rules -->

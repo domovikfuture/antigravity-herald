@@ -604,6 +604,12 @@ export async function startDemoServer(opts?: { port?: number }): Promise<DemoSer
       backend: "demo-stt",
       autoSend: false,
     }),
+    checkForUpdate: async () => ({
+      current: CLI_VERSION,
+      latest: CLI_VERSION,
+      updateAvailable: false,
+      checkedAt: Math.floor(Date.now() / 1000),
+    }),
     transcribeVoice: async () => ({
       ok: true,
       text: "Create a wave to add rate limiting and unit tests.",

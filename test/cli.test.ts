@@ -4620,4 +4620,31 @@ describe("v0.13.0 CLI parity: permissions set-sandbox, stats, webhooks test", ()
     expect(await runCli(["--home", home, "wave", "report", "no-such-wave"], missingWave)).toBe(1);
     expect(missingWave.err()).toContain('unknown wave "no-such-wave"');
   });
+
+  test("upgrade supports --dry-run --json and refuses non-operator roles; update --json prints check payload", async () => {
+    const home = makeTempDir("herald-cli-upg-");
+    writeConfig(home, { projects: [{ slug: "web", paths: [home] }] });
+
+    const workerIo = makeIO({ env: { HERALD_ROLE: "worker" } });
+    expect(await runCli(["--home", home, "upgrade"], workerIo)).toBe(1);
+    expect(workerIo.err()).toContain("reserved for the operator session");
+
+    const fakeFetch = (async () =>
+      new Response(JSON.stringify({ version: "99.0.0" }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      })) as unknown as typeof fetch;
+
+    const updIo = makeIO({ fetch: fakeFetch });
+    expect(await runCli(["--home", home, "update", "--json"], updIo)).toBe(0);
+    const upd = JSON.parse(updIo.out());
+    expect(upd.latest).toBe("99.0.0");
+    expect(upd.updateAvailable).toBe(true);
+
+    const dryIo = makeIO({ fetch: fakeFetch });
+    expect(await runCli(["--home", home, "upgrade", "--dry-run", "--json"], dryIo)).toBe(0);
+    const dry = JSON.parse(dryIo.out());
+    expect(dry.ok).toBe(true);
+    expect(dry.target).toBe("99.0.0");
+  });
 });

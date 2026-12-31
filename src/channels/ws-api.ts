@@ -33,6 +33,7 @@ import { checkDeliverableFile, describeAttachment, isImagePath, type Attachment 
 import { redactSecrets } from "../redact";
 import type { SearchHit, SearchKind } from "../search";
 import type { VoiceStatusInfo } from "../stt";
+import type { UpdateCheckResult } from "../update-check";
 import { errorMessage } from "../util";
 import type { ConfigReloadResult, CronReloadResult } from "./ws-server";
 
@@ -253,6 +254,7 @@ export interface WsApiDeps {
   getAllowedMediaRoots?: () => string[];
   getSecretValues?: () => string[];
   getVoiceStatus?: () => VoiceStatusInfo;
+  checkForUpdate?: () => Promise<UpdateCheckResult | null>;
   transcribeVoice?: (input: {
     audioBytes: Uint8Array;
     mimeType: string;
@@ -1088,6 +1090,16 @@ export async function handleExtendedApiRoute(ctx: ExtendedApiContext): Promise<R
     if (!api?.testWebhooks) return unavailable("notifications");
     const res = await api.testWebhooks();
     return json(res.ok ? 200 : 400, res);
+  }
+
+  // ------------------------------------------------------ /api/update-check
+  if (pathname === "/api/update-check") {
+    if (!isAuthorized(req)) return unauthorized();
+    if (req.method !== "POST") return methodNotAllowed();
+    if (!api?.checkForUpdate) return unavailable("update-check");
+    const update = await api.checkForUpdate();
+    if (!update) return json(503, { ok: false, error: "update_check_unavailable" });
+    return json(200, { ok: true, update });
   }
 
   return null;
