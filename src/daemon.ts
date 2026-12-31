@@ -878,7 +878,7 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
             project,
             workspaceKind: isGeneralTask ? "none" : undefined,
             fallbackModels: cfg.models.workerFallback,
-            notify: (text, _taskId, message) => postNotice(text, message),
+            notify: (text, _taskId, message, options) => postNotice(text, message, options?.excludeSource),
             onActivity: (activity) => dispatcher.recordActivity(activity),
             onPersistRule: persistGuardrailRule,
             supervisor: (t, req, signal) => {
@@ -927,12 +927,12 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
   // postSystemMessage. approval_needed is NOT forwarded here: the orchestrator
   // re-emits dispatcher approvals to its listeners and TelegramChannel already
   // subscribes to the hub, so forwarding directly would prompt the user twice.
-  const postNotice = (text: string, message?: StoredMessage): void => {
+  const postNotice = (text: string, message?: StoredMessage, excludeSource?: HubSource): void => {
     if (message !== undefined && typeof orchestratorRef?.publishMessage === "function") {
-      orchestratorRef.publishMessage(message);
+      orchestratorRef.publishMessage(message, excludeSource);
     } else if (typeof orchestratorRef?.postSystemMessage === "function") {
-      orchestratorRef.postSystemMessage(text);
-    } else {
+      orchestratorRef.postSystemMessage(text, excludeSource !== undefined ? { excludeSource } : undefined);
+    } else if (excludeSource !== "telegram") {
       void telegram?.sendNotice(text);
     }
   };
@@ -1205,6 +1205,7 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
     orchestratorRef?.updateSecrets?.(liveSecretValues);
     orchestratorRef?.updateConfig?.(liveConfig, liveHubMcpServers);
     telegram?.updateSecrets(liveSecretValues);
+    telegram?.updateVerbosity?.(liveConfig.telegram.verbosity);
     const nextWebhooks = resolveWebhookUrls(liveConfig, liveSecrets);
     webhookNotifier.updateConfig({
       slackWebhookUrl: nextWebhooks.slackWebhookUrl,
@@ -1634,6 +1635,7 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
           maxAttachmentBytes: liveConfig.telegram.maxAttachmentBytes,
           maxInboundBytes: liveConfig.telegram.maxInboundBytes,
           longMessages: liveConfig.telegram.longMessages,
+          verbosity: liveConfig.telegram.verbosity,
           inboxDir: join(homeDir, "inbox"),
           wakeDispatcher: () => dispatcher.wake(),
           transcribeVoice: (filePath) =>

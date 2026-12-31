@@ -1664,9 +1664,17 @@ describe("kanban task lifecycle notices", () => {
   class NoticeRecordingTelegram {
     static notices: string[] = [];
     static questions: Array<{ taskId: string; question: string }> = [];
-    constructor(_deps: unknown) {}
+    static lastDeps: Record<string, unknown> | null = null;
+    static verbosityUpdates: string[] = [];
+    constructor(deps: unknown) {
+      NoticeRecordingTelegram.lastDeps = deps as Record<string, unknown>;
+    }
     async start(): Promise<void> {}
     async stop(): Promise<void> {}
+    updateSecrets(_secrets: string[]): void {}
+    updateVerbosity(verbosity: string): void {
+      NoticeRecordingTelegram.verbosityUpdates.push(verbosity);
+    }
     async sendNotice(text: string): Promise<boolean> {
       NoticeRecordingTelegram.notices.push(text);
       return true;
@@ -1963,6 +1971,338 @@ describe("kanban task lifecycle notices", () => {
       expect(telegramEvents).toEqual([]);
       expect(NoticeRecordingTelegram.notices).toEqual([]);
       expect(NoticeRecordingTelegram.questions).toEqual([{ taskId: task.id, question: "Which branch?" }]);
+    } finally {
+      process.emit("SIGTERM", "SIGTERM");
+      await promise;
+    }
+  }, 15_000);
+
+  test("passes telegram.verbosity from config to TelegramChannel and updates it on reload", async () => {
+    NoticeRecordingTelegram.lastDeps = null;
+    NoticeRecordingTelegram.verbosityUpdates = [];
+    const home = makeHome({ wsPort: 47406 });
+    writeFileSync(
+      join(home, "config.json"),
+      JSON.stringify({
+        profile: "test",
+        projects: [{ slug: "demo", paths: ["/tmp/demo"] }],
+        wsPort: 47406,
+        telegram: { verbosity: "quiet" },
+      }),
+    );
+    writeFileSync(join(home, ".env"), "TELEGRAM_BOT_TOKEN=123456789:FAKE_TOKEN_FOR_TESTS_ONLY\n");
+    const log: string[] = [];
+    let reloadFn: (() => unknown) | undefined;
+
+    const promise = runDaemon({
+      homeDir: home,
+      deps: {
+        log: (message) => log.push(message),
+        KanbanDispatcher: ControlledDispatcher as unknown as typeof KanbanDispatcher,
+        HubOrchestrator: FakeOrchestrator as unknown as typeof HubOrchestrator,
+        TelegramChannel: NoticeRecordingTelegram as unknown as typeof TelegramChannel,
+        Bot: FakeBot as unknown as typeof Bot,
+        startWsServer: async (opts) => {
+          reloadFn = opts.reloadConfig;
+          return { port: 47406, url: "http://127.0.0.1:47406", close: async () => {} };
+        },
+      },
+    });
+    try {
+      await pollUntil(() => log.some((line) => line.includes("daemon ready")));
+      const capturedDeps = NoticeRecordingTelegram.lastDeps as Record<string, unknown> | null;
+      expect(capturedDeps?.verbosity).toBe("quiet");
+
+      writeFileSync(
+        join(home, "config.json"),
+        JSON.stringify({
+          profile: "test",
+          projects: [{ slug: "demo", paths: ["/tmp/demo"] }],
+          wsPort: 47406,
+          telegram: { verbosity: "verbose" },
+        }),
+      );
+      reloadFn?.();
+      expect(NoticeRecordingTelegram.verbosityUpdates).toEqual(["verbose"]);
+    } finally {
+      process.emit("SIGTERM", "SIGTERM");
+      await promise;
+    }
+  }, 15_000);
+
+  test("approval request sends only the interactive inline-button prompt to Telegram while recording text notice in hub.db and CLI", async () => {
+    const home = makeHome({ wsPort: 47406 });
+    const repo = mkdtempSync(join(tmpdir(), "herald-daemon-approval-"));
+    tempDirs.push(repo);
+    initMinimalGitRepo(repo);
+    writeFileSync(join(home, "config.json"), JSON.stringify({ profile: "test", projects: [{ slug: "demo", paths: [repo] }], wsPort: 47406 }));
+    writeFileSync(join(home, ".env"), "TELEGRAM_BOT_TOKEN=123456789:FAKE_TOKEN_FOR_TESTS_ONLY\n");
+    const log: string[] = [];
+
+    const { Bot: RealBot } = await import("grammy");
+    const { HubOrchestrator: RealHubOrchestrator } = await import("../src/hub/orchestrator");
+    const { KanbanDispatcher: RealKanbanDispatcher } = await import("../src/kanban/dispatcher");
+    const { TelegramChannel: RealTelegramChannel } = await import("../src/channels/telegram");
+    const { setHubState } = await import("../src/db");
+
+    const sentPayloads: Array<Record<string, unknown>> = [];
+    let nextMessageId = 500;
+    const BOT_INFO = {
+      id: 42,
+      is_bot: true as const,
+      first_name: "Test",
+      username: "herald_test_bot",
+      can_join_groups: false,
+      can_read_all_group_messages: false,
+      supports_guest_queries: false,
+      supports_inline_queries: false,
+      needs_inline_query_location: false,
+      can_connect_to_business: false,
+      has_main_web_app: false,
+      has_topics_enabled: false,
+      allows_users_to_create_topics: false,
+      has_topic_sidebar: false,
+      can_manage_bots: false,
+      supports_join_request_queries: false,
+    };
+
+    class MockTransportBot extends RealBot {
+      constructor(token: string) {
+        super(token);
+        const handler = async (
+          _prev: unknown,
+          method: string,
+          payload: unknown,
+          signal?: AbortSignal,
+        ): Promise<{ ok: true; result: unknown }> => {
+          const record = (payload ?? {}) as Record<string, unknown>;
+          if (method === "getMe") return { ok: true, result: BOT_INFO };
+          if (method === "deleteWebhook") return { ok: true, result: true };
+          if (method === "sendMessage") {
+            sentPayloads.push(record);
+            const messageId = nextMessageId++;
+            return {
+              ok: true,
+              result: { message_id: messageId, chat: { id: Number(record.chat_id) }, date: 1700000000, text: String(record.text ?? "") },
+            };
+          }
+          if (method === "getUpdates") {
+            if (!signal?.aborted) {
+              await new Promise<void>((resolve) => {
+                const timer = setTimeout(resolve, 25);
+                signal?.addEventListener("abort", () => {
+                  clearTimeout(timer);
+                  resolve();
+                }, { once: true });
+              });
+            }
+            return { ok: true, result: [] };
+          }
+          return { ok: true, result: true };
+        };
+        this.api.config.use(handler as unknown as Parameters<typeof this.api.config.use>[0]);
+      }
+    }
+
+    const cliMessages: Array<{ id: number; taskId: string | null; content: string }> = [];
+    const unscopedMessages: Array<{ id: number; taskId: string | null; content: string }> = [];
+    let realDb: Parameters<typeof listMessagesSince>[0] | null = null;
+    let lastDispatcher: DirectPipelineDispatcher | null = null;
+
+    class DirectPipelineDispatcher extends RealKanbanDispatcher {
+      readonly rawDeps: ConstructorParameters<typeof RealKanbanDispatcher>[0];
+      constructor(deps: ConstructorParameters<typeof RealKanbanDispatcher>[0]) {
+        super(deps);
+        this.rawDeps = deps;
+        lastDispatcher = this;
+      }
+      async runPipeline(task: TaskRecord): Promise<unknown> {
+        return await this.rawDeps.pipeline(task, { signal: new AbortController().signal });
+      }
+    }
+
+    class SubscribingOrchestrator extends RealHubOrchestrator {
+      constructor(deps: ConstructorParameters<typeof RealHubOrchestrator>[0]) {
+        super(deps);
+        realDb = deps.db;
+        setHubState(deps.db, "telegram_chat_id", "777000");
+        this.subscribe((event) => {
+          if (event.type === "message") {
+            cliMessages.push({ id: event.message.id, taskId: event.message.taskId, content: event.message.content });
+          }
+        }, { source: "cli" });
+        this.subscribe((event) => {
+          if (event.type === "message") {
+            unscopedMessages.push({ id: event.message.id, taskId: event.message.taskId, content: event.message.content });
+          }
+        });
+      }
+    }
+
+    class PermissionRequestRunner {
+      constructor(_options: AgyAcpRunnerOptions) {}
+      async startSession(): Promise<StartSessionResult> {
+        return { sessionId: "s_worker", agentCapabilities: {}, loadSessionSupported: false, systemPromptAppendSupported: false };
+      }
+      async loadSession(): Promise<StartSessionResult> {
+        throw new Error("not used");
+      }
+      async sendPrompt(sessionId: string, _prompt: string, opts?: SendPromptOptions): Promise<AcpTurnResult> {
+        const decision = await opts?.onPermissionRequest?.({
+          sessionId,
+          requestId: "req_1",
+          toolCallId: "tc_1",
+          title: "run shell",
+          kind: "tool",
+          preview: "echo hi",
+          reason: "needs check",
+          options: [
+            { optionId: "allow", name: "Allow", kind: "allow_once" },
+            { optionId: "deny", name: "Deny", kind: "reject_once" },
+          ],
+          signal: new AbortController().signal,
+        });
+        return { sessionId, stopReason: "end_turn", text: `done:${decision}`, cancelled: false };
+      }
+      async cancel(): Promise<void> {}
+      async closeSession(): Promise<void> {}
+      async close(): Promise<void> {}
+    }
+
+    const promise = runDaemon({
+      homeDir: home,
+      deps: {
+        log: (message) => log.push(message),
+        AgyAcpRunner: PermissionRequestRunner as unknown as typeof AgyAcpRunner,
+        KanbanDispatcher: DirectPipelineDispatcher as unknown as typeof KanbanDispatcher,
+        HubOrchestrator: SubscribingOrchestrator as unknown as typeof HubOrchestrator,
+        TelegramChannel: RealTelegramChannel as unknown as typeof TelegramChannel,
+        Bot: MockTransportBot as unknown as typeof Bot,
+        startWsServer: async () => ({ port: 47406, url: "http://127.0.0.1:47406", close: async () => {} }),
+      },
+    });
+    try {
+      await pollUntil(() => log.some((line) => line.includes("daemon ready")));
+      const dispatcher = lastDispatcher!;
+      const task = createTask(realDb!, { title: "Needs approval", body: "", projectSlug: "demo", workflow: "single-pass" });
+
+      const run = dispatcher.runPipeline(task);
+      await pollUntil(() => getTask(realDb!, task.id)?.status === "waiting_approval");
+      await pollUntil(() => sentPayloads.length > 0);
+      // Give any queued duplicate plain-text sendMessage a chance to flush before asserting.
+      await new Promise((resolve) => setTimeout(resolve, 100));
+
+      expect(sentPayloads).toHaveLength(1);
+      const sentText = String(sentPayloads[0]!.text ?? "");
+      expect(sentText).toContain("Approval required");
+      expect(sentText).toContain("run shell");
+      expect(sentText).not.toContain("Approval needed for");
+      expect(sentPayloads[0]!.reply_markup).toBeDefined();
+
+      const allRows = listMessagesSince(realDb!, 0);
+      const approvalRows = allRows.filter(
+        (m) => m.taskId === task.id && m.content.startsWith("Approval needed for run shell"),
+      );
+      expect(approvalRows).toHaveLength(1);
+      expect(approvalRows[0]!.content).toContain("herald task approve");
+      expect(cliMessages.filter((m) => m.id === approvalRows[0]!.id)).toHaveLength(1);
+      expect(unscopedMessages.filter((m) => m.id === approvalRows[0]!.id)).toHaveLength(1);
+
+      const pending = dispatcher.approvals.listPending();
+      expect(pending).toHaveLength(1);
+      dispatcher.resolveApproval(pending[0]!.approvalId, true, "cli");
+      await run;
+    } finally {
+      process.emit("SIGTERM", "SIGTERM");
+      await promise;
+    }
+  }, 15_000);
+
+  test("falls back without sending plain-text approval duplicate to telegram.sendNotice when orchestrator lacks publishMessage/postSystemMessage", async () => {
+    NoticeRecordingTelegram.notices = [];
+    NoticeRecordingTelegram.questions = [];
+    const home = makeHome({ wsPort: 47407 });
+    const repo = mkdtempSync(join(tmpdir(), "herald-daemon-approval-fallback-"));
+    tempDirs.push(repo);
+    initMinimalGitRepo(repo);
+    writeFileSync(join(home, "config.json"), JSON.stringify({ profile: "test", projects: [{ slug: "demo", paths: [repo] }], wsPort: 47407 }));
+    writeFileSync(join(home, ".env"), "TELEGRAM_BOT_TOKEN=123456789:FAKE_TOKEN_FOR_TESTS_ONLY\n");
+    const log: string[] = [];
+
+    const { KanbanDispatcher: RealKanbanDispatcher } = await import("../src/kanban/dispatcher");
+    let lastDispatcher: DirectPipelineDispatcher | null = null;
+    let realDb: Parameters<typeof listMessagesSince>[0] | null = null;
+
+    class DirectPipelineDispatcher extends RealKanbanDispatcher {
+      readonly rawDeps: ConstructorParameters<typeof RealKanbanDispatcher>[0];
+      constructor(deps: ConstructorParameters<typeof RealKanbanDispatcher>[0]) {
+        super(deps);
+        this.rawDeps = deps;
+        realDb = deps.db;
+        lastDispatcher = this;
+      }
+      async runPipeline(task: TaskRecord): Promise<unknown> {
+        return await this.rawDeps.pipeline(task, { signal: new AbortController().signal });
+      }
+    }
+
+    class PermissionRequestRunner {
+      constructor(_options: AgyAcpRunnerOptions) {}
+      async startSession(): Promise<StartSessionResult> {
+        return { sessionId: "s_worker", agentCapabilities: {}, loadSessionSupported: false, systemPromptAppendSupported: false };
+      }
+      async loadSession(): Promise<StartSessionResult> {
+        throw new Error("not used");
+      }
+      async sendPrompt(sessionId: string, _prompt: string, opts?: SendPromptOptions): Promise<AcpTurnResult> {
+        await opts?.onPermissionRequest?.({
+          sessionId,
+          requestId: "req_1",
+          toolCallId: "tc_1",
+          title: "run shell",
+          kind: "tool",
+          preview: "echo hi",
+          reason: "needs check",
+          options: [
+            { optionId: "allow", name: "Allow", kind: "allow_once" },
+            { optionId: "deny", name: "Deny", kind: "reject_once" },
+          ],
+          signal: new AbortController().signal,
+        });
+        return { sessionId, stopReason: "end_turn", text: "done", cancelled: false };
+      }
+      async cancel(): Promise<void> {}
+      async closeSession(): Promise<void> {}
+      async close(): Promise<void> {}
+    }
+
+    const promise = runDaemon({
+      homeDir: home,
+      deps: {
+        log: (message) => log.push(message),
+        AgyAcpRunner: PermissionRequestRunner as unknown as typeof AgyAcpRunner,
+        KanbanDispatcher: DirectPipelineDispatcher as unknown as typeof KanbanDispatcher,
+        HubOrchestrator: FakeOrchestrator as unknown as typeof HubOrchestrator,
+        TelegramChannel: NoticeRecordingTelegram as unknown as typeof TelegramChannel,
+        Bot: FakeBot as unknown as typeof Bot,
+        startWsServer: async () => ({ port: 47407, url: "http://127.0.0.1:47407", close: async () => {} }),
+      },
+    });
+    try {
+      await pollUntil(() => log.some((line) => line.includes("daemon ready")));
+      const dispatcher = lastDispatcher!;
+      const task = createTask(realDb!, { title: "Fallback approval", body: "", projectSlug: "demo", workflow: "single-pass" });
+
+      const run = dispatcher.runPipeline(task);
+      await pollUntil(() => getTask(realDb!, task.id)?.status === "waiting_approval");
+
+      expect(NoticeRecordingTelegram.notices).toEqual([]);
+      const allRows = listMessagesSince(realDb!, 0);
+      expect(allRows.some((m) => m.taskId === task.id && m.content.startsWith("Approval needed for run shell"))).toBe(true);
+
+      const pending = dispatcher.approvals.listPending();
+      dispatcher.resolveApproval(pending[0]!.approvalId, true, "cli");
+      await run;
     } finally {
       process.emit("SIGTERM", "SIGTERM");
       await promise;

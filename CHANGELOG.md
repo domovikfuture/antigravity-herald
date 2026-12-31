@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.17.2] — 2026-12-31
+
+Add compact Telegram notification formatting with `telegram.verbosity` (`quiet` / `normal` / `verbose`) and stop duplicate plain-text `Approval needed` notices in Telegram.
+
+### Added
+
+- **Compact Telegram notifications & verbosity (`src/config.ts`, `src/channels/telegram.ts`, `src/daemon.ts`, `README.md`, `test/config.test.ts`, `test/daemon.test.ts`, `test/telegram.test.ts`)**: add `telegram.verbosity: "quiet" | "normal" | "verbose"` (default `"normal"`). Full details and task IDs stay in `hub.db`, Web UI, and CLI (`herald task show <id>`). In `normal`, suppress `task_started`, `recovered`, and background Curator/reflection notices, render compact `done`/`failed`/`blocked`/`wave` cards (capped at ~350 chars with a `Details: herald task show <id>` hint when truncated), and cap approval previews at ~300 chars. In `quiet`, also suppress `done` notices.
+
+### Fixed
+
+- **Duplicate plain-text approval notices in Telegram (`src/daemon.ts`, `src/kanban/worker.ts`, `test/daemon.test.ts`, `test/worker-pipeline.test.ts`)**: exclude `"telegram"` from the plain-text `Approval needed for ...` broadcast so Telegram receives only the interactive inline-button prompt while `hub.db`, Web UI, and CLI keep the text notice.
+
 ## [0.17.1] — 2026-12-31
 
 Fix macOS Seatbelt sandbox PTY slave access (`/dev/ttys*`) and duplicate Telegram replies from a `previewMessageId` microtask race.

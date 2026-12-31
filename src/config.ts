@@ -52,6 +52,9 @@ const positiveIntSchema = z.number().int().min(1);
 // a configured value above 49 MB is rejected at load time).
 const telegramByteLimitSchema = z.number().int().min(1).max(HARD_MAX_ATTACHMENT_BYTES);
 
+export const TELEGRAM_VERBOSITY_LEVELS = ["quiet", "normal", "verbose"] as const;
+export type TelegramVerbosity = (typeof TELEGRAM_VERBOSITY_LEVELS)[number];
+
 const telegramSchema = z
   .object({
     allowedUserIds: z.array(z.number().int()).default([]),
@@ -60,6 +63,8 @@ const telegramSchema = z
     maxInboundBytes: telegramByteLimitSchema.default(DEFAULT_MAX_INBOUND_BYTES),
     // Over-long finals/notices: chunked messages or a single .md document.
     longMessages: z.enum(["chunk", "document"]).default("chunk"),
+    // Outbound notification filtering and compact formatting level.
+    verbosity: z.enum(TELEGRAM_VERBOSITY_LEVELS).default("normal"),
   })
   .prefault({});
 

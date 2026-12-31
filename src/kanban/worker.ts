@@ -865,7 +865,12 @@ export interface WorkerDeps {
    */
   homeDir?: string;
   /** Broadcast hook; the worker persists the redacted chat message first and passes it here. */
-  notify?: (text: string, taskId: string, message?: StoredMessage) => void;
+  notify?: (
+    text: string,
+    taskId: string,
+    message?: StoredMessage,
+    options?: { excludeSource?: "cli" | "telegram" },
+  ) => void;
   /** Optional live activity callback invoked on stage transitions, tool calls, text excerpts, and judge verdicts. */
   onActivity?: (event: TaskActivityEvent) => void;
   /** Optional persistence hook invoked when a user approves a suggested rule with scope `"always"`. */
@@ -1120,11 +1125,15 @@ async function runPipelineInner(deps: WorkerDeps, taskInput: TaskRecord, opts: R
       }
     };
   };
-  const notify = (taskId: string, text: string): void => {
+  const notify = (
+    taskId: string,
+    text: string,
+    options?: { excludeSource?: "cli" | "telegram" },
+  ): void => {
     const content = redact(text);
     const message = appendMessage(db, { taskId, role: "assistant", source: "system", content }, now());
     try {
-      deps.notify?.(content, taskId, message);
+      deps.notify?.(content, taskId, message, options);
     } catch {
       // Broken broadcast hooks must not break the pipeline.
     }
@@ -1340,6 +1349,7 @@ async function runPipelineInner(deps: WorkerDeps, taskInput: TaskRecord, opts: R
       notify(
         task.id,
         `Approval needed for ${shortTitle} (approve: herald task approve ${pending.approvalId} / deny: herald task deny ${pending.approvalId})`,
+        { excludeSource: "telegram" },
       );
       timeoutController.freeze();
       try {

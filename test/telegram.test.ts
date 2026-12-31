@@ -6,7 +6,7 @@ import type { Database } from "bun:sqlite";
 import { Bot } from "grammy";
 import type { Update } from "grammy/types";
 import { openDatabase } from "../src/db";
-import { appConfigSchema, type AppConfig } from "../src/config";
+import { appConfigSchema, type AppConfig, type TelegramVerbosity } from "../src/config";
 import {
   AcpTurnError,
   type AcpPermissionRequest,
@@ -345,6 +345,7 @@ interface HarnessOptions {
   retry429Max?: number;
   /** Log recorder (default: swallow log lines). */
   log?: (message: string) => void;
+  verbosity?: TelegramVerbosity;
   transcribeVoice?: (
     filePath: string,
   ) => Promise<{ ok: true; text: string; backend: string } | { ok: false; error: string; hint?: string }>;
@@ -385,6 +386,7 @@ function makeHarness(scripts: TurnScript[] = [], options: HarnessOptions = {}): 
     ...(options.sleep !== undefined ? { sleep: options.sleep } : {}),
     ...(options.retry429CapMs !== undefined ? { retry429CapMs: options.retry429CapMs } : {}),
     ...(options.retry429Max !== undefined ? { retry429Max: options.retry429Max } : {}),
+    ...(options.verbosity !== undefined ? { verbosity: options.verbosity } : {}),
     wakeDispatcher: () => {
       wakes.count += 1;
     },
@@ -1096,5 +1098,260 @@ describe("telegram channel", () => {
     expect(String(edits[0]!.payload.text)).toContain("✅ Approved via Telegram");
     expect(String(edits[0]!.payload.text)).not.toContain("(already resolved)");
     await h.orch.idle();
+  });
+
+  // ----------------------------------------- verbosity & compact formatting
+
+  test("verbosity normal suppresses task_started, recovered, curator, and reflection notices while keeping full rows in hub.db", async () => {
+    const h = makeHarness([], { chatId: CHAT_ID, verbosity: "normal" });
+    const task = createTask(h.db, { title: "Ship feature", projectSlug: "demo", workflow: "single-pass", body: "" });
+
+    const suppressedNotices = [
+      `▶ Task ${task.id} started (demo): Ship feature`,
+      "Recovered 2 task(s) after daemon restart",
+      "Recovered 1 interrupted task(s) -> ready",
+      "🧹 Curator: 1 stale, 0 archived, consolidation skipped",
+      `🎓 Skills updated after ${task.id}: + retry-timeout (created)`,
+      "🎓 Skill proposal p_01: retry-timeout (create) — herald skill proposals apply p_01 | drop p_01",
+      "Project fact learned (demo): «run bun test» — undo: herald skill rollback memory/project/demo --entry e_1",
+    ];
+    for (const notice of suppressedNotices) {
+      h.orch.postSystemMessage(notice);
+    }
+    await sleep(60);
+
+    // None of the background notices reach Telegram in "normal" mode.
+    expect(h.mock.sent).toHaveLength(0);
+    // Full messages remain untouched in hub.db for Web UI and CLI.
+    const stored = (
+      h.db.query("SELECT content FROM messages ORDER BY id ASC").all() as Array<{ content: string }>
+    ).map((row) => row.content);
+    expect(stored).toEqual(suppressedNotices);
+
+    // Done and wave notices ARE delivered compactly in "normal" mode.
+    const doneFull = `Task ${task.id} done (demo): Ship feature · branch: herald/${task.id} (pushed)\n\nImplemented cleanly with tests.\n\nCommits:\n• abc1234 feat: ship feature`;
+    h.orch.postSystemMessage(doneFull);
+    h.orch.postSystemMessage("🏁 Wave w1 finished: 2 done, 0 failed, 0 cancelled");
+    await pollUntil(() => h.mock.sent.length === 2);
+
+    const doneCard = h.mock.sent[0]!.text;
+    expect(doneCard).toStartWith("✅ Done (demo): Ship feature");
+    expect(doneCard).toContain("Implemented cleanly with tests.");
+    expect(doneCard.split("\n").length).toBeLessThanOrEqual(3);
+    expect(doneCard).not.toStartWith(`Task ${task.id}`);
+    expect(doneCard).not.toStartWith(task.id);
+
+    const waveCard = h.mock.sent[1]!.text;
+    expect(waveCard).toBe("🏁 Wave w1 finished: 2 done, 0 failed, 0 cancelled");
+
+    // Full done notice (with commits) remains untouched in hub.db.
+    const storedDone = h.db
+      .query("SELECT content FROM messages WHERE content LIKE ?")
+      .get(`Task ${task.id} done%`) as { content: string } | null;
+    expect(storedDone?.content).toBe(doneFull);
+  });
+
+  test("verbosity quiet suppresses done and background notices, keeping only actionable events", async () => {
+    const h = makeHarness([], { chatId: CHAT_ID, verbosity: "quiet" });
+    const task = createTask(h.db, { title: "Fix billing", projectSlug: "demo", workflow: "gated", body: "" });
+    blockTask(h.db, task.id, "Use staging key?", "s_1");
+
+    h.orch.postSystemMessage(`▶ Task ${task.id} started (demo): Fix billing`);
+    h.orch.postSystemMessage("Recovered 1 task(s) after daemon restart");
+    h.orch.postSystemMessage("🧹 Curator: 0 stale, 0 archived, consolidation noop");
+    h.orch.postSystemMessage(`🎓 Skills updated after ${task.id}: + billing (created)`);
+    h.orch.postSystemMessage(`Task ${task.id} done (demo): Fix billing\n\nAll green.`);
+    await sleep(60);
+    expect(h.mock.sent).toHaveLength(0);
+
+    // Actionable events: failed, blocked, wave finished, approval_needed.
+    h.orch.postSystemMessage(`Task ${task.id} failed: Push rejected`);
+    h.orch.postSystemMessage("🏁 Wave w2 finished: 1 done, 1 failed, 0 cancelled");
+    await h.channel.sendTaskQuestion(task.id, "Use staging key?");
+    h.orch.approvalBroker.register({
+      taskId: task.id,
+      title: "Run shell",
+      kind: "tool",
+      preview: "git push origin main",
+    });
+    await pollUntil(() => h.mock.sent.length === 4);
+
+    const texts = h.mock.sent.map((m) => m.text);
+    expect(texts.some((t) => t.startsWith("❌ Failed (demo): Fix billing") && t.includes("Push rejected"))).toBe(true);
+    expect(texts.some((t) => t === "🏁 Wave w2 finished: 1 done, 1 failed, 0 cancelled")).toBe(true);
+    expect(texts.some((t) => t.startsWith("❓ Blocked (demo): Fix billing") && t.includes("Use staging key?"))).toBe(true);
+    expect(texts.some((t) => t.includes("🔐 Approval required"))).toBe(true);
+  });
+
+  test("verbosity verbose preserves legacy untruncated notices and approval previews", async () => {
+    const h = makeHarness([], { chatId: CHAT_ID, verbosity: "verbose" });
+    const task = createTask(h.db, { title: "Big task", projectSlug: "demo", workflow: "gated", body: "" });
+    const longReport = `Blocking issue detail. ${"x".repeat(1200)}`;
+    const longScript = `#!/bin/sh\n${"echo line\n".repeat(200)}`;
+
+    h.orch.postSystemMessage(`▶ Task ${task.id} started (demo): Big task`);
+    h.orch.postSystemMessage("Recovered 1 task(s) after daemon restart");
+    h.orch.postSystemMessage("🧹 Curator: 0 stale, 0 archived, consolidation skipped");
+    h.orch.postSystemMessage(`🎓 Skills updated after ${task.id}: + test-skill (created)`);
+    h.orch.postSystemMessage(`Task ${task.id} failed: ${longReport}`);
+    await h.channel.sendTaskQuestion(task.id, longReport);
+    h.orch.approvalBroker.register({
+      taskId: task.id,
+      title: "Run shell",
+      kind: "tool",
+      preview: longScript,
+    });
+    await pollUntil(() => h.mock.sent.length === 7);
+
+    const texts = h.mock.sent.map((m) => m.text);
+    expect(texts).toContain(`▶ Task ${task.id} started (demo): Big task`);
+    expect(texts).toContain("Recovered 1 task(s) after daemon restart");
+    expect(texts).toContain("🧹 Curator: 0 stale, 0 archived, consolidation skipped");
+    expect(texts).toContain(`🎓 Skills updated after ${task.id}: + test-skill (created)`);
+    expect(texts.some((t) => t === `Task ${task.id} failed: ${longReport}`)).toBe(true);
+    expect(texts.some((t) => t === `❓ Task ${task.id} is blocked\n\n${longReport}`)).toBe(true);
+    const approvalText = texts.find((t) => t.includes("🔐 Approval required"))!;
+    expect(approvalText.length).toBeGreaterThan(1500);
+    expect(approvalText).not.toContain("… (truncated)");
+  });
+
+  test("truncates long blocked/failed judge reports and done summaries with Details hint while keeping full content in hub.db", async () => {
+    const h = makeHarness([], { chatId: CHAT_ID, verbosity: "normal" });
+    const task = createTask(h.db, { title: "Add OAuth", projectSlug: "demo", workflow: "gated", body: "" });
+    const judgeIssues = Array.from(
+      { length: 40 },
+      (_, i) => `${i + 1}. Missing validation check in src/auth/handler.ts line ${i + 10}.`,
+    ).join("\n");
+    const fullJudgeBlock = `⏸ Task ${task.id} (demo) blocked — Add OAuth: Judge did not pass after 2 round(s). Blocking issues:\n${judgeIssues}`;
+    expect(fullJudgeBlock.length).toBeGreaterThan(1800);
+
+    blockTask(h.db, task.id, fullJudgeBlock, "s_judge");
+    const sentBlocked = await h.channel.sendTaskQuestion(task.id, fullJudgeBlock);
+    expect(sentBlocked).toBe(true);
+
+    const blockedMsg = h.mock.sent[0]!.text;
+    const blockedLines = blockedMsg.split("\n");
+    expect(blockedLines).toHaveLength(3);
+    expect(blockedLines[0]).toBe("❓ Blocked (demo): Add OAuth");
+    expect(blockedLines[0]).not.toContain(task.id);
+    expect(blockedLines[1]!.length).toBeLessThanOrEqual(352);
+    expect(blockedLines[1]).toEndWith("…");
+    expect(blockedLines[1]).toContain("Judge did not pass after 2 round(s).");
+    expect(blockedLines[2]).toBe(`Details: herald task show ${task.id}`);
+    expect(blockedMsg.length).toBeLessThan(500);
+
+    // Full judge report remains untouched in hub.db.
+    expect(getTask(h.db, task.id)?.resultSummary).toBe(fullJudgeBlock);
+    const dbBlockedRow = h.db
+      .query("SELECT content FROM messages WHERE task_id = ?")
+      .get(task.id) as { content: string } | null;
+    expect(dbBlockedRow?.content).toBe(fullJudgeBlock);
+
+    // Long failed notice is also compacted with Details hint, full text kept in hub.db.
+    const fullFailed = `Task ${task.id} failed: ${judgeIssues}`;
+    h.orch.postSystemMessage(fullFailed);
+    await pollUntil(() => h.mock.sent.length === 2);
+    const failedMsg = h.mock.sent[1]!.text;
+    const failedLines = failedMsg.split("\n");
+    expect(failedLines).toHaveLength(3);
+    expect(failedLines[0]).toBe("❌ Failed (demo): Add OAuth");
+    expect(failedLines[1]!.length).toBeLessThanOrEqual(352);
+    expect(failedLines[1]).toEndWith("…");
+    expect(failedLines[2]).toBe(`Details: herald task show ${task.id}`);
+    const dbFailedRow = h.db
+      .query("SELECT content FROM messages WHERE content = ?")
+      .get(fullFailed) as { content: string } | null;
+    expect(dbFailedRow?.content).toBe(fullFailed);
+
+    // Long done notice is also compacted with Details hint.
+    const fullDone = `Task ${task.id} done (demo): Add OAuth · branch: herald/${task.id} (pushed)\n\n${judgeIssues}\n\nCommits:\n• deadbee feat: add oauth`;
+    h.orch.postSystemMessage(fullDone);
+    await pollUntil(() => h.mock.sent.length === 3);
+    const doneMsg = h.mock.sent[2]!.text;
+    const doneLines = doneMsg.split("\n");
+    expect(doneLines).toHaveLength(3);
+    expect(doneLines[0]).toBe("✅ Done (demo): Add OAuth");
+    expect(doneLines[1]!.length).toBeLessThanOrEqual(352);
+    expect(doneLines[1]).toEndWith("…");
+    expect(doneLines[2]).toBe(`Details: herald task show ${task.id}`);
+  });
+
+  test("truncates long approval previews to ~300 chars with suffix in normal and quiet modes without leaking secrets", async () => {
+    const inlineScript = `#!/usr/bin/env bash\nset -euo pipefail\n${"echo 'deploying step'\n".repeat(12)}TOKEN=${SECRET}\n${"echo 'tail payload'\n".repeat(250)}`;
+    expect(inlineScript.length).toBeGreaterThan(5000);
+
+    for (const verbosity of ["normal", "quiet"] as const) {
+      const h = makeHarness([], { chatId: CHAT_ID, verbosity });
+      const task = createTask(h.db, { title: "Deploy script", projectSlug: "demo", workflow: "gated", body: "" });
+      h.orch.approvalBroker.register({
+        taskId: task.id,
+        title: "Run shell",
+        kind: "tool",
+        preview: inlineScript,
+      });
+      await pollUntil(() => h.mock.sent.length === 1);
+      const text = h.mock.sent[0]!.text;
+      const codeMatch = /<pre><code>([\s\S]*)<\/code><\/pre>/.exec(text);
+      expect(codeMatch).not.toBeNull();
+      const renderedPreview = codeMatch![1]!;
+      expect(renderedPreview).toEndWith("… (truncated)");
+      expect(renderedPreview.length).toBeLessThanOrEqual(340);
+      expect(text).not.toContain(SECRET);
+      expect(text).not.toContain("tail payload");
+      expect(text).toContain("🔐 Approval required");
+      h.db.close();
+      activeDb = null;
+    }
+  });
+
+  test("reply-to-blocked resolves the right task in compact normal and quiet modes", async () => {
+    for (const verbosity of ["normal", "quiet"] as const) {
+      const h = makeHarness([], { chatId: CHAT_ID, verbosity });
+      const task = createTask(h.db, { title: "Migrate schema", projectSlug: "demo", workflow: "gated", body: "" });
+      const longReport = `⏸ Task ${task.id} (demo) blocked — Migrate schema: Judge did not pass after 2 round(s). Blocking issues:\n${"Migration needs backfill decision. ".repeat(60)}`;
+      blockTask(h.db, task.id, longReport, "s_compact");
+
+      const sent = await h.channel.sendTaskQuestion(task.id, longReport);
+      expect(sent).toBe(true);
+      expect(h.mock.sent).toHaveLength(1);
+      const compactCard = h.mock.sent[0]!;
+      expect(compactCard.text).toStartWith("❓ Blocked (demo): Migrate schema");
+      expect(compactCard.text).toContain(`Details: herald task show ${task.id}`);
+
+      const questionEvents = listTaskEvents(h.db, task.id).filter((e) => e.kind === BLOCKED_QUESTION_EVENT);
+      expect(questionEvents).toHaveLength(1);
+      expect(questionEvents[0]!.payload).toEqual({ chatId: CHAT_ID, messageId: compactCard.messageId });
+
+      await h.channel.handleIncomingUpdate(
+        textUpdate(OWNER_ID, "Backfill lazily on read", compactCard.messageId),
+      );
+
+      expect(getTask(h.db, task.id)?.status).toBe("ready");
+      const unblocked = listTaskEvents(h.db, task.id).filter((e) => e.kind === "unblocked");
+      expect(unblocked).toHaveLength(1);
+      expect(unblocked[0]!.payload.source).toBe("telegram");
+      expect(h.wakes.count).toBe(1);
+      expect(h.runner.prompts).toHaveLength(0);
+      h.db.close();
+      activeDb = null;
+    }
+  });
+
+  test("updateVerbosity switches filtering dynamically", async () => {
+    const h = makeHarness([], { chatId: CHAT_ID, verbosity: "normal" });
+    const task = createTask(h.db, { title: "Toggle test", projectSlug: "demo", workflow: "single-pass", body: "" });
+
+    expect(await h.channel.sendNotice(`▶ Task ${task.id} started (demo): Toggle test`)).toBe(false);
+    expect(await h.channel.sendNotice(`Task ${task.id} done (demo): Toggle test\n\nOk`)).toBe(true);
+    expect(h.mock.sent).toHaveLength(1);
+
+    h.channel.updateVerbosity("quiet");
+    expect(await h.channel.sendNotice(`Task ${task.id} done (demo): Toggle test\n\nOk`)).toBe(false);
+    expect(h.mock.sent).toHaveLength(1);
+
+    h.channel.updateVerbosity("verbose");
+    expect(await h.channel.sendNotice(`▶ Task ${task.id} started (demo): Toggle test`)).toBe(true);
+    expect(h.mock.sent).toHaveLength(2);
+    expect(h.mock.sent[1]!.text).toBe(`▶ Task ${task.id} started (demo): Toggle test`);
   });
 });

@@ -1144,6 +1144,10 @@ describe("runTaskPipeline approvals", () => {
         [{ kind: "permission", title: "run shell", preview: `deploy --token ${SECRET}`, text: "finished after approval" }],
       ],
     });
+    const notifyCalls: Array<{ text: string; taskId: string; options?: { excludeSource?: "cli" | "telegram" } }> = [];
+    h.deps.notify = (text, taskId, _message, options) => {
+      notifyCalls.push({ text, taskId, ...(options !== undefined ? { options } : {}) });
+    };
     const task = makeTask(h.db, "single-pass");
 
     const pending = runTaskPipeline(h.deps, task);
@@ -1164,6 +1168,10 @@ describe("runTaskPipeline approvals", () => {
     expect(messages.some((m) => m.content.includes(SECRET))).toBe(false);
     expect(messages.some((m) => m.content.includes("herald task approve"))).toBe(true);
     expect(messages.some((m) => m.content.includes(record.preview))).toBe(false);
+    expect(notifyCalls).toHaveLength(1);
+    expect(notifyCalls[0]!.taskId).toBe(task.id);
+    expect(notifyCalls[0]!.text).toStartWith("Approval needed for run shell");
+    expect(notifyCalls[0]!.options).toEqual({ excludeSource: "telegram" });
 
     expect(h.broker.resolve(list[0]!.approvalId, true, "cli")).toEqual({
       ok: true,

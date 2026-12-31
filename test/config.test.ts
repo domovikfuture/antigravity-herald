@@ -63,6 +63,7 @@ describe("loadConfig", () => {
       maxAttachmentBytes: 20_000_000,
       maxInboundBytes: 20_000_000,
       longMessages: "chunk",
+      verbosity: "normal",
     });
   });
 
@@ -103,6 +104,20 @@ describe("loadConfig", () => {
     expect(config.telegram.maxAttachmentBytes).toBe(20_000_000);
     expect(config.telegram.maxInboundBytes).toBe(20_000_000);
     expect(config.telegram.longMessages).toBe("chunk");
+    expect(config.telegram.verbosity).toBe("normal");
+  });
+
+  test("telegram.verbosity accepts quiet, normal, verbose and rejects unknown values", () => {
+    for (const verbosity of ["quiet", "normal", "verbose"] as const) {
+      const parsed = appConfigSchema.parse({ telegram: { verbosity } });
+      expect(parsed.telegram.verbosity).toBe(verbosity);
+    }
+    const invalid = appConfigSchema.safeParse({ telegram: { verbosity: "loud" } });
+    expect(invalid.success).toBe(false);
+    if (!invalid.success) {
+      const issuePaths = invalid.error.issues.map((issue) => issue.path.map(String).join(".")).join(";");
+      expect(issuePaths).toContain("telegram.verbosity");
+    }
   });
 
   test("applies spec defaults for models, execution, guardrails, projects, cronJobs", () => {

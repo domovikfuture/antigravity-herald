@@ -16,7 +16,7 @@ import { Bot, GrammyError, InlineKeyboard, InputFile } from "grammy";
 import type { Context } from "grammy";
 import type { Message, Update } from "grammy/types";
 import type { Database } from "bun:sqlite";
-import { defaultHomeDir } from "../config";
+import { defaultHomeDir, type TelegramVerbosity } from "../config";
 import { getHubState, setHubState } from "../db";
 import { redactSecrets } from "../redact";
 import {
@@ -29,7 +29,7 @@ import {
   guessMime,
   isImagePath,
 } from "../media";
-import { getTask, insertTaskEvent, unblockTask } from "../kanban/state";
+import { getTask, insertTaskEvent, unblockTask, type TaskRecord } from "../kanban/state";
 import { formatPermissionRuleLabel, type ApprovalScope } from "../acp/permissions";
 import type { HubApprovalPending, HubEvent, HubOrchestrator } from "../hub/orchestrator";
 
@@ -45,6 +45,8 @@ const DEFAULT_CHUNK_LIMIT = 3800;
 const TELEGRAM_HARD_LIMIT = 4096;
 const PREVIEW_TAIL_CHARS = 3800;
 const APPROVAL_PREVIEW_CHARS = 3000;
+const COMPACT_APPROVAL_PREVIEW_CHARS = 300;
+const COMPACT_SUMMARY_CHARS = 350;
 const DEFAULT_EDIT_THROTTLE_MS = 1500;
 const DEFAULT_RETRY_429_CAP_MS = 10_000;
 const DEFAULT_RETRY_429_MAX = 3;
@@ -203,6 +205,277 @@ export function splitMessage(text: string, limit: number = DEFAULT_CHUNK_LIMIT):
 }
 
 // ---------------------------------------------------------------------------
+// Verbosity filtering & compact Telegram formatting
+// ---------------------------------------------------------------------------
+
+/** Collapses whitespace and caps text to `maxChars` (cutting at a word boundary when possible). */
+function compactSummary(text: string, maxChars: number = COMPACT_SUMMARY_CHARS): { text: string; truncated: boolean } {
+  const normalized = text.replace(/\s+/g, " ").trim();
+  if (normalized.length <= maxChars) {
+    return { text: normalized, truncated: false };
+  }
+  const slice = normalized.slice(0, maxChars);
+  const lastSpace = slice.lastIndexOf(" ");
+  const cut = lastSpace >= Math.floor(maxChars * 0.75) ? slice.slice(0, lastSpace) : slice;
+  return { text: `${cut.trimEnd()}…`, truncated: true };
+}
+
+/** Formats an already-redacted approval preview according to `verbosity`. */
+function formatApprovalPreview(safePreview: string, verbosity: TelegramVerbosity): string {
+  if (verbosity === "verbose") {
+    const escapedPreview = escapeHtml(truncate(safePreview, APPROVAL_PREVIEW_CHARS));
+    // Keep the whole prompt under one chunk so no split can cut an entity/tag.
+    return escapedPreview.length > APPROVAL_PREVIEW_CHARS
+      ? `${escapedPreview.slice(0, APPROVAL_PREVIEW_CHARS - 1)}…`
+      : escapedPreview;
+  }
+  if (safePreview.length <= COMPACT_APPROVAL_PREVIEW_CHARS) {
+    return escapeHtml(safePreview);
+  }
+  const slice = safePreview.slice(0, COMPACT_APPROVAL_PREVIEW_CHARS);
+  const lastBreak = Math.max(slice.lastIndexOf("\n"), slice.lastIndexOf(" "));
+  const cut = lastBreak >= Math.floor(COMPACT_APPROVAL_PREVIEW_CHARS * 0.75) ? slice.slice(0, lastBreak) : slice;
+  return escapeHtml(`${cut.trimEnd()}… (truncated)`);
+}
+
+/** Renders a concise 1–3 line card without putting a raw `t_…` id at the start of the headline. */
+function formatCompactCard(opts: {
+  emoji: string;
+  status: string;
+  taskId: string;
+  projectSlug?: string | null;
+  title?: string | null;
+  headlineSuffix?: string | null;
+  body: string;
+}): string {
+  const slug = opts.projectSlug?.trim() || null;
+  const title = opts.title?.trim() || null;
+  let headline: string;
+  if (slug && title) {
+    headline = `${opts.emoji} ${opts.status} (${slug}): ${title}`;
+  } else if (title) {
+    headline = `${opts.emoji} ${opts.status}: ${title}`;
+  } else if (slug) {
+    headline = `${opts.emoji} ${opts.status} (${slug})`;
+  } else {
+    headline = `${opts.emoji} ${opts.status} (${opts.taskId})`;
+  }
+  if (opts.headlineSuffix) {
+    headline += ` · ${opts.headlineSuffix}`;
+  }
+
+  const summary = compactSummary(opts.body, COMPACT_SUMMARY_CHARS);
+  const lines = [headline];
+  if (summary.text.length > 0) {
+    lines.push(summary.text);
+  }
+  if (summary.truncated) {
+    lines.push(`Details: herald task show ${opts.taskId}`);
+  }
+  return lines.join("\n");
+}
+
+/** Strips a leading `⏸ Task <id> (...) blocked — <title>: ` or `⏸ Task <id> blocked (<slug>): ` prefix. */
+function parseBlockedHeader(
+  text: string,
+  lookupTask?: (taskId: string) => TaskRecord | null,
+): { taskId: string; projectSlug: string | null; title: string | null; body: string } | null {
+  const trimmed = text.trimStart();
+  // Format 1 (worker judge block): `⏸ Task t_xxx (slug) blocked — title: body`
+  const withDash = /^(?:⏸\s+|❓\s+)?Task\s+(t_[A-Za-z0-9_]+)\s+\(([^)]+)\)\s+blocked\s+[—-]\s+([\s\S]+)$/.exec(trimmed);
+  if (withDash !== null) {
+    const taskId = withDash[1]!;
+    const projectSlug = withDash[2]!.trim() || null;
+    const rest = withDash[3]!;
+    const dbTask = lookupTask?.(taskId) ?? null;
+    if (dbTask && rest.startsWith(`${dbTask.title}:`)) {
+      return {
+        taskId,
+        projectSlug: projectSlug ?? dbTask.projectSlug,
+        title: dbTask.title,
+        body: rest.slice(dbTask.title.length + 1).trimStart(),
+      };
+    }
+    const colonIdx = rest.indexOf(": ");
+    if (colonIdx > 0 && !rest.slice(0, colonIdx).includes("\n")) {
+      return {
+        taskId,
+        projectSlug: projectSlug ?? dbTask?.projectSlug ?? null,
+        title: rest.slice(0, colonIdx).trim(),
+        body: rest.slice(colonIdx + 2).trimStart(),
+      };
+    }
+    return {
+      taskId,
+      projectSlug: projectSlug ?? dbTask?.projectSlug ?? null,
+      title: dbTask?.title ?? null,
+      body: rest,
+    };
+  }
+
+  // Format 2 (daemon system notice): `⏸ Task t_xxx blocked (slug): body`
+  const withSlug = /^(?:⏸\s+|❓\s+)?Task\s+(t_[A-Za-z0-9_]+)\s+blocked(?:\s+\(([^)]+)\))?:\s*([\s\S]*)$/.exec(trimmed);
+  if (withSlug !== null) {
+    const taskId = withSlug[1]!;
+    const dbTask = lookupTask?.(taskId) ?? null;
+    return {
+      taskId,
+      projectSlug: withSlug[2]?.trim() || dbTask?.projectSlug || null,
+      title: dbTask?.title ?? null,
+      body: withSlug[3] ?? "",
+    };
+  }
+
+  // Format 3 (legacy sendTaskQuestion): `❓ Task t_xxx is blocked\n\nbody`
+  const legacy = /^(?:⏸\s+|❓\s+)?Task\s+(t_[A-Za-z0-9_]+)\s+is blocked(?:\s*\n+([\s\S]*))?$/.exec(trimmed);
+  if (legacy !== null) {
+    const taskId = legacy[1]!;
+    const dbTask = lookupTask?.(taskId) ?? null;
+    return {
+      taskId,
+      projectSlug: dbTask?.projectSlug ?? null,
+      title: dbTask?.title ?? null,
+      body: legacy[2] ?? "",
+    };
+  }
+
+  return null;
+}
+
+/**
+ * Filters and formats a redacted outbound system/task notice for Telegram
+ * according to `verbosity`. Returns `null` when the notice should be suppressed
+ * (never affects `hub.db`, Web UI, or CLI).
+ */
+export function formatTelegramNotice(
+  safeText: string,
+  verbosity: TelegramVerbosity,
+  lookupTask?: (taskId: string) => TaskRecord | null,
+): string | null {
+  if (verbosity === "verbose") return safeText;
+  const trimmed = safeText.trimStart();
+
+  // Background notices suppressed in both "normal" and "quiet".
+  if (/^▶\s+Task\s+t_[A-Za-z0-9_]+\s+started\b/.test(trimmed)) return null;
+  if (/^Recovered\s+\d+\s+(?:interrupted\s+)?task\(s\)/.test(trimmed)) return null;
+  if (/^🧹\s*Curator\b/.test(trimmed)) return null;
+  if (/^🎓\s*(?:Skills updated|Skill proposal)\b/.test(trimmed)) return null;
+  if (/^Project fact (?:learned|proposed|not saved)\b/.test(trimmed)) return null;
+
+  // Done notices: compact in "normal", suppressed in "quiet".
+  const doneMatch = /^(?:✅\s+|✓\s+)?Task\s+(t_[A-Za-z0-9_]+)\s+done(?:\s+\(([^)]+)\))?(?::\s*([^\n]*))?([\s\S]*)$/.exec(
+    trimmed,
+  );
+  if (doneMatch !== null) {
+    if (verbosity === "quiet") return null;
+    const taskId = doneMatch[1]!;
+    const dbTask = lookupTask?.(taskId) ?? null;
+    const projectSlug = doneMatch[2]?.trim() || dbTask?.projectSlug || null;
+    const headerRest = (doneMatch[3] ?? "").trim();
+    const prMatch = /\s*·\s*PR:\s*(\S+)/.exec(headerRest);
+    const prUrl = prMatch?.[1] ?? dbTask?.prUrl ?? null;
+    const cleanedTitle = headerRest
+      .replace(/\s*·\s*branch:\s*[^\n·]+/g, "")
+      .replace(/\s*·\s*PR:\s*\S+/g, "")
+      .trim();
+    const rawBody = (doneMatch[4] ?? "").trim();
+    const commitsIdx = rawBody.search(/(?:^|\n\n)Commits:\n/);
+    const summaryBody = commitsIdx >= 0 ? rawBody.slice(0, commitsIdx).trim() : rawBody;
+    const body = summaryBody.length > 0 ? summaryBody : rawBody;
+    return formatCompactCard({
+      emoji: "✅",
+      status: "Done",
+      taskId,
+      projectSlug,
+      title: cleanedTitle || dbTask?.title || null,
+      headlineSuffix: prUrl,
+      body,
+    });
+  }
+
+  // Failed / timed-out notices: compact in both "normal" and "quiet".
+  const failedMatch = /^(?:❌\s+|✕\s+)?Task\s+(t_[A-Za-z0-9_]+)\s+failed(?:\s+\(([^)]+)\))?:\s*([\s\S]*)$/.exec(
+    trimmed,
+  );
+  if (failedMatch !== null) {
+    const taskId = failedMatch[1]!;
+    const dbTask = lookupTask?.(taskId) ?? null;
+    return formatCompactCard({
+      emoji: "❌",
+      status: "Failed",
+      taskId,
+      projectSlug: failedMatch[2]?.trim() || dbTask?.projectSlug || null,
+      title: dbTask?.title ?? null,
+      body: failedMatch[3] ?? "",
+    });
+  }
+  const timedOutMatch = /^(?:❌\s+|✕\s+)?Task\s+(t_[A-Za-z0-9_]+)\s+(timed out[\s\S]*)$/.exec(trimmed);
+  if (timedOutMatch !== null) {
+    const taskId = timedOutMatch[1]!;
+    const dbTask = lookupTask?.(taskId) ?? null;
+    return formatCompactCard({
+      emoji: "❌",
+      status: "Failed",
+      taskId,
+      projectSlug: dbTask?.projectSlug ?? null,
+      title: dbTask?.title ?? null,
+      body: timedOutMatch[2] ?? "",
+    });
+  }
+
+  // Blocked notices arriving via system messages: compact in both "normal" and "quiet".
+  const blocked = parseBlockedHeader(trimmed, lookupTask);
+  if (blocked !== null) {
+    return formatCompactCard({
+      emoji: "❓",
+      status: "Blocked",
+      taskId: blocked.taskId,
+      projectSlug: blocked.projectSlug,
+      title: blocked.title,
+      body: blocked.body,
+    });
+  }
+
+  // Wave finished notices: compact in both "normal" and "quiet".
+  const waveMatch = /^🏁\s*Wave\s+([\s\S]+)$/.exec(trimmed);
+  if (waveMatch !== null) {
+    const summary = compactSummary(waveMatch[1]!, COMPACT_SUMMARY_CHARS);
+    return `🏁 Wave ${summary.text}`;
+  }
+
+  // Quiet mode also suppresses non-actionable transient retry/resume notices.
+  if (verbosity === "quiet") {
+    if (trimmed === "Quota exhausted; retry scheduled" || trimmed.startsWith("▶ Dispatch resumed:")) {
+      return null;
+    }
+  }
+
+  return safeText;
+}
+
+/** Formats a redacted blocked-task question for Telegram according to `verbosity`. */
+export function formatTelegramTaskQuestion(
+  taskId: string,
+  safeQuestion: string,
+  verbosity: TelegramVerbosity,
+  lookupTask?: (taskId: string) => TaskRecord | null,
+): string {
+  if (verbosity === "verbose") {
+    return `❓ Task ${taskId} is blocked\n\n${safeQuestion}`;
+  }
+  const parsed = parseBlockedHeader(safeQuestion, lookupTask);
+  const dbTask = lookupTask?.(taskId) ?? null;
+  return formatCompactCard({
+    emoji: "❓",
+    status: "Blocked",
+    taskId,
+    projectSlug: parsed?.projectSlug ?? dbTask?.projectSlug ?? null,
+    title: parsed?.title ?? dbTask?.title ?? null,
+    body: parsed !== null ? parsed.body : safeQuestion,
+  });
+}
+
+// ---------------------------------------------------------------------------
 // Types
 // ---------------------------------------------------------------------------
 
@@ -237,6 +510,8 @@ export interface TelegramChannelDeps {
   maxInboundBytes?: number;
   /** Over-long finals/notices: chunked text or a single .md document (spec §3.3). */
   longMessages?: "chunk" | "document";
+  /** Outbound notification filtering and compact formatting level; default "normal". */
+  verbosity?: TelegramVerbosity;
   /** Where inbound files are saved (spec §3.4); default `<home>/inbox`. */
   inboxDir?: string;
   /** Optional local STT transcriber for inbound Telegram voice/audio notes (v0.9.1). */
@@ -287,6 +562,7 @@ export class TelegramChannel {
   private readonly maxAttachmentBytes: number;
   private readonly maxInboundBytes: number;
   private readonly longMessages: "chunk" | "document";
+  private verbosity: TelegramVerbosity;
   private readonly inboxDir: string;
   private readonly promptMessages = new Map<string, PromptMessageRef>();
 
@@ -311,6 +587,7 @@ export class TelegramChannel {
     this.maxAttachmentBytes = deps.maxAttachmentBytes ?? DEFAULT_MAX_ATTACHMENT_BYTES;
     this.maxInboundBytes = deps.maxInboundBytes ?? DEFAULT_MAX_INBOUND_BYTES;
     this.longMessages = deps.longMessages ?? "chunk";
+    this.verbosity = deps.verbosity ?? "normal";
     this.inboxDir = deps.inboxDir ?? path.join(defaultHomeDir(), "inbox");
     // Middleware errors must never stop polling, even before start().
     this.bot.catch((err) => this.log(`telegram middleware error: ${describeError(err.error)}`));
@@ -330,6 +607,25 @@ export class TelegramChannel {
   /** Updates the live secret list used to redact outbound/logged messages. */
   updateSecrets(secrets: string[]): void {
     this.secrets = [...secrets, this.bot.token];
+  }
+
+  /** Updates the live outbound notification verbosity level (e.g. after `herald reload`). */
+  updateVerbosity(verbosity: TelegramVerbosity): void {
+    this.verbosity = verbosity;
+  }
+
+  private safeGetTask(taskId: string): TaskRecord | null {
+    try {
+      return getTask(this.db, taskId);
+    } catch {
+      return null;
+    }
+  }
+
+  /** Redacts, filters, and compacts an outbound notice for Telegram; returns null when suppressed. */
+  private formatOutboundNotice(text: string): string | null {
+    const safe = redactSecrets(text, this.secrets);
+    return formatTelegramNotice(safe, this.verbosity, (id) => this.safeGetTask(id));
   }
 
   // ------------------------------------------------------------- lifecycle
@@ -385,11 +681,13 @@ export class TelegramChannel {
   // -------------------------------------------------------------- outbound
 
   /**
-   * Sends a proactive notice to the owner chat. Returns false when no chat id
-   * is known or any chunk failed. Never throws.
+   * Sends a proactive notice to the owner chat. Returns false when suppressed
+   * by verbosity, when no chat id is known, or when any chunk failed. Never throws.
    */
   async sendNotice(text: string, options?: { replyToMessageId?: number }): Promise<boolean> {
-    const sent = await this.enqueue(() => this.deliverChunkedText(text, options));
+    const formatted = this.formatOutboundNotice(text);
+    if (formatted === null) return false;
+    const sent = await this.enqueue(() => this.deliverChunkedText(formatted, options));
     return sent === true;
   }
 
@@ -629,11 +927,7 @@ export class TelegramChannel {
     const safeTitle = redactSecrets(approval.title, this.secrets);
     const safePreview = redactSecrets(approval.preview, this.secrets);
     const scopeLine = approval.taskId === null ? "Scope: hub turn" : `Scope: task ${escapeHtml(approval.taskId)}`;
-    const escapedPreview = escapeHtml(truncate(safePreview, APPROVAL_PREVIEW_CHARS));
-    // Keep the whole prompt under one chunk so no split can cut an entity/tag.
-    const preview = escapedPreview.length > APPROVAL_PREVIEW_CHARS
-      ? `${escapedPreview.slice(0, APPROVAL_PREVIEW_CHARS - 1)}…`
-      : escapedPreview;
+    const preview = formatApprovalPreview(safePreview, this.verbosity);
     const lines = [
       "🔐 Approval required",
       scopeLine,
@@ -678,7 +972,14 @@ export class TelegramChannel {
       this.logNoChatIdOnce();
       return false;
     }
-    const safe = redactSecrets(`❓ Task ${taskId} is blocked\n\n${question}`, this.secrets);
+    const safeQuestion = redactSecrets(question, this.secrets);
+    const formatted = formatTelegramTaskQuestion(
+      taskId,
+      safeQuestion,
+      this.verbosity,
+      (id) => this.safeGetTask(id),
+    );
+    const safe = redactSecrets(formatted, this.secrets);
     let lastMessageId: number | null = null;
     for (const chunk of escapeChunks(safe)) {
       const sent = await this.apiSendMessage(chatId, chunk);
@@ -1096,7 +1397,7 @@ export class TelegramChannel {
             const text = `💬 ${event.message.content}`;
             const chatId = this.resolveChatId();
             if (files.length === 0 || chatId === null) {
-              void this.sendNotice(text);
+              void this.enqueue(() => this.deliverChunkedText(text));
             } else {
               void this.enqueue(async () => {
                 await this.deliverChunkedText(text);
@@ -1106,12 +1407,14 @@ export class TelegramChannel {
           } else if (this.activeTurn !== null) {
             this.activeTurn.trailing.push({ text: event.message.content, files });
           } else {
+            const formatted = this.formatOutboundNotice(event.message.content);
+            if (formatted === null) break;
             const chatId = this.resolveChatId();
             if (files.length === 0 || chatId === null) {
-              void this.sendNotice(event.message.content);
+              void this.enqueue(() => this.deliverChunkedText(formatted));
             } else {
               void this.enqueue(async () => {
-                await this.deliverChunkedText(event.message.content);
+                await this.deliverChunkedText(formatted);
                 await this.deliverFiles(chatId, files);
               });
             }
@@ -1262,7 +1565,9 @@ export class TelegramChannel {
     // their files right after their text.
     for (const entry of turn.trailing) {
       if (entry.text === final) continue;
-      await this.deliverChunkedText(entry.text);
+      const formatted = this.formatOutboundNotice(entry.text);
+      if (formatted === null) continue;
+      await this.deliverChunkedText(formatted);
       if (entry.files.length > 0) {
         const chatId = this.resolveChatId();
         if (chatId !== null) await this.deliverFiles(chatId, entry.files);
@@ -1303,9 +1608,10 @@ export class TelegramChannel {
   }
 
   private async deliverTurnError(turn: ActiveTurn, message: string): Promise<void> {
-    const text = turn.trailing.length > 0
-      ? turn.trailing.map((entry) => entry.text).join("\n\n")
-      : `⚠️ ${message}`;
+    const kept = turn.trailing
+      .map((entry) => this.formatOutboundNotice(entry.text))
+      .filter((entry): entry is string => entry !== null);
+    const text = kept.length > 0 ? kept.join("\n\n") : `⚠️ ${message}`;
     const chatId = this.resolveChatId();
     if (turn.previewMessageId !== null && chatId !== null) {
       const chunks = escapeChunks(redactSecrets(text, this.secrets));
