@@ -111,6 +111,7 @@ export function buildSeatbeltProfile(opts: {
   lines.push('(allow file-write* (literal "/dev/null"))');
   lines.push('(allow file-write* (literal "/dev/tty"))');
   lines.push('(allow file-write* (literal "/dev/ptmx"))');
+  lines.push('(allow file-write* (regex #"^/dev/ttys[0-9]+$"))');
   lines.push('(allow file-write* (subpath "/dev/fd"))');
 
   if (opts.allowTempDirs !== false) {

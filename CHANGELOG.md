@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.17.1] — 2026-12-31
+
+Fix macOS Seatbelt sandbox PTY slave access (`/dev/ttys*`) and duplicate Telegram replies from a `previewMessageId` microtask race.
+
+### Fixed
+
+- **macOS Seatbelt PTY slave access (`src/acp/sandbox.ts`, `test/sandbox.test.ts`)**: allow `(allow file-write* (regex #"^/dev/ttys[0-9]+$"))` alongside `/dev/ptmx` in `buildSeatbeltProfile()` so workers running with `guardrails.sandbox = "os"` can allocate pseudo-terminals and run shell commands on macOS without opening arbitrary `/dev/*` devices.
+- **Duplicate Telegram replies (`src/channels/telegram.ts`, `test/telegram.test.ts`)**: update `turn.previewMessageId`, `turn.lastSentText`, and `turn.dirty` synchronously inside the `enqueueTurnApi()` callback so `deliverTurnFinal()` / `deliverTurnError()` never race ahead and send a second message when `turn_completed` or `turn_error` arrives while the preview `sendMessage` is still in flight. Also claim approval prompt resolution synchronously before awaiting `answerCallbackQuery`.
+
 ## [0.17.0] — 2026-12-31
 
 Add one-command `herald upgrade` (Homebrew & SHA-256-verified standalone), Web UI `Check for updates` button (`POST /api/update-check`), and an embedded 25s H.264 demo walkthrough video on the website.

@@ -425,8 +425,8 @@ export class TelegramChannel {
   }
 
   /** Runs a turn-scoped API call only if the turn is still active when it dequeues. */
-  private async enqueueTurnApi<T>(turn: ActiveTurn, fn: () => Promise<T>): Promise<T | null> {
-    return await this.enqueue(async () => {
+  private enqueueTurnApi<T>(turn: ActiveTurn, fn: () => Promise<T>): Promise<T | null> {
+    return this.enqueue(async () => {
       if (turn.ended) return null;
       return await fn();
     });
@@ -691,9 +691,15 @@ export class TelegramChannel {
   }
 
   /** Appends a status line to a stored prompt message, optionally dropping the keyboard. */
-  private async editPromptMessage(approvalId: string, appendText: string): Promise<void> {
+  private async editPromptMessage(
+    approvalId: string,
+    appendText: string,
+    options?: { skipIfResolved?: boolean },
+  ): Promise<void> {
     const stored = this.promptMessages.get(approvalId);
     if (stored === undefined) return;
+    if (options?.skipIfResolved && stored.resolved) return;
+    stored.resolved = true;
     const newText = stored.text + escapeHtml(appendText);
     // Omitting reply_markup removes the inline keyboard.
     const edited = await this.apiEditMessageText(stored.chatId, stored.messageId, newText);
@@ -964,16 +970,8 @@ export class TelegramChannel {
       const approvalId = match[2] as string;
       const outcome = this.deps.orchestrator.resolveApproval(approvalId, allow, "telegram", scope);
       if (outcome.ok) {
-        const answerText = !allow
-          ? "❌ Denied"
-          : scope === "session"
-            ? "🔁 Allowed for session"
-            : scope === "always"
-              ? "💾 Always allowed"
-              : "✅ Approved";
-        await this.callWithRetry(() => ctx.answerCallbackQuery({ text: answerText }));
-        // Mark resolved synchronously so a rapid second click cannot edit the
-        // prompt again before the queued edit below has even run.
+        // Mark resolved synchronously BEFORE awaiting answerCallbackQuery so a
+        // rapid second click cannot interleave and enqueue "(already resolved)".
         const stored = this.promptMessages.get(approvalId);
         if (stored !== undefined) stored.resolved = true;
         const suffix = !allow
@@ -984,15 +982,28 @@ export class TelegramChannel {
               ? "\n\n💾 Always allowed via Telegram"
               : "\n\n✅ Approved via Telegram";
         void this.enqueue(() => this.editPromptMessage(approvalId, suffix));
+        const answerText = !allow
+          ? "❌ Denied"
+          : scope === "session"
+            ? "🔁 Allowed for session"
+            : scope === "always"
+              ? "💾 Always allowed"
+              : "✅ Approved";
+        await this.callWithRetry(() => ctx.answerCallbackQuery({ text: answerText }));
       } else if (outcome.reason === "already_resolved") {
-        await this.callWithRetry(() => ctx.answerCallbackQuery({ text: "Already resolved elsewhere" }));
-        // Only annotate the prompt when this channel has not already applied
-        // a resolution line (e.g. "✅ Approved via Telegram").
+        // Claim resolution synchronously before awaiting answerCallbackQuery so
+        // concurrent "already resolved" clicks only annotate the prompt once.
         const stored = this.promptMessages.get(approvalId);
-        if (stored === undefined || !stored.resolved) {
-          void this.enqueue(() => this.editPromptMessage(approvalId, "\n\n(already resolved)"));
-        }
+        const alreadyClaimed = stored !== undefined && stored.resolved;
         if (stored !== undefined) stored.resolved = true;
+        if (!alreadyClaimed) {
+          void this.enqueue(() =>
+            this.editPromptMessage(approvalId, "\n\n(already resolved)", {
+              skipIfResolved: stored === undefined,
+            }),
+          );
+        }
+        await this.callWithRetry(() => ctx.answerCallbackQuery({ text: "Already resolved elsewhere" }));
       } else {
         await this.callWithRetry(() => ctx.answerCallbackQuery({ text: "Unknown approval id" }));
       }
@@ -1214,18 +1225,22 @@ export class TelegramChannel {
       const chatId = this.resolveChatId();
       if (chatId === null) return;
       if (turn.previewMessageId === null) {
-        const sent = await this.enqueueTurnApi(turn, () => this.apiSendMessage(chatId, html));
-        if (sent === null) {
-          turn.dirty = true;
-        } else {
-          turn.previewMessageId = sent;
-          turn.lastSentText = html;
-        }
+        await this.enqueueTurnApi(turn, async () => {
+          const sent = await this.apiSendMessage(chatId, html);
+          if (sent === null) {
+            turn.dirty = true;
+          } else {
+            turn.previewMessageId = sent;
+            turn.lastSentText = html;
+          }
+        });
       } else if (html !== turn.lastSentText) {
         const messageId = turn.previewMessageId;
-        const edited = await this.enqueueTurnApi(turn, () => this.apiEditMessageText(chatId, messageId, html));
-        if (edited === true) turn.lastSentText = html;
-        else if (edited === false) turn.dirty = true;
+        await this.enqueueTurnApi(turn, async () => {
+          const edited = await this.apiEditMessageText(chatId, messageId, html);
+          if (edited) turn.lastSentText = html;
+          else turn.dirty = true;
+        });
       }
     } finally {
       turn.flushing = false;

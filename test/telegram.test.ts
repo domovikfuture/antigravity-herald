@@ -79,6 +79,8 @@ interface TurnScript {
   deltas?: string[];
   /** Delay between deltas so the edit throttle has time to fire. */
   deltaDelayMs?: number;
+  /** Optional hook run after deltas and before the turn returns/throws. */
+  beforeComplete?: (emitDelta: (text: string) => void) => Promise<void>;
   permission?: { title: string; preview: string; kind?: "tool" | "question" };
   throw?: Error;
 }
@@ -128,6 +130,11 @@ class FakeRunner implements AgentRunner {
         opts?.onEvent?.({ type: "text_delta", sessionId, text: delta });
       }
     }
+    if (script.beforeComplete !== undefined) {
+      await script.beforeComplete((text) => {
+        opts?.onEvent?.({ type: "text_delta", sessionId, text });
+      });
+    }
     if (script.throw !== undefined) throw script.throw;
     return { sessionId, stopReason: "end_turn", text: script.text ?? "ok", cancelled: false };
   }
@@ -166,10 +173,30 @@ class TelegramMock {
   private nextMessageId = 1000;
   private readonly liveText = new Map<number, string>();
   private readonly scripts = new Map<string, (ScriptedFailure | null)[]>();
+  private readonly gates = new Map<string, Array<{ promise: Promise<void>; onStart: () => void }>>();
 
   /** Scripts the next outcomes for `method`; `null` entries use the normal handler. */
   scriptNext(method: string, results: (ScriptedFailure | null)[]): void {
     this.scripts.set(method, [...results]);
+  }
+
+  /**
+   * Pauses the next call to `method` inside the mock transport until `release()`
+   * is called. `started` resolves as soon as the call enters the transport.
+   */
+  deferNext(method: string): { started: Promise<void>; release: () => void } {
+    let onStart: () => void = () => {};
+    const started = new Promise<void>((resolve) => {
+      onStart = resolve;
+    });
+    let release: () => void = () => {};
+    const promise = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const list = this.gates.get(method) ?? [];
+    list.push({ promise, onStart });
+    this.gates.set(method, list);
+    return { started, release };
   }
 
   /** Installs the recording transport on the bot. */
@@ -182,6 +209,12 @@ class TelegramMock {
     ): Promise<{ ok: true; result: unknown } | { ok: false; error_code: number; description: string }> => {
       const record = payload as Record<string, unknown>;
       this.calls.push({ method, payload: record });
+      const gateList = this.gates.get(method);
+      if (gateList !== undefined && gateList.length > 0) {
+        const gate = gateList.shift()!;
+        gate.onStart();
+        await gate.promise;
+      }
       const scripted = this.scripts.get(method);
       if (scripted !== undefined && scripted.length > 0) {
         const next = scripted.shift();
@@ -907,5 +940,161 @@ describe("telegram channel", () => {
     } finally {
       globalThis.fetch = origFetch;
     }
+  });
+
+  // ----------------------------------------- preview / queue microtask races
+
+  test("turn_completed while preview sendMessage is in flight edits the preview instead of sending a duplicate", async () => {
+    let allowTurnComplete: () => void = () => {};
+    const turnReadyToComplete = new Promise<void>((resolve) => {
+      allowTurnComplete = resolve;
+    });
+
+    const h = makeHarness(
+      [
+        {
+          deltas: ["partial preview"],
+          beforeComplete: () => turnReadyToComplete,
+          text: "final complete reply",
+        },
+      ],
+      { chatId: CHAT_ID, editThrottleMs: 10 },
+    );
+
+    const sendGate = h.mock.deferNext("sendMessage");
+
+    await h.channel.handleIncomingUpdate(textUpdate(OWNER_ID, "hello"));
+    await sendGate.started;
+    expect(h.mock.byMethod("sendMessage")).toHaveLength(1);
+    expect(h.mock.byMethod("sendMessage")[0]!.payload.text).toBe("partial preview");
+
+    // Emit turn_completed while preview sendMessage is still in flight so
+    // deliverTurnFinal() is queued directly behind it on queueTail.
+    allowTurnComplete();
+    await h.orch.idle();
+    expect(h.events.some((e) => e.type === "turn_completed")).toBe(true);
+
+    // Resolve the deferred preview sendMessage.
+    sendGate.release();
+    await pollUntil(
+      () => h.mock.byMethod("editMessageText").length >= 1 || h.mock.byMethod("sendMessage").length >= 2,
+    );
+    await sleep(30);
+
+    // Exactly 1 sendMessage (preview) + 1 editMessageText (final) — never 2 sendMessage calls.
+    const sends = h.mock.byMethod("sendMessage");
+    const edits = h.mock.byMethod("editMessageText");
+    expect(sends).toHaveLength(1);
+    expect(edits).toHaveLength(1);
+    expect(edits[0]!.payload.message_id).toBe(h.mock.sent[0]!.messageId);
+    expect(edits[0]!.payload.text).toBe("final complete reply");
+  });
+
+  test("turn_error while preview sendMessage is in flight edits the preview instead of sending a duplicate", async () => {
+    let allowTurnFail: () => void = () => {};
+    const turnReadyToFail = new Promise<void>((resolve) => {
+      allowTurnFail = resolve;
+    });
+
+    const h = makeHarness(
+      [
+        {
+          deltas: ["partial before crash"],
+          beforeComplete: () => turnReadyToFail,
+          throw: new Error("boom"),
+        },
+      ],
+      { chatId: CHAT_ID, editThrottleMs: 10 },
+    );
+
+    const sendGate = h.mock.deferNext("sendMessage");
+
+    await h.channel.handleIncomingUpdate(textUpdate(OWNER_ID, "break it"));
+    await sendGate.started;
+    expect(h.mock.byMethod("sendMessage")).toHaveLength(1);
+
+    allowTurnFail();
+    await h.orch.idle();
+    expect(h.events.some((e) => e.type === "turn_error")).toBe(true);
+    // Let the queueMicrotask in handleHubEvent(turn_error) enqueue deliverTurnError.
+    await Promise.resolve();
+
+    sendGate.release();
+    await pollUntil(
+      () => h.mock.byMethod("editMessageText").length >= 1 || h.mock.byMethod("sendMessage").length >= 2,
+    );
+    await sleep(30);
+
+    const sends = h.mock.byMethod("sendMessage");
+    const edits = h.mock.byMethod("editMessageText");
+    expect(sends).toHaveLength(1);
+    expect(edits).toHaveLength(1);
+    expect(edits[0]!.payload.message_id).toBe(h.mock.sent[0]!.messageId);
+    expect(String(edits[0]!.payload.text)).toContain("Turn failed: boom");
+  });
+
+  test("turn_completed while preview editMessageText is in flight skips redundant final edit", async () => {
+    let allowEditComplete: () => void = () => {};
+    const waitForEditStart = new Promise<void>((resolve) => {
+      allowEditComplete = resolve;
+    });
+
+    const h = makeHarness(
+      [
+        {
+          deltas: ["hello"],
+          beforeComplete: async (emitDelta) => {
+            await pollUntil(() => h.mock.sent.length === 1);
+            emitDelta(" world");
+            await waitForEditStart;
+          },
+          text: "hello world",
+        },
+      ],
+      { chatId: CHAT_ID, editThrottleMs: 10 },
+    );
+
+    const editGate = h.mock.deferNext("editMessageText");
+    void editGate.started.then(() => allowEditComplete());
+
+    await h.channel.handleIncomingUpdate(textUpdate(OWNER_ID, "hello"));
+    await h.orch.idle();
+    expect(h.events.some((e) => e.type === "turn_completed")).toBe(true);
+
+    editGate.release();
+    await sleep(40);
+
+    expect(h.mock.byMethod("sendMessage")).toHaveLength(1);
+    expect(h.mock.byMethod("editMessageText")).toHaveLength(1);
+    expect(h.mock.byMethod("editMessageText")[0]!.payload.text).toBe("hello world");
+  });
+
+  test("delayed answerCallbackQuery on first approve click still prevents second click from double-editing prompt", async () => {
+    const h = makeHarness(
+      [{ permission: { title: "Run shell", preview: "ls" }, text: "deployed" }],
+      { chatId: CHAT_ID, approvalTimeoutMs: 60_000 },
+    );
+    await h.orch.handleUserMessage("cli", "deploy please");
+    await pollUntil(() => h.mock.byMethod("sendMessage").some((c) => c.payload.reply_markup !== undefined));
+    const approval = h.events.find((e) => e.type === "approval_needed") as {
+      approval: { approvalId: string };
+    };
+    const id = approval.approval.approvalId;
+    const prompt = h.mock.sent.find((m) => m.text.includes("🔐 Approval required"))!;
+
+    const firstAnswerGate = h.mock.deferNext("answerCallbackQuery");
+    const firstClick = h.channel.handleIncomingUpdate(callbackUpdate(OWNER_ID, `approve:${id}`, prompt.messageId));
+    await firstAnswerGate.started;
+
+    await h.channel.handleIncomingUpdate(callbackUpdate(OWNER_ID, `deny:${id}`, prompt.messageId));
+    firstAnswerGate.release();
+    await firstClick;
+    await sleep(40);
+
+    const edits = h.mock.byMethod("editMessageText");
+    expect(edits).toHaveLength(1);
+    expect(String(edits[0]!.payload.text)).toContain("✅ Approved via Telegram");
+    expect(String(edits[0]!.payload.text)).not.toContain("(already resolved)");
+    await h.orch.idle();
   });
 });

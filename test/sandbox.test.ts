@@ -54,6 +54,35 @@ describe("OS-level worker sandbox", () => {
     expect(profile).toContain('(allow file-write* (subpath "/tmp"))');
   });
 
+  test("buildSeatbeltProfile allows macOS PTY slave devices (/dev/ttysNNN) without broadening /dev/*", () => {
+    const profile = buildSeatbeltProfile({
+      writePaths: ["/tmp/worktree-a"],
+      denyReadPaths: [],
+      allowTempDirs: false,
+    });
+
+    expect(profile).toContain('(allow file-write* (literal "/dev/ptmx"))');
+    expect(profile).toContain('(allow file-write* (regex #"^/dev/ttys[0-9]+$"))');
+
+    // Must not allow writes to all of /dev or arbitrary /dev/* devices.
+    expect(profile).not.toContain('(subpath "/dev")');
+    expect(profile).not.toContain('(subpath "/dev/")');
+    expect(profile).not.toMatch(/\(allow file-write\* \(regex #"\^\/dev\/\.\*/);
+
+    // Extract the /dev/ttys regex from the profile and verify its match boundary.
+    const match = profile.match(/\(allow file-write\* \(regex #"([^"]+)"\)\)/);
+    expect(match).not.toBeNull();
+    const ptySlaveRe = new RegExp(match![1]!);
+    expect(ptySlaveRe.test("/dev/ttys0")).toBe(true);
+    expect(ptySlaveRe.test("/dev/ttys004")).toBe(true);
+    expect(ptySlaveRe.test("/dev/ttys1024")).toBe(true);
+    expect(ptySlaveRe.test("/dev/ttys")).toBe(false);
+    expect(ptySlaveRe.test("/dev/ttys004/extra")).toBe(false);
+    expect(ptySlaveRe.test("/dev/disk0")).toBe(false);
+    expect(ptySlaveRe.test("/dev/rdisk0")).toBe(false);
+    expect(ptySlaveRe.test("/dev/bpf0")).toBe(false);
+  });
+
   test("buildBwrapArgs mounts root read-only, binds workspace writable, and masks sensitive dirs", () => {
     const home = makeTemp("herald-bwrap-home-");
     const ws = makeTemp("herald-bwrap-ws-");
@@ -155,6 +184,25 @@ describe("OS-level worker sandbox", () => {
       const readRes = Bun.spawnSync(blockedRead.command, { stdout: "pipe", stderr: "pipe" });
       expect(readRes.exitCode).not.toBe(0);
       expect(readRes.stdout.toString()).not.toContain("TOP_SECRET_MARKER_VALUE");
+    });
+
+    test("live macOS Seatbelt kernel allows allocating and writing to a PTY slave device", () => {
+      const wsDir = makeTemp("herald-seatbelt-pty-");
+      const ptyCmd = wrapCommandWithOsSandbox(["/usr/bin/script", "-q", "/dev/null", "/bin/echo", "pty-ok"], {
+        mode: "os",
+        workspaceRoot: wsDir,
+        platform: "darwin",
+        allowTempDirs: false,
+        includeDefaultRuntimeDirs: false,
+      });
+      expect(ptyCmd.applied).toBe(true);
+      const ptyRes = Bun.spawnSync(ptyCmd.command, {
+        stdin: "ignore",
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      expect(ptyRes.exitCode).toBe(0);
+      expect(ptyRes.stdout.toString()).toContain("pty-ok");
     });
   }
 });
