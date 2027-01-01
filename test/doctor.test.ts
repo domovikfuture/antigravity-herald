@@ -8,16 +8,25 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   checkModels,
+  checkNetworkGitHub,
+  checkNetworkProxy,
   defaultAcpHandshake,
+  defaultProbeLocalProxyPorts,
   defaultQuickCheck,
   describeLaunchdState,
   describeSystemdState,
   extractAvailableModelIds,
   formatDoctorReport,
+  inspectProxyEnv,
+  isGeoBlockErrorText,
+  isMacosTccErrorText,
   locateOnPath,
   runDoctor,
+  sanitizeProxyUrl,
   satisfiesMinVersion,
   type DoctorOptions,
+  type GitHubProbeResult,
+  type LocalProxyListener,
 } from "../src/doctor";
 import { appConfigSchema } from "../src/config";
 import type { LaunchdServiceState } from "../src/service/launchd";
@@ -1691,5 +1700,250 @@ describe("guardrails OS sandbox check (v0.13.0)", () => {
     const check = byId(result, "guardrails");
     expect(check.status).toBe("ok");
     expect(check.summary).toContain("sandbox os (bwrap)");
+  });
+});
+
+describe("doctor --network and proxy/geo-block/TCC hints", () => {
+  const closedPorts = async (targets: Array<{ host: string; port: number; label: string }>): Promise<LocalProxyListener[]> =>
+    targets.map((t) => ({ ...t, open: false }));
+
+  const healthyGitHub = async (): Promise<GitHubProbeResult> => ({
+    ssh: { ok: true, available: true, detail: "Hi octocat! You've successfully authenticated" },
+    gh: { ok: true, available: true, detail: "Logged in to github.com account octocat" },
+  });
+
+  test("pure helpers: sanitizeProxyUrl, inspectProxyEnv, isGeoBlockErrorText, isMacosTccErrorText", () => {
+    expect(sanitizeProxyUrl("http://alice:supersecret@127.0.0.1:7890")).toBe("http://[REDACTED]@127.0.0.1:7890");
+    expect(sanitizeProxyUrl("socks5://127.0.0.1:1080")).toBe("socks5://127.0.0.1:1080");
+
+    const inspected = inspectProxyEnv({
+      HTTP_PROXY: "http://alice:pass123@127.0.0.1:7890",
+      http_proxy: "http://127.0.0.1:8080",
+      HTTPS_PROXY: "ftp://bad.example:21",
+      NO_PROXY: "example.com",
+    });
+    expect(inspected.hasActiveProxy).toBe(true);
+    expect(inspected.caseMismatches).toEqual(["HTTP_PROXY != http_proxy"]);
+    expect(inspected.invalidUrls).toEqual([{ key: "HTTPS_PROXY", value: "ftp://bad.example:21" }]);
+    expect(inspected.configuredLoopbackPorts.map((p) => p.port)).toEqual([7890, 8080]);
+    expect(inspected.missingLoopbackNoProxy).toBe(true);
+    expect(JSON.stringify(inspected)).not.toContain("pass123");
+
+    expect(isGeoBlockErrorText("FAILED_PRECONDITION: User location is not supported for the API use")).toBe(true);
+    expect(isGeoBlockErrorText("This feature is not available in your region")).toBe(true);
+    expect(isGeoBlockErrorText("connection refused")).toBe(false);
+
+    expect(isMacosTccErrorText("EPERM: operation not permitted, scandir")).toBe(true);
+    expect(isMacosTccErrorText("ENOENT: no such file")).toBe(false);
+  });
+
+  test("normal doctor (without --network) surfaces lightweight proxy, geo-block, and macOS TCC hints while keeping 20 checks", async () => {
+    // Active proxy hint in normal output (credentials redacted)
+    const proxyHome = makeHome();
+    const proxyRes = await runDoctor(
+      baseOptions(proxyHome, {
+        env: {
+          HOME: proxyHome,
+          PATH: "/fake/bin",
+          HTTPS_PROXY: "http://user:proxy_secret_pw@127.0.0.1:7890",
+        },
+      }),
+    );
+    expect(proxyRes.checks).toHaveLength(20);
+    expect(byId(proxyRes, "agy-acp").detail).toContain("proxy env active: HTTPS_PROXY=http://[REDACTED]@127.0.0.1:7890");
+    expect(byId(proxyRes, "agy-acp").detail).toContain("herald doctor --network");
+    expect(JSON.stringify(proxyRes)).not.toContain("proxy_secret_pw");
+
+    // Geo-block failure on agy-acp produces actionable region/proxy fix
+    const geoHome = makeHome();
+    const geoRes = await runDoctor(
+      baseOptions(geoHome, {
+        runAcpHandshake: async () => ({
+          ok: false,
+          error: "FAILED_PRECONDITION (code 400): User location is not supported for the API use",
+        }),
+      }),
+    );
+    expect(geoRes.checks).toHaveLength(20);
+    expect(byId(geoRes, "agy-acp").status).toBe("fail");
+    expect(byId(geoRes, "agy-acp").summary).toContain("region/geo-block");
+    expect(byId(geoRes, "agy-acp").fix).toContain("herald doctor --network");
+    expect(byId(geoRes, "agy-acp").fix).toContain("HTTP_PROXY");
+
+    // macOS TCC EPERM failure on agy-acp produces actionable TCC fix
+    const tccHome = makeHome();
+    const tccRes = await runDoctor(
+      baseOptions(tccHome, {
+        platform: "darwin",
+        runAcpHandshake: async () => ({
+          ok: false,
+          error: "EPERM: operation not permitted",
+        }),
+      }),
+    );
+    expect(tccRes.checks).toHaveLength(20);
+    expect(byId(tccRes, "agy-acp").status).toBe("fail");
+    expect(byId(tccRes, "agy-acp").summary).toContain("macOS TCC");
+    expect(byId(tccRes, "agy-acp").fix).toContain("Privacy & Security");
+    expect(byId(tccRes, "agy-acp").fix).toContain("herald doctor --fix");
+  });
+
+  test("runDoctor with network: true appends network-proxy and network-github (22 checks, offline mocked)", async () => {
+    const home = makeHome();
+    const result = await runDoctor(
+      baseOptions(home, {
+        network: true,
+        probeLocalProxyPorts: closedPorts,
+        probeGitHub: healthyGitHub,
+      }),
+    );
+    expect(result.checks).toHaveLength(22);
+    expect(result.checks.slice(-2).map((c) => c.id)).toEqual(["network-proxy", "network-github"]);
+    expect(byId(result, "network-proxy").status).toBe("ok");
+    expect(byId(result, "network-proxy").summary).toContain("direct connection");
+    expect(byId(result, "network-github").status).toBe("ok");
+    expect(byId(result, "network-github").summary).toBe("GitHub SSH and gh CLI authenticated");
+    expect(result.ok).toBe(true);
+  });
+
+  test("checkNetworkProxy detects dead proxy, missing NO_PROXY, case mismatch, and multiple local proxy conflicts", async () => {
+    const home = makeHome();
+
+    // Healthy configured proxy + NO_PROXY loopback bypass + open port
+    const okCheck = await checkNetworkProxy(
+      baseOptions(home, {
+        env: {
+          HOME: home,
+          HTTPS_PROXY: "http://127.0.0.1:7890",
+          NO_PROXY: "localhost,127.0.0.1",
+        },
+        probeLocalProxyPorts: async (targets) =>
+          targets.map((t) => ({ ...t, open: t.port === 7890 })),
+      }),
+    );
+    expect(okCheck.status).toBe("ok");
+    expect(okCheck.summary).toContain("proxy configured");
+    expect(okCheck.fix).toBeUndefined();
+
+    // Dead configured port + missing NO_PROXY + case mismatch + 2 conflicting listeners
+    const warnCheck = await checkNetworkProxy(
+      baseOptions(home, {
+        env: {
+          HOME: home,
+          HTTP_PROXY: "http://127.0.0.1:9999",
+          http_proxy: "http://127.0.0.1:8888",
+        },
+        probeLocalProxyPorts: async (targets) =>
+          targets.map((t) => ({ ...t, open: t.port === 7890 || t.port === 10808 })),
+      }),
+    );
+    expect(warnCheck.status).toBe("warn");
+    expect(warnCheck.summary).toContain("case mismatch");
+    expect(warnCheck.summary).toContain("configured local proxy not listening");
+    expect(warnCheck.summary).toContain("NO_PROXY does not bypass localhost/127.0.0.1");
+    expect(warnCheck.summary).toContain("2 local proxy listeners active");
+    expect(warnCheck.fix).toContain('NO_PROXY="localhost,127.0.0.1"');
+
+    // Geo-block with no proxy env vars but an active local listener gives concrete export hint
+    const geoHintCheck = await checkNetworkProxy(
+      baseOptions(home, {
+        env: { HOME: home },
+        probeLocalProxyPorts: async (targets) =>
+          targets.map((t) => ({ ...t, open: t.port === 7890 })),
+      }),
+      { geoBlocked: true },
+    );
+    expect(geoHintCheck.status).toBe("warn");
+    expect(geoHintCheck.summary).toContain("geo-block");
+    expect(geoHintCheck.fix).toContain("export HTTPS_PROXY=http://127.0.0.1:7890");
+  });
+
+  test("checkNetworkGitHub handles SSH/gh combinations without leaking secrets", async () => {
+    const home = makeHome();
+
+    const sshOnly = await checkNetworkGitHub(
+      baseOptions(home, {
+        probeGitHub: async () => ({
+          ssh: { ok: true, available: true, detail: "Hi dev! You've successfully authenticated" },
+          gh: { ok: false, available: false, detail: "gh CLI not installed" },
+        }),
+      }),
+      [],
+    );
+    expect(sshOnly.status).toBe("ok");
+    expect(sshOnly.summary).toContain("gh CLI not installed");
+
+    const ghNotLogged = await checkNetworkGitHub(
+      baseOptions(home, {
+        probeGitHub: async () => ({
+          ssh: { ok: true, available: true, detail: "Hi dev! You've successfully authenticated" },
+          gh: { ok: false, available: true, detail: "You are not logged into any GitHub hosts." },
+        }),
+      }),
+      [],
+    );
+    expect(ghNotLogged.status).toBe("warn");
+    expect(ghNotLogged.fix).toContain("gh auth login");
+
+    const sshFailed = await checkNetworkGitHub(
+      baseOptions(home, {
+        probeGitHub: async () => ({
+          ssh: { ok: false, available: true, detail: "Permission denied (publickey)." },
+          gh: { ok: true, available: true, detail: "Logged in to github.com" },
+        }),
+      }),
+      [],
+    );
+    expect(sshFailed.status).toBe("warn");
+    expect(sshFailed.fix).toContain("ssh-add -l");
+
+    const bothFailed = await checkNetworkGitHub(
+      baseOptions(home, {
+        probeGitHub: async () => ({
+          ssh: { ok: false, available: true, detail: "timed out connecting to github.com:22" },
+          gh: { ok: false, available: true, detail: "not logged in" },
+        }),
+      }),
+      [],
+    );
+    expect(bothFailed.status).toBe("warn");
+    expect(bothFailed.fix).toContain("gh auth login");
+  });
+
+  test("defaultProbeLocalProxyPorts detects an ephemeral loopback listener and reports closed port as false", async () => {
+    const server = Bun.listen({
+      hostname: "127.0.0.1",
+      port: 0,
+      socket: {
+        data() {},
+      },
+    });
+    const openPort = server.port;
+    // Find a closed port by opening and immediately stopping a second listener
+    const temp = Bun.listen({
+      hostname: "127.0.0.1",
+      port: 0,
+      socket: {
+        data() {},
+      },
+    });
+    const closedPort = temp.port;
+    temp.stop(true);
+
+    try {
+      const results = await defaultProbeLocalProxyPorts(
+        [
+          { host: "127.0.0.1", port: openPort, label: "test-open" },
+          { host: "127.0.0.1", port: closedPort, label: "test-closed" },
+        ],
+        500,
+      );
+      expect(results).toEqual([
+        { host: "127.0.0.1", port: openPort, label: "test-open", open: true },
+        { host: "127.0.0.1", port: closedPort, label: "test-closed", open: false },
+      ]);
+    } finally {
+      server.stop(true);
+    }
   });
 });

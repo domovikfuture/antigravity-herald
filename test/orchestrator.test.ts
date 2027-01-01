@@ -25,6 +25,7 @@ import {
   LOOP_USAGE,
   SEARCH_CHAT_LIMIT,
   SEARCH_USAGE,
+  isGeoBlockTurnText,
   loopSlug,
   nextLoopId,
   type HubDeps,
@@ -103,6 +104,8 @@ async function waitForEvent(events: HubEvent[], type: HubEvent["type"], timeoutM
 interface TurnScript {
   text?: string;
   deltas?: string[];
+  /** Ordered stream events (supports text_delta and text_reset). */
+  events?: Array<{ type: "text_delta"; text: string } | { type: "text_reset"; text: string }>;
   permission?: { title: string; preview: string; kind?: "tool" | "question" };
   /** Resolves only when opts.signal aborts, then rejects as cancelled. */
   hang?: boolean;
@@ -191,6 +194,15 @@ class FakeRunner implements AgentRunner {
     if (script.deltas) {
       for (const delta of script.deltas) {
         opts?.onEvent?.({ type: "text_delta", sessionId, text: delta });
+      }
+    }
+    if (script.events) {
+      for (const ev of script.events) {
+        if (ev.type === "text_reset") {
+          opts?.onEvent?.({ type: "text_reset", sessionId, text: ev.text });
+        } else {
+          opts?.onEvent?.({ type: "text_delta", sessionId, text: ev.text });
+        }
       }
     }
     if (script.wait !== undefined) await script.wait;
@@ -584,7 +596,7 @@ describe("hub orchestrator", () => {
     expect(errors[1]!.message).not.toContain(SECRET);
 
     const notices = messageEvents(h.events)
-      .filter((message) => message.role === "assistant")
+      .filter((message) => message.role === "system")
       .map((message) => message.content);
     expect(notices.some((content) => /quota/i.test(content))).toBe(true);
     expect(notices.some((content) => content.includes("agy login"))).toBe(true);
@@ -647,6 +659,74 @@ describe("hub orchestrator", () => {
     expect(assistant.content).toContain("world");
   });
 
+  test("mid-turn text_reset clears stale deltas, redacts reset text, and persists only retried output", async () => {
+    const h = makeHarness([
+      {
+        events: [
+          { type: "text_delta", text: "1. **`t_partial" },
+          { type: "text_reset", text: "" },
+          { type: "text_delta", text: "Confirmed! Clean retried answer." },
+        ],
+        // Empty result.text forces finishTurn to fall back to deltas.join("").
+        text: "",
+      },
+      {
+        events: [
+          { type: "text_delta", text: "stale prefix" },
+          { type: "text_reset", text: `kept token=${SECRET}\n` },
+          { type: "text_delta", text: "retried tail" },
+        ],
+        text: "",
+      },
+    ]);
+    await h.orch.handleUserMessage("cli", "first");
+    await h.orch.handleUserMessage("cli", "second");
+    await h.orch.idle();
+
+    const resets = h.events.filter(
+      (event): event is Extract<HubEvent, { type: "turn_text_reset" }> => event.type === "turn_text_reset",
+    );
+    expect(resets).toHaveLength(2);
+    expect(resets[0]!.text).toBe("");
+    expect(resets[1]!.text).toContain("[REDACTED]");
+    expect(resets[1]!.text).not.toContain(SECRET);
+
+    const rows = h.db
+      .query("SELECT content FROM messages WHERE role = 'assistant' ORDER BY id ASC")
+      .all() as Array<{ content: string }>;
+    expect(rows.map((r) => r.content)).toEqual([
+      "Confirmed! Clean retried answer.",
+      "kept token=[REDACTED]\nretried tail",
+    ]);
+  });
+
+  test("cancelled turn after mid-turn text_reset reports only post-reset deltas", async () => {
+    const h = makeHarness([
+      {
+        events: [
+          { type: "text_delta", text: "aborted partial **`" },
+          { type: "text_reset", text: "" },
+          { type: "text_delta", text: "restarted cleanly" },
+        ],
+        hang: true,
+      },
+    ]);
+    await h.orch.handleUserMessage("cli", "cancel me");
+    await waitForEvent(h.events, "turn_text_reset");
+    await pollUntil(() =>
+      h.events.some((e) => e.type === "turn_text_delta" && e.text === "restarted cleanly"),
+    );
+    await h.orch.handleCommand("cli", "/stop");
+    await h.orch.idle();
+
+    const completed = h.events.find(
+      (event): event is Extract<HubEvent, { type: "turn_completed" }> => event.type === "turn_completed",
+    );
+    expect(completed?.cancelled).toBe(true);
+    expect(completed?.text).toBe("restarted cleanly");
+    expect(completed?.text).not.toContain("aborted partial");
+  });
+
   test("resolveApproval: unknown id is not_found, dispatcher stub is consulted", async () => {
     const withoutDispatcher = makeHarness([]);
     expect(withoutDispatcher.orch.resolveApproval("a_nope", true, "cli")).toEqual({
@@ -693,7 +773,7 @@ describe("hub orchestrator", () => {
     expect(unknown).toEqual({ ok: false, reason: "unknown_command" });
     // The hint lists every implemented command, so it can never go stale.
     expect(
-      messageEvents(h.events).some((message) => message.content === "Unknown command: frobnicate. Known: /new, /stop, /usage, /tasks, /skills, /loop, /search, /model, /intake, /sleep"),
+      messageEvents(h.events).some((message) => message.content === "Unknown command: frobnicate. Known: /new, /stop, /usage, /tasks, /skills, /loop, /search, /model, /intake, /sleep, /task, /wave"),
     ).toBe(true);
 
     // Active skills invoked as /<name> resolve via resolveSlashSkill, keep chat clean,
@@ -1043,8 +1123,66 @@ describe("hub orchestrator", () => {
 // ---------------------------------------------------------------------------
 
 describe("hub skills injection", () => {
-  test("CHAT_COMMANDS pins the ten implemented slash commands", () => {
-    expect([...HubOrchestrator.CHAT_COMMANDS]).toEqual(["new", "stop", "usage", "tasks", "skills", "loop", "search", "model", "intake", "sleep"]);
+  test("CHAT_COMMANDS pins the twelve implemented slash commands", () => {
+    expect([...HubOrchestrator.CHAT_COMMANDS]).toEqual([
+      "new",
+      "stop",
+      "usage",
+      "tasks",
+      "skills",
+      "loop",
+      "search",
+      "model",
+      "intake",
+      "sleep",
+      "task",
+      "wave",
+    ]);
+  });
+
+  test("/task, /task_<id>, /wave, and /wave_<id> inspect tasks and waves without a model turn", async () => {
+    const { createWaveTasks } = await import("../src/kanban/state");
+    const h = makeHarness([]);
+    const [task] = createWaveTasks(h.db, "w_mobile", [
+      { key: "a", title: "Ship mobile cards", projectSlug: "demo", workflow: "single-pass" },
+    ]);
+
+    const emptyTask = await h.orch.handleUserMessage("cli", "/task");
+    expect(emptyTask.ok).toBe(false);
+    expect(emptyTask.reason).toBe("empty");
+
+    const missingTask = await h.orch.handleUserMessage("cli", "/task t_missing");
+    expect(missingTask.ok).toBe(false);
+    expect(missingTask.reason).toBe("not_found");
+
+    const taskRes = await h.orch.handleUserMessage("cli", `/task ${task!.id}`);
+    expect(taskRes.ok).toBe(true);
+    expect(taskRes.command).toBe("task");
+    expect(taskRes.text).toContain("# Ship mobile cards");
+
+    const deepLinkTask = await h.orch.handleUserMessage("cli", `/task_${task!.id}`);
+    expect(deepLinkTask.ok).toBe(true);
+    expect(deepLinkTask.command).toBe("task");
+    expect(deepLinkTask.text).toContain(task!.id);
+
+    const listWavesRes = await h.orch.handleUserMessage("cli", "/wave");
+    expect(listWavesRes.ok).toBe(true);
+    expect(listWavesRes.text).toContain("w_mobile");
+
+    const waveRes = await h.orch.handleUserMessage("cli", "/wave w_mobile");
+    expect(waveRes.ok).toBe(true);
+    expect(waveRes.command).toBe("wave");
+    expect(waveRes.text).toContain("# Wave `w_mobile`");
+    expect(waveRes.text).toContain("Ship mobile cards");
+
+    const waveDeepLink = await h.orch.handleUserMessage("cli", "/wave_w_mobile");
+    expect(waveDeepLink.ok).toBe(true);
+    expect(waveDeepLink.text).toContain("# Wave `w_mobile`");
+
+    const missingWave = await h.orch.handleUserMessage("cli", "/wave no_such_wave");
+    expect(missingWave.ok).toBe(false);
+    expect(missingWave.reason).toBe("not_found");
+    expect(h.runner.prompts).toHaveLength(0);
   });
 
   test("/sleep reads status, validates args, updates via aliases, and works from telegram source", async () => {
@@ -1425,6 +1563,76 @@ describe("ws server", () => {
     expect(delegated).toEqual([{ id: "a_k1", allow: true, source: "cli" }]);
   });
 
+  test("emits approval_resolved for both hub approvals and KanbanDispatcher approvals without clobbering broker onResolved", async () => {
+    const { KanbanDispatcher } = await import("../src/kanban/dispatcher");
+    const db = openDatabase(":memory:");
+    activeDb = db;
+    const config = makeConfig();
+    const dispatcher = new KanbanDispatcher({
+      db,
+      config,
+      secrets: [SECRET],
+      pipeline: async () => {},
+    });
+    const hookEvents: unknown[] = [];
+    dispatcher.approvals.onResolved = (ev) => hookEvents.push(ev);
+
+    const orch = new HubOrchestrator({
+      db,
+      config,
+      secrets: [SECRET],
+      runnerFactory: () => new FakeRunner([]),
+      cwd: HUB_CWD,
+      dispatcher,
+    });
+    orch.approvalBroker.onResolved = (ev) => hookEvents.push(ev);
+
+    const events: HubEvent[] = [];
+    orch.subscribe((event) => events.push(event));
+
+    // Hub approval resolved with session scope
+    const hubPending = orch.approvalBroker.register({
+      taskId: null,
+      title: "Run hub cmd",
+      kind: "tool",
+      preview: "ls",
+    });
+    expect(orch.resolveApproval(hubPending.approvalId, true, "cli", "session")).toMatchObject({ ok: true });
+
+    // Kanban task approval denied via web
+    const task = createTask(db, { title: "Task approval", projectSlug: "demo", workflow: "gated", body: "" });
+    const kanbanPending = dispatcher.approvals.register({
+      taskId: task.id,
+      title: "Run worker cmd",
+      kind: "tool",
+      preview: "rm -rf /tmp/x",
+    });
+    expect(orch.resolveApproval(kanbanPending.approvalId, false, "web", "once")).toMatchObject({ ok: true });
+
+    const resolvedEvents = events.filter((e) => e.type === "approval_resolved");
+    expect(resolvedEvents).toEqual([
+      {
+        type: "approval_resolved",
+        approvalId: hubPending.approvalId,
+        allowed: true,
+        resolvedBy: "cli",
+        scope: "session",
+        taskId: null,
+      },
+      {
+        type: "approval_resolved",
+        approvalId: kanbanPending.approvalId,
+        allowed: false,
+        resolvedBy: "web",
+        scope: "once",
+        taskId: task.id,
+      },
+    ]);
+    // Both brokers' daemon-style `onResolved` hooks still fired too.
+    expect(hookEvents).toHaveLength(2);
+    await orch.stop();
+  });
+
   // -----------------------------------------------------------------------
   // WS ?after=<id> replay: history + live merge without duplicates or gaps
   // -----------------------------------------------------------------------
@@ -1636,6 +1844,15 @@ describe("media: attachments and MEDIA: directives", () => {
     return event!;
   }
 
+  function systemMessageEvent(events: HubEvent[]): Extract<HubEvent, { type: "message" }> {
+    const event = events.find(
+      (candidate): candidate is Extract<HubEvent, { type: "message" }> =>
+        candidate.type === "message" && candidate.message.role === "system",
+    );
+    expect(event).toBeDefined();
+    return event!;
+  }
+
   function assistantMessageEvent(events: HubEvent[]): Extract<HubEvent, { type: "message" }> {
     const event = events.find(
       (candidate): candidate is Extract<HubEvent, { type: "message" }> =>
@@ -1762,7 +1979,7 @@ describe("media: attachments and MEDIA: directives", () => {
     const h = makeHarness([], { config: { ...config, telegram: { ...config.telegram, maxAttachmentBytes: 10 } } });
 
     h.orch.postSystemMessage(`Report ready.\nMEDIA:${png}`, { media: true });
-    const event = assistantMessageEvent(h.events);
+    const event = systemMessageEvent(h.events);
     expect(event.message.content).toBe(`Report ready.\nMEDIA:${png}`);
     expect("files" in event).toBe(false);
   });
@@ -1772,7 +1989,7 @@ describe("media: attachments and MEDIA: directives", () => {
     const h = makeHarness([]);
 
     h.orch.postSystemMessage(`MEDIA:${png}`, { media: true });
-    const withMedia = assistantMessageEvent(h.events);
+    const withMedia = systemMessageEvent(h.events);
     expect(withMedia.message.content).toBe(`📎 ${png}`);
     expect(withMedia.files).toEqual([png]);
 
@@ -1882,7 +2099,7 @@ describe("ws server POST /api/notice (chat-ops spec §4.2)", () => {
         "SELECT role, source, content FROM messages WHERE id = ?",
       )
       .get(body.messageId);
-    expect(row?.role).toBe("assistant");
+    expect(row?.role).toBe("system");
     expect(row?.source).toBe("system");
     expect(row?.content).toBe("deploy done");
 
@@ -2624,5 +2841,221 @@ describe("HubOrchestrator /model and updateConfig", () => {
     });
     expect(pending.title).not.toContain("ROTATED_HUB_SECRET_77");
     expect(pending.preview).not.toContain("ROTATED_HUB_SECRET_77");
+  });
+});
+
+describe("hub reliability regressions (empty turns, approval timeout, geo-block, system role)", () => {
+  test("never persists empty assistant turns and posts a clear system notice when stream returns zero text", async () => {
+    const h = makeHarness([{ text: "" }, { text: "   \n\t  " }, { text: "real reply" }]);
+    await h.orch.handleUserMessage("cli", "first");
+    await h.orch.handleUserMessage("cli", "second");
+    await h.orch.handleUserMessage("cli", "third");
+    await h.orch.idle();
+
+    const assistantRows = h.db
+      .query<{ content: string }, []>("SELECT content FROM messages WHERE role = 'assistant' ORDER BY id ASC")
+      .all();
+    expect(assistantRows).toEqual([{ content: "real reply" }]);
+
+    const systemRows = h.db
+      .query<{ content: string; source: string }, []>(
+        "SELECT content, source FROM messages WHERE role = 'system' ORDER BY id ASC",
+      )
+      .all();
+    expect(systemRows).toHaveLength(2);
+    expect(systemRows.every((r) => r.source === "system" && /without a response/i.test(r.content))).toBe(true);
+
+    const completed = h.events.filter(
+      (e): e is Extract<HubEvent, { type: "turn_completed" }> => e.type === "turn_completed",
+    );
+    expect(completed).toHaveLength(3);
+    expect(completed[0]!.text).toBe("");
+    expect(completed[0]!.cancelled).toBe(false);
+    expect(completed[2]!.text).toBe("real reply");
+  });
+
+  test("hub approval timeout emits a redacted system notice naming the command and suppresses empty assistant persistence", async () => {
+    const h = makeHarness(
+      [
+        {
+          permission: {
+            title: "Run shell command",
+            preview: `deploy.sh --token ${SECRET}`,
+          },
+          text: "",
+        },
+        {
+          permission: {
+            title: "git push",
+            preview: "git push origin main",
+          },
+          text: "I skipped pushing because approval timed out.",
+        },
+      ],
+      { timeouts: { acpIdleTimeoutMs: 5000, approvalTimeoutMs: 30 } },
+    );
+
+    await h.orch.handleUserMessage("cli", "run deploy");
+    await h.orch.handleUserMessage("cli", "push branch");
+    await h.orch.idle();
+
+    expect(h.runner.decisions).toEqual(["deny", "deny"]);
+
+    // Only the non-empty follow-up from turn 2 is stored as an assistant reply.
+    const assistantRows = h.db
+      .query<{ content: string }, []>("SELECT content FROM messages WHERE role = 'assistant' ORDER BY id ASC")
+      .all();
+    expect(assistantRows).toEqual([{ content: "I skipped pushing because approval timed out." }]);
+
+    // Both timeouts emitted clear role:"system" notices naming the command (redacted) without a duplicate empty-turn notice.
+    const systemRows = h.db
+      .query<{ content: string }, []>("SELECT content FROM messages WHERE role = 'system' ORDER BY id ASC")
+      .all();
+    expect(systemRows).toHaveLength(2);
+    expect(systemRows[0]!.content).toContain("Approval timed out");
+    expect(systemRows[0]!.content).toContain("deploy.sh --token [REDACTED]");
+    expect(systemRows[0]!.content).not.toContain(SECRET);
+    expect(systemRows[1]!.content).toContain("Approval timed out");
+    expect(systemRows[1]!.content).toContain("git push origin main");
+  });
+
+  test("isGeoBlockTurnText matches region-block replies (with or without ⚠) and ignores ordinary prose", () => {
+    expect(isGeoBlockTurnText("This feature is not available in your location")).toBe(true);
+    expect(isGeoBlockTurnText("⚠ This feature is not available in your location")).toBe(true);
+    expect(isGeoBlockTurnText("⚠️ This feature is not available in your location.")).toBe(true);
+    expect(isGeoBlockTurnText("User location is not supported")).toBe(true);
+    expect(isGeoBlockTurnText("⚠ User location is not supported for the API use.")).toBe(true);
+    expect(isGeoBlockTurnText("FAILED_PRECONDITION (code 400): User location is not supported for the API use")).toBe(
+      true,
+    );
+    expect(isGeoBlockTurnText("Error: This feature is not available in your location")).toBe(true);
+
+    expect(isGeoBlockTurnText("")).toBe(false);
+    expect(isGeoBlockTurnText("ok")).toBe(false);
+    expect(
+      isGeoBlockTurnText(
+        "I investigated the bug where 'User location is not supported' was saved as a normal reply.",
+      ),
+    ).toBe(false);
+    expect(
+      isGeoBlockTurnText(
+        "Here is how to handle This feature is not available in your location in your client.",
+      ),
+    ).toBe(false);
+  });
+
+  test("geo-block end-turn text and thrown errors emit turn_error + actionable system notice without persisting as assistant reply", async () => {
+    const h = makeHarness([
+      { text: "⚠ This feature is not available in your location" },
+      { text: "User location is not supported for the API use." },
+      { throw: new AcpTurnError("FAILED_PRECONDITION (code 400): User location is not supported") },
+      { text: "recovered reply" },
+    ]);
+
+    await h.orch.handleUserMessage("cli", "m1");
+    await h.orch.handleUserMessage("cli", "m2");
+    await h.orch.handleUserMessage("cli", "m3");
+    await h.orch.handleUserMessage("cli", "m4");
+    await h.orch.idle();
+
+    const errors = h.events.filter(
+      (e): e is Extract<HubEvent, { type: "turn_error" }> => e.type === "turn_error",
+    );
+    expect(errors).toHaveLength(3);
+    expect(errors.every((e) => e.isQuotaError === false)).toBe(true);
+
+    // Raw geo-block error lines are NEVER persisted as assistant replies.
+    const assistantRows = h.db
+      .query<{ content: string }, []>("SELECT content FROM messages WHERE role = 'assistant' ORDER BY id ASC")
+      .all();
+    expect(assistantRows).toEqual([{ content: "recovered reply" }]);
+
+    // Actionable system notices guide the user to VPN / proxy / herald doctor.
+    const systemRows = h.db
+      .query<{ content: string; role: string; source: string }, []>(
+        "SELECT content, role, source FROM messages WHERE role = 'system' ORDER BY id ASC",
+      )
+      .all();
+    expect(systemRows).toHaveLength(3);
+    for (const row of systemRows) {
+      expect(row.role).toBe("system");
+      expect(row.source).toBe("system");
+      expect(row.content).toMatch(/VPN/i);
+      expect(row.content).toContain("HTTP_PROXY");
+      expect(row.content).toContain("ag_proxy");
+      expect(row.content).toContain("herald doctor");
+    }
+  });
+
+  test("postSystemMessage persists operational notices with role 'system' separate from assistant replies", async () => {
+    const h = makeHarness([{ text: "Model answer" }]);
+    const started = h.orch.postSystemMessage("▶ Task t_abc started (demo): Fix bug");
+    const wave = h.orch.postSystemMessage("🏁 Wave w1 finished: 2 done, 0 failed, 0 cancelled");
+    await h.orch.handleUserMessage("cli", "question");
+    await h.orch.idle();
+
+    expect(started.role).toBe("system");
+    expect(started.source).toBe("system");
+    expect(wave.role).toBe("system");
+
+    const rows = h.db
+      .query<{ role: string; source: string; content: string }, []>(
+        "SELECT role, source, content FROM messages ORDER BY id ASC",
+      )
+      .all();
+    expect(rows).toEqual([
+      { role: "system", source: "system", content: "▶ Task t_abc started (demo): Fix bug" },
+      { role: "system", source: "system", content: "🏁 Wave w1 finished: 2 done, 0 failed, 0 cancelled" },
+      { role: "user", source: "cli", content: "question" },
+      { role: "assistant", source: "system", content: "Model answer" },
+    ]);
+  });
+
+  test("enqueueSystemTurn runs a system-triggered coordinator turn without creating a fake user message and fires onHumanInput only on real human input", async () => {
+    let humanInputCount = 0;
+    const h = makeHarness(
+      [{ text: "Diagnosed failure in t_fail1: missing migration." }, { text: "Human reply" }],
+      { onHumanInput: () => { humanInputCount += 1; } },
+    );
+
+    const res = h.orch.enqueueSystemTurn(
+      `[System event] Task t_fail1 failed with secret ${SECRET}`,
+      { reason: "wakeOn:task_failed" },
+    );
+    expect(res.ok).toBe(true);
+    expect(res.queued).toBe(1);
+    expect(h.orch.hasPendingSystemTurn).toBe(true);
+    await h.orch.idle();
+    expect(h.orch.hasPendingSystemTurn).toBe(false);
+
+    // No `role: "user"` message was created; only the assistant's diagnosis was persisted.
+    const rows = h.db
+      .query<{ role: string; source: string; content: string }, []>(
+        "SELECT role, source, content FROM messages ORDER BY id ASC",
+      )
+      .all();
+    expect(rows).toEqual([
+      { role: "assistant", source: "system", content: "Diagnosed failure in t_fail1: missing migration." },
+    ]);
+
+    // Prompt sent to ACP is redacted and turn_started carries source: "system".
+    expect(h.runner.prompts).toHaveLength(1);
+    expect(String(h.runner.prompts[0]!.prompt)).toContain("[REDACTED]");
+    expect(String(h.runner.prompts[0]!.prompt)).not.toContain(SECRET);
+    const turnStarted = h.events.find((e) => e.type === "turn_started");
+    expect(turnStarted).toEqual({ type: "turn_started", turnId: 1, source: "system" });
+    expect(humanInputCount).toBe(0);
+
+    // Real human message and /new invoke onHumanInput.
+    await h.orch.handleUserMessage("cli", "thanks, retry it");
+    await h.orch.idle();
+    expect(humanInputCount).toBe(1);
+
+    await h.orch.handleCommand("cli", "/new");
+    expect(humanInputCount).toBe(2);
+
+    // Stopped orchestrator refuses system turns cleanly.
+    await h.orch.stop();
+    expect(h.orch.enqueueSystemTurn("late wake")).toEqual({ ok: false, reason: "stopped" });
   });
 });

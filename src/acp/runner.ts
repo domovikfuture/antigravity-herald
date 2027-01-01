@@ -37,6 +37,7 @@ import {
   pickPermissionOption,
   suggestRuleForRequest,
   type PermissionDecision,
+  type PermissionEvalContext,
   type PermissionEvalInput,
   type PermissionRuleSpec,
 } from "./permissions";
@@ -79,6 +80,17 @@ const DEFAULT_STDERR_TAIL_BYTES = 8_192;
 /** Turn text that signals quota exhaustion in an otherwise normal end_turn. */
 const QUOTA_TURN_TEXT_PATTERN =
   /RESOURCE_EXHAUSTED\s*\(code\s*429\)|⚠\s*RESOURCE_EXHAUSTED|resource has been exhausted \(e\.g\. check quota\)/i;
+
+/**
+ * Leading-line signature for geo-block / region restriction errors returned
+ * as normal end-turn text (with or without a leading warning symbol or error
+ * prefix). Anchored to the start of the first non-empty line so ordinary
+ * assistant prose discussing geo-blocks does not false-positive.
+ */
+const GEO_BLOCK_TURN_TEXT_PATTERN =
+  /^(?:(?:⚠️?|❌|✕)\s*)?(?:(?:\[[^\]]+\]|(?:[A-Za-z0-9_ ]*Error|FAILED_PRECONDITION|Turn\s+failed)(?:\s*\([^)]*\))?)\s*[:\-–—]?\s*)*(?:this\s+feature\s+is\s+not\s+available\s+in\s+your\s+(?:location|country|region)|user\s+location\s+is\s+not\s+supported(?:\s+for\s+(?:the\s+)?api\s+use)?)\b/i;
+
+const GEO_BLOCK_MAX_TURN_CHARS = 500;
 
 /**
  * Thought-level suffixes the real agent exposes as the separate
@@ -351,6 +363,19 @@ export function isQuotaTurnText(text: string): boolean {
   return QUOTA_TURN_TEXT_PATTERN.test(text);
 }
 
+/**
+ * Whether a normal end-turn text (or error string) reports a region /
+ * geo-block restriction such as "This feature is not available in your
+ * location" or "User location is not supported" (with or without leading `⚠`).
+ */
+export function isGeoBlockTurnText(text: string): boolean {
+  const trimmed = text.trim();
+  if (trimmed.length === 0 || trimmed.length > GEO_BLOCK_MAX_TURN_CHARS) return false;
+  const firstLine = trimmed.split(/\r?\n/, 1)[0]?.trim() ?? "";
+  if (firstLine.length === 0) return false;
+  return GEO_BLOCK_TURN_TEXT_PATTERN.test(firstLine);
+}
+
 /** Whether an error value is an authentication-required failure (code -32000). */
 export function isAuthRequiredError(err: unknown): boolean {
   const code =
@@ -387,6 +412,7 @@ export type AcpPermissionKind = "tool" | "question";
 /** Events streamed by sendPrompt through SendPromptOptions.onEvent. */
 export type AcpTurnEvent =
   | { type: "text_delta"; sessionId: string; text: string }
+  | { type: "text_reset"; sessionId: string; text: string }
   | { type: "tool_call"; sessionId: string; toolCall: AcpToolCallInfo; update: "tool_call" | "tool_call_update" }
   | { type: "usage"; sessionId: string; used?: number; size?: number; turnUsage?: unknown; source: "usage_update" | "prompt_response" }
   | {
@@ -500,10 +526,16 @@ export interface AgentRunner {
   setModel?(sessionId: string, model: string): Promise<{ applied: boolean; reason?: string } | void>;
   /** Optional session-scoped permission rule addition. */
   addSessionRule?(rule: PermissionRuleSpec): void;
+  /** Optional session-scoped permission rule reset (called when a task ends). */
+  clearSessionRules?(): void;
   /** Optional live guardrails update. */
   updateGuardrails?(guardrails: GuardrailsConfig): void;
   /** Optional live workspace root update (e.g. after worktree creation). */
   setWorkspaceRoot?(root: string): void;
+  /** Optional live registered project paths update (used by `auto` mode fast-path). */
+  updateProjectPaths?(paths: string[]): void;
+  /** Optional live group sibling/umbrella read-only paths update. */
+  updateGroupReadPaths?(paths: string[]): void;
   /** Optional live secret list update for redaction. */
   updateSecrets?(secrets: string[]): void;
   cancel(sessionId: string): Promise<void>;
@@ -534,6 +566,14 @@ export interface AgyAcpRunnerOptions {
   permissionPolicy?: "guardrails" | "deny_all" | "read_only";
   /** Absolute workspace root used by the policy engine. */
   workspaceRoot?: string;
+  /** Registered project roots (from `config.projects[].paths`); used in `auto` mode fast-path only. */
+  projectPaths?: string[];
+  /** Read-only sibling project roots and shared parent umbrella directory for grouped projects. */
+  groupReadPaths?: string[];
+  /** Extra allowed temp/scratch roots for `auto` mode. */
+  scratchPaths?: string[];
+  /** Hub home directory (e.g. `~/.herald`) used for guardrail self-protection. */
+  hubHomeDir?: string;
   /**
    * Default hub model id for every session (e.g. `gemini-4-hydrogen-low`),
    * applied via `session/set_config_option`. Omit to leave the agy CLI
@@ -629,6 +669,78 @@ function readPath(source: unknown, ...keys: string[]): unknown {
   return current;
 }
 
+/** Returns a trimmed non-empty string, or undefined. */
+function readNonEmptyString(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+/** Whether a session/update `_meta` block explicitly signals a turn retry or buffer reset. */
+function hasExplicitResetMeta(meta: unknown): boolean {
+  const hasFlag = (candidate: unknown): boolean => {
+    if (typeof candidate !== "object" || candidate === null) return false;
+    const rec = candidate as Record<string, unknown>;
+    return rec.reset === true || rec.replace === true || rec.retry === true;
+  };
+  return hasFlag(meta) || hasFlag(readPath(meta, "antigravity"));
+}
+
+/** Extracts plain text from an ACP string, ContentBlock, or ContentBlock[] payload. */
+function extractTextFromContent(content: unknown): string | undefined {
+  if (typeof content === "string") return content;
+  if (Array.isArray(content)) {
+    const parts: string[] = [];
+    for (const item of content) {
+      if (typeof item === "string") {
+        parts.push(item);
+      } else if (typeof item === "object" && item !== null) {
+        const rec = item as { type?: unknown; text?: unknown };
+        if ((rec.type === undefined || rec.type === "text") && typeof rec.text === "string") {
+          parts.push(rec.text);
+        }
+      }
+    }
+    return parts.length > 0 ? parts.join("") : undefined;
+  }
+  if (typeof content === "object" && content !== null) {
+    const rec = content as { type?: unknown; text?: unknown; content?: unknown };
+    if (typeof rec.text === "string" && (rec.type === undefined || rec.type === "text")) {
+      return rec.text;
+    }
+    if (rec.content !== undefined) {
+      return extractTextFromContent(rec.content);
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Extracts authoritative final text from a `session/prompt` response when the
+ * agent attaches one (either directly on the response or under `_meta`).
+ */
+function extractPromptResponseText(response: acp.PromptResponse): string | undefined {
+  const loose = response as acp.PromptResponse & {
+    text?: unknown;
+    content?: unknown;
+    message?: unknown;
+  };
+  const candidates: unknown[] = [
+    loose.text,
+    loose.content,
+    loose.message,
+    readPath(response._meta, "antigravity", "finalText"),
+    readPath(response._meta, "antigravity", "text"),
+    readPath(response._meta, "finalText"),
+    readPath(response._meta, "text"),
+  ];
+  for (const candidate of candidates) {
+    const extracted = extractTextFromContent(candidate);
+    if (extracted !== undefined && extracted.length > 0) return extracted;
+  }
+  return undefined;
+}
+
 // ---------------------------------------------------------------------------
 // Internal turn state
 // ---------------------------------------------------------------------------
@@ -637,6 +749,14 @@ function readPath(source: unknown, ...keys: string[]): unknown {
 interface ActiveTurn {
   sessionId: string;
   text: string;
+  /** `messageId` of the current `agent_message_chunk` attempt, when advertised. */
+  activeMessageId?: string;
+  /** True after a tool_call/tool_call_update arrives since the last text chunk. */
+  sawToolCallSinceText: boolean;
+  /** Offset in `turn.text` where the current assistant message attempt started. */
+  currentStepStartIndex: number;
+  /** True right after a full reset so inter-step leading newlines are stripped once. */
+  trimLeadingNewlinesOnNextChunk: boolean;
   settled: boolean;
   cancelRequested: boolean;
   onEvent?: (event: AcpTurnEvent) => void;
@@ -729,6 +849,10 @@ export class AgyAcpRunner implements AgentRunner {
   private readonly options: AgyAcpRunnerOptions;
   private guardrails: GuardrailsConfig;
   private workspaceRoot: string | undefined;
+  private projectPaths: string[];
+  private groupReadPaths: string[];
+  private readonly scratchPaths: string[] | undefined;
+  private readonly hubHomeDir: string | undefined;
   private sessionRules: PermissionRuleSpec[] = [];
   private secrets: string[];
   private readonly killGraceMs: number;
@@ -757,6 +881,10 @@ export class AgyAcpRunner implements AgentRunner {
     this.options = options;
     this.guardrails = options.guardrails;
     this.workspaceRoot = options.workspaceRoot;
+    this.projectPaths = options.projectPaths ? [...options.projectPaths] : [];
+    this.groupReadPaths = options.groupReadPaths ? [...options.groupReadPaths] : [];
+    this.scratchPaths = options.scratchPaths ? [...options.scratchPaths] : undefined;
+    this.hubHomeDir = options.hubHomeDir;
     this.secrets = options.secretValues ? [...options.secretValues] : [];
     this.killGraceMs = options.killGraceMs ?? DEFAULT_KILL_GRACE_MS;
     this.cancelGraceMs = options.cancelGraceMs ?? DEFAULT_CANCEL_GRACE_MS;
@@ -1051,6 +1179,9 @@ export class AgyAcpRunner implements AgentRunner {
     const turn: ActiveTurn = {
       sessionId,
       text: "",
+      sawToolCallSinceText: false,
+      currentStepStartIndex: 0,
+      trimLeadingNewlinesOnNextChunk: false,
       settled: false,
       cancelRequested: false,
       onEvent: opts.onEvent,
@@ -1114,6 +1245,11 @@ export class AgyAcpRunner implements AgentRunner {
     this.sessionRules.push(rule);
   }
 
+  /** Clears all session-scoped permission rules (called when a task finishes/fails/cancels). */
+  clearSessionRules(): void {
+    this.sessionRules = [];
+  }
+
   /** Replaces active guardrails for subsequent permission evaluations. */
   updateGuardrails(guardrails: GuardrailsConfig): void {
     this.guardrails = guardrails;
@@ -1122,6 +1258,16 @@ export class AgyAcpRunner implements AgentRunner {
   /** Updates the workspace root used for permission boundary checks. */
   setWorkspaceRoot(root: string): void {
     this.workspaceRoot = root;
+  }
+
+  /** Replaces registered project roots used by `auto` mode fast-path checks. */
+  updateProjectPaths(paths: string[]): void {
+    this.projectPaths = [...paths];
+  }
+
+  /** Replaces group sibling/umbrella read-only paths for subsequent permission evaluations. */
+  updateGroupReadPaths(paths: string[]): void {
+    this.groupReadPaths = [...paths];
   }
 
   /** Replaces the secret values redacted from previews, errors, and logs. */
@@ -1403,21 +1549,110 @@ export class AgyAcpRunner implements AgentRunner {
   // Session/update routing
   // -------------------------------------------------------------------------
 
+  /** Resets the active turn's text buffer and notifies listeners when stale text was cleared. */
+  private resetTurnText(turn: ActiveTurn, nextText: string, nextMessageId?: string): void {
+    const changed = turn.text !== nextText;
+    turn.text = nextText;
+    turn.currentStepStartIndex = nextText.length;
+    turn.activeMessageId = nextMessageId;
+    turn.sawToolCallSinceText = false;
+    turn.trimLeadingNewlinesOnNextChunk = nextText.length === 0;
+    if (changed) {
+      this.emitToTurn(turn, { type: "text_reset", sessionId: turn.sessionId, text: nextText });
+    }
+  }
+
   /** Routes an inbound session/update notification to the active turn. */
   private handleSessionUpdate(ctx: acp.ClientNotificationContext<acp.SessionNotification>): void {
     const { sessionId, update } = ctx.params;
     const turn = this.turns.get(sessionId);
     if (!turn) return;
 
-    if (update.sessionUpdate === "agent_message_chunk") {
-      const content = update.content;
-      if (content.type === "text") {
-        turn.text += content.text;
-        this.emitToTurn(turn, { type: "text_delta", sessionId, text: content.text });
+    const updateType = update.sessionUpdate as string;
+
+    if (update.sessionUpdate === "agent_thought_chunk") {
+      const thoughtMessageId = readNonEmptyString(update.messageId);
+      const explicitReset = hasExplicitResetMeta(update._meta);
+      if (explicitReset && turn.text.length > 0) {
+        this.resetTurnText(turn, "", thoughtMessageId);
+      } else if (
+        thoughtMessageId !== undefined &&
+        turn.activeMessageId !== undefined &&
+        thoughtMessageId !== turn.activeMessageId &&
+        !turn.sawToolCallSinceText &&
+        turn.text.length > turn.currentStepStartIndex
+      ) {
+        // A new planner step started thinking after partial assistant text with no
+        // intervening tool call — the previous generation attempt was aborted and retried.
+        this.resetTurnText(turn, turn.text.slice(0, turn.currentStepStartIndex), thoughtMessageId);
       }
       return;
     }
+
+    if (update.sessionUpdate === "agent_message_chunk") {
+      const content = update.content;
+      if (content.type === "text") {
+        const chunkMessageId = readNonEmptyString(update.messageId);
+        const explicitReset = hasExplicitResetMeta(update._meta);
+        if (explicitReset) {
+          this.resetTurnText(turn, "", chunkMessageId);
+        } else if (turn.sawToolCallSinceText) {
+          // Legitimate multi-step continuation after a tool call: commit prior text.
+          turn.currentStepStartIndex = turn.text.length;
+          turn.activeMessageId = chunkMessageId ?? turn.activeMessageId;
+          turn.sawToolCallSinceText = false;
+        } else if (
+          content.text.length > 0 &&
+          chunkMessageId !== undefined &&
+          turn.activeMessageId !== undefined &&
+          chunkMessageId !== turn.activeMessageId &&
+          turn.text.length > turn.currentStepStartIndex
+        ) {
+          // New messageId without an intervening tool call signals a mid-turn retry:
+          // discard the aborted attempt instead of concatenating onto it.
+          this.resetTurnText(turn, turn.text.slice(0, turn.currentStepStartIndex), chunkMessageId);
+        } else if (chunkMessageId !== undefined && turn.text.length === turn.currentStepStartIndex) {
+          turn.activeMessageId = chunkMessageId;
+        }
+
+        let delta = content.text;
+        if (turn.trimLeadingNewlinesOnNextChunk && delta.length > 0) {
+          delta = delta.replace(/^(?:\r?\n)+/, "");
+          if (delta.length === 0) return;
+          turn.trimLeadingNewlinesOnNextChunk = false;
+        }
+        if (delta.length === 0) return;
+        turn.text += delta;
+        this.emitToTurn(turn, { type: "text_delta", sessionId, text: delta });
+      }
+      return;
+    }
+
+    if (updateType === "agent_message") {
+      const loose = update as unknown as { content?: unknown; messageId?: unknown };
+      const replacement = extractTextFromContent(loose.content);
+      if (replacement !== undefined) {
+        const messageId = readNonEmptyString(loose.messageId);
+        if (turn.text !== replacement) {
+          this.resetTurnText(turn, replacement, messageId);
+        } else if (messageId !== undefined) {
+          turn.activeMessageId = messageId;
+        }
+      }
+      return;
+    }
+
+    if (update.sessionUpdate === "notice") {
+      if (hasExplicitResetMeta(update._meta) && turn.text.length > turn.currentStepStartIndex) {
+        this.resetTurnText(turn, turn.text.slice(0, turn.currentStepStartIndex), undefined);
+      }
+      return;
+    }
+
     if (update.sessionUpdate === "tool_call" || update.sessionUpdate === "tool_call_update") {
+      if (turn.text.length > 0) {
+        turn.sawToolCallSinceText = true;
+      }
       const info: AcpToolCallInfo = {
         toolCallId: update.toolCallId,
         name: update.name ?? null,
@@ -1506,6 +1741,8 @@ export class AgyAcpRunner implements AgentRunner {
     if (this.options.permissionPolicy === "read_only") {
       const roResult = evaluateReadOnlyPermission(input, this.guardrails, {
         workspaceRoot: this.workspaceRoot,
+        groupReadPaths: this.groupReadPaths,
+        hubHomeDir: this.hubHomeDir,
       });
       const roDecision = roResult.decision === "allow" ? "allow" : "deny";
       emitEvent({
@@ -1524,14 +1761,18 @@ export class AgyAcpRunner implements AgentRunner {
       return this.responseForDecision(params.options, roDecision);
     }
 
-    const evalContext = {
+    const evalContext: PermissionEvalContext = {
       workspaceRoot: this.workspaceRoot,
+      projectPaths: this.projectPaths,
+      groupReadPaths: this.groupReadPaths,
+      scratchPaths: this.scratchPaths,
+      hubHomeDir: this.hubHomeDir,
       sessionRules: this.sessionRules,
     };
     const result = evaluatePermissionRequest(input, this.guardrails, evalContext);
     const suggestedRule =
       result.decision === "ask" ? suggestRuleForRequest(input, result, evalContext) : null;
-    const supervisorEligible = isSupervisorEligible(input, result, this.guardrails);
+    const supervisorEligible = isSupervisorEligible(input, result, this.guardrails, evalContext);
     const reason = this.redact(result.reason);
 
     // Policy decided without a human: answer immediately.
@@ -1665,6 +1906,12 @@ export class AgyAcpRunner implements AgentRunner {
         turnUsage: usageLoose,
         source: "prompt_response",
       });
+    }
+    const authoritativeText = extractPromptResponseText(response);
+    if (authoritativeText !== undefined && authoritativeText !== turn.text) {
+      // Authoritative final text from session/prompt replaces any stale/partial
+      // streamed chunks rather than concatenating onto them.
+      this.resetTurnText(turn, authoritativeText, turn.activeMessageId);
     }
     if (isQuotaTurnText(turn.text)) {
       this.settleTurnWithError(

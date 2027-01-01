@@ -184,6 +184,7 @@ export function buildDaemonWsApi(deps: BuildDaemonWsApiDeps): WsApiDeps {
         slug: p.slug,
         name: p.name,
         defaultBranch: p.defaultBranch,
+        ...(p.group !== undefined ? { group: p.group } : {}),
         paths: [...p.paths],
         ...(p.guardrails !== undefined ? { guardrails: p.guardrails } : {}),
         ...(p.worktreeSetup !== undefined

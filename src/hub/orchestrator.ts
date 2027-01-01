@@ -8,13 +8,25 @@ import type { AppConfig, PreventSleepMode } from "../config";
 import { parsePreventSleepArg } from "../service/sleep-inhibitor";
 import { getHubState, setHubState } from "../db";
 import { redactSecrets, redactSecretsDeep } from "../redact";
-import { appendMessage, listTasks, type StoredMessage } from "../kanban/state";
+import {
+  appendMessage,
+  computeTaskMetrics,
+  getTask,
+  getWaveSummary,
+  listTaskAttempts,
+  listTaskEvents,
+  listTasks,
+  listWaves,
+  type StoredMessage,
+} from "../kanban/state";
+import { formatTaskMarkdownReport, formatWaveMarkdownReport } from "../kanban/report";
 import { ApprovalBroker, type ApprovalPending, type ApprovalResolveResult, type TaskActivityEvent } from "../kanban/worker";
 import type { DispatcherEvent } from "../kanban/dispatcher";
 import type { ApprovalScope, PermissionRuleSpec } from "../acp/permissions";
 import {
   extractAvailableModelIds,
   isAuthRequiredError,
+  isGeoBlockTurnText,
   isQuotaErrorValue,
   isQuotaTurnText,
   type AcpPermissionRequest,
@@ -23,6 +35,8 @@ import {
   type AgentRunner,
   type PromptBlock,
 } from "../acp/runner";
+
+export { isGeoBlockTurnText } from "../acp/runner";
 import { runAgyUsage } from "../acp/usage";
 import { buildHubSystemPrompt, type HubWorkflowText } from "./prompt";
 import type { MemoryFiles } from "../memory";
@@ -41,13 +55,27 @@ import {
 // ---------------------------------------------------------------------------
 
 export type HubSource = "cli" | "telegram";
+export type HubTurnSource = HubSource | "system";
 export type HubApprovalPending = ApprovalPending;
-export type HubCommand = "new" | "stop" | "usage" | "tasks" | "skills" | "loop" | "search" | "model" | "intake" | "sleep";
+export type HubCommand =
+  | "new"
+  | "stop"
+  | "usage"
+  | "tasks"
+  | "skills"
+  | "loop"
+  | "search"
+  | "model"
+  | "intake"
+  | "sleep"
+  | "task"
+  | "wave";
 
 export type HubEvent =
   | { type: "message"; message: StoredMessage; files?: string[] }
-  | { type: "turn_started"; turnId: number; source: HubSource }
+  | { type: "turn_started"; turnId: number; source: HubTurnSource }
   | { type: "turn_text_delta"; turnId: number; text: string }
+  | { type: "turn_text_reset"; turnId: number; text: string }
   | { type: "turn_tool_call"; turnId: number; toolCall: AcpToolCallInfo }
   | {
       type: "turn_completed";
@@ -60,6 +88,14 @@ export type HubEvent =
     }
   | { type: "turn_error"; turnId: number; message: string; isQuotaError: boolean }
   | { type: "approval_needed"; approval: HubApprovalPending }
+  | {
+      type: "approval_resolved";
+      approvalId: string;
+      allowed: boolean;
+      resolvedBy: string;
+      scope: ApprovalScope;
+      taskId: string | null;
+    }
   | { type: "task_activity"; activity: TaskActivityEvent }
   | { type: "session_reset" }
   | { type: "session_reaped" }
@@ -79,7 +115,13 @@ export interface HubDispatcher {
   ): ApprovalResolveResult;
   getPendingApprovalMeta?(
     id: string,
-  ): { reason?: string; suggestedRule?: PermissionRuleSpec | null; title?: string; kind?: "tool" | "question" } | null;
+  ): {
+    reason?: string;
+    supervisorReason?: string;
+    suggestedRule?: PermissionRuleSpec | null;
+    title?: string;
+    kind?: "tool" | "question";
+  } | null;
 }
 
 export interface HubDeps {
@@ -146,6 +188,8 @@ export interface HubDeps {
   listSlashSkills?: () => Array<{ name: string; description: string; scope: string }>;
   /** Optional usage telemetry hook called when a user runs a skill via `/<skill>`. */
   onSkillUsed?: (skillId: string) => void;
+  /** Optional callback fired on real human chat input (messages and /new) to reset autonomous wake caps. */
+  onHumanInput?: () => void;
   /** Default: spawns `agy usage` with a sanitized environment. */
   runUsage?: () => Promise<string>;
   /** Unix seconds; default Date.now()/1000. */
@@ -161,16 +205,18 @@ export interface HandleResult {
   command?: HubCommand;
   text?: string;
   droppedQueued?: number;
-  reason?: "empty" | "unknown_command" | "idle" | "busy" | "invalid" | "not_found";
+  reason?: "empty" | "unknown_command" | "idle" | "busy" | "invalid" | "not_found" | "stopped";
 }
 
 interface QueuedTurn {
-  source: HubSource;
+  source: HubTurnSource;
   content: string;
   /** Optional expanded prompt sent to the ACP agent while `content` stays clean in chat history. */
   promptOverride?: string;
   /** Files saved on disk that travel with the message (spec §3.6). */
   attachments: Attachment[];
+  /** True for autonomous system-triggered coordinator wakes (not human messages). */
+  systemTriggered?: boolean;
 }
 
 interface ListenerEntry {
@@ -190,6 +236,29 @@ const PERMISSION_TIMEOUT_MS = 86_400_000;
 
 const USAGE_TAIL_CHARS = 4000;
 const ERROR_TAIL_CHARS = 2000;
+
+const GEO_BLOCK_SYSTEM_NOTICE =
+  "⚠ Request blocked by region restrictions (geo-block). Check your VPN or proxy settings (e.g. HTTP_PROXY / HTTPS_PROXY or ag_proxy) and run `herald doctor` to verify connectivity.";
+
+function formatApprovalTimeoutTarget(pending: ApprovalPending): string {
+  const preview = pending.preview.replace(/\s+/g, " ").trim();
+  const title = pending.title.replace(/\s+/g, " ").trim();
+  const clamp = (s: string, max = 160): string => (s.length <= max ? s : `${s.slice(0, max - 1)}…`);
+  if (preview.length > 0 && title.length > 0 && !preview.toLowerCase().includes(title.toLowerCase())) {
+    return clamp(`${title}: ${preview}`);
+  }
+  if (preview.length > 0) return clamp(preview);
+  if (title.length > 0) return clamp(title);
+  return pending.approvalId;
+}
+
+function formatApprovalTimeoutDuration(ms: number): string {
+  const sec = Math.max(1, Math.round(ms / 1000));
+  if (sec < 60) return `${sec}s`;
+  const mins = Math.floor(sec / 60);
+  const rem = sec % 60;
+  return rem === 0 ? `${mins}m` : `${mins}m ${rem}s`;
+}
 
 const TERMINAL_TASK_STATUSES = new Set(["done", "failed", "cancelled"]);
 
@@ -282,7 +351,9 @@ export function isHubChatCommand(input: string): boolean {
     return false;
   }
   const name = (trimmed.slice(1).split(/\s+/)[0] ?? "").toLowerCase();
-  return name.length > 0 && HubOrchestrator.CHAT_COMMANDS.includes(name);
+  if (name.length === 0) return false;
+  if (HubOrchestrator.CHAT_COMMANDS.includes(name)) return true;
+  return /^task_t_[a-z0-9_]+$/.test(name) || /^wave_[a-z0-9._-]+$/.test(name);
 }
 
 // ---------------------------------------------------------------------------
@@ -319,6 +390,7 @@ export class HubOrchestrator {
    */
   private sessionSupportsImages = false;
   private currentController: AbortController | null = null;
+  private currentTurnSystemTriggered = false;
   private reapTimer: ReturnType<typeof setTimeout> | null = null;
   private turnCounter = 0;
   private pumping = false;
@@ -338,10 +410,21 @@ export class HubOrchestrator {
       deps.timeouts?.approvalTimeoutMs ?? deps.config.runtime.approvalTimeoutSec * 1000;
     this.approvals = new ApprovalBroker(this.db, this.secrets, this.now);
     this.approvals.onPendingChange = (list) => this.handlePendingChange(list);
+    this.approvals.addResolvedListener((event) => {
+      this.emittedApprovals.delete(event.approvalId);
+      this.emit({
+        type: "approval_resolved",
+        approvalId: event.approvalId,
+        allowed: event.decision === "allow",
+        resolvedBy: event.source,
+        scope: event.scope ?? "once",
+        taskId: event.taskId,
+      });
+    });
 
-    // Forward dispatcher approval_needed events to hub listeners (spec 5.4:
-    // both surfaces must see the approval buttons) while keeping any previous
-    // listener the dispatcher already had.
+    // Forward dispatcher approval_needed / approval_resolved events to hub
+    // listeners (spec 5.4: every surface stays in sync) while keeping any
+    // previous listener the dispatcher already had.
     const dispatcher = deps.dispatcher;
     if (dispatcher !== undefined) {
       const previous = dispatcher.onEvent;
@@ -353,6 +436,15 @@ export class HubOrchestrator {
         }
         if (event.type === "approval_needed") {
           this.emit({ type: "approval_needed", approval: event.approval });
+        } else if (event.type === "approval_resolved") {
+          this.emit({
+            type: "approval_resolved",
+            approvalId: event.approvalId,
+            allowed: event.allowed,
+            resolvedBy: event.resolvedBy,
+            scope: event.scope,
+            taskId: event.taskId,
+          });
         } else if (event.type === "task_activity") {
           this.emit({ type: "task_activity", activity: event.activity });
         }
@@ -414,6 +506,7 @@ export class HubOrchestrator {
     this.approvalTimeoutMs =
       this.deps.timeouts?.approvalTimeoutMs ?? nextConfig.runtime.approvalTimeoutSec * 1000;
     this.runner?.updateGuardrails?.(nextConfig.guardrails);
+    this.runner?.updateProjectPaths?.(nextConfig.projects.flatMap((project) => project.paths));
   }
 
   /** Updates the live secret values used for redaction across the hub and its broker. */
@@ -437,6 +530,11 @@ export class HubOrchestrator {
   ): Promise<HandleResult> {
     const trimmed = content.trim();
     if (trimmed.length === 0 && (attachments?.length ?? 0) === 0) return { ok: false, reason: "empty" };
+    try {
+      this.deps.onHumanInput?.();
+    } catch {
+      // Never break user message handling.
+    }
     if (
       (attachments?.length ?? 0) === 0 &&
       trimmed.startsWith("/") &&
@@ -467,6 +565,34 @@ export class HubOrchestrator {
   }
 
   /**
+   * Enqueues an autonomous, system-triggered coordinator turn on the hub
+   * session WITHOUT writing a `role: "user"` message to SQLite (never
+   * impersonates a human user). The assistant's reply is persisted and
+   * broadcast to all surfaces as usual.
+   */
+  enqueueSystemTurn(prompt: string, _options?: { reason?: string }): HandleResult {
+    if (this.stopped) return { ok: false, reason: "stopped" };
+    const trimmed = prompt.trim();
+    if (trimmed.length === 0) return { ok: false, reason: "empty" };
+    const safe = redactSecrets(trimmed, this.secrets);
+    this.queue.push({
+      source: "system",
+      content: safe,
+      attachments: [],
+      systemTriggered: true,
+    });
+    const queued = this.queue.length;
+    this.kickPump();
+    return { ok: true, queued };
+  }
+
+  /** True when a system-triggered coordinator wake turn is running or waiting in the queue. */
+  get hasPendingSystemTurn(): boolean {
+    if (this.currentTurnSystemTriggered) return true;
+    return this.queue.some((item) => item.systemTriggered === true);
+  }
+
+  /**
    * Emits an already-persisted message to hub listeners without writing a
    * second row to SQLite.
    */
@@ -475,9 +601,9 @@ export class HubOrchestrator {
   }
 
   /**
-   * Persists a system/assistant message. `media: true` (spec §3.2) honours
-   * `MEDIA:` directives — ONLY for cron prompt-job output; script output,
-   * `herald send` and task notices must call without it.
+   * Persists an operational/system notice with `role: "system"`. `media: true`
+   * (spec §3.2) honours `MEDIA:` directives — ONLY for cron prompt-job output;
+   * script output, `herald send` and task notices must call without it.
    */
   postSystemMessage(text: string, options?: { media?: boolean; excludeSource?: HubSource }): StoredMessage {
     const safe = redactSecrets(text, this.secrets);
@@ -487,7 +613,7 @@ export class HubOrchestrator {
         : { text: safe, files: [] };
     const message = appendMessage(
       this.db,
-      { taskId: null, role: "assistant", source: "system", content: renderStoredContent(body, files), attachments: [] },
+      { taskId: null, role: "system", source: "system", content: renderStoredContent(body, files), attachments: [] },
       this.now(),
     );
     if (files.length > 0) {
@@ -509,7 +635,7 @@ export class HubOrchestrator {
     const own = this.approvals.resolve(approvalId, allow, responderSource, scope);
     if (own.ok && allow && (scope === "session" || scope === "always") && own.suggestedRule) {
       this.runner?.addSessionRule?.(own.suggestedRule);
-      if (scope === "always" && this.deps.onPersistRule !== undefined) {
+      if (scope === "always" && own.suggestedRule.sessionOnly !== true && this.deps.onPersistRule !== undefined) {
         try {
           const maybePromise = this.deps.onPersistRule(own.suggestedRule);
           if (maybePromise !== undefined && typeof (maybePromise as Promise<void>).catch === "function") {
@@ -528,10 +654,16 @@ export class HubOrchestrator {
     return own;
   }
 
-  /** Returns in-memory approval metadata (`reason`, `suggestedRule`) from own broker or dispatcher. */
+  /** Returns in-memory approval metadata (`reason`, `supervisorReason`, `suggestedRule`) from own broker or dispatcher. */
   getPendingApprovalMeta(
     approvalId: string,
-  ): { reason?: string; suggestedRule?: PermissionRuleSpec | null; title?: string; kind?: "tool" | "question" } | null {
+  ): {
+    reason?: string;
+    supervisorReason?: string;
+    suggestedRule?: PermissionRuleSpec | null;
+    title?: string;
+    kind?: "tool" | "question";
+  } | null {
     return (
       this.approvals.getPendingMeta(approvalId) ??
       this.deps.dispatcher?.getPendingApprovalMeta?.(approvalId) ??
@@ -551,6 +683,7 @@ export class HubOrchestrator {
   private async handlePermissionRequest(
     sessionId: string,
     request: AcpPermissionRequest,
+    onTimeout?: (pending: ApprovalPending) => void,
   ): Promise<"allow" | "deny"> {
     if (request.signal.aborted) return "deny";
     const pending = this.approvals.register({
@@ -564,7 +697,9 @@ export class HubOrchestrator {
       suggestedRule: request.suggestedRule ?? null,
       signal: request.signal,
     });
-    return this.approvals.waitDecision(pending.approvalId, this.approvalTimeoutMs);
+    return this.approvals.waitDecision(pending.approvalId, this.approvalTimeoutMs, () => {
+      onTimeout?.(pending);
+    });
   }
 
   // ------------------------------------------------------------------- status
@@ -632,6 +767,7 @@ export class HubOrchestrator {
     this.emit({ type: "turn_started", turnId, source: item.source });
     const controller = new AbortController();
     this.currentController = controller;
+    this.currentTurnSystemTriggered = item.systemTriggered === true;
     const deltas: string[] = [];
 
     let runner: AgentRunner;
@@ -642,16 +778,23 @@ export class HubOrchestrator {
       sessionId = session.sessionId;
     } catch (err) {
       this.currentController = null;
+      this.currentTurnSystemTriggered = false;
       this.handleTurnError(turnId, err);
       return;
     }
 
+    const timedOutApprovals: ApprovalPending[] = [];
     try {
       const result = await runner.sendPrompt(sessionId, this.buildTurnPrompt(item), {
         signal: controller.signal,
         permissionTimeoutMs: PERMISSION_TIMEOUT_MS,
         onEvent: (event) => {
-          if (event.type === "text_delta") {
+          if (event.type === "text_reset") {
+            const text = redactSecrets(event.text, this.secrets);
+            deltas.length = 0;
+            if (text.length > 0) deltas.push(text);
+            this.emit({ type: "turn_text_reset", turnId, text });
+          } else if (event.type === "text_delta") {
             const text = redactSecrets(event.text, this.secrets);
             deltas.push(text);
             this.emit({ type: "turn_text_delta", turnId, text });
@@ -659,9 +802,19 @@ export class HubOrchestrator {
             this.emit({ type: "turn_tool_call", turnId, toolCall: this.redactToolCall(event.toolCall) });
           }
         },
-        onPermissionRequest: (request) => this.handlePermissionRequest(sessionId, request),
+        onPermissionRequest: (request) =>
+          this.handlePermissionRequest(sessionId, request, (pending) => {
+            timedOutApprovals.push(pending);
+            if (!this.stopped) {
+              const target = formatApprovalTimeoutTarget(pending);
+              const duration = formatApprovalTimeoutDuration(this.approvalTimeoutMs);
+              this.postSystemMessage(
+                `⏱ Approval timed out (${duration}) for "${target}" — request denied automatically.`,
+              );
+            }
+          }),
       });
-      this.finishTurn(turnId, result, deltas);
+      this.finishTurn(turnId, result, deltas, timedOutApprovals);
     } catch (err) {
       if (controller.signal.aborted || isCancelledTurnError(err)) {
         this.emit({
@@ -676,6 +829,7 @@ export class HubOrchestrator {
       }
     } finally {
       this.currentController = null;
+      this.currentTurnSystemTriggered = false;
     }
   }
 
@@ -700,12 +854,22 @@ export class HubOrchestrator {
     return blocks;
   }
 
-  private finishTurn(turnId: number, result: AcpTurnResult, deltas: string[]): void {
+  private finishTurn(
+    turnId: number,
+    result: AcpTurnResult,
+    deltas: string[],
+    timedOutApprovals: ApprovalPending[] = [],
+  ): void {
     const finalText = result.text.length > 0 ? result.text : deltas.join("");
     const safeText = redactSecrets(finalText, this.secrets);
     if (!result.cancelled && isQuotaTurnText(finalText)) {
       this.emit({ type: "turn_error", turnId, message: safeText, isQuotaError: true });
       this.postSystemMessage("Quota exhausted; try again later");
+      return;
+    }
+    if (!result.cancelled && isGeoBlockTurnText(finalText)) {
+      this.emit({ type: "turn_error", turnId, message: safeText, isQuotaError: false });
+      this.postSystemMessage(GEO_BLOCK_SYSTEM_NOTICE);
       return;
     }
     if (result.cancelled) {
@@ -717,6 +881,17 @@ export class HubOrchestrator {
     const maxAttachmentBytes = this.config.telegram.maxAttachmentBytes ?? DEFAULT_MAX_ATTACHMENT_BYTES;
     const { text: body, files } = parseMediaDirectives(safeText, { maxBytes: maxAttachmentBytes });
     const content = renderStoredContent(body, files);
+    if (content.trim().length === 0 && files.length === 0) {
+      if (timedOutApprovals.length === 0) {
+        const reason =
+          result.stopReason.trim().length > 0 && result.stopReason !== "end_turn"
+            ? ` (${result.stopReason})`
+            : "";
+        this.postSystemMessage(`⚠ Agent finished the turn without a response${reason}.`);
+      }
+      this.emit({ type: "turn_completed", turnId, text: "", cancelled: false, stopReason: result.stopReason });
+      return;
+    }
     const message = appendMessage(
       this.db,
       { taskId: null, role: "assistant", source: "system", content },
@@ -754,6 +929,11 @@ export class HubOrchestrator {
       return;
     }
     const message = redactSecrets(describeError(err), this.secrets);
+    if (isGeoBlockTurnText(message)) {
+      this.emit({ type: "turn_error", turnId, message, isQuotaError: false });
+      this.postSystemMessage(GEO_BLOCK_SYSTEM_NOTICE);
+      return;
+    }
     this.emit({ type: "turn_error", turnId, message, isQuotaError: false });
     this.postSystemMessage(`Turn failed: ${message}`);
   }
@@ -913,7 +1093,20 @@ export class HubOrchestrator {
    * the switch in handleCommand; exported so the README test derives the
    * documented list from the implementation.
    */
-  static readonly CHAT_COMMANDS: readonly string[] = ["new", "stop", "usage", "tasks", "skills", "loop", "search", "model", "intake", "sleep"];
+  static readonly CHAT_COMMANDS: readonly string[] = [
+    "new",
+    "stop",
+    "usage",
+    "tasks",
+    "skills",
+    "loop",
+    "search",
+    "model",
+    "intake",
+    "sleep",
+    "task",
+    "wave",
+  ];
 
   private suggestClosestSlashTarget(name: string): string | null {
     const needle = name.toLowerCase();
@@ -991,7 +1184,16 @@ export class HubOrchestrator {
   }
 
   async handleCommand(source: HubSource, cmd: string): Promise<HandleResult> {
-    const name = (cmd.trim().replace(/^\//, "").split(/\s+/)[0] ?? "").toLowerCase();
+    const rawName = cmd.trim().replace(/^\//, "").split(/\s+/)[0] ?? "";
+    const name = rawName.toLowerCase();
+    const taskDeepLink = /^task_(t_[A-Za-z0-9_]+)$/i.exec(rawName);
+    if (taskDeepLink !== null) {
+      return this.commandTask(`/task ${taskDeepLink[1]!}`);
+    }
+    const waveDeepLink = /^wave_([A-Za-z0-9._-]+)$/i.exec(rawName);
+    if (waveDeepLink !== null) {
+      return this.commandWave(`/wave ${waveDeepLink[1]!}`);
+    }
     switch (name) {
       case "new":
         return this.commandNew();
@@ -1001,6 +1203,10 @@ export class HubOrchestrator {
         return this.commandUsage();
       case "tasks":
         return this.commandTasks();
+      case "task":
+        return this.commandTask(cmd);
+      case "wave":
+        return this.commandWave(cmd);
       case "skills":
         return this.commandSkills();
       case "loop":
@@ -1107,6 +1313,11 @@ export class HubOrchestrator {
   }
 
   private async commandNew(): Promise<HandleResult> {
+    try {
+      this.deps.onHumanInput?.();
+    } catch {
+      // Best-effort reset.
+    }
     const droppedQueued = this.dropQueue();
     await this.cancelInFlight();
     const sessionId = getHubState(this.db, SESSION_STATE_KEY);
@@ -1181,6 +1392,65 @@ export class HubOrchestrator {
     );
     this.postSystemMessage(text);
     return { ok: true, command: "tasks", text };
+  }
+
+  private commandTask(cmd: string): HandleResult {
+    const taskId = stripCommandWord(cmd).split(/\s+/)[0]?.trim() ?? "";
+    if (taskId.length === 0) {
+      const text = "Usage: /task <id>";
+      this.postSystemMessage(text);
+      return { ok: false, command: "task", text, reason: "empty" };
+    }
+    const task = getTask(this.db, taskId);
+    if (task === null) {
+      const text = redactSecrets(`Unknown task: ${taskId}`, this.secrets);
+      this.postSystemMessage(text);
+      return { ok: false, command: "task", text, reason: "not_found" };
+    }
+    const events = listTaskEvents(this.db, taskId);
+    const attempts = listTaskAttempts(this.db, taskId);
+    const text = redactSecrets(formatTaskMarkdownReport(task, events, attempts, this.now()).trim(), this.secrets);
+    this.postSystemMessage(text);
+    return { ok: true, command: "task", text };
+  }
+
+  private commandWave(cmd: string): HandleResult {
+    const waveId = stripCommandWord(cmd).split(/\s+/)[0]?.trim() ?? "";
+    if (waveId.length === 0) {
+      const waves = listWaves(this.db).slice(0, 8);
+      if (waves.length === 0) {
+        const text = "No waves found. Usage: /wave <id>";
+        this.postSystemMessage(text);
+        return { ok: false, command: "wave", text, reason: "empty" };
+      }
+      const text = redactSecrets(
+        waves
+          .map(
+            (w) =>
+              `${w.waveId}: ${w.counts.done}/${w.total} done` +
+              (w.counts.failed > 0 ? `, ${w.counts.failed} failed` : "") +
+              (w.counts.blocked > 0 ? `, ${w.counts.blocked} blocked` : ""),
+          )
+          .join("\n"),
+        this.secrets,
+      );
+      this.postSystemMessage(text);
+      return { ok: true, command: "wave", text };
+    }
+    const wave = getWaveSummary(this.db, waveId);
+    if (wave.total === 0) {
+      const text = redactSecrets(`Unknown wave: ${waveId}`, this.secrets);
+      this.postSystemMessage(text);
+      return { ok: false, command: "wave", text, reason: "not_found" };
+    }
+    const nowSec = this.now();
+    const metricsByTaskId: Record<string, ReturnType<typeof computeTaskMetrics>> = {};
+    for (const task of wave.tasks) {
+      metricsByTaskId[task.id] = computeTaskMetrics(task, listTaskEvents(this.db, task.id), nowSec);
+    }
+    const text = redactSecrets(formatWaveMarkdownReport(wave, wave.tasks, metricsByTaskId).trim(), this.secrets);
+    this.postSystemMessage(text);
+    return { ok: true, command: "wave", text };
   }
 
   /** Replies with the current skills index (spec §7.3); never throws. */

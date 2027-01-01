@@ -123,9 +123,41 @@ export interface WebhookNotifierOptions {
   fetchImpl?: WebhookFetchFn;
   log?: (message: string) => void;
   timeoutMs?: number;
+  /** Clock in Unix ms for deterministic testing; default Date.now. */
+  nowMs?: () => number;
+  /** Initial exponential backoff after the first failure; default 30_000 ms. */
+  initialBackoffMs?: number;
+  /** Maximum exponential backoff delay; default 30 * 60_000 ms (30m). */
+  maxBackoffMs?: number;
+  /** Minimum interval between repeated failure summaries for the same error; default 15 * 60_000 ms. */
+  summaryIntervalMs?: number;
 }
 
 const DEFAULT_WEBHOOK_TIMEOUT_MS = 10_000;
+const DEFAULT_INITIAL_BACKOFF_MS = 30_000;
+const DEFAULT_MAX_BACKOFF_MS = 30 * 60_000;
+const DEFAULT_SUMMARY_INTERVAL_MS = 15 * 60_000;
+
+type WebhookTarget = "slack" | "discord";
+
+interface TargetBackoffState {
+  url: string;
+  consecutiveFailures: number;
+  nextAttemptAtMs: number;
+  suppressedCount: number;
+  totalSuppressed: number;
+  lastError: string;
+  lastLoggedAtMs: number;
+  probing: boolean;
+}
+
+function formatBackoffDuration(ms: number): string {
+  const sec = Math.max(1, Math.round(ms / 1000));
+  if (sec < 60) return `${sec}s`;
+  const mins = Math.floor(sec / 60);
+  const rem = sec % 60;
+  return rem === 0 ? `${mins}m` : `${mins}m ${rem}s`;
+}
 
 export class WebhookNotifier {
   private slackWebhookUrl: string | undefined;
@@ -135,6 +167,11 @@ export class WebhookNotifier {
   private readonly fetchImpl: WebhookFetchFn;
   private readonly log: (message: string) => void;
   private readonly timeoutMs: number;
+  private readonly nowMs: () => number;
+  private readonly initialBackoffMs: number;
+  private readonly maxBackoffMs: number;
+  private readonly summaryIntervalMs: number;
+  private readonly backoff = new Map<WebhookTarget, TargetBackoffState>();
 
   constructor(opts: WebhookNotifierOptions) {
     this.slackWebhookUrl = opts.slackWebhookUrl?.trim() || undefined;
@@ -144,6 +181,10 @@ export class WebhookNotifier {
     this.fetchImpl = opts.fetchImpl ?? fetch;
     this.log = opts.log ?? (() => {});
     this.timeoutMs = opts.timeoutMs ?? DEFAULT_WEBHOOK_TIMEOUT_MS;
+    this.nowMs = opts.nowMs ?? (() => Date.now());
+    this.initialBackoffMs = Math.max(1, opts.initialBackoffMs ?? DEFAULT_INITIAL_BACKOFF_MS);
+    this.maxBackoffMs = Math.max(this.initialBackoffMs, opts.maxBackoffMs ?? DEFAULT_MAX_BACKOFF_MS);
+    this.summaryIntervalMs = Math.max(1, opts.summaryIntervalMs ?? DEFAULT_SUMMARY_INTERVAL_MS);
   }
 
   private buildSecrets(extra: string[]): string[] {
@@ -163,8 +204,12 @@ export class WebhookNotifier {
     events: ReadonlyArray<WebhookEventKind>;
     secrets: string[];
   }): void {
+    const prevSlack = this.slackWebhookUrl;
+    const prevDiscord = this.discordWebhookUrl;
     this.slackWebhookUrl = opts.slackWebhookUrl?.trim() || undefined;
     this.discordWebhookUrl = opts.discordWebhookUrl?.trim() || undefined;
+    if (this.slackWebhookUrl !== prevSlack) this.backoff.delete("slack");
+    if (this.discordWebhookUrl !== prevDiscord) this.backoff.delete("discord");
     this.events = new Set(opts.events);
     this.secrets = this.buildSecrets(opts.secrets);
   }
@@ -189,6 +234,7 @@ export class WebhookNotifier {
   async sendTest(
     projectSlug?: string,
   ): Promise<{ ok: true; sent: Array<"slack" | "discord"> } | { ok: false; error: string }> {
+    this.backoff.clear();
     if (!this.enabled) {
       return { ok: false, error: "No Slack or Discord webhook URL configured." };
     }
@@ -236,13 +282,114 @@ export class WebhookNotifier {
     return { ok: true, sent };
   }
 
+  private recordFailure(
+    target: WebhookTarget,
+    url: string,
+    errorDetail: string,
+    fullMessage: string,
+  ): void {
+    const prev = this.backoff.get(target);
+    const sameTarget = prev !== undefined && prev.url === url;
+    const consecutiveFailures = (sameTarget ? prev.consecutiveFailures : 0) + 1;
+    const delayMs = Math.min(
+      this.maxBackoffMs,
+      this.initialBackoffMs * 2 ** (consecutiveFailures - 1),
+    );
+    const now = this.nowMs();
+    const delayLabel = formatBackoffDuration(delayMs);
+
+    if (!sameTarget) {
+      this.log(redactSecrets(`${fullMessage} (backing off for ${delayLabel})`, this.secrets));
+      this.backoff.set(target, {
+        url,
+        consecutiveFailures,
+        nextAttemptAtMs: now + delayMs,
+        suppressedCount: 0,
+        totalSuppressed: 0,
+        lastError: errorDetail,
+        lastLoggedAtMs: now,
+        probing: false,
+      });
+      return;
+    }
+
+    const errorChanged = prev.lastError !== errorDetail;
+    const dueForSummary = now - prev.lastLoggedAtMs >= this.summaryIntervalMs;
+    if (errorChanged || dueForSummary) {
+      const suppressedPart = prev.suppressedCount > 0 ? `, ${prev.suppressedCount} suppressed` : "";
+      this.log(
+        redactSecrets(
+          `${fullMessage} (${consecutiveFailures} consecutive failures${suppressedPart}; backing off for ${delayLabel})`,
+          this.secrets,
+        ),
+      );
+      this.backoff.set(target, {
+        url,
+        consecutiveFailures,
+        nextAttemptAtMs: now + delayMs,
+        suppressedCount: 0,
+        totalSuppressed: prev.totalSuppressed,
+        lastError: errorDetail,
+        lastLoggedAtMs: now,
+        probing: false,
+      });
+      return;
+    }
+
+    this.backoff.set(target, {
+      ...prev,
+      consecutiveFailures,
+      nextAttemptAtMs: now + delayMs,
+      probing: false,
+    });
+  }
+
+  private recordRecovery(target: WebhookTarget, url: string): void {
+    const prev = this.backoff.get(target);
+    if (prev === undefined) return;
+    this.backoff.delete(target);
+    if (prev.url !== url || prev.consecutiveFailures <= 0) return;
+    const suppressedPart =
+      prev.totalSuppressed > 0 ? ` (${prev.totalSuppressed} event(s) suppressed)` : "";
+    this.log(
+      redactSecrets(
+        `${target} webhook recovered after ${prev.consecutiveFailures} failure(s)${suppressedPart}`,
+        this.secrets,
+      ),
+    );
+  }
+
   private async postJson(
-    target: "slack" | "discord",
+    target: WebhookTarget,
     url: string,
     payload: Record<string, unknown>,
   ): Promise<void> {
+    let state = this.backoff.get(target);
+    if (state !== undefined && state.url !== url) {
+      this.backoff.delete(target);
+      state = undefined;
+    }
+    const now = this.nowMs();
+    if (state !== undefined && (state.probing || now < state.nextAttemptAtMs)) {
+      state.suppressedCount += 1;
+      state.totalSuppressed += 1;
+      if (now - state.lastLoggedAtMs >= this.summaryIntervalMs) {
+        this.log(
+          redactSecrets(
+            `${target} webhook still failing (${state.consecutiveFailures} consecutive failure(s), ${state.suppressedCount} event(s) suppressed; last: ${state.lastError})`,
+            this.secrets,
+          ),
+        );
+        state.suppressedCount = 0;
+        state.lastLoggedAtMs = now;
+      }
+      return;
+    }
+
+    if (state !== undefined) state.probing = true;
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+    let settled = false;
     try {
       const res = await this.fetchImpl(url, {
         method: "POST",
@@ -250,16 +397,25 @@ export class WebhookNotifier {
         body: JSON.stringify(payload),
         signal: controller.signal,
       });
-      if (!res.ok) {
-        this.log(
-          redactSecrets(`${target} webhook delivery failed (HTTP ${res.status})`, this.secrets),
+      if (res.ok) {
+        settled = true;
+        this.recordRecovery(target, url);
+      } else {
+        settled = true;
+        this.recordFailure(
+          target,
+          url,
+          `HTTP ${res.status}`,
+          `${target} webhook delivery failed (HTTP ${res.status})`,
         );
       }
     } catch (err) {
+      settled = true;
       const msg = err instanceof Error ? err.message : String(err);
-      this.log(redactSecrets(`${target} webhook delivery error: ${msg}`, this.secrets));
+      this.recordFailure(target, url, msg, `${target} webhook delivery error: ${msg}`);
     } finally {
       clearTimeout(timer);
+      if (!settled && state !== undefined) state.probing = false;
     }
   }
 }

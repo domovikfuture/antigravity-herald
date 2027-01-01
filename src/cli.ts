@@ -37,6 +37,7 @@ import { inspectProjectRepo } from "./project-onboard";
 import { startDemoServer } from "./demo";
 import { exportHeraldBackup, restoreHeraldBackup } from "./backup";
 import { runHeraldMcpServer } from "./mcp-server";
+import { assertGitRepository, checkGitRepository, runGit } from "./kanban/worktree";
 import { listManagedWorktrees, pruneEligibleWorktrees } from "./kanban/worktree-gc";
 import { formatTaskMarkdownReport, formatWaveMarkdownReport } from "./kanban/report";
 import { formatSearchHit, loadFactDocuments, SearchError, searchFacts, searchHub, type SearchHit } from "./search";
@@ -76,6 +77,7 @@ import { mutateConfig } from "./config-store";
 import { AgyAcpRunner, type AgentRunner } from "./acp/runner";
 import { HUB_SECRET_ENV_KEYS, resolveNode24BinDir } from "./acp/env";
 import { formatMcpVarStatus, mergeMcpServers } from "./acp/mcp";
+import { resolveProjectGroupScope } from "./acp/permissions";
 import { runAgyUsage } from "./acp/usage";
 import { redactSecrets, secretValuesOf } from "./redact";
 import { errorMessage } from "./util";
@@ -131,6 +133,7 @@ import {
   runDoctor,
   type DoctorOptions,
 } from "./doctor";
+import { analyzeRetro, formatRetroReport } from "./retro";
 import {
   defaultBilingualPromptForLanguage,
   detectTuiRecorder,
@@ -459,13 +462,14 @@ export function helpText(): string {
     "      soul.md, user.md, memory.md as commented templates) and copy the example skills into skills/.",
     "      --template seeds config.json from examples/<name>.config.json (your flags win) and",
     "      copies the example workflow files into workflows/.",
-    "  doctor [--json] [--fix]",
+    "  doctor [--json] [--fix] [--network]",
     "      Check Bun, Node >= 24, the agy CLI + live `agy acp` handshake, config.json,",
     "      .env/daemon.token permissions, Telegram getMe, hub.db integrity, configured models,",
     "      MCP servers, voice input, and the launchd service (the systemd user unit on Linux);",
     "      prints actionable fixes. --fix creates missing directories, tightens private file",
     "      permissions, migrates legacy force-push denyPatterns, and repairs stale macOS",
-    "      launchd plists / TCC launcher wrapping. Exit 1 when any check fails.",
+    "      launchd plists / TCC launcher wrapping. --network adds proxy env/local listener",
+    "      conflict checks and GitHub SSH / `gh auth status` diagnostics. Exit 1 when any check fails.",
     "  voice [status|setup|language] [--yes] [--language <auto|code>] [--prompt <text>] [--clear-prompt]",
     "      Check local STT/recorder status, install dependencies (`mlx-whisper` + `ffmpeg`),",
     "      or configure recognition language (`auto` for multilingual EN+RU or an ISO code like `en`/`ru`)",
@@ -517,9 +521,9 @@ export function helpText(): string {
     "  worktree list [--project <slug>] [--json]",
     "  worktree prune [--dry-run] [--all] [--force] [--delete-branches] [--project <slug>] [--json]",
     "      Inspect or safely prune completed/cancelled git worktrees under .worktrees/ (saves diff snapshot first).",
-    "  project add <slug> --path <p> [--name <n>] [--default-branch <b>] [--workflow-file <f>]",
+    "  project add <slug> --path <p> [--name <n>] [--default-branch <b>] [--workflow-file <f>] [--group <g>] [--discover-subrepos] [--json]",
     "  project onboard <slug> [--write] [--force] [--json]",
-    "  project list",
+    "  project list [--group <g>] [--json]",
     "  cron add --id <id> (--cron \"<expr>\" [--timezone <tz>] | --interval <N[s|m|h|d]>)",
     "               (--prompt \"<text>\" | --monitor-command \"<cmd>\" [--prompt \"<text>\"] | --script-command \"<cmd>\") [--deliver <mode>] [--paused] [--project <slug>]",
     "      Add a job to config.json atomically (validated first), then ask the running daemon to",
@@ -632,6 +636,11 @@ export function helpText(): string {
     "  stats [--days <1..90>] [--json]",
     "      Show operational analytics (tasks, PRs, judge first-pass rate, durations, daily budget,",
     "      per-project and per-model breakdown) directly from hub.db.",
+    "  retro [--days <1..90>] [--json]",
+    "      Self-audit operational retrospective over hub.db and optional daemon logs (default 7 days):",
+    "      task outcomes & longest durations, approval channel/wait friction & top escalation patterns",
+    "      with guardrail suggestions, plus provider/runtime health (quota, geo-block, auth, restarts,",
+    "      webhook bursts). Works offline with secrets redacted.",
     "  webhooks test [--json]",
     "      Send a test notification to configured Slack/Discord webhooks.",
     "  backup [output-path] [--stdout] [--json]",
@@ -1291,6 +1300,21 @@ async function cmdTask(
           }
         }
         const dependsOn = collectList(flags, "depends-on");
+        if (!isGeneral && project !== undefined) {
+          const repoPath = project.paths[0];
+          if (repoPath === undefined || repoPath.length === 0) {
+            io.stderr.write(
+              `error: project "${slug}" has no repository paths configured (or use "--project ${GENERAL_PROJECT_SLUG}")\n`,
+            );
+            return 1;
+          }
+          try {
+            await assertGitRepository(slug, repoPath);
+          } catch (err) {
+            io.stderr.write(`error: ${errorMessage(err)}\n`);
+            return 1;
+          }
+        }
         // The daemon may hold a write lock on hub.db: retry SQLITE_BUSY with backoff.
         const task = await withSqliteRetry(() =>
           createTask(db, {
@@ -1503,6 +1527,97 @@ async function cmdTask(
 // project commands
 // ---------------------------------------------------------------------------
 
+export interface DiscoveredSubrepo {
+  dirName: string;
+  slugSuffix: string;
+  repoPath: string;
+  defaultBranch: string;
+}
+
+/** Sanitizes a child directory name into a valid project-slug suffix. */
+export function sanitizeSubrepoSegment(dirName: string): string {
+  return dirName
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, "-")
+    .replace(/^[^a-z0-9]+/, "")
+    .replace(/[^a-z0-9]+$/, "");
+}
+
+/** Detects a git repository's real default branch (remote HEAD -> current branch -> local branches -> fallback). */
+export async function detectRepoDefaultBranch(repoPath: string, fallback = "main"): Promise<string> {
+  const remoteHead = await runGit(repoPath, ["symbolic-ref", "--short", "refs/remotes/origin/HEAD"]);
+  if (remoteHead.exitCode === 0) {
+    const trimmed = remoteHead.stdout.trim().replace(/^origin\//, "");
+    if (trimmed.length > 0) return trimmed;
+  }
+  const symHead = await runGit(repoPath, ["symbolic-ref", "--short", "HEAD"]);
+  if (symHead.exitCode === 0) {
+    const trimmed = symHead.stdout.trim();
+    if (trimmed.length > 0) return trimmed;
+  }
+  const refs = await runGit(repoPath, ["for-each-ref", "--format=%(refname:short)", "refs/heads/"]);
+  if (refs.exitCode === 0) {
+    const branches = refs.stdout
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter((line) => line.length > 0);
+    for (const preferred of ["main", "master", "develop"]) {
+      if (branches.includes(preferred)) return preferred;
+    }
+    if (branches.length === 1) return branches[0]!;
+  }
+  return fallback;
+}
+
+/** Scans immediate non-hidden child directories of `umbrellaDir` for valid git repositories. */
+export async function discoverChildGitRepos(umbrellaDir: string): Promise<DiscoveredSubrepo[]> {
+  let entries: Dirent[];
+  try {
+    entries = readdirSync(umbrellaDir, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  const sorted = [...entries].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+  const discovered: DiscoveredSubrepo[] = [];
+  for (const entry of sorted) {
+    if (entry.name.startsWith(".") || entry.name === "node_modules") continue;
+    const childPath = path.join(umbrellaDir, entry.name);
+    let isDir = entry.isDirectory();
+    if (!isDir && entry.isSymbolicLink()) {
+      try {
+        isDir = statSync(childPath).isDirectory();
+      } catch {
+        isDir = false;
+      }
+    }
+    if (!isDir) continue;
+    const check = await checkGitRepository(childPath);
+    if (!check.ok) continue;
+    const slugSuffix = sanitizeSubrepoSegment(entry.name);
+    if (slugSuffix.length === 0) continue;
+    const defaultBranch = await detectRepoDefaultBranch(childPath);
+    discovered.push({
+      dirName: entry.name,
+      slugSuffix,
+      repoPath: childPath,
+      defaultBranch,
+    });
+  }
+  return discovered;
+}
+
+function formatPlainTable(headers: ReadonlyArray<string>, rows: ReadonlyArray<ReadonlyArray<string>>): string {
+  const widths = headers.map((header, idx) =>
+    Math.max(header.length, ...rows.map((row) => (row[idx] ?? "").length)),
+  );
+  const renderRow = (cells: ReadonlyArray<string>): string =>
+    cells
+      .map((cell, idx) => (idx === cells.length - 1 ? cell : cell.padEnd(widths[idx]!)))
+      .join("  ");
+  return [renderRow(headers), ...rows.map(renderRow)].join("\n");
+}
+
 async function projectAdd(
   io: CliIO,
   flags: Record<string, string[]>,
@@ -1522,6 +1637,14 @@ async function projectAdd(
   const rawPath = flags.path?.[0];
   if (rawPath === undefined || rawPath.trim().length === 0) {
     io.stderr.write("error: --path <path> is required\n");
+    return 1;
+  }
+  const hasGroupFlag = flags.group !== undefined;
+  const rawGroup = flags.group?.[0]?.trim();
+  if (hasGroupFlag && (!rawGroup || !PROJECT_SLUG_PATTERN.test(rawGroup))) {
+    io.stderr.write(
+      `error: invalid project group "${rawGroup ?? ""}" (must match ${PROJECT_SLUG_PATTERN.source})\n`,
+    );
     return 1;
   }
   const expanded = expandHome(rawPath.trim(), io.env);
@@ -1557,16 +1680,121 @@ async function projectAdd(
   }
   const root = raw as Record<string, unknown>;
   const existingProjects = Array.isArray(root.projects) ? (root.projects as unknown[]) : [];
+  const existingSlugs = new Set<string>();
   for (const entry of existingProjects) {
     if (
       entry !== null &&
       typeof entry === "object" &&
       !Array.isArray(entry) &&
-      (entry as { slug?: unknown }).slug === slug
+      typeof (entry as { slug?: unknown }).slug === "string"
     ) {
-      io.stderr.write(`error: project "${slug}" already exists\n`);
+      existingSlugs.add((entry as { slug: string }).slug);
+    }
+  }
+
+  const discoverExplicit = flags["discover-subrepos"] !== undefined;
+  let discoveredSubrepos: DiscoveredSubrepo[] | null = null;
+  if (discoverExplicit) {
+    discoveredSubrepos = await discoverChildGitRepos(expanded);
+    if (discoveredSubrepos.length === 0) {
+      io.stderr.write(`error: no child git repositories found under ${expanded}\n`);
       return 1;
     }
+  } else {
+    const rootGitCheck = await checkGitRepository(expanded);
+    if (!rootGitCheck.ok) {
+      const children = await discoverChildGitRepos(expanded);
+      if (children.length > 0) {
+        discoveredSubrepos = children;
+      }
+    }
+  }
+
+  const workflowFile = flags["workflow-file"]?.[0]?.trim();
+  const expandedWorkflowFile =
+    workflowFile !== undefined && workflowFile.length > 0
+      ? expandHome(workflowFile, io.env)
+      : undefined;
+
+  if (discoveredSubrepos !== null) {
+    const groupName = rawGroup && rawGroup.length > 0 ? rawGroup : slug;
+    const overrideBranch = flags["default-branch"]?.[0]?.trim();
+    const addedEntries: Array<Record<string, unknown>> = [];
+    const addedSlugs = new Set<string>();
+    const skipped: Array<{ slug: string; path: string; defaultBranch: string; reason: string }> = [];
+
+    for (const repo of discoveredSubrepos) {
+      const childSlug = `${slug}-${repo.slugSuffix}`;
+      const branch = overrideBranch && overrideBranch.length > 0 ? overrideBranch : repo.defaultBranch;
+      if (!PROJECT_SLUG_PATTERN.test(childSlug)) {
+        skipped.push({ slug: childSlug, path: repo.repoPath, defaultBranch: branch, reason: "invalid slug" });
+        continue;
+      }
+      if (existingSlugs.has(childSlug) || addedSlugs.has(childSlug)) {
+        skipped.push({ slug: childSlug, path: repo.repoPath, defaultBranch: branch, reason: "already exists" });
+        continue;
+      }
+      const entry: Record<string, unknown> = {
+        slug: childSlug,
+        paths: [repo.repoPath],
+        defaultBranch: branch,
+        group: groupName,
+      };
+      if (expandedWorkflowFile !== undefined) entry.workflowFile = expandedWorkflowFile;
+      addedEntries.push(entry);
+      addedSlugs.add(childSlug);
+    }
+
+    if (addedEntries.length === 0) {
+      const detail = skipped.map((item) => item.slug).join(", ");
+      io.stderr.write(`error: all discovered sub-repositories already exist (${detail})\n`);
+      return 1;
+    }
+
+    root.projects = [...existingProjects, ...addedEntries];
+    const parsed = appConfigSchema.safeParse(root);
+    if (!parsed.success) {
+      io.stderr.write(`error: adding discovered projects for "${slug}" produced an invalid config\n`);
+      return 1;
+    }
+    writeFileSync(configPath, `${JSON.stringify(root, null, 2)}\n`);
+    const addedParsed = parsed.data.projects.filter((project) => addedSlugs.has(project.slug));
+
+    if (flags.json !== undefined) {
+      printJson(io.stdout, {
+        group: groupName,
+        umbrellaPath: expanded,
+        added: addedParsed,
+        skipped,
+      });
+    } else {
+      const header = `Discovered ${discoveredSubrepos.length} git repo(s) in ${expanded} (group: ${groupName}):`;
+      const hasSkipped = skipped.length > 0;
+      const tableHeaders = hasSkipped
+        ? ["SLUG", "GROUP", "BRANCH", "PATH", "STATUS"]
+        : ["SLUG", "GROUP", "BRANCH", "PATH"];
+      const tableRows: string[][] = [
+        ...addedParsed.map((project) =>
+          hasSkipped
+            ? [project.slug, project.group ?? groupName, project.defaultBranch, project.paths[0] ?? "", "added"]
+            : [project.slug, project.group ?? groupName, project.defaultBranch, project.paths[0] ?? ""],
+        ),
+        ...skipped.map((item) => [
+          item.slug,
+          groupName,
+          item.defaultBranch,
+          item.path,
+          `skipped (${item.reason})`,
+        ]),
+      ];
+      io.stdout.write(`${header}\n\n${formatPlainTable(tableHeaders, tableRows)}\n`);
+    }
+    return await notifyDaemonReload(io, home, parsed.data.wsPort, "/api/reload");
+  }
+
+  if (existingSlugs.has(slug)) {
+    io.stderr.write(`error: project "${slug}" already exists\n`);
+    return 1;
   }
 
   const newProject: Record<string, unknown> = {
@@ -1576,9 +1804,9 @@ async function projectAdd(
   };
   const name = flags.name?.[0]?.trim();
   if (name !== undefined && name.length > 0) newProject.name = name;
-  const workflowFile = flags["workflow-file"]?.[0]?.trim();
-  if (workflowFile !== undefined && workflowFile.length > 0) {
-    newProject.workflowFile = expandHome(workflowFile, io.env);
+  if (rawGroup !== undefined && rawGroup.length > 0) newProject.group = rawGroup;
+  if (expandedWorkflowFile !== undefined) {
+    newProject.workflowFile = expandedWorkflowFile;
   }
 
   // Merge into the RAW object so unknown keys survive, then re-validate.
@@ -2290,7 +2518,7 @@ async function cmdLogs(io: CliIO, flags: Record<string, string[]>, home: string)
   return 0;
 }
 
-/** `herald doctor [--json] [--fix]`: prints the health report; exit 1 when any check fails. */
+/** `herald doctor [--json] [--fix] [--network]`: prints the health report; exit 1 when any check fails. */
 async function cmdDoctor(io: CliIO, flags: Record<string, string[]>, home: string): Promise<number> {
   const fix = flags.fix !== undefined;
   const actions: string[] = [];
@@ -2379,6 +2607,7 @@ async function cmdDoctor(io: CliIO, flags: Record<string, string[]>, home: strin
     homeDir: home,
     env: io.env,
     ...(io.doctorDeps ?? {}),
+    ...(flags.network !== undefined ? { network: true } : {}),
   });
   if (flags.json !== undefined) {
     printJson(io.stdout, fix ? { ...result, fixed: true, actions } : result);
@@ -2575,7 +2804,31 @@ async function cmdProject(
   const sub = positionals[1];
   if (sub === "list") {
     const { config } = loadConfig(home);
-    printJson(io.stdout, config.projects);
+    const groupFilter = flags.group?.[0]?.trim();
+    const filtered =
+      groupFilter !== undefined && groupFilter.length > 0
+        ? config.projects.filter((project) => project.group === groupFilter)
+        : config.projects;
+    const wantJson = flags.json !== undefined || io.isTTY !== true;
+    if (wantJson) {
+      printJson(io.stdout, filtered);
+      return 0;
+    }
+    if (filtered.length === 0) {
+      io.stdout.write(
+        groupFilter
+          ? `No projects configured in group "${groupFilter}".\n`
+          : "No projects configured.\n",
+      );
+      return 0;
+    }
+    const rows = filtered.map((project) => [
+      project.slug,
+      project.group ?? "-",
+      project.defaultBranch,
+      project.paths.join(", "),
+    ]);
+    io.stdout.write(`${formatPlainTable(["SLUG", "GROUP", "BRANCH", "PATH"], rows)}\n`);
     return 0;
   }
   if (sub === "add") {
@@ -3834,11 +4087,13 @@ async function cmdPermissions(
     const effective = project
       ? mergeGuardrails(config.guardrails, project.guardrails)
       : config.guardrails;
+    const groupScope = project ? resolveProjectGroupScope(project, config.projects) : null;
     if (flags.json !== undefined) {
       printJson(io.stdout, {
         project: projectSlug ?? null,
         guardrails: effective,
         override: project?.guardrails ?? null,
+        ...(project?.group !== undefined ? { group: project.group, groupReadPaths: groupScope?.allowedReadPaths ?? [] } : {}),
       });
       return 0;
     }
@@ -3852,6 +4107,12 @@ async function cmdPermissions(
     io.stdout.write(
       `  allowedReadPaths: ${effective.allowedReadPaths.length > 0 ? effective.allowedReadPaths.join(", ") : "(none)"}\n`,
     );
+    if (project?.group !== undefined) {
+      const grpPaths = groupScope?.allowedReadPaths ?? [];
+      io.stdout.write(
+        `  groupReadPaths (${project.group}): ${grpPaths.length > 0 ? grpPaths.join(", ") : "(none)"}\n`,
+      );
+    }
     io.stdout.write(
       `  allowCommandPatterns: ${effective.allowCommandPatterns.length > 0 ? effective.allowCommandPatterns.join(", ") : "(none)"}\n`,
     );
@@ -5694,6 +5955,7 @@ export const VALUE_FLAGS: ReadonlySet<string> = new Set([
   "name",
   "default-branch",
   "workflow-file",
+  "group",
   "status",
   "scope",
   "bun",
@@ -5868,6 +6130,8 @@ export async function runCli(argv: string[], io: CliIO): Promise<number> {
         return await cmdUsage(io, home);
       case "stats":
         return cmdStats(io, flags, home);
+      case "retro":
+        return cmdRetro(io, flags, home);
       case "backup":
         return cmdBackup(io, flags, parsed.positionals, home);
       case "restore":
@@ -6028,6 +6292,53 @@ function cmdStats(
       );
     }
   }
+  return 0;
+}
+
+// ---------------------------------------------------------------------------
+// retro
+// ---------------------------------------------------------------------------
+
+function cmdRetro(
+  io: CliIO,
+  flags: Record<string, string[]>,
+  home: string,
+): number {
+  const rawDays = flags.days?.at(-1);
+  let days = 7;
+  if (rawDays !== undefined) {
+    if (!/^\d+$/.test(rawDays)) {
+      io.stderr.write(`error: invalid --days "${rawDays}" (expected integer 1..90)\n`);
+      return 1;
+    }
+    const parsedDays = Number.parseInt(rawDays, 10);
+    if (parsedDays < 1 || parsedDays > 90) {
+      io.stderr.write(`error: invalid --days "${rawDays}" (expected integer 1..90)\n`);
+      return 1;
+    }
+    days = parsedDays;
+  }
+
+  const nowFn =
+    io.now !== undefined
+      ? () => {
+          const raw = io.now!();
+          return raw > 1e11 ? Math.floor(raw / 1000) : Math.floor(raw);
+        }
+      : undefined;
+
+  const report = analyzeRetro({
+    homeDir: home,
+    days,
+    ...(nowFn !== undefined ? { now: nowFn } : {}),
+  });
+
+  if (flags.json !== undefined) {
+    printJson(io.stdout, report);
+    return 0;
+  }
+
+  io.stdout.write(formatRetroReport(report));
   return 0;
 }
 

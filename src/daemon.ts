@@ -7,12 +7,13 @@
 // Everything is injectable through `DaemonDeps` so the wiring can be
 // inspected without spawning processes; tests never start a daemon.
 
+import { createHash } from "node:crypto";
 import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { Bot } from "grammy";
 import type { Database } from "bun:sqlite";
 import { ConfigError, loadConfig, mergeGuardrails, type AppConfig, type PreventSleepMode } from "./config";
-import type { PermissionRuleSpec } from "./acp/permissions";
+import { resolveProjectGroupScope, type PermissionRuleSpec } from "./acp/permissions";
 import { WarmSupervisorPool } from "./acp/supervisor";
 import { mutateConfig } from "./config-store";
 import { openDatabase } from "./db";
@@ -21,6 +22,7 @@ import { countEnabledMcpServers, resolveMcpServersForRole } from "./acp/mcp";
 import { AgyAcpRunner, type AgentRunner } from "./acp/runner";
 import { fetchParsedUsage, type ParsedUsageSnapshot } from "./acp/usage";
 import { HubOrchestrator, type HubSource } from "./hub/orchestrator";
+import { CoordinatorWakeController } from "./hub/wake";
 import type { HubWorkflowText } from "./hub/prompt";
 import { TelegramChannel } from "./channels/telegram";
 import { DesktopNotifier } from "./channels/desktop-notify";
@@ -75,11 +77,24 @@ export interface DaemonDeps {
   CuratorScheduler: typeof CuratorScheduler;
   /** Curator tick in ms; default 60 000. */
   curatorTickMs?: number;
+  /** Warm AI supervisor pool; tests subclass it to observe reset() / close(). */
+  WarmSupervisorPool: typeof WarmSupervisorPool;
+  /** Trailing-edge debounce window (ms) for reloadConfig side-effects (supervisor reset + summary log); default 400. */
+  reloadDebounceMs?: number;
+  /** Optional test overrides for autonomous coordinator wake timings/limits. */
+  coordinatorWake?: {
+    coalesceMs?: number;
+    cooldownMs?: number;
+    maxConsecutiveWakes?: number;
+  };
   /** Database opener; tests wrap it to observe close(). */
   openDatabase: typeof openDatabase;
   /** Lifecycle event hooks (chat-ops spec §6); tests replace it to record `fire` calls. */
   createHookDispatcher: typeof createHookDispatcher;
 }
+
+/** Default trailing-edge debounce window for burst `reloadConfig()` side-effects and summary logs. */
+export const DEFAULT_RELOAD_DEBOUNCE_MS = 400;
 
 export const defaultDaemonDeps: DaemonDeps = {
   log: (message) => console.log(`${new Date().toISOString()} ${message}`),
@@ -91,6 +106,7 @@ export const defaultDaemonDeps: DaemonDeps = {
   HubOrchestrator,
   AgyAcpRunner,
   CuratorScheduler,
+  WarmSupervisorPool,
   openDatabase,
   createHookDispatcher,
 };
@@ -460,6 +476,28 @@ export function createReflectionHook(args: ReflectionHookArgs): ReflectionHook {
 // Small helpers
 // ---------------------------------------------------------------------------
 
+/** Deterministic JSON serialization (sorted object keys, undefined keys omitted) for config fingerprinting. */
+function stableStringify(value: unknown): string {
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => (item === undefined ? "null" : stableStringify(item))).join(",")}]`;
+  }
+  if (value !== null && typeof value === "object") {
+    const entries = Object.entries(value as Record<string, unknown>)
+      .filter(([, item]) => item !== undefined)
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+    return `{${entries.map(([key, item]) => `${JSON.stringify(key)}:${stableStringify(item)}`).join(",")}}`;
+  }
+  return JSON.stringify(value) ?? "null";
+}
+
+function fingerprintValue(value: unknown): string {
+  return createHash("sha256").update(stableStringify(value)).digest("hex");
+}
+
+function fingerprintConfigSnapshot(config: AppConfig, secrets: Record<string, string>): string {
+  return fingerprintValue({ config, secrets });
+}
+
 /** Loads every `workflows/*.md` (sorted by name) as `{ name, content }`. */
 function loadWorkflowTexts(workflowsDir: string): HubWorkflowText[] {
   let entries: string[];
@@ -642,10 +680,14 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
     warn: log,
   });
   log(`mcp: ${liveMcpCount} enabled server(s)`);
+  const allProjectPaths = (cfg: AppConfig): string[] =>
+    cfg.projects.flatMap((project) => project.paths);
   const runnerFactory = (): AgentRunner =>
     new deps.AgyAcpRunner({
       command: liveConfig.acp.command,
       guardrails: liveConfig.guardrails,
+      projectPaths: allProjectPaths(liveConfig),
+      hubHomeDir: homeDir,
       secretValues: liveSecretValues,
       cwd: homeDir,
       model: liveConfig.models.hub || undefined,
@@ -665,9 +707,13 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
   let orchestratorRef: {
     postSystemMessage?: (text: string, options?: { media?: boolean; excludeSource?: HubSource }) => unknown;
     publishMessage?: (message: StoredMessage, excludeSource?: HubSource) => void;
+    enqueueSystemTurn?: (prompt: string, options?: { reason?: string }) => { ok: boolean; queued?: number; reason?: string };
+    hasPendingSystemTurn?: boolean;
     updateConfig?: (nextConfig: AppConfig, nextMcpServers?: ReturnType<typeof resolveMcpServersForRole>) => void;
     updateSecrets?: (secrets: string[]) => void;
   } | null = null;
+  // Set when teardown begins so reloads and autonomous wakes do not fire during shutdown.
+  let shuttingDown = false;
   const persistGuardrailRule = (rule: PermissionRuleSpec, projectSlug?: string): void => {
     try {
       persistGuardrailRuleToConfig(homeDir, rule, projectSlug);
@@ -711,7 +757,7 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
     });
   };
   const shouldPrewarmUsage = deps.startWsServer === startWsServer;
-  const supervisorPool = new WarmSupervisorPool({
+  const supervisorPool = new deps.WarmSupervisorPool({
     cwd: homeDir,
     getSecrets: () => liveSecretValues,
     onLog: log,
@@ -804,6 +850,9 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
         return { kind: "failed", reason };
       }
       const projectGuardrails = isGeneralTask ? cfg.guardrails : mergeGuardrails(cfg.guardrails, project.guardrails);
+      const groupScope = isGeneralTask
+        ? { siblingPaths: [], umbrellaParent: null, allowedReadPaths: [] }
+        : resolveProjectGroupScope(project, cfg.projects);
       const workerMcpServers = isGeneralTask
         ? liveHubMcpServers
         : resolveMcpServersForRole({
@@ -844,6 +893,9 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
         secretValues: secVals,
         cwd: task.workspacePath ?? homeDir,
         workspaceRoot: task.workspacePath ?? undefined,
+        projectPaths: allProjectPaths(cfg),
+        groupReadPaths: groupScope.allowedReadPaths,
+        hubHomeDir: homeDir,
         sandbox: workerSandbox,
         model: workerModel,
         name: "worker",
@@ -857,6 +909,8 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
         secretValues: secVals,
         cwd: task.workspacePath ?? homeDir,
         workspaceRoot: task.workspacePath ?? undefined,
+        groupReadPaths: groupScope.allowedReadPaths,
+        hubHomeDir: homeDir,
         model: cfg.models.judge || undefined,
         name: "judge",
         env: withRoleMarkers(buildSafeAcpEnv(), { role: "judge", project: null }),
@@ -880,6 +934,7 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
             fallbackModels: cfg.models.workerFallback,
             notify: (text, _taskId, message, options) => postNotice(text, message, options?.excludeSource),
             onActivity: (activity) => dispatcher.recordActivity(activity),
+            onLog: log,
             onPersistRule: persistGuardrailRule,
             supervisor: (t, req, signal) => {
               const curCfg = liveConfig;
@@ -904,6 +959,7 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
                   taskTitle: t.title,
                   taskBody: t.body,
                   projectSlug: t.projectSlug,
+                  sessionId: req.sessionId,
                   toolTitle: req.title,
                   toolKind: req.kind,
                   reason: req.reason,
@@ -917,6 +973,7 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
         );
       } finally {
         activeWorkerRunners.delete(task.id);
+        supervisorPool.clearTask(task.id);
         await Promise.allSettled([workerRunner.close(), judgeRunner.close()]);
       }
     },
@@ -967,6 +1024,21 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
   });
 
   const announcedWaves = new Set<string>();
+  const coordinatorWake = new CoordinatorWakeController({
+    getWakeOn: () => liveConfig.hub.wakeOn,
+    getSecrets: () => liveSecretValues,
+    enqueueTurn: (prompt, opts) => {
+      if (shuttingDown) return { ok: false, reason: "shutting_down" };
+      if (typeof orchestratorRef?.enqueueSystemTurn !== "function") {
+        return { ok: false, reason: "unsupported" };
+      }
+      return orchestratorRef.enqueueSystemTurn(prompt, opts);
+    },
+    isHubBusyWithSystemWake: () => orchestratorRef?.hasPendingSystemTurn === true,
+    onSuppressed: (msg) => postNotice(`⚠ ${msg}`),
+    log,
+    ...(deps.coordinatorWake ?? {}),
+  });
   const desktopNotifier = new DesktopNotifier({
     isEnabled: () => liveConfig.notifications.desktop && process.env.HERALD_DISABLE_DESKTOP_NOTIFY !== "1",
   });
@@ -1003,11 +1075,16 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
       syncActiveTasksSleep();
       fire("task_started", buildTaskStartedPayload(event.task));
       postNotice(`▶ Task ${event.task.id} started (${event.task.projectSlug}): ${event.task.title}`);
+      telegram?.onTaskStarted?.(event.task);
     } else if (event.type === "task_finished") {
       syncActiveTasksSleep();
       fire("task_finished", buildTaskFinishedPayload(event.task, event.outcome));
+      const outcomeKind =
+        event.outcome && !Array.isArray(event.outcome) && typeof (event.outcome as { kind?: unknown }).kind === "string"
+          ? (event.outcome as { kind: string }).kind
+          : undefined;
       if (event.outcome && !Array.isArray(event.outcome)) {
-        const outcome = event.outcome as { kind?: string };
+        const outcome = event.outcome as { kind?: string; reason?: string };
         if (outcome.kind === "done") {
           void desktopNotifier.notify(
             `done:${event.task.id}`,
@@ -1037,6 +1114,16 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
             taskId: event.task.id,
             branchName: event.task.branchName,
           });
+          if (!shuttingDown && event.task.status === "failed") {
+            coordinatorWake.notify({
+              kind: "task_failed",
+              taskId: event.task.id,
+              projectSlug: event.task.projectSlug,
+              title: event.task.title,
+              errorText: event.task.errorText ?? outcome.reason ?? null,
+              waveId: event.task.waveId,
+            });
+          }
         } else if (outcome.kind === "blocked") {
           const question = event.task.resultSummary;
           void desktopNotifier.notify(
@@ -1069,13 +1156,41 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
               { excludeSource: "telegram" },
             );
           }
+          if (!shuttingDown && event.task.status === "blocked") {
+            coordinatorWake.notify({
+              kind: "task_blocked",
+              taskId: event.task.id,
+              projectSlug: event.task.projectSlug,
+              title: event.task.title,
+              question,
+              waveId: event.task.waveId,
+            });
+          }
+        } else if (
+          outcome.kind === "stopped" &&
+          outcome.reason === "blocked" &&
+          event.task.status === "blocked" &&
+          !shuttingDown
+        ) {
+          // Worker called `herald task block` during its turn.
+          coordinatorWake.notify({
+            kind: "task_blocked",
+            taskId: event.task.id,
+            projectSlug: event.task.projectSlug,
+            title: event.task.title,
+            question: event.task.resultSummary,
+            waveId: event.task.waveId,
+          });
         }
       }
       // Fire-and-forget: returns immediately, the listener never blocks.
+      let waveJustFinished = false;
       if (event.task.waveId && !announcedWaves.has(event.task.waveId)) {
         const waveSummary = getWaveSummary(db, event.task.waveId);
         if (waveSummary.finished) {
+          waveJustFinished = true;
           announcedWaves.add(event.task.waveId);
+          telegram?.onWaveFinished?.(waveSummary);
           const msg = `🏁 Wave ${waveSummary.waveId} finished: ${waveSummary.counts.done} done, ${waveSummary.counts.failed} failed, ${waveSummary.counts.cancelled} cancelled`;
           postNotice(msg);
           void desktopNotifier.notify(`wave:${waveSummary.waveId}`, `Herald · Wave ${waveSummary.waveId}`, msg);
@@ -1084,7 +1199,22 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
             title: `Wave ${waveSummary.waveId} finished`,
             body: msg,
           });
+          if (!shuttingDown && event.task.status !== "cancelled") {
+            coordinatorWake.notify({
+              kind: "wave_finished",
+              waveId: waveSummary.waveId,
+              counts: {
+                done: waveSummary.counts.done,
+                failed: waveSummary.counts.failed,
+                cancelled: waveSummary.counts.cancelled,
+                total: waveSummary.total,
+              },
+            });
+          }
         }
+      }
+      if (!waveJustFinished) {
+        telegram?.onTaskFinished?.(event.task, outcomeKind);
       }
       reflectionHook.onTaskFinished(event.task, event.outcome);
     }
@@ -1101,9 +1231,56 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
   // CLI, `CronControl` from `/loop`). A hub that started with zero jobs has no
   // scheduler yet — the first added job creates one, still without a restart.
   let scheduler: CronScheduler | null = null;
-  // Set when teardown begins: a reload that lands during shutdown must not
-  // create + start a scheduler that nothing would stop afterwards.
-  let shuttingDown = false;
+  const reloadDebounceMs = Math.max(0, deps.reloadDebounceMs ?? DEFAULT_RELOAD_DEBOUNCE_MS);
+  let appliedConfigFingerprint = fingerprintConfigSnapshot(liveConfig, liveSecrets);
+  let flushedConfigFingerprint = appliedConfigFingerprint;
+  let appliedCronFingerprint: string | null =
+    liveConfig.cronJobs.length === 0 ? fingerprintValue(liveConfig.cronJobs) : null;
+  let reloadSideEffectsTimer: ReturnType<typeof setTimeout> | null = null;
+  let pendingReloadCount = 0;
+  let lastAppliedCronCount = liveConfig.cronJobs.length;
+  const clearReloadSideEffectsTimer = (): void => {
+    if (reloadSideEffectsTimer !== null) {
+      clearTimeout(reloadSideEffectsTimer);
+      reloadSideEffectsTimer = null;
+    }
+    pendingReloadCount = 0;
+  };
+  const scheduleReloadSideEffects = (): void => {
+    if (reloadSideEffectsTimer !== null) {
+      clearTimeout(reloadSideEffectsTimer);
+      reloadSideEffectsTimer = null;
+    }
+    if (shuttingDown) {
+      pendingReloadCount = 0;
+      return;
+    }
+    if (appliedConfigFingerprint === flushedConfigFingerprint) {
+      pendingReloadCount = 0;
+      return;
+    }
+    pendingReloadCount += 1;
+    reloadSideEffectsTimer = setTimeout(() => {
+      reloadSideEffectsTimer = null;
+      if (shuttingDown) {
+        pendingReloadCount = 0;
+        return;
+      }
+      if (appliedConfigFingerprint === flushedConfigFingerprint) {
+        pendingReloadCount = 0;
+        return;
+      }
+      const coalesced = pendingReloadCount;
+      pendingReloadCount = 0;
+      flushedConfigFingerprint = appliedConfigFingerprint;
+      void supervisorPool.reset();
+      const suffix = coalesced > 1 ? ` (coalesced ${coalesced} reloads)` : "";
+      log(
+        `config reloaded: projects=${liveConfig.projects.length} mcp=${liveMcpCount} cron=${lastAppliedCronCount}${suffix}`,
+      );
+    }, reloadDebounceMs);
+    reloadSideEffectsTimer.unref?.();
+  };
   const buildSchedulerDeps = (
     overrideConfig?: AppConfig,
     overrideSecrets?: string[],
@@ -1133,14 +1310,19 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
     if (shuttingDown) return { ok: false, error: "daemon is shutting down" };
     if (scheduler !== null) {
       try {
-        return { ok: true, count: jobs.length, ...scheduler.updateJobs(jobs) };
+        const result: CronReloadResult = { ok: true, count: jobs.length, ...scheduler.updateJobs(jobs) };
+        appliedCronFingerprint = fingerprintValue(jobs);
+        return result;
       } catch (err) {
         // An invalid list (hand edit) changes nothing in the live scheduler.
         if (err instanceof CronConfigError) return { ok: false, error: errorMessage(err) };
         throw err;
       }
     }
-    if (jobs.length === 0) return { ok: true, count: 0, added: [], removed: [], updated: [] };
+    if (jobs.length === 0) {
+      appliedCronFingerprint = fingerprintValue(jobs);
+      return { ok: true, count: 0, added: [], removed: [], updated: [] };
+    }
     let nextScheduler: CronScheduler | null = null;
     try {
       nextScheduler = new deps.CronScheduler({
@@ -1149,6 +1331,7 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
       });
       nextScheduler.start();
       scheduler = nextScheduler;
+      appliedCronFingerprint = fingerprintValue(jobs);
       return { ok: true, count: jobs.length, added: jobs.map((job) => job.id), removed: [], updated: [] };
     } catch (err) {
       if (nextScheduler !== null) {
@@ -1172,6 +1355,10 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
   /**
    * Unified hot reload (`POST /api/reload`): validates the new config, project
    * list, MCP resolution, and cron jobs BEFORE mutating any live state.
+   *
+   * Live state updates synchronously so callers see new projects/settings at
+   * once; expensive side-effects (`supervisorPool.reset()`) and the summary log
+   * are coalesced across bursts via a trailing-edge debounce window.
    */
   const reloadConfig = (): ConfigReloadResult => {
     if (shuttingDown) return { ok: false, error: "daemon is shutting down" };
@@ -1184,6 +1371,21 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
     if (next.config.projects.length === 0) {
       return { ok: false, error: "at least one project is required" };
     }
+    const nextConfigFingerprint = fingerprintConfigSnapshot(next.config, next.secrets);
+    const nextCronFingerprint = fingerprintValue(next.config.cronJobs);
+    const cronUnchanged =
+      appliedCronFingerprint !== null &&
+      nextCronFingerprint === appliedCronFingerprint &&
+      (next.config.cronJobs.length === 0 || scheduler !== null);
+    if (nextConfigFingerprint === appliedConfigFingerprint && cronUnchanged) {
+      return {
+        ok: true,
+        reloaded: ["models", "projects", "mcp", "cron", "secrets"],
+        mcpCount: liveMcpCount,
+        projectCount: liveConfig.projects.length,
+        cron: { ok: true, count: next.config.cronJobs.length, added: [], removed: [], updated: [] },
+      };
+    }
     const nextSecretValues = secretValuesOf(next.secrets);
     const combinedSecrets = [...new Set([...liveSecretValues, ...nextSecretValues])];
     const nextMcpCount = countEnabledMcpServers(next.config);
@@ -1193,7 +1395,9 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
       role: "hub",
       warn: (msg) => deps.log(redactSecrets(msg, combinedSecrets)),
     });
-    const cronResult = applyCronJobs(next.config.cronJobs, next.config, nextSecretValues);
+    const cronResult: CronReloadResult = cronUnchanged
+      ? { ok: true, count: next.config.cronJobs.length, added: [], removed: [], updated: [] }
+      : applyCronJobs(next.config.cronJobs, next.config, nextSecretValues);
     if (!cronResult.ok) {
       return { ok: false, error: cronResult.error };
     }
@@ -1202,6 +1406,8 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
     liveSecretValues = nextSecretValues;
     liveHubMcpServers = nextHubMcpServers;
     liveMcpCount = nextMcpCount;
+    appliedConfigFingerprint = nextConfigFingerprint;
+    lastAppliedCronCount = cronResult.count;
     orchestratorRef?.updateSecrets?.(liveSecretValues);
     orchestratorRef?.updateConfig?.(liveConfig, liveHubMcpServers);
     telegram?.updateSecrets(liveSecretValues);
@@ -1216,21 +1422,24 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
     });
     dispatcher.updateSecrets?.(liveSecretValues);
     dispatcher.updateConfig?.(liveConfig);
+    const nextProjectPaths = allProjectPaths(liveConfig);
     for (const entry of activeWorkerRunners.values()) {
       const project =
         liveConfig.projects.find((candidate) => candidate.slug === entry.projectSlug);
       const nextProjectGuardrails = project
         ? mergeGuardrails(liveConfig.guardrails, project.guardrails)
         : liveConfig.guardrails;
+      const nextGroupScope = project
+        ? resolveProjectGroupScope(project, liveConfig.projects)
+        : { siblingPaths: [], umbrellaParent: null, allowedReadPaths: [] };
       entry.runner.updateGuardrails?.(nextProjectGuardrails);
+      entry.runner.updateProjectPaths?.(nextProjectPaths);
+      entry.runner.updateGroupReadPaths?.(nextGroupScope.allowedReadPaths);
     }
-    void supervisorPool.reset();
     scheduler?.updateSecrets?.(liveSecretValues);
     scheduler?.updateConfig?.(liveConfig);
     sleepInhibitor.setMode(liveConfig.runtime.preventSleep);
-    log(
-      `config reloaded: projects=${liveConfig.projects.length} mcp=${liveMcpCount} cron=${cronResult.count}`,
-    );
+    scheduleReloadSideEffects();
     return {
       ok: true,
       reloaded: ["models", "projects", "mcp", "cron", "secrets"],
@@ -1282,6 +1491,7 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
     // start; truncation warnings go to the daemon log.
     loadMemoryFiles: () => loadMemoryFiles(homeDir, liveConfig),
     log,
+    onHumanInput: () => coordinatorWake.onHumanInput(),
     onPersistRule: (rule) => persistGuardrailRule(rule),
     setHubModel: (modelId: string) => {
       try {
@@ -1294,6 +1504,10 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
           root.models = models;
         });
         liveConfig = next;
+        appliedConfigFingerprint = fingerprintConfigSnapshot(liveConfig, liveSecrets);
+        if (reloadSideEffectsTimer === null) {
+          flushedConfigFingerprint = appliedConfigFingerprint;
+        }
         orchestratorRef?.updateConfig?.(liveConfig, liveHubMcpServers);
         return { ok: true };
       } catch (err) {
@@ -1312,6 +1526,10 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
           root.runtime = runtime;
         });
         liveConfig = next;
+        appliedConfigFingerprint = fingerprintConfigSnapshot(liveConfig, liveSecrets);
+        if (reloadSideEffectsTimer === null) {
+          flushedConfigFingerprint = appliedConfigFingerprint;
+        }
         sleepInhibitor.setMode(mode);
         orchestratorRef?.updateConfig?.(liveConfig, liveHubMcpServers);
         const st = sleepInhibitor.getStatus();
@@ -1380,6 +1598,9 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
   } catch (err) {
     // Same teardown as the regular path: a `daemon_started` hook may already
     // be running (it fires before this step) and must not outlive a failed start.
+    shuttingDown = true;
+    coordinatorWake.stop();
+    clearReloadSideEffectsTimer();
     hooks.abort();
     try {
       await dispatcher.stop();
@@ -1413,7 +1634,9 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
   };
   const teardown = async (): Promise<void> => {
     shuttingDown = true;
+    coordinatorWake.stop();
     clearGcTimers();
+    clearReloadSideEffectsTimer();
     unsubscribeSleep();
     sleepInhibitor.stop();
     const steps: Array<() => Promise<void> | undefined> = [
@@ -1546,6 +1769,27 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
       });
     }
 
+    const getTaskDiff = async (task: TaskRecord): Promise<TaskDiffSnapshot> => {
+      const project =
+        liveConfig.projects.find((candidate) => candidate.slug === task.projectSlug) ??
+        liveConfig.projects[0];
+      const defaultBranch = project?.defaultBranch ?? "main";
+      if (!task.workspacePath) {
+        return {
+          available: false,
+          reason: "no_workspace",
+          branch: null,
+          baseBranch: defaultBranch,
+          diff: "",
+          truncated: false,
+          commits: [],
+          dirtyFiles: [],
+        };
+      }
+      const snap = await getTaskDiffSnapshot(task.workspacePath, defaultBranch, 120_000, liveSecretValues);
+      return snap;
+    };
+
     ws = await deps.startWsServer({
       port: liveConfig.wsPort,
       token: daemonToken,
@@ -1597,26 +1841,7 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
       getTaskActivity: (id) => dispatcher.getTaskActivity(id),
       getActiveTaskSummary: (id) => dispatcher.getActiveTaskSummary(id),
       abortTask: (id) => dispatcher.abortTask(id),
-      getTaskDiff: async (task): Promise<TaskDiffSnapshot> => {
-        const project =
-          liveConfig.projects.find((candidate) => candidate.slug === task.projectSlug) ??
-          liveConfig.projects[0];
-        const defaultBranch = project?.defaultBranch ?? "main";
-        if (!task.workspacePath) {
-          return {
-            available: false,
-            reason: "no_workspace",
-            branch: null,
-            baseBranch: defaultBranch,
-            diff: "",
-            truncated: false,
-            commits: [],
-            dirtyFiles: [],
-          };
-        }
-        const snap = await getTaskDiffSnapshot(task.workspacePath, defaultBranch, 120_000, liveSecretValues);
-        return snap;
-      },
+      getTaskDiff,
     });
 
     if (shouldPrewarmUsage) {
@@ -1640,6 +1865,7 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
           language: liveConfig.telegram.language,
           inboxDir: join(homeDir, "inbox"),
           wakeDispatcher: () => dispatcher.wake(),
+          getTaskDiff,
           transcribeVoice: (filePath) =>
             transcribeAudioFile(filePath, {
               voice: liveConfig.voice,
@@ -1648,6 +1874,9 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
             }),
         });
         await telegram.start();
+        for (const activeTask of listTasks(db, { status: "in_progress" })) {
+          telegram.onTaskStarted?.(activeTask);
+        }
       } catch (err) {
         telegram = null;
         log(`telegram failed to start (continuing without it): ${errorMessage(err)}`);
@@ -1663,6 +1892,7 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
       try {
         scheduler = new deps.CronScheduler(buildSchedulerDeps());
         scheduler.start();
+        appliedCronFingerprint = fingerprintValue(liveConfig.cronJobs);
       } catch (err) {
         if (err instanceof CronConfigError) {
           log(`cron disabled: ${errorMessage(err)}`);

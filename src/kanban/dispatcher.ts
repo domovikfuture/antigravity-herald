@@ -43,7 +43,15 @@ export type DispatcherEvent =
   | { type: "task_started"; task: TaskRecord }
   | { type: "task_finished"; task: TaskRecord; outcome: PipelineOutcome | void }
   | { type: "task_activity"; activity: TaskActivityEvent }
-  | { type: "approval_needed"; approval: ApprovalPending };
+  | { type: "approval_needed"; approval: ApprovalPending }
+  | {
+      type: "approval_resolved";
+      approvalId: string;
+      allowed: boolean;
+      resolvedBy: string;
+      scope: ApprovalScope;
+      taskId: string | null;
+    };
 
 interface Inflight {
   controller: AbortController;
@@ -94,6 +102,17 @@ export class KanbanDispatcher {
     this.pollIntervalMs = deps.pollIntervalMs ?? 1000;
     this.approvals = new ApprovalBroker(deps.db, this.secrets, deps.now);
     this.approvals.onPendingChange = (list) => this.handlePendingChange(list);
+    this.approvals.addResolvedListener((event) => {
+      this.emittedApprovals.delete(event.approvalId);
+      this.emit({
+        type: "approval_resolved",
+        approvalId: event.approvalId,
+        allowed: event.decision === "allow",
+        resolvedBy: event.source,
+        scope: event.scope ?? "once",
+        taskId: event.taskId,
+      });
+    });
   }
 
   /** Updates the live secret values used by the dispatcher and its approval broker. */
@@ -131,7 +150,7 @@ export class KanbanDispatcher {
         `Recovered ${recovered.length} task(s) after daemon restart`,
         this.secrets,
       );
-      const message = appendMessage(this.deps.db, { taskId: null, role: "assistant", source: "system", content }, now);
+      const message = appendMessage(this.deps.db, { taskId: null, role: "system", source: "system", content }, now);
       this.emit({ type: "recovered", tasks: recovered, message });
     }
     if (!this.running) {
@@ -245,10 +264,16 @@ export class KanbanDispatcher {
     return this.approvals.resolve(approvalId, allow, source, scope);
   }
 
-  /** Returns in-memory approval metadata (`reason`, `suggestedRule`) if still pending. */
+  /** Returns in-memory approval metadata (`reason`, `supervisorReason`, `suggestedRule`) if still pending. */
   getPendingApprovalMeta(
     approvalId: string,
-  ): { reason?: string; suggestedRule?: PermissionRuleSpec | null; title?: string; kind?: "tool" | "question" } | null {
+  ): {
+    reason?: string;
+    supervisorReason?: string;
+    suggestedRule?: PermissionRuleSpec | null;
+    title?: string;
+    kind?: "tool" | "question";
+  } | null {
     return this.approvals.getPendingMeta(approvalId);
   }
 

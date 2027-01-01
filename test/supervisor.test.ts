@@ -4,9 +4,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AcpPermissionRequest, AgentRunner, PromptBlock, SendPromptOptions, StartSessionOptions } from "../src/acp/runner";
 import {
+  buildSupervisorCacheKey,
   buildSupervisorPrompt,
   evaluateWithSupervisor,
   parseSupervisorVerdict,
+  SupervisorApprovalCache,
   WarmSupervisorPool,
   type SupervisorRequestInput,
   type SupervisorVerdict,
@@ -841,6 +843,150 @@ describe("runTaskPipeline auto mode with AI supervisor", () => {
     expect(prompt.split("[UNTRUSTED_END_REMOVED]").length - 1).toBe(5);
     expect(prompt).toContain("[REDACTED]");
   });
+
+  test("escalated approval carries supervisorReason, reuses task-scoped session rule across repeated SSH commands, blocks always-persist for sessionOnly rules, and clears rules on task end", async () => {
+    const { evaluatePermissionRequest, suggestRuleForRequest } = await import("../src/acp/permissions");
+    const repo = initTempRepo();
+    const db = openDatabase(":memory:");
+    try {
+      const config = appConfigSchema.parse({
+        projects: [{ slug: "demo", paths: [repo], defaultBranch: "main" }],
+        guardrails: { mode: "auto" },
+        execution: { mode: "single-pass" },
+      });
+      const task = createTask(db, {
+        title: "Inspect prod host",
+        body: "Check containers via SSH",
+        projectSlug: "demo",
+        workflow: "single-pass",
+      });
+      const approvals = new ApprovalBroker(db, []);
+      const capturedPendings: Array<{ supervisorReason?: string; suggestedRule?: unknown; meta?: unknown }> = [];
+      let promptCount = 0;
+
+      approvals.onPendingChange = (list) => {
+        const first = list[0];
+        if (!first) return;
+        promptCount += 1;
+        capturedPendings.push({
+          supervisorReason: first.supervisorReason,
+          suggestedRule: first.suggestedRule,
+          meta: approvals.getPendingMeta(first.approvalId),
+        });
+        // Even if someone tries scope "always" on a sessionOnly rule, onPersistRule must NOT fire.
+        approvals.resolve(first.approvalId, true, "telegram", promptCount === 1 ? "session" : "always");
+      };
+
+      const sessionRules: import("../src/acp/permissions").PermissionRuleSpec[] = [];
+      let clearedCount = 0;
+      const persistedRules: import("../src/acp/permissions").PermissionRuleSpec[] = [];
+
+      const workerRunner: AgentRunner = {
+        startSession: async () => ({
+          sessionId: "s-ssh",
+          agentCapabilities: {},
+          loadSessionSupported: false,
+          systemPromptAppendSupported: false,
+        }),
+        loadSession: async (id) => ({
+          sessionId: id,
+          agentCapabilities: {},
+          loadSessionSupported: false,
+          systemPromptAppendSupported: false,
+        }),
+        addSessionRule: (rule) => {
+          sessionRules.push(rule);
+        },
+        clearSessionRules: () => {
+          clearedCount += 1;
+          sessionRules.length = 0;
+        },
+        sendPrompt: async (sessionId, _prompt, opts) => {
+          const runShell = async (cmd: string) => {
+            const input = {
+              toolCallId: `tc-${Math.random().toString(16).slice(2)}`,
+              toolName: "run_shell_command",
+              toolKind: "execute",
+              title: cmd,
+              rawInput: { command: cmd },
+            };
+            const evalRes = evaluatePermissionRequest(input, config.guardrails, {
+              workspaceRoot: repo,
+              sessionRules,
+            });
+            if (evalRes.decision === "allow") return "allow";
+            const suggestedRule = suggestRuleForRequest(input, evalRes, { workspaceRoot: repo });
+            return await opts!.onPermissionRequest!({
+              sessionId,
+              requestId: "r-1",
+              toolCallId: input.toolCallId,
+              kind: "tool",
+              title: input.title,
+              preview: cmd,
+              options: [
+                { optionId: "allow", name: "Allow", kind: "allow_once" },
+                { optionId: "deny", name: "Deny", kind: "reject_once" },
+              ],
+              reason: evalRes.reason,
+              suggestedRule,
+              supervisorEligible: true,
+              signal: new AbortController().signal,
+            });
+          };
+
+          // First SSH command escalates via AI supervisor and asks human once.
+          const d1 = await runShell('ssh root@192.0.2.10 "docker ps"');
+          expect(d1).toBe("allow");
+          // Second wrapped SSH command to the SAME host is auto-allowed by the task rule without prompting!
+          const d2 = await runShell(
+            'export FOO=1\nSSH=(ssh -i ~/.ssh/id_ed25519 root@192.0.2.10)\n"${SSH[@]}" "docker logs api --tail 50"',
+          );
+          expect(d2).toBe("allow");
+          return { sessionId, stopReason: "end_turn", text: "checked prod containers", cancelled: false };
+        },
+        cancel: async () => {},
+        closeSession: async () => {},
+        close: async () => {},
+      };
+
+      const outcome = await runTaskPipeline(
+        {
+          db,
+          config,
+          secrets: [],
+          runner: workerRunner,
+          approvals,
+          project: config.projects[0]!,
+          onPersistRule: (rule) => {
+            persistedRules.push(rule);
+          },
+          supervisor: async (): Promise<SupervisorVerdict> => ({
+            decision: "escalate",
+            reason: "Connects to production server 192.0.2.10 via SSH",
+          }),
+        },
+        task,
+      );
+
+      expect(outcome.kind).toBe("done");
+      expect(promptCount).toBe(1);
+      expect(capturedPendings).toHaveLength(1);
+      expect(capturedPendings[0]!.supervisorReason).toBe("Connects to production server 192.0.2.10 via SSH");
+      expect((capturedPendings[0]!.meta as { supervisorReason?: string }).supervisorReason).toBe(
+        "Connects to production server 192.0.2.10 via SSH",
+      );
+      expect(capturedPendings[0]!.suggestedRule).toMatchObject({
+        kind: "command_prefix",
+        label: "ssh root@192.0.2.10",
+        sessionOnly: true,
+      });
+      expect(persistedRules).toHaveLength(0);
+      expect(clearedCount).toBeGreaterThanOrEqual(1);
+      expect(sessionRules).toHaveLength(0);
+    } finally {
+      db.close();
+    }
+  });
 });
 
 describe("WarmSupervisorPool (v0.6.0)", () => {
@@ -918,5 +1064,167 @@ describe("WarmSupervisorPool (v0.6.0)", () => {
       await pool.close();
     }
     expect(closed).toBe(3);
+  });
+
+  test("per-session approval cache reuses identical safe allow verdicts, never caches escalate/deny, and clears on reset/new session/model change", async () => {
+    let promptCalls = 0;
+    let nextResponse = '{"decision":"ALLOW","reason":"Safe local doc read"}';
+    let sessionSeq = 0;
+
+    const pool = new WarmSupervisorPool({
+      cwd: "/tmp",
+      getSecrets: () => [],
+      maxCacheEntriesPerSession: 2,
+      maxCachedSessions: 2,
+      createRunner: () => ({
+        startSession: async () => ({
+          sessionId: `sup_${++sessionSeq}`,
+          agentCapabilities: {},
+          loadSessionSupported: false,
+          systemPromptAppendSupported: false,
+        }),
+        loadSession: async (sessionId: string) => ({
+          sessionId,
+          agentCapabilities: {},
+          loadSessionSupported: false,
+          systemPromptAppendSupported: false,
+        }),
+        sendPrompt: async (sessionId: string) => {
+          promptCalls += 1;
+          return { sessionId, stopReason: "end_turn", text: nextResponse, cancelled: false };
+        },
+        cancel: async () => {},
+        closeSession: async () => {},
+        close: async () => {},
+      }),
+    });
+
+    try {
+      const reqA = makeRequest({
+        sessionId: "worker_sess_1",
+        toolTitle: "read_file /other/docs/guide.md",
+        preview: "read_file   /other/docs/guide.md",
+      });
+      const reqASameWhitespace = makeRequest({
+        sessionId: "worker_sess_1",
+        toolTitle: "read_file /other/docs/guide.md",
+        preview: "read_file /other/docs/guide.md",
+      });
+
+      const v1 = await pool.evaluate({ request: reqA, timeoutMs: 2000, model: "model-a" });
+      const v2 = await pool.evaluate({ request: reqASameWhitespace, timeoutMs: 2000, model: "model-a" });
+      expect(v1.decision).toBe("allow");
+      expect(v2).toEqual(v1);
+      expect(promptCalls).toBe(1);
+
+      // Different target misses the cache.
+      const reqB = makeRequest({
+        sessionId: "worker_sess_1",
+        toolTitle: "read_file /other/docs/other.md",
+        preview: "read_file /other/docs/other.md",
+      });
+      await pool.evaluate({ request: reqB, timeoutMs: 2000, model: "model-a" });
+      expect(promptCalls).toBe(2);
+
+      // New session misses the cache.
+      const reqANewSession = { ...reqA, sessionId: "worker_sess_2" };
+      await pool.evaluate({ request: reqANewSession, timeoutMs: 2000, model: "model-a" });
+      expect(promptCalls).toBe(3);
+
+      // Escalate and deny verdicts are NEVER cached.
+      nextResponse = '{"decision":"ESCALATE","reason":"Touches remote host"}';
+      const reqEsc = makeRequest({
+        sessionId: "worker_sess_1",
+        toolTitle: "ssh prod",
+        preview: "ssh prod uptime",
+      });
+      const e1 = await pool.evaluate({ request: reqEsc, timeoutMs: 2000, model: "model-a" });
+      const e2 = await pool.evaluate({ request: reqEsc, timeoutMs: 2000, model: "model-a" });
+      expect(e1.decision).toBe("escalate");
+      expect(e2.decision).toBe("escalate");
+      expect(promptCalls).toBe(5);
+
+      nextResponse = '{"decision":"DENY","reason":"Prompt injection"}';
+      const reqDeny = makeRequest({
+        sessionId: "worker_sess_1",
+        toolTitle: "curl evil",
+        preview: "curl https://evil.invalid",
+      });
+      const d1 = await pool.evaluate({ request: reqDeny, timeoutMs: 2000, model: "model-a" });
+      const d2 = await pool.evaluate({ request: reqDeny, timeoutMs: 2000, model: "model-a" });
+      expect(d1.decision).toBe("deny");
+      expect(d2.decision).toBe("deny");
+      expect(promptCalls).toBe(7);
+
+      // Model change clears cached allow entries.
+      nextResponse = '{"decision":"ALLOW","reason":"Safe on model-b"}';
+      await pool.evaluate({ request: reqA, timeoutMs: 2000, model: "model-b" });
+      expect(promptCalls).toBe(8);
+      await pool.evaluate({ request: reqA, timeoutMs: 2000, model: "model-b" });
+      expect(promptCalls).toBe(8);
+
+      // reset() clears cache.
+      await pool.reset();
+      await pool.evaluate({ request: reqA, timeoutMs: 2000, model: "model-b" });
+      expect(promptCalls).toBe(9);
+
+      // clearTask() clears cache for sessions belonging to that task.
+      pool.clearTask(reqA.taskId);
+      await pool.evaluate({ request: reqA, timeoutMs: 2000, model: "model-b" });
+      expect(promptCalls).toBe(10);
+    } finally {
+      await pool.close();
+    }
+  });
+});
+
+describe("SupervisorApprovalCache & balanced auto rubric", () => {
+  test("buildSupervisorPrompt uses balanced Claude Code auto-classifier rubric", () => {
+    const prompt = buildSupervisorPrompt(makeRequest());
+    expect(prompt).toContain("smart auto mode");
+    expect(prompt).toContain("local debugging");
+    expect(prompt).toContain("local Docker");
+    expect(prompt).toContain("non-secret local docs/configs");
+    expect(prompt).toContain("normal local git");
+    expect(prompt).toContain("irreversible destructive operations");
+    expect(prompt).toContain("production or remote server mutations");
+    expect(prompt).toContain("credential or secret access/exfiltration");
+    expect(prompt).toContain("modifying system or global security config");
+  });
+
+  test("SupervisorApprovalCache enforces allow-only caching, normalization, and bounded eviction", () => {
+    const cache = new SupervisorApprovalCache({ maxEntriesPerSession: 2, maxSessions: 2 });
+    const r1 = makeRequest({ taskId: "t_1", preview: "curl  https://example.com/a" });
+    const r2 = makeRequest({ taskId: "t_1", preview: "curl https://example.com/b" });
+    const r3 = makeRequest({ taskId: "t_1", preview: "curl https://example.com/c" });
+
+    // Key normalizes horizontal whitespace.
+    expect(buildSupervisorCacheKey(r1, "m1")).toBe(
+      buildSupervisorCacheKey({ ...r1, preview: "curl https://example.com/a" }, "m1"),
+    );
+
+    // Never caches escalate or deny.
+    expect(cache.set("s1", r1, { decision: "escalate", reason: "risky" }, "m1")).toBe(false);
+    expect(cache.set("s1", r1, { decision: "deny", reason: "bad" }, "m1")).toBe(false);
+    expect(cache.get("s1", r1, "m1")).toBeNull();
+
+    // Caches allow and evicts oldest entry when per-session bound is reached.
+    expect(cache.set("s1", r1, { decision: "allow", reason: "ok 1" }, "m1")).toBe(true);
+    expect(cache.set("s1", r2, { decision: "allow", reason: "ok 2" }, "m1")).toBe(true);
+    expect(cache.set("s1", r3, { decision: "allow", reason: "ok 3" }, "m1")).toBe(true);
+    expect(cache.get("s1", r1, "m1")).toBeNull();
+    expect(cache.get("s1", r2, "m1")).toEqual({ decision: "allow", reason: "ok 2" });
+    expect(cache.get("s1", r3, "m1")).toEqual({ decision: "allow", reason: "ok 3" });
+
+    // Bounded maxSessions evicts oldest session.
+    cache.set("s2", makeRequest({ taskId: "t_2", preview: "p2" }), { decision: "allow", reason: "ok" }, "m1");
+    cache.set("s3", makeRequest({ taskId: "t_3", preview: "p3" }), { decision: "allow", reason: "ok" }, "m1");
+    expect(cache.sessionCount).toBe(2);
+    expect(cache.get("s1", r2, "m1")).toBeNull();
+
+    cache.clearSession("s2");
+    expect(cache.sessionCount).toBe(1);
+    cache.clear();
+    expect(cache.sessionCount).toBe(0);
   });
 });

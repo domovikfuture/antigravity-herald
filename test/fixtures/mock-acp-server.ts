@@ -613,6 +613,99 @@ app.onRequest(acp.methods.agent.session.prompt, async (ctx) => {
       "interaction",
     );
   }
+  if (text.includes("[retry-mid-turn]")) {
+    stepCounter += 1;
+    await notifyText(client, sessionId, "Draft plan:\n1. **`item_1`**\n2. **`t_partial");
+    await tick();
+    // Aborted mid-formatting without a tool call; retries as a new step with leading separator.
+    stepCounter += 1;
+    await notifyText(client, sessionId, "\n\nConfirmed! ");
+    await tick();
+    await notifyText(client, sessionId, "Clean retried answer.");
+    await tick();
+    return { stopReason: "end_turn" };
+  }
+  if (text.includes("[retry-after-thought]")) {
+    stepCounter += 1;
+    await notifyText(client, sessionId, "Aborted partial before thought retry");
+    await tick();
+    stepCounter += 1;
+    await pushUpdate(client, sessionId, {
+      sessionUpdate: "agent_thought_chunk",
+      content: { type: "text", text: "Retrying from scratch" },
+      messageId: `step-${stepCounter}`,
+    });
+    await tick();
+    await pushUpdate(client, sessionId, {
+      sessionUpdate: "tool_call",
+      toolCallId: "call-retry-thought",
+      title: "Check status",
+      name: "read_file",
+      kind: "read",
+      status: "completed",
+      rawInput: { Path: `${session.cwd}/README.md` },
+      locations: [{ path: `${session.cwd}/README.md` }],
+    });
+    await tick();
+    await notifyText(client, sessionId, "Fresh answer after thought retry");
+    await tick();
+    return { stopReason: "end_turn" };
+  }
+  if (text.includes("[retry-after-tool]")) {
+    stepCounter += 1;
+    await notifyText(client, sessionId, "Checking files...\n");
+    await tick();
+    await pushUpdate(client, sessionId, {
+      sessionUpdate: "tool_call",
+      toolCallId: "call-keep-prefix",
+      title: "File README.md",
+      name: "read_file",
+      kind: "read",
+      status: "completed",
+      rawInput: { Path: `${session.cwd}/README.md` },
+      locations: [{ path: `${session.cwd}/README.md` }],
+    });
+    await tick();
+    stepCounter += 1;
+    await notifyText(client, sessionId, "Stale **`broken");
+    await tick();
+    // Step after tool call aborts and retries as a new step; pre-tool text stays intact.
+    stepCounter += 1;
+    await notifyText(client, sessionId, "All checks passed.");
+    await tick();
+    return { stopReason: "end_turn" };
+  }
+  if (text.includes("[retry-meta-reset]")) {
+    stepCounter += 1;
+    await notifyText(client, sessionId, "Stale attempt");
+    await tick();
+    await pushUpdate(client, sessionId, {
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: "Clean replacement" },
+      messageId: `step-${stepCounter}`,
+      _meta: { reset: true },
+    });
+    await tick();
+    return { stopReason: "end_turn" };
+  }
+  if (text.includes("[response-authoritative]")) {
+    stepCounter += 1;
+    await notifyText(client, sessionId, "Aborted partial chunk");
+    await tick();
+    return {
+      stopReason: "end_turn",
+      text: "Authoritative final answer",
+    } as unknown as acp.PromptResponse;
+  }
+  if (text.includes("[response-authoritative-identical]")) {
+    stepCounter += 1;
+    await notifyText(client, sessionId, "Same final text");
+    await tick();
+    return {
+      stopReason: "end_turn",
+      text: "Same final text",
+    } as unknown as acp.PromptResponse;
+  }
   if (text.includes("[echo-blocks]")) {
     // Image-prompt probe (chat-ops spec §3.6): report the content-block types
     // the request actually carried, e.g. "blocks:text,image".

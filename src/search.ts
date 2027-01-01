@@ -485,7 +485,7 @@ function localDate(seconds: number): string {
 /**
  * One line per hit (single line, newlines collapsed):
  * tasks → `<date>  task  <id>  <status>  <title ≤ 80>  ·  <excerpt>`;
- * messages → `<date>  chat  <role> <source>[ (<task id>)]  ·  <excerpt>`;
+ * messages → `<date>  chat  <role>[ <source>][ (<task id>)]  ·  <excerpt>` (omits duplicate source when `role === source`);
  * facts → `facts  <id>  <title ≤ 80>  ·  <excerpt>` (no date, no score).
  */
 export function formatSearchHit(hit: SearchHit): string {
@@ -497,5 +497,6 @@ export function formatSearchHit(hit: SearchHit): string {
     return `facts  ${hit.id}  ${cut(oneLine(hit.title), SEARCH_TITLE_CHARS)}  ·  ${excerpt}`;
   }
   const task = hit.taskId === null ? "" : ` (${hit.taskId})`;
-  return `${localDate(hit.createdAt)}  chat  ${hit.role} ${hit.source}${task}  ·  ${excerpt}`;
+  const actor = hit.role === hit.source ? hit.role : `${hit.role} ${hit.source}`;
+  return `${localDate(hit.createdAt)}  chat  ${actor}${task}  ·  ${excerpt}`;
 }

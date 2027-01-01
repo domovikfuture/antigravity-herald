@@ -39,7 +39,7 @@ export const WEB_UI_SCRIPT_CORE = String.raw`
         { cmd: "/help", description: "Show slash commands & shortcuts", needsArgs: false, clientOnly: true }
       ];
       var GUARDRAIL_MODE_DOCS = {
-        auto: "Autonomous inside workspace, read-only AI supervisor for grey-zone requests, hard floor always asks a human.",
+        auto: "Smart auto fast-path across workspace, registered projects & temp; hard floor protects secrets/destructive ops; AI supervisor handles edge cases.",
         workspace: "Auto-allows workspace reads and edits; asks a human for shell commands and outside-workspace actions.",
         "supervised-shell": "Asks a human before running any shell command while allowing workspace file tools.",
         strict: "Asks a human before every write, shell command, or external tool action."
@@ -431,6 +431,7 @@ export const WEB_UI_SCRIPT_CORE = String.raw`
 
       function isSystemNotice(msg) {
         if (!msg) return false;
+        if (msg.role === "system") return true;
         if (msg.taskId !== null && msg.taskId !== undefined) return true;
         var content = typeof msg.content === "string" ? msg.content : "";
         var trimmed = content.trimStart();
@@ -445,6 +446,12 @@ export const WEB_UI_SCRIPT_CORE = String.raw`
         if (msg && msg.isError) return { cls: "notice-error", glyph: "✕" };
         if (text.indexOf("failed") !== -1 || text.indexOf("Quota exhausted") === 0 || text.indexOf("Turn failed") === 0 || text.indexOf("✕") === 0) {
           return { cls: "notice-error", glyph: "✕" };
+        }
+        if (text.indexOf("⏱") === 0 || text.indexOf("Approval timed out") === 0) {
+          return { cls: "notice-warn", glyph: "⏱" };
+        }
+        if (text.indexOf("⚠") === 0 || text.indexOf("geo-block") !== -1) {
+          return { cls: "notice-warn", glyph: "⚠" };
         }
         if (text.indexOf("⏸") === 0 || text.indexOf("waiting approval") !== -1 || text.indexOf("blocked") !== -1) {
           return { cls: "notice-warn", glyph: "⏸" };

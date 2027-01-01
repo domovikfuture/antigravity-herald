@@ -1245,7 +1245,8 @@ export class CronScheduler {
     let deltas = "";
     let sessionId: string | null = null;
     const collectDelta = (event: AcpTurnEvent): void => {
-      if (event.type === "text_delta") deltas += event.text;
+      if (event.type === "text_reset") deltas = event.text;
+      else if (event.type === "text_delta") deltas += event.text;
     };
 
     try {

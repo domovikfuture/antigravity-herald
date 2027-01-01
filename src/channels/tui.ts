@@ -12,7 +12,7 @@ import { buildRecorderArgs, detectTuiRecorder } from "../stt";
 import { isHubChatCommand, type HandleResult, type HubEvent } from "../hub/orchestrator";
 import { parsePreventSleepArg } from "../service/sleep-inhibitor";
 import type { ApprovalRecord, TaskRecord, TaskStatus } from "../kanban/state";
-import { formatPermissionRuleLabel, type ApprovalScope, type PermissionRuleSpec } from "../acp/permissions";
+import { formatPermissionRuleLabel, formatSmartCommandPreview, type ApprovalScope, type PermissionRuleSpec } from "../acp/permissions";
 import type { ParsedUsageSnapshot } from "../acp/usage";
 import {
   DEFAULT_MAX_ATTACHMENT_BYTES,
@@ -105,6 +105,7 @@ export interface TuiActiveTask {
 
 export type TuiApprovalRecord = ApprovalRecord & {
   reason?: string;
+  supervisorReason?: string;
   suggestedRule?: PermissionRuleSpec | null;
 };
 
@@ -209,7 +210,23 @@ const STARTUP_FALLBACK_MS = 400;
 const MAX_EDITOR_ROWS = 6;
 const MAX_SLASH_PICKER_ROWS = 6;
 const INITIAL_HISTORY_LIMIT = 30;
+/** Default grace window after an approval card first renders before bare shortcuts activate. */
+export const DEFAULT_APPROVAL_GRACE_MS = 400;
+const MAX_RESOLVED_APPROVAL_IDS = 200;
 const DONE_TOOL_STATUSES = new Set(["completed", "done", "failed", "cancelled", "canceled", "error"]);
+
+/**
+ * Extracts the approval ID from a background worker's `Approval needed for …`
+ * system notice, or returns `null` for any other message.
+ */
+export function extractApprovalNoticeId(content: string): string | null {
+  const trimmed = content.trim();
+  if (!/^Approval needed for\b/i.test(trimmed)) return null;
+  const explicit = /(?:^|[\s(])(?:herald\s+task\s+approve|\/approve)\s+([A-Za-z0-9_-]+)\b/.exec(trimmed);
+  if (explicit !== null) return explicit[1]!;
+  const trailing = /\(([A-Za-z0-9_-]+)\)\s*$/.exec(trimmed);
+  return trailing !== null ? trailing[1]! : null;
+}
 
 // ---------------------------------------------------------------------------
 // Slash command matching
@@ -590,6 +607,15 @@ export function formatNoticeBlock(
   } else if (trimmedFirst.startsWith("⏸ ")) {
     icon = theme.warn("⏸");
     bodyFirst = trimmedFirst.slice(2);
+  } else if (trimmedFirst.startsWith("⏱ ")) {
+    icon = theme.warn("⏱");
+    bodyFirst = trimmedFirst.slice(2);
+  } else if (trimmedFirst.startsWith("⚠ ") || trimmedFirst.startsWith("⚠️ ")) {
+    icon = theme.warn("⚠");
+    bodyFirst = trimmedFirst.replace(/^⚠️?\s+/, "");
+  } else if (trimmedFirst.startsWith("🏁 ")) {
+    icon = theme.sky("🏁");
+    bodyFirst = trimmedFirst.slice(2).trimStart();
   } else if (trimmedFirst.startsWith("Task ")) {
     if (/\b(done|completed|passed)\b/i.test(trimmedFirst)) icon = theme.success("✓");
     else if (/\b(failed|cancelled|canceled|error)\b/i.test(trimmedFirst)) icon = theme.error("✕");
@@ -623,9 +649,11 @@ export function formatNoticeBlock(
 }
 
 /**
- * Renders an interactive rounded bordered approval card with either a 2-row
- * selector (`Approve once` / `Deny`) or a 4-row scoped selector when a safe
- * `suggestedRule` is attached. Returns `[]` when no approvals are pending.
+ * Renders an interactive rounded bordered approval card with a 2-row (`Approve once` / `Deny`),
+ * 3-row (`sessionOnly` rule: `Approve once` / `Approve for this task` or `Allow for session` / `Deny`),
+ * or 4-row scoped selector when a safe `suggestedRule` is attached.
+ * Surfaces `supervisorReason` prominently at the top before the raw tool preview.
+ * Returns `[]` when no approvals are pending.
  */
 export function renderApprovalCard(
   approvals: TuiApprovalRecord[],
@@ -638,21 +666,42 @@ export function renderApprovalCard(
   const newest = approvals[0]!;
   const safeId = sanitizeSingleLine(newest.id);
   const safeTaskId = sanitizeSingleLine(newest.taskId);
-  const scope = safeTaskId.length > 0 ? `task ${safeTaskId}` : "hub turn";
+  const isTask = safeTaskId.length > 0;
+  const scope = isTask ? `task ${safeTaskId}` : "hub turn";
   const extra = approvals.length > 1 ? ` (+${approvals.length - 1} more)` : "";
   const headerTitle = `${theme.warn("⚠")} ${theme.bold(theme.warn("Approval needed"))} ${theme.dim("·")} ${theme.text(scope)}${extra.length > 0 ? theme.muted(extra) : ""}`;
   const out: string[] = [roundedTopBorder(headerTitle, safeCols, theme)];
 
   if (safeCols >= 4) {
     const innerWidth = safeCols - 4;
-    if (typeof newest.reason === "string" && newest.reason.trim().length > 0) {
-      const safeReason = stripTerminalEscapes(newest.reason).replace(/\s+/g, " ").trim();
-      const reasonLine = `${theme.muted("Reason:")} ${theme.warn(safeReason)}`;
-      for (const line of wrapAnsiLine(reasonLine, innerWidth).slice(0, 2)) {
+    const safeSupervisor =
+      typeof newest.supervisorReason === "string"
+        ? stripTerminalEscapes(newest.supervisorReason).replace(/\s+/g, " ").trim()
+        : "";
+    if (safeSupervisor.length > 0) {
+      const supLine = `${theme.bold(theme.sky("Supervisor:"))} ${theme.bright(safeSupervisor)}`;
+      for (const line of wrapAnsiLine(supLine, innerWidth).slice(0, 3)) {
         out.push(roundedBoxLine(line, safeCols, theme));
       }
     }
-    const preview = stripTerminalEscapes(newest.preview).replace(/\s+/g, " ").trim();
+    if (typeof newest.reason === "string" && newest.reason.trim().length > 0) {
+      let safeReason = stripTerminalEscapes(newest.reason).replace(/\s+/g, " ").trim();
+      if (safeSupervisor.length > 0) {
+        const dupPrefix = `Escalated by hub (${safeSupervisor})`;
+        if (safeReason === dupPrefix) safeReason = "";
+        else if (safeReason.startsWith(`${dupPrefix} · `)) {
+          safeReason = safeReason.slice(dupPrefix.length + 3).trim();
+        }
+      }
+      if (safeReason.length > 0) {
+        const reasonLine = `${theme.muted("Reason:")} ${theme.warn(safeReason)}`;
+        for (const line of wrapAnsiLine(reasonLine, innerWidth).slice(0, 2)) {
+          out.push(roundedBoxLine(line, safeCols, theme));
+        }
+      }
+    }
+    const smartPreview = formatSmartCommandPreview(newest.preview);
+    const preview = stripTerminalEscapes(smartPreview).replace(/\s+/g, " ").trim();
     const previewText = preview.length > 0 ? `${theme.muted(safeId)} ${theme.dim("·")} ${theme.text(preview)}` : theme.muted(safeId);
     const wrappedPreview = wrapAnsiLine(previewText, innerWidth).slice(0, 3);
     for (const line of wrappedPreview) {
@@ -666,13 +715,33 @@ export function renderApprovalCard(
       for (const line of wrapAnsiLine(ruleLine, innerWidth).slice(0, 2)) {
         out.push(roundedBoxLine(line, safeCols, theme));
       }
-      const sel = Math.max(0, Math.min(3, selectedIndex));
-      const rows: Array<{ label: string; style: (s: string) => string }> = [
-        { label: "1. Approve once      (Enter / y)", style: (s) => theme.bold(theme.success(s)) },
-        { label: "2. Allow for session (s)", style: (s) => theme.bold(theme.sky(s)) },
-        { label: "3. Always allow      (a)", style: (s) => theme.bold(theme.warn(s)) },
-        { label: "4. Deny              (n / Esc)", style: (s) => theme.bold(theme.error(s)) },
-      ];
+      const canAlways = rule.sessionOnly !== true;
+      const rows: Array<{ label: string; style: (s: string) => string }> = canAlways
+        ? isTask
+          ? [
+              { label: "1. Approve once          (Enter / y)", style: (s) => theme.bold(theme.success(s)) },
+              { label: "2. Approve for this task (s)", style: (s) => theme.bold(theme.sky(s)) },
+              { label: "3. Always allow          (a)", style: (s) => theme.bold(theme.warn(s)) },
+              { label: "4. Deny                  (n / Esc)", style: (s) => theme.bold(theme.error(s)) },
+            ]
+          : [
+              { label: "1. Approve once      (Enter / y)", style: (s) => theme.bold(theme.success(s)) },
+              { label: "2. Allow for session (s)", style: (s) => theme.bold(theme.sky(s)) },
+              { label: "3. Always allow      (a)", style: (s) => theme.bold(theme.warn(s)) },
+              { label: "4. Deny              (n / Esc)", style: (s) => theme.bold(theme.error(s)) },
+            ]
+        : isTask
+          ? [
+              { label: "1. Approve once          (Enter / y)", style: (s) => theme.bold(theme.success(s)) },
+              { label: "2. Approve for this task (s)", style: (s) => theme.bold(theme.sky(s)) },
+              { label: "3. Deny                  (n / Esc)", style: (s) => theme.bold(theme.error(s)) },
+            ]
+          : [
+              { label: "1. Approve once      (Enter / y)", style: (s) => theme.bold(theme.success(s)) },
+              { label: "2. Allow for session (s)", style: (s) => theme.bold(theme.sky(s)) },
+              { label: "3. Deny              (n / Esc)", style: (s) => theme.bold(theme.error(s)) },
+            ];
+      const sel = Math.max(0, Math.min(rows.length - 1, selectedIndex));
       for (let i = 0; i < rows.length; i++) {
         const row = rows[i]!;
         const line =
@@ -791,8 +860,9 @@ function buildFooterLine(
   if (state.attachments.length > 0) parts.push(theme.sky(`📎${state.attachments.length}`));
 
   const left = parts.join(` ${theme.dim("·")} `);
-  const hasScopedApproval =
-    approvalActive && (state.pendingApprovals[0]?.suggestedRule ?? null) !== null;
+  const activeRule = approvalActive ? (state.pendingApprovals[0]?.suggestedRule ?? null) : null;
+  const hasScopedApproval = activeRule !== null;
+  const hasAlwaysApproval = hasScopedApproval && activeRule.sessionOnly !== true;
   const formatRecElapsed = (startedAtMs: number): string => {
     const sec = Math.max(0, Math.floor((Date.now() - startedAtMs) / 1000));
     return `${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, "0")}`;
@@ -804,9 +874,11 @@ function buildFooterLine(
       : state.escClearArmed === true
         ? "Press Esc again to clear input"
         : approvalActive
-          ? hasScopedApproval
+          ? hasAlwaysApproval
             ? "↑/↓ select · Enter confirm · y/s/a/n"
-            : "↑/↓ select · Enter confirm · y/n"
+            : hasScopedApproval
+              ? "↑/↓ select · Enter confirm · y/s/n"
+              : "↑/↓ select · Enter confirm · y/n"
           : state.voiceAvailable === true
             ? "Ctrl+R voice · /help"
             : "/help";
@@ -1059,6 +1131,7 @@ function mapPendingToRecord(approval: {
   title: string;
   createdAt: number;
   reason?: string;
+  supervisorReason?: string;
   suggestedRule?: PermissionRuleSpec | null;
 }): TuiApprovalRecord {
   return {
@@ -1072,6 +1145,7 @@ function mapPendingToRecord(approval: {
     createdAt: approval.createdAt,
     resolvedAt: null,
     ...(approval.reason !== undefined ? { reason: approval.reason } : {}),
+    ...(approval.supervisorReason !== undefined ? { supervisorReason: approval.supervisorReason } : {}),
     ...(approval.suggestedRule !== undefined ? { suggestedRule: approval.suggestedRule } : {}),
   };
 }
@@ -1181,10 +1255,40 @@ export async function runTuiChat(opts: CliChatOptions): Promise<number> {
   const startupEventBuffer: HubEvent[] = [];
   let startupTimer: ReturnType<typeof setTimeout> | null = null;
 
+  const approvalGraceMs = Math.max(0, opts.approvalGraceMs ?? DEFAULT_APPROVAL_GRACE_MS);
   let slashSelectedIndex = 0;
   let slashDismissed = false;
   let approvalSelectedIndex = 0;
   let lastActiveApprovalId: string | null = null;
+  let activeApprovalAppearedAt = 0;
+  let activeApprovalRenderedId: string | null = null;
+  const recentlyResolvedApprovalIds = new Set<string>();
+  const recordResolvedApproval = (approvalId: string): void => {
+    if (!approvalId) return;
+    if (recentlyResolvedApprovalIds.has(approvalId)) {
+      recentlyResolvedApprovalIds.delete(approvalId);
+    }
+    recentlyResolvedApprovalIds.add(approvalId);
+    while (recentlyResolvedApprovalIds.size > MAX_RESOLVED_APPROVAL_IDS) {
+      const oldest = recentlyResolvedApprovalIds.values().next().value;
+      if (oldest === undefined) break;
+      recentlyResolvedApprovalIds.delete(oldest);
+    }
+  };
+  const isStaleApprovalNotice = (content: string, requireCurrentlyPending = false): boolean => {
+    const approvalId = extractApprovalNoticeId(content);
+    if (approvalId === null) return false;
+    if (recentlyResolvedApprovalIds.has(approvalId)) return true;
+    if (requireCurrentlyPending && !state.pendingApprovals.some((a) => a.id === approvalId)) {
+      return true;
+    }
+    return false;
+  };
+  const isApprovalInGraceWindow = (approvalId: string): boolean => {
+    if (approvalGraceMs <= 0) return false;
+    if (activeApprovalRenderedId !== approvalId) return true;
+    return Date.now() - activeApprovalAppearedAt < approvalGraceMs;
+  };
   const ESC_CLEAR_WINDOW_MS = 1000;
   let lastEscAt = 0;
   let escClearTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1474,6 +1578,8 @@ export async function runTuiChat(opts: CliChatOptions): Promise<number> {
     if (activeId !== lastActiveApprovalId) {
       lastActiveApprovalId = activeId;
       approvalSelectedIndex = 0;
+      activeApprovalAppearedAt = activeId !== null ? Date.now() : 0;
+      activeApprovalRenderedId = null;
     }
   };
 
@@ -1504,12 +1610,18 @@ export async function runTuiChat(opts: CliChatOptions): Promise<number> {
 
   const renderDockFragment = (): { text: string; cursorRow: number } => {
     const { cols, rows } = getSize();
+    const nowMs = Date.now();
+    const visibleApprovalId = state.picker == null ? (state.pendingApprovals[0]?.id ?? null) : null;
+    if (visibleApprovalId !== null && activeApprovalRenderedId !== visibleApprovalId) {
+      activeApprovalRenderedId = visibleApprovalId;
+      activeApprovalAppearedAt = nowMs;
+    }
     const built = buildDockRows(state, editor, cols, rows, theme, {
       slashSelectedIndex,
       slashDismissed,
       approvalSelectedIndex,
       expandedTools: state.expandedTools,
-      nowMs: Date.now(),
+      nowMs,
     });
     const up = Math.max(0, built.lines.length - 1 - built.cursorRow);
     let text = built.lines.join("\n");
@@ -1693,8 +1805,9 @@ export async function runTuiChat(opts: CliChatOptions): Promise<number> {
         lastTurnToolCalls = captured.toolCalls.map((tc) => ({ ...tc }));
       }
     }
+    const filteredTrailing = activeTurnTrailing.filter((entry) => !isStaleApprovalNotice(entry, true));
     const text =
-      activeTurnTrailing.length > 0 ? activeTurnTrailing.join("\n\n") : activeTurnError;
+      filteredTrailing.length > 0 ? filteredTrailing.join("\n\n") : activeTurnError;
     activeTurnItem = null;
     activeTurnId = null;
     activeTurnTrailing = [];
@@ -1806,7 +1919,16 @@ export async function runTuiChat(opts: CliChatOptions): Promise<number> {
         state.counts = body.counts as Partial<Record<TaskStatus, number>>;
       }
       if (versionAtStart === approvalVersion && Array.isArray(body.pendingApprovals)) {
-        state.pendingApprovals = sortApprovalsNewestFirst(body.pendingApprovals as TuiApprovalRecord[]);
+        const incoming = (body.pendingApprovals as TuiApprovalRecord[]).filter(
+          (a) => !recentlyResolvedApprovalIds.has(a.id),
+        );
+        const incomingIds = new Set(incoming.map((a) => a.id));
+        for (const prev of state.pendingApprovals) {
+          if (!incomingIds.has(prev.id)) {
+            recordResolvedApproval(prev.id);
+          }
+        }
+        state.pendingApprovals = sortApprovalsNewestFirst(incoming);
         syncApprovalSelection();
       }
       if (bannerCommitted) scheduleRender();
@@ -1877,6 +1999,7 @@ export async function runTuiChat(opts: CliChatOptions): Promise<number> {
         const body = (await res.json().catch(() => null)) as { ok?: boolean; reason?: string } | null;
         if (res.ok && body?.ok === true) {
           approvalVersion += 1;
+          recordResolvedApproval(id);
           state.pendingApprovals = state.pendingApprovals.filter((a) => a.id !== id);
           syncApprovalSelection();
           const scopeSuffix = allow && scope !== "once" ? ` (${scope})` : "";
@@ -1886,6 +2009,7 @@ export async function runTuiChat(opts: CliChatOptions): Promise<number> {
           void fetchStatus();
         } else if (body?.reason === "already_resolved") {
           approvalVersion += 1;
+          recordResolvedApproval(id);
           state.pendingApprovals = state.pendingApprovals.filter((a) => a.id !== id);
           syncApprovalSelection();
           commitLines(formatNoticeBlock("already resolved", cols, theme, "system"));
@@ -2103,7 +2227,7 @@ export async function runTuiChat(opts: CliChatOptions): Promise<number> {
   };
 
   const PERMISSION_MODE_DESCRIPTIONS: Record<string, string> = {
-    auto: "Autonomous inside workspace + AI supervisor for grey-zone requests",
+    auto: "Smart auto (workspace, projects & temp) + AI supervisor + secret/destructive hard floor",
     workspace: "Auto-allow workspace edits; ask human for shell/outside-workspace",
     "supervised-shell": "Ask human before every shell command",
     strict: "Ask human before every write and shell action",
@@ -3013,12 +3137,27 @@ export async function runTuiChat(opts: CliChatOptions): Promise<number> {
             ),
             "",
           ]);
-        } else if (activeTurnItem !== null && (activeTurnEnding || message.role === "assistant")) {
+        } else if (
+          activeTurnItem !== null &&
+          (activeTurnEnding || message.role === "assistant" || message.role === "system")
+        ) {
           activeTurnTrailing.push(message.content);
           recordAssistantReplyIfReal(message);
+        } else if (message.role === "system") {
+          liveItemsCommitted = true;
+          if (isStaleApprovalNotice(message.content, false)) {
+            void fetchStatus();
+            return;
+          }
+          commitLines(formatNoticeBlock(message.content, getSize().cols, theme, "system"));
+          void fetchStatus();
         } else if (message.role === "assistant") {
           liveItemsCommitted = true;
           if (isSystemNotice({ taskId: message.taskId ?? null, content: message.content })) {
+            if (isStaleApprovalNotice(message.content, false)) {
+              void fetchStatus();
+              return;
+            }
             commitLines(formatNoticeBlock(message.content, getSize().cols, theme, "system"));
             void fetchStatus();
           } else {
@@ -3042,6 +3181,11 @@ export async function runTuiChat(opts: CliChatOptions): Promise<number> {
         activeTurnItem = { kind: "assistant", content: "", streaming: true, toolCalls: [] };
         state.streamingItem = activeTurnItem;
         syncSpinnerTimer();
+        break;
+      }
+      case "turn_text_reset": {
+        if (activeTurnItem === null || event.turnId !== activeTurnId) break;
+        activeTurnItem.content = event.text;
         break;
       }
       case "turn_text_delta": {
@@ -3140,6 +3284,7 @@ export async function runTuiChat(opts: CliChatOptions): Promise<number> {
           const extraNotices: string[] = [];
           for (const entry of capturedTrailing) {
             if (entry === finalText) continue;
+            if (isStaleApprovalNotice(entry, true)) continue;
             extraNotices.push(...formatNoticeBlock(entry, getSize().cols, theme, "system"));
           }
           if (blockLines.length > 0 || extraNotices.length > 0) {
@@ -3172,15 +3317,26 @@ export async function runTuiChat(opts: CliChatOptions): Promise<number> {
         break;
       }
       case "approval_needed": {
-        approvalVersion += 1;
         const rec = mapPendingToRecord(event.approval);
+        if (recentlyResolvedApprovalIds.has(rec.id)) return;
+        approvalVersion += 1;
         state.pendingApprovals = [
           rec,
           ...state.pendingApprovals.filter((a) => a.id !== rec.id),
         ];
         syncApprovalSelection();
+        scheduleRender();
         void fetchStatus();
-        break;
+        return;
+      }
+      case "approval_resolved": {
+        approvalVersion += 1;
+        recordResolvedApproval(event.approvalId);
+        state.pendingApprovals = state.pendingApprovals.filter((a) => a.id !== event.approvalId);
+        syncApprovalSelection();
+        scheduleRender();
+        void fetchStatus();
+        return;
       }
       case "task_activity": {
         const act = event.activity;
@@ -3354,8 +3510,11 @@ export async function runTuiChat(opts: CliChatOptions): Promise<number> {
     if (approvalCardInteractive) {
       const activeApproval = state.pendingApprovals[0]!;
       const targetId = activeApproval.id;
-      const hasRule = (activeApproval.suggestedRule ?? null) !== null;
-      const optionCount = hasRule ? 4 : 2;
+      const activeRule = activeApproval.suggestedRule ?? null;
+      const hasRule = activeRule !== null;
+      const canAlways = hasRule && activeRule.sessionOnly !== true;
+      const optionCount = hasRule ? (canAlways ? 4 : 3) : 2;
+      const inGrace = isApprovalInGraceWindow(targetId);
       if (key.type === "up") {
         approvalSelectedIndex = (approvalSelectedIndex - 1 + optionCount) % optionCount;
         scheduleRender();
@@ -3367,10 +3526,15 @@ export async function runTuiChat(opts: CliChatOptions): Promise<number> {
         return;
       }
       if (key.type === "enter") {
-        if (hasRule) {
+        if (inGrace) return;
+        if (hasRule && canAlways) {
           if (approvalSelectedIndex === 0) void resolveApproval(true, targetId, "once");
           else if (approvalSelectedIndex === 1) void resolveApproval(true, targetId, "session");
           else if (approvalSelectedIndex === 2) void resolveApproval(true, targetId, "always");
+          else void resolveApproval(false, targetId, "once");
+        } else if (hasRule) {
+          if (approvalSelectedIndex === 0) void resolveApproval(true, targetId, "once");
+          else if (approvalSelectedIndex === 1) void resolveApproval(true, targetId, "session");
           else void resolveApproval(false, targetId, "once");
         } else {
           void resolveApproval(approvalSelectedIndex === 0, targetId, "once");
@@ -3378,28 +3542,34 @@ export async function runTuiChat(opts: CliChatOptions): Promise<number> {
         return;
       }
       if (key.type === "escape") {
+        if (inGrace) return;
         void resolveApproval(false, targetId, "once");
         return;
       }
       if (key.type === "text" && key.text.length === 1) {
         if (key.text === "1" || key.text === "y" || key.text === "Y") {
+          if (inGrace) return;
           void resolveApproval(true, targetId, "once");
           return;
         }
         if (hasRule && (key.text === "2" || key.text === "s" || key.text === "S")) {
+          if (inGrace) return;
           void resolveApproval(true, targetId, "session");
           return;
         }
-        if (hasRule && (key.text === "3" || key.text === "a" || key.text === "A")) {
+        if (canAlways && (key.text === "3" || key.text === "a" || key.text === "A")) {
+          if (inGrace) return;
           void resolveApproval(true, targetId, "always");
           return;
         }
         if (
           (!hasRule && key.text === "2") ||
-          (hasRule && key.text === "4") ||
+          (hasRule && !canAlways && key.text === "3") ||
+          (canAlways && key.text === "4") ||
           key.text === "n" ||
           key.text === "N"
         ) {
+          if (inGrace) return;
           void resolveApproval(false, targetId, "once");
           return;
         }

@@ -381,7 +381,7 @@ describe("blockTask and unblockTask", () => {
     const blockedEvent = listTaskEvents(db, t.id).find((candidate) => candidate.kind === "blocked");
     expect(blockedEvent?.payload).toEqual({ question: "Which branch?", acpSessionId: "sess-1" });
     expect(
-      listMessagesSince(db, 0).some((m) => m.taskId === t.id && m.role === "assistant" && m.content === "Which branch?"),
+      listMessagesSince(db, 0).some((m) => m.taskId === t.id && m.role === "system" && m.content === "Which branch?"),
     ).toBe(true);
 
     const reBlocked = blockTask(db, t.id, "Again?", null, 120);
@@ -507,7 +507,7 @@ describe("messages", () => {
     db.close();
   });
 
-  test("getLatestTaskSystemMessage returns the latest system assistant row for a task", () => {
+  test("getLatestTaskSystemMessage returns the latest system notice (system or legacy assistant) for a task", () => {
     const db = openDatabase(":memory:");
     const t1 = makeTask(db, "Task one", 100);
     const t2 = makeTask(db, "Task two", 101);
@@ -515,8 +515,8 @@ describe("messages", () => {
 
     appendMessage(db, { taskId: t1.id, role: "assistant", source: "system", content: "first question" }, 110);
     appendMessage(db, { taskId: t1.id, role: "user", source: "cli", content: "user answer" }, 111);
-    const second = appendMessage(db, { taskId: t1.id, role: "assistant", source: "system", content: "second question" }, 112);
-    appendMessage(db, { taskId: t2.id, role: "assistant", source: "system", content: "other task" }, 113);
+    const second = appendMessage(db, { taskId: t1.id, role: "system", source: "system", content: "second question" }, 112);
+    appendMessage(db, { taskId: t2.id, role: "system", source: "system", content: "other task" }, 113);
 
     expect(getLatestTaskSystemMessage(db, t1.id)).toEqual(second);
     db.close();

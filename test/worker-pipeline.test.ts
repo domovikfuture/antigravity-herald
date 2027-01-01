@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import type * as acp from "@agentclientprotocol/sdk";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Database } from "bun:sqlite";
@@ -2411,5 +2411,154 @@ describe("runTaskPipeline false-done guard", () => {
     expect(getTask(h.db, parent.id)!.status).toBe("done");
     expect(h.pushCalls).toHaveLength(1);
     expect(getTask(h.db, child.id)!.status).toBe("ready");
+  }, PIPELINE_TEST_TIMEOUT_MS);
+
+  test("non-git repo project path fails fast with actionable error before creating worktree or starting ACP session", async () => {
+    const h = makeHarness({ mode: "gated", workerScripts: [] });
+    const umbrellaDir = mkdtempSync(join(tmpdir(), "herald-umbrella-pets-"));
+    roots.push(umbrellaDir);
+    const task = createTask(
+      h.db,
+      { title: "Inspect umbrella repo", body: "", projectSlug: "pets", workflow: "gated" },
+      1000,
+    );
+
+    const outcome = await runTaskPipeline(
+      {
+        ...h.deps,
+        project: {
+          slug: "pets",
+          name: "Pets",
+          paths: [umbrellaDir],
+          defaultBranch: "main",
+          skillsRepo: "read",
+        },
+      },
+      task,
+    );
+
+    expect(outcome.kind).toBe("failed");
+    expect(outcome.reason).toContain('Project "pets" path is not a git repository');
+    expect(outcome.reason).toContain(umbrellaDir);
+    expect(outcome.reason).toContain("--project general");
+    expect(outcome.reason).not.toContain("exit 128");
+    expect(getTask(h.db, task.id)!.status).toBe("failed");
+    expect(existsSync(join(umbrellaDir, ".worktrees"))).toBe(false);
+    expect(h.runner.startCalls).toHaveLength(0);
+  }, PIPELINE_TEST_TIMEOUT_MS);
+
+  test("configured repo project with empty paths fails fast with actionable error", async () => {
+    const h = makeHarness({ mode: "gated", workerScripts: [] });
+    const task = createTask(
+      h.db,
+      { title: "No paths task", body: "", projectSlug: "empty", workflow: "gated" },
+      1000,
+    );
+
+    const outcome = await runTaskPipeline(
+      {
+        ...h.deps,
+        project: {
+          slug: "empty",
+          name: "Empty",
+          paths: [],
+          defaultBranch: "main",
+          skillsRepo: "read",
+        },
+      },
+      task,
+    );
+
+    expect(outcome.kind).toBe("failed");
+    expect(outcome.reason).toContain('Project "empty" has no repository paths configured');
+    expect(outcome.reason).toContain("--project general");
+    expect(h.runner.startCalls).toHaveLength(0);
+  }, PIPELINE_TEST_TIMEOUT_MS);
+
+  test("auto-removes a stale clean done worktree holding defaultBranch before finalizer so landing succeeds", async () => {
+    let workerRunner: FakeRunner | undefined;
+    const h = makeHarness({
+      mode: "gated",
+      finalizerCommand: "true",
+      workerScripts: [
+        [
+          {
+            kind: "text",
+            text: "Implemented feature cleanly.",
+            before: () =>
+              commitFile(workerRunner!.lastCwd, "landing.txt", "ready\n", "feat: ready to land"),
+          },
+        ],
+      ],
+      judgeScripts: [[{ kind: "text", text: "Verdict: PASS" }]],
+    });
+    workerRunner = h.runner;
+
+    // Detach main checkout and have a stale done task worktree hold `main`.
+    const doneTask = createTask(h.db, { title: "Stale done", body: "", projectSlug: "sample", workflow: "single-pass" }, 900);
+    const stalePath = join(h.repoPath, ".worktrees", doneTask.id);
+    expect(Bun.spawnSync(["git", "checkout", "--detach", "main"], { cwd: h.repoPath }).exitCode).toBe(0);
+    mkdirSync(join(h.repoPath, ".worktrees"), { recursive: true });
+    expect(Bun.spawnSync(["git", "worktree", "add", stalePath, "main"], { cwd: h.repoPath }).exitCode).toBe(0);
+    startTask(h.db, doneTask.id, { workspacePath: stalePath, branchName: "main", baseCommit: "HEAD" }, 901);
+    completeTask(h.db, doneTask.id, "done", 902);
+
+    const task = makeTask(h.db, "gated");
+    const logs: string[] = [];
+    const outcome = await runTaskPipeline({ ...h.deps, onLog: (m) => logs.push(m) }, task);
+
+    expect(outcome.kind).toBe("done");
+    expect(existsSync(stalePath)).toBe(false);
+    expect(logs.some((line) => line.includes("Auto-removed stale clean worktree") && line.includes(doneTask.id))).toBe(true);
+    const events = listTaskEvents(h.db, task.id);
+    expect(events.some((ev) => ev.kind === "stale_worktree_cleaned")).toBe(true);
+  }, PIPELINE_TEST_TIMEOUT_MS);
+
+  test("preserves a dirty blocking worktree and reports its exact path when finalizer fails", async () => {
+    let workerRunner: FakeRunner | undefined;
+    const h = makeHarness({
+      mode: "gated",
+      finalizerCommand: "false",
+      workerScripts: [
+        [
+          {
+            kind: "text",
+            text: "Implemented feature.",
+            before: () =>
+              commitFile(workerRunner!.lastCwd, "landing2.txt", "ready\n", "feat: ready to land"),
+          },
+        ],
+      ],
+      judgeScripts: [[{ kind: "text", text: "Verdict: PASS" }]],
+    });
+    h.deps.runFinalizer = async () => ({
+      exitCode: 1,
+      stdout: "",
+      stderr: "fatal: 'main' is already used by worktree",
+    });
+    workerRunner = h.runner;
+
+    // Detach main checkout and create a DIRTY done worktree holding `main`.
+    const dirtyTask = createTask(h.db, { title: "Dirty done", body: "", projectSlug: "sample", workflow: "single-pass" }, 900);
+    const dirtyPath = join(h.repoPath, ".worktrees", dirtyTask.id);
+    expect(Bun.spawnSync(["git", "checkout", "--detach", "main"], { cwd: h.repoPath }).exitCode).toBe(0);
+    mkdirSync(join(h.repoPath, ".worktrees"), { recursive: true });
+    expect(Bun.spawnSync(["git", "worktree", "add", dirtyPath, "main"], { cwd: h.repoPath }).exitCode).toBe(0);
+    writeFileSync(join(dirtyPath, "unsaved.txt"), "keep me\n");
+    startTask(h.db, dirtyTask.id, { workspacePath: dirtyPath, branchName: "main", baseCommit: "HEAD" }, 901);
+    completeTask(h.db, dirtyTask.id, "done", 902);
+
+    const task = makeTask(h.db, "gated");
+    const outcome = await runTaskPipeline(h.deps, task);
+
+    expect(outcome.kind).toBe("blocked");
+    expect(outcome.reason).toBe("finalizer_failed");
+    // Dirty worktree is preserved untouched.
+    expect(existsSync(dirtyPath)).toBe(true);
+    expect(existsSync(join(dirtyPath, "unsaved.txt"))).toBe(true);
+    // Blocked reason reports the exact conflicting worktree path and why it was preserved.
+    const blocked = getTask(h.db, task.id)!;
+    expect(blocked.resultSummary).toContain(dirtyTask.id);
+    expect(blocked.resultSummary).toContain("dirty working tree");
   }, PIPELINE_TEST_TIMEOUT_MS);
 });

@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.19.0] — 2027-01-02
+
+Add smart auto guardrails, rich/live Telegram task & wave cards, task-scoped approvals, autonomous `hub.wakeOn`, multi-repo project groups, `herald retro` & `doctor --network`, and reliability fixes.
+
+### Added
+
+- **Rich Telegram Markdown-HTML, expandable task cards, inline actions, and `/task` & `/wave` commands (`src/channels/telegram.ts`, `src/channels/telegram-i18n.ts`, `src/hub/orchestrator.ts`, `src/daemon.ts`, `README.md`)**: render assistant replies and task summaries as safe Telegram HTML (bold, italic, inline/fenced code, links, lists), add expandable task detail cards with inline action buttons, and expose `/task` and `/wave` commands in Telegram across all 11 locales.
+- **Live editable task & wave progress cards in Telegram (`src/channels/telegram.ts`, `src/channels/telegram-i18n.ts`, `src/daemon.ts`)**: maintain throttled, in-place editable status cards tracking active task stages and wave progress instead of sending separate notices for every state transition.
+- **Task-scoped approval grants & Supervisor reasoning (`src/acp/permissions.ts`, `src/acp/runner.ts`, `src/hub/orchestrator.ts`, `src/kanban/{dispatcher.ts,worker.ts}`, `src/channels/{telegram.ts,telegram-i18n.ts,tui.ts,cli-chat.ts,web-ui/script-workspace.ts}`)**: add an **Approve for this task** grant option alongside once/always/deny across Telegram, TUI, CLI chat, and Web UI, surface `supervisorReason` on escalated prompts, and improve `suggestRule` and approval preview formatting.
+- **Autonomous `hub.wakeOn` coordinator & stale base-branch worktree cleanup (`src/hub/wake.ts`, `src/hub/orchestrator.ts`, `src/kanban/{worktree.ts,worker.ts}`, `src/config.ts`, `src/daemon.ts`, `README.md`)**: add configurable `hub.wakeOn` triggers so the Hub can autonomously wake up on task/wave completions, failures, or blockers, and automatically detect and clean stale worktrees holding the base branch during checkout and landing.
+- **Multi-repo umbrella project groups & `--discover-subrepos` (`src/cli.ts`, `src/acp/{permissions.ts,runner.ts}`, `src/config.ts`, `src/daemon.ts`, `src/daemon-api.ts`, `src/channels/ws-api.ts`, `src/hub/prompt.ts`, `README.md`)**: support umbrella project groups spanning sibling sub-repositories with group-wide workspace boundary checks and `herald project add --discover-subrepos` for automatic sub-repo registration.
+- **`herald retro` self-audit CLI & `herald doctor --network` diagnostics (`src/retro.ts`, `src/doctor.ts`, `src/cli.ts`, `README.md`)**: add `herald retro` to summarize recent task outcomes, failure patterns, approval friction, and retry causes from `hub.db`, and add `herald doctor --network` for upstream connectivity and API reachability diagnostics.
+
+### Changed
+
+- **Smart `auto` guardrails mode (`src/acp/{permissions.ts,supervisor.ts,runner.ts}`, `src/channels/{tui.ts,web-ui/script-core.ts}`, `src/daemon.ts`, `src/hub/orchestrator.ts`, `README.md`)**: rework `guardrails.mode = "auto"` with a Claude Code-style safe developer fast-path, hard-floor protections for credentials and secret files, and a Supervisor decision cache to eliminate redundant approval round-trips.
+
+### Fixed
+
+- **Cross-channel approval sync & TUI Enter grace guard (`src/channels/{tui.ts,telegram.ts,telegram-i18n.ts,cli-chat.ts,web-ui/script-workspace.ts}`, `src/hub/orchestrator.ts`, `src/kanban/{dispatcher.ts,worker.ts}`)**: reconcile resolved approvals across TUI, Telegram, and Web UI (clearing stale inline buttons when resolved from another channel) and add a brief Enter grace guard in TUI so an approval prompt arriving mid-typing cannot be confirmed accidentally.
+- **Mid-turn retry stream reset & Telegram preview recovery (`src/acp/runner.ts`, `src/channels/{telegram.ts,tui.ts,cli-chat.ts,web-ui/script-workspace.ts}`, `src/hub/orchestrator.ts`, `src/kanban/worker.ts`, `src/cron/scheduler.ts`)**: reset streamed output buffers on mid-turn retries instead of concatenating duplicate fragments, and harden Telegram streaming preview recovery.
+- **Burst config reload coalescing (`src/daemon.ts`)**: coalesce rapid consecutive `config.json` change events and debounce reload side-effects to avoid duplicate channel restarts and race conditions.
+- **Empty-turn suppression, geo-block classification, webhook retry backoff, and `system` message role (`src/acp/runner.ts`, `src/channels/{webhooks.ts,tui.ts,tui-theme.ts,web-ui/script-core.ts,web-ui/script-workspace.ts}`, `src/hub/orchestrator.ts`, `src/kanban/{dispatcher.ts,state.ts,worker.ts}`, `src/search.ts`, `src/demo.ts`)**: suppress empty assistant turns and improve timeout handling, classify Gemini geo-block errors cleanly for fallback, add exponential backoff retries for outbound webhooks, and persist system notices with the `system` message role.
+- **Regex slashes in quoted jest/vitest filter flags (`src/acp/permissions.ts`)**: ignore regex slashes inside quoted test filter arguments so workspace path extraction does not misclassify them as out-of-workspace filesystem paths.
+- **Fail-fast on non-git project paths (`src/kanban/{worktree.ts,worker.ts}`, `src/cli.ts`)**: detect non-git directories before worktree creation and fail fast with an actionable hint instead of raw `git` errors.
+
 ## [0.18.1] — 2027-01-01
 
 Stop scanning file-edit code bodies in `extractPaths()` (eliminating false out-of-workspace approval prompts) and increase cold-start `Unknown model ID` retry backoff.

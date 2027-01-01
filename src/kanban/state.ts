@@ -692,7 +692,7 @@ export function blockTask(
       [question, sessionId, now, id],
     );
     insertTaskEvent(db, id, "blocked", { question, acpSessionId: sessionId }, now);
-    appendMessage(db, { taskId: id, role: "assistant", source: "system", content: question }, now);
+    appendMessage(db, { taskId: id, role: "system", source: "system", content: question }, now);
   });
   tx();
   return getTask(db, id) as TaskRecord;
@@ -814,11 +814,11 @@ export function listRecentMessages(db: Database, limit?: number): StoredMessage[
   return rows.map(mapMessageRow);
 }
 
-/** Returns the latest system assistant message persisted for `taskId`, or null when absent. */
+/** Returns the latest system notice message persisted for `taskId`, or null when absent. */
 export function getLatestTaskSystemMessage(db: Database, taskId: string): StoredMessage | null {
   const row = db
     .query<MessageRow, [string]>(
-      "SELECT * FROM messages WHERE task_id = ? AND role = 'assistant' AND source = 'system' ORDER BY id DESC LIMIT 1",
+      "SELECT * FROM messages WHERE task_id = ? AND role IN ('system', 'assistant') AND source = 'system' ORDER BY id DESC LIMIT 1",
     )
     .get(taskId);
   return row ? mapMessageRow(row) : null;

@@ -150,8 +150,9 @@ export function buildHubSystemPrompt(
   lines.push("");
   lines.push("Projects:");
   for (const project of config.projects) {
+    const groupTag = project.group ? ` group=${project.group}` : "";
     lines.push(
-      `- ${project.slug} (${project.name}) branch=${project.defaultBranch} paths=${project.paths.join(", ")}`,
+      `- ${project.slug} (${project.name}) branch=${project.defaultBranch}${groupTag} paths=${project.paths.join(", ")}`,
     );
   }
 

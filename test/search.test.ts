@@ -260,5 +260,29 @@ describe("formatSearchHit", () => {
     expect(formatSearchHit(hit)).toBe(`${DAY}  chat  assistant telegram (t_geo00000001)  ·  was «geo-blocked»`);
     expect(formatSearchHit({ ...hit, taskId: null })).toBe(`${DAY}  chat  assistant telegram  ·  was «geo-blocked»`);
     expect(formatSearchHit({ ...hit, excerpt: "" })).toBe(`${DAY}  chat  assistant telegram (t_geo00000001)  ·  `);
+    // System operational notices omit redundant "system system" while preserving distinct sources like "system cron".
+    expect(
+      formatSearchHit({ ...hit, role: "system", source: "system", taskId: null }),
+    ).toBe(`${DAY}  chat  system  ·  was «geo-blocked»`);
+    expect(
+      formatSearchHit({ ...hit, role: "system", source: "cron", taskId: null }),
+    ).toBe(`${DAY}  chat  system cron  ·  was «geo-blocked»`);
+  });
+
+  test("searchHub returns operational notices with role 'system' in both FTS5 and LIKE modes", () => {
+    const { db } = fixture();
+    appendMessage(
+      db,
+      { role: "system", source: "system", content: "🏁 Wave w99 finished: 3 done, 0 failed" },
+      5000,
+    );
+    const fts = searchHub(db, { query: "w99", kinds: ["messages"] });
+    expect(fts).toHaveLength(1);
+    expect(fts[0]).toMatchObject({ kind: "messages", role: "system", source: "system", taskId: null });
+    expect(formatSearchHit(fts[0]!)).toContain("  chat  system  ·  ");
+
+    const like = searchHub(db, { query: "w99", kinds: ["messages"] }, LIKE);
+    expect(like).toHaveLength(1);
+    expect(like[0]).toMatchObject({ kind: "messages", role: "system", source: "system", taskId: null });
   });
 });

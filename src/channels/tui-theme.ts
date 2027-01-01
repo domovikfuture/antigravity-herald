@@ -175,11 +175,12 @@ export function createTheme(depth: ColorDepth = detectColorDepth()): TuiTheme {
 }
 
 /**
- * Classifies stored assistant messages that are actually Kanban/system notices
- * (keeping DB roles untouched while letting TUI/Web UI render compact strips
- * and letting `/copy` skip non-reply notices).
+ * Classifies system/Kanban operational notices (both native `role: "system"`
+ * rows and legacy `role: "assistant"` notice rows) so TUI/Web UI render compact
+ * strips and `/copy` skips non-reply notices.
  */
-export function isSystemNotice(msg: { taskId?: string | null; content: string }): boolean {
+export function isSystemNotice(msg: { taskId?: string | null; role?: string; content: string }): boolean {
+  if (msg.role === "system") return true;
   if (msg.taskId != null) return true;
   const trimmed = msg.content.trimStart();
   return SYSTEM_NOTICE_PREFIXES.some((prefix) => trimmed.startsWith(prefix));

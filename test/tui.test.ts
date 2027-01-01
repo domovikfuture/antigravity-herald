@@ -24,9 +24,11 @@ import { createTheme } from "../src/channels/tui-theme";
 import { renderHelpCard } from "../src/channels/tui-banner";
 import { runCli } from "../src/cli";
 import {
+  DEFAULT_APPROVAL_GRACE_MS,
   TUI_COMMAND_CATALOG,
   TUI_SLASH_COMMANDS,
   buildDockRows,
+  extractApprovalNoticeId,
   formatAssistantBlock,
   formatNoticeBlock,
   formatTerminalTabTitle,
@@ -395,24 +397,62 @@ describe("renderApprovalCard", () => {
     }
   });
 
-  test("renders 4-row scoped card with Reason and Rule when suggestedRule is present", () => {
-    const scoped = {
+  test("renders 4-row scoped card with Approve for this task (task) vs Allow for session (hub)", () => {
+    const taskScoped = {
       ...makeApproval({ id: "ap_99", taskId: "t_9", preview: "bun test" }),
       reason: "Supervised-shell mode requires approval\x1b[31m!",
       suggestedRule: { kind: "command_prefix" as const, pattern: "^bun\\s+test(?:\\s|$)", label: "bun test" },
     };
-    const lines = renderApprovalCard([scoped], 64, plainTheme, 2);
+    const lines = renderApprovalCard([taskScoped], 64, plainTheme, 2);
     const joined = lines.join("\n");
     expect(joined).not.toContain("\x1b");
     expect(joined).toContain("Reason: Supervised-shell mode requires approval!");
     expect(joined).toContain("Rule: cmd bun test");
-    expect(lines.some((l) => l.includes("  1. Approve once      (Enter / y)"))).toBe(true);
-    expect(lines.some((l) => l.includes("  2. Allow for session (s)"))).toBe(true);
-    expect(lines.some((l) => l.includes("❯ 3. Always allow      (a)"))).toBe(true);
-    expect(lines.some((l) => l.includes("  4. Deny              (n / Esc)"))).toBe(true);
+    expect(lines.some((l) => l.includes("  1. Approve once          (Enter / y)"))).toBe(true);
+    expect(lines.some((l) => l.includes("  2. Approve for this task (s)"))).toBe(true);
+    expect(lines.some((l) => l.includes("❯ 3. Always allow          (a)"))).toBe(true);
+    expect(lines.some((l) => l.includes("  4. Deny                  (n / Esc)"))).toBe(true);
     for (const line of lines) {
       expect(visibleWidth(line)).toBeLessThanOrEqual(64);
     }
+
+    const hubScoped = { ...taskScoped, taskId: "" };
+    const hubLines = renderApprovalCard([hubScoped], 64, plainTheme, 1);
+    expect(hubLines.some((l) => l.includes("❯ 2. Allow for session (s)"))).toBe(true);
+    expect(hubLines.some((l) => l.includes("  3. Always allow      (a)"))).toBe(true);
+  });
+
+  test("renders supervisorReason prominently before preview and hides Always allow for sessionOnly rules", () => {
+    const escalated = {
+      ...makeApproval({
+        id: "ap_sup",
+        taskId: "t_11",
+        preview: "# leading comment\n\nSSH=(ssh -i ~/.ssh/id_ed25519 root@192.0.2.10)\n\"${SSH[@]}\" \"docker ps\"",
+      }),
+      supervisorReason: "Connects to prod host 192.0.2.10 via SSH",
+      reason: "Escalated by hub (Connects to prod host 192.0.2.10 via SSH) · Remote/network command (ssh) requires supervisor review",
+      suggestedRule: {
+        kind: "command_prefix" as const,
+        pattern: "^ssh.*root@192\\.0\\.2\\.10(?:\\s|$)",
+        label: "ssh root@192.0.2.10",
+        sessionOnly: true as const,
+      },
+    };
+    const lines = renderApprovalCard([escalated], 80, plainTheme, 1);
+    const joined = lines.join("\n");
+    const supIdx = joined.indexOf("Supervisor: Connects to prod host 192.0.2.10 via SSH");
+    const reasonIdx = joined.indexOf("Reason: Remote/network command (ssh) requires supervisor review");
+    const previewIdx = joined.indexOf("ap_sup · SSH=(ssh -i");
+    expect(supIdx).toBeGreaterThan(-1);
+    expect(reasonIdx).toBeGreaterThan(supIdx);
+    expect(previewIdx).toBeGreaterThan(supIdx);
+    expect(joined).not.toContain("Escalated by hub (");
+    expect(joined).not.toContain("# leading comment");
+    expect(joined).toContain("Rule: cmd ssh root@192.0.2.10");
+    expect(lines.some((l) => l.includes("  1. Approve once          (Enter / y)"))).toBe(true);
+    expect(lines.some((l) => l.includes("❯ 2. Approve for this task (s)"))).toBe(true);
+    expect(lines.some((l) => l.includes("  3. Deny                  (n / Esc)"))).toBe(true);
+    expect(joined).not.toContain("Always allow");
   });
 });
 
@@ -554,6 +594,7 @@ describe("runTuiChat inline scrollback lifecycle", () => {
       input: tty.input as unknown as NodeJS.ReadableStream,
       output: tty.output as unknown as NodeJS.WritableStream,
       maxReconnectAttempts: 0,
+      approvalGraceMs: 0,
     });
 
     try {
@@ -1862,6 +1903,7 @@ describe("runTuiChat inline scrollback lifecycle", () => {
       input: tty.input as unknown as NodeJS.ReadableStream,
       output: tty.output as unknown as NodeJS.WritableStream,
       maxReconnectAttempts: 0,
+      approvalGraceMs: 0,
     });
 
     try {
@@ -2421,6 +2463,395 @@ describe("runTuiChat inline scrollback lifecycle", () => {
       expect(await runPromise).toBe(CHAT_EXIT_OK);
     } finally {
       await handle.close();
+      db.close();
+    }
+  });
+
+  test("extractApprovalNoticeId parses worker approval notices cleanly and ignores other text", () => {
+    expect(DEFAULT_APPROVAL_GRACE_MS).toBe(400);
+    expect(
+      extractApprovalNoticeId(
+        "Approval needed for Run (foo) (approve: herald task approve a_abc123 / deny: herald task deny a_abc123)",
+      ),
+    ).toBe("a_abc123");
+    expect(extractApprovalNoticeId("Approval needed for deploy (/approve ap_77)")).toBe("ap_77");
+    expect(extractApprovalNoticeId("Approval needed for deploy (ap_88)")).toBe("ap_88");
+    expect(extractApprovalNoticeId("Task t_1 done")).toBeNull();
+    expect(extractApprovalNoticeId("Approval needed for something with no id")).toBeNull();
+  });
+
+  test("approval_needed renders immediately and approval_resolved removes card without waiting for /api/status", async () => {
+    const db = openDatabase(":memory:");
+    const config = appConfigSchema.parse({
+      profile: "sync-test",
+      projects: [{ slug: "demo", paths: ["/tmp/demo"] }],
+    });
+    const orch = new HubOrchestrator({
+      db,
+      config,
+      secrets: [],
+      runnerFactory: () => makeFakeRunner(),
+      cwd: "/tmp/herald-tui-tests",
+      timeouts: { acpIdleTimeoutMs: 60, approvalTimeoutMs: 5000 },
+    });
+    const token = "tui-sync-token";
+    const handle: WsServerHandle = await startWsServer({
+      port: 0,
+      token,
+      orchestrator: orch,
+      db,
+      meta: {
+        profile: "sync-test",
+        version: "0.12.0",
+        executionMode: "gated",
+        models: { hub: "", worker: "", judge: "" },
+        telegramEnabled: true,
+        projects: [{ slug: "demo", name: "demo", defaultBranch: "main" }],
+      },
+    });
+
+    // Hold all /api/status requests AFTER initial startup so we prove TUI relies
+    // on WS approval_needed / approval_resolved rather than status polling.
+    const origFetch = globalThis.fetch;
+    let statusCallCount = 0;
+    let releaseHeldStatus: () => void = () => {};
+    const heldStatus = new Promise<void>((resolve) => {
+      releaseHeldStatus = resolve;
+    });
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes("/api/status")) {
+        statusCallCount += 1;
+        if (statusCallCount >= 2) {
+          await heldStatus;
+        }
+      }
+      return origFetch(input, init);
+    }) as typeof fetch;
+
+    const tty = createFakeTty(90, 24);
+    const runPromise = runTuiChat({
+      port: handle.port,
+      token,
+      profile: "sync-test",
+      input: tty.input as unknown as NodeJS.ReadableStream,
+      output: tty.output as unknown as NodeJS.WritableStream,
+      maxReconnectAttempts: 0,
+    });
+
+    try {
+      await pollUntil(() => stripAnsi(tty.getOutput()).includes("● sync-test"), 3000);
+      const pending = orch.approvalBroker.register({
+        taskId: null,
+        title: "Run shell",
+        kind: "tool",
+        preview: "git push origin main",
+      });
+      await pollUntil(() => stripAnsi(tty.getOutput()).includes(pending.approvalId), 2000);
+      const latestWithCard = stripAnsi(tty.getOutput().slice(tty.getOutput().lastIndexOf("\x1b[?2026h")));
+      expect(latestWithCard).toContain("Approval needed");
+      expect(latestWithCard).toContain(pending.approvalId);
+
+      // Resolve externally (e.g. Telegram) while /api/status is held -> card disappears immediately!
+      const mark = tty.getOutput().length;
+      expect(orch.resolveApproval(pending.approvalId, true, "telegram", "once")).toMatchObject({ ok: true });
+      await pollUntil(() => {
+        const tail = tty.getOutput().slice(mark);
+        const frameIdx = tail.lastIndexOf("\x1b[?2026h");
+        if (frameIdx === -1) return false;
+        const latest = stripAnsi(tail.slice(frameIdx));
+        return !latest.includes("Approval needed") && !latest.includes(pending.approvalId);
+      }, 2000);
+
+      tty.input.write("/exit\r");
+      expect(await runPromise).toBe(CHAT_EXIT_OK);
+    } finally {
+      releaseHeldStatus();
+      globalThis.fetch = origFetch;
+      await handle.close();
+      await orch.stop();
+      db.close();
+    }
+  });
+
+  test("suppresses stale buffered Approval needed notice after turn completes when already resolved, but keeps pending notice", async () => {
+    const db = openDatabase(":memory:");
+    const config = appConfigSchema.parse({
+      profile: "notice-order-test",
+      projects: [{ slug: "demo", paths: ["/tmp/demo"] }],
+    });
+    let turnStartedResolve: () => void = () => {};
+    const turnStarted = new Promise<void>((resolve) => {
+      turnStartedResolve = resolve;
+    });
+    let releaseTurn: () => void = () => {};
+    const turnGate = new Promise<void>((resolve) => {
+      releaseTurn = resolve;
+    });
+    const orch = new HubOrchestrator({
+      db,
+      config,
+      secrets: [],
+      runnerFactory: () => ({
+        startSession: async (): Promise<StartSessionResult> => ({
+          sessionId: "s_notice",
+          agentCapabilities: {},
+          loadSessionSupported: true,
+          systemPromptAppendSupported: true,
+        }),
+        loadSession: async (sessionId: string): Promise<StartSessionResult> => ({
+          sessionId,
+          agentCapabilities: {},
+          loadSessionSupported: true,
+          systemPromptAppendSupported: true,
+        }),
+        sendPrompt: async (sessionId, _text, opts) => {
+          opts?.onEvent?.({ type: "text_delta", sessionId, text: "working..." });
+          turnStartedResolve();
+          await turnGate;
+          return { sessionId, stopReason: "end_turn", text: "turn finished cleanly", cancelled: false };
+        },
+        cancel: async () => {},
+        closeSession: async () => {},
+        close: async () => {},
+      }),
+      cwd: "/tmp/herald-tui-tests",
+      timeouts: { acpIdleTimeoutMs: 60, approvalTimeoutMs: 5000 },
+    });
+    const token = "tui-notice-token";
+    const handle: WsServerHandle = await startWsServer({ port: 0, token, orchestrator: orch, db });
+    const tty = createFakeTty(90, 24);
+    const runPromise = runTuiChat({
+      port: handle.port,
+      token,
+      profile: "notice-order-test",
+      input: tty.input as unknown as NodeJS.ReadableStream,
+      output: tty.output as unknown as NodeJS.WritableStream,
+      maxReconnectAttempts: 0,
+    });
+
+    try {
+      await pollUntil(() => stripAnsi(tty.getOutput()).includes("● default"), 3000);
+      tty.input.write("do work\r");
+      await turnStarted;
+      await pollUntil(() => stripAnsi(tty.getOutput()).includes("working..."), 2000);
+
+      // Approval 1 arrives during active turn, posts buffered system notice, and is resolved BEFORE turn finishes.
+      const resolvedPending = orch.approvalBroker.register({
+        taskId: null,
+        title: "git push",
+        kind: "tool",
+        preview: "git push origin feat",
+      });
+      orch.postSystemMessage(
+        `Approval needed for git push (approve: herald task approve ${resolvedPending.approvalId} / deny: herald task deny ${resolvedPending.approvalId})`,
+      );
+      await pollUntil(() => stripAnsi(tty.getOutput()).includes(resolvedPending.approvalId), 2000);
+
+      // Approval 2 arrives during active turn and stays PENDING when the turn completes.
+      const stillPending = orch.approvalBroker.register({
+        taskId: null,
+        title: "deploy prod",
+        kind: "tool",
+        preview: "deploy --prod",
+      });
+      orch.postSystemMessage(
+        `Approval needed for deploy prod (approve: herald task approve ${stillPending.approvalId} / deny: herald task deny ${stillPending.approvalId})`,
+      );
+
+      // Resolve Approval 1 externally while the turn is still streaming.
+      expect(orch.resolveApproval(resolvedPending.approvalId, true, "telegram", "once")).toMatchObject({ ok: true });
+      await new Promise((r) => setTimeout(r, 40));
+
+      // Now finish the turn and inspect committed scrollback after the final reply.
+      const markBeforeFinish = tty.getOutput().length;
+      releaseTurn();
+      await pollUntil(() => stripAnsi(tty.getOutput().slice(markBeforeFinish)).includes("turn finished cleanly"), 3000);
+      await new Promise((r) => setTimeout(r, 40));
+
+      const afterFinish = stripAnsi(tty.getOutput().slice(markBeforeFinish));
+      expect(afterFinish).not.toContain(`herald task approve ${resolvedPending.approvalId}`);
+      expect(afterFinish).toContain(`herald task approve ${stillPending.approvalId}`);
+
+      tty.input.write("/exit\r");
+      expect(await runPromise).toBe(CHAT_EXIT_OK);
+    } finally {
+      releaseTurn();
+      await handle.close();
+      await orch.stop();
+      db.close();
+    }
+  });
+
+  test("approval grace window blocks premature Enter/y/1/n/2/Esc and allows them after grace elapses", async () => {
+    const db = openDatabase(":memory:");
+    const config = appConfigSchema.parse({
+      profile: "grace-test",
+      projects: [{ slug: "demo", paths: ["/tmp/demo"] }],
+    });
+    let clockSec = 1_700_000_000;
+    const orch = new HubOrchestrator({
+      db,
+      config,
+      secrets: [],
+      runnerFactory: () => makeFakeRunner(),
+      cwd: "/tmp/herald-tui-tests",
+      now: () => ++clockSec,
+      timeouts: { acpIdleTimeoutMs: 60, approvalTimeoutMs: 5000 },
+    });
+    const token = "tui-grace-token";
+    const handle: WsServerHandle = await startWsServer({ port: 0, token, orchestrator: orch, db });
+    const tty = createFakeTty(90, 24);
+    const runPromise = runTuiChat({
+      port: handle.port,
+      token,
+      profile: "grace-test",
+      input: tty.input as unknown as NodeJS.ReadableStream,
+      output: tty.output as unknown as NodeJS.WritableStream,
+      maxReconnectAttempts: 0,
+      approvalGraceMs: 220,
+    });
+
+    try {
+      await pollUntil(() => stripAnsi(tty.getOutput()).includes("● default"), 3000);
+
+      // Register two approvals so we also test that the second card gets its own fresh grace window.
+      const apFirst = orch.approvalBroker.register({
+        taskId: null,
+        title: "First command",
+        kind: "tool",
+        preview: "echo first",
+      });
+      const apSecond = orch.approvalBroker.register({
+        taskId: null,
+        title: "Second command",
+        kind: "tool",
+        preview: "echo second",
+      });
+      await pollUntil(() => stripAnsi(tty.getOutput()).includes(apSecond.approvalId), 2000);
+
+      // Immediately send bare Enter, y, 1, n, 2, Esc as individual keystrokes within the grace window: must ALL be ignored.
+      for (const ch of ["\r", "y", "1", "n", "2", "\x1b"]) {
+        tty.input.write(ch);
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      await new Promise((r) => setTimeout(r, 60));
+      expect(getApprovalRecord(db, apSecond.approvalId)?.status).toBe("pending");
+      expect(getApprovalRecord(db, apFirst.approvalId)?.status).toBe("pending");
+
+      // Wait until the grace window elapses, then press Enter to approve the top card (apSecond).
+      await new Promise((r) => setTimeout(r, 220));
+      tty.input.write("\r");
+      await pollUntil(() => getApprovalRecord(db, apSecond.approvalId)?.status === "approved", 2000);
+
+      // Now apFirst becomes the top active card — an immediate second Enter/y must be blocked by its fresh grace window!
+      await pollUntil(() => stripAnsi(tty.getOutput().slice(tty.getOutput().lastIndexOf("\x1b[?2026h"))).includes(apFirst.approvalId), 2000);
+      tty.input.write("\r");
+      await new Promise((r) => setTimeout(r, 5));
+      tty.input.write("y");
+      await new Promise((r) => setTimeout(r, 60));
+      expect(getApprovalRecord(db, apFirst.approvalId)?.status).toBe("pending");
+
+      // After apFirst's grace window elapses, pressing "y" approves it cleanly.
+      await new Promise((r) => setTimeout(r, 220));
+      tty.input.write("y");
+      await pollUntil(() => getApprovalRecord(db, apFirst.approvalId)?.status === "approved", 2000);
+
+      tty.input.write("/exit\r");
+      expect(await runPromise).toBe(CHAT_EXIT_OK);
+    } finally {
+      await handle.close();
+      await orch.stop();
+      db.close();
+    }
+  });
+
+  test("renders role:'system' operational notices cleanly as system strips and /copy ignores them", async () => {
+    const { isSystemNotice } = await import("../src/channels/tui-theme");
+    expect(isSystemNotice({ role: "system", content: "Any arbitrary operational notice" })).toBe(true);
+    expect(isSystemNotice({ role: "assistant", content: "Normal model answer" })).toBe(false);
+
+    const timeoutLines = formatNoticeBlock(
+      '⏱ Approval timed out (30s) for "git push" — request denied automatically.',
+      80,
+      createTheme("none"),
+      "system",
+    );
+    expect(timeoutLines.join("\n")).toContain("⏱ Approval timed out (30s)");
+
+    const geoLines = formatNoticeBlock(
+      "⚠ Request blocked by region restrictions (geo-block). Run `herald doctor`.",
+      80,
+      createTheme("none"),
+      "system",
+    );
+    expect(geoLines.join("\n")).toContain("⚠ Request blocked by region restrictions");
+
+    const db = openDatabase(":memory:");
+    const config = appConfigSchema.parse({ projects: [{ slug: "demo", paths: ["/tmp/demo"] }] });
+    const orch = new HubOrchestrator({
+      db,
+      config,
+      secrets: [],
+      runnerFactory: () => ({
+        startSession: async () => ({
+          sessionId: "s_sys",
+          agentCapabilities: {} as never,
+          loadSessionSupported: true,
+          systemPromptAppendSupported: true,
+        }),
+        loadSession: async (sessionId) => ({
+          sessionId,
+          agentCapabilities: {} as never,
+          loadSessionSupported: true,
+          systemPromptAppendSupported: true,
+        }),
+        sendPrompt: async (sessionId) => ({
+          sessionId,
+          stopReason: "end_turn",
+          text: "",
+          cancelled: false,
+        }),
+        cancel: async () => {},
+        closeSession: async () => {},
+        close: async () => {},
+      }),
+      cwd: "/tmp/herald-tui-tests",
+    });
+
+    appendMessage(db, { taskId: null, role: "assistant", source: "system", content: "keep-this-reply" });
+    orch.postSystemMessage("🏁 Wave w5 finished: 2 done, 0 failed, 0 cancelled");
+
+    const token = "tui-system-role-token";
+    const handle = await startWsServer({ port: 0, token, orchestrator: orch, db });
+    const copiedTexts: string[] = [];
+    const tty = createFakeTty(84, 24);
+
+    try {
+      const runPromise = runTuiChat({
+        port: handle.port,
+        token,
+        profile: "sys-role-test",
+        maxReconnectAttempts: 0,
+        input: tty.input as unknown as NodeJS.ReadStream,
+        output: tty.output as unknown as NodeJS.WriteStream,
+        copyText: async (text) => {
+          copiedTexts.push(text);
+          return true;
+        },
+      });
+
+      await pollUntil(() => stripAnsi(tty.getOutput()).includes("Wave w5 finished"), 3000);
+      // /copy must copy the last real assistant reply, never the newer role:'system' notice.
+      tty.input.write("/copy\r");
+      await pollUntil(() => copiedTexts.length === 1, 2000);
+      expect(copiedTexts).toEqual(["keep-this-reply"]);
+
+      tty.input.write("/exit\r");
+      expect(await runPromise).toBe(CHAT_EXIT_OK);
+    } finally {
+      await handle.close();
+      await orch.stop();
       db.close();
     }
   });

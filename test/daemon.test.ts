@@ -26,6 +26,7 @@ import { openDatabase } from "../src/db";
 import { DEFAULT_CRON_SYSTEM_PROMPT_APPEND } from "../src/cron/scheduler";
 import type { MemoryFiles } from "../src/memory";
 import type { AgentRunner, AgyAcpRunner, AgyAcpRunnerOptions } from "../src/acp/runner";
+import { WarmSupervisorPool, type WarmSupervisorPoolOptions } from "../src/acp/supervisor";
 import type { KanbanDispatcher } from "../src/kanban/dispatcher";
 import type { HubOrchestrator } from "../src/hub/orchestrator";
 import { CronScheduler, type CronSchedulerDeps } from "../src/cron/scheduler";
@@ -1664,6 +1665,9 @@ describe("kanban task lifecycle notices", () => {
   class NoticeRecordingTelegram {
     static notices: string[] = [];
     static questions: Array<{ taskId: string; question: string }> = [];
+    static startedTasks: string[] = [];
+    static finishedTasks: Array<{ taskId: string; outcomeKind?: string }> = [];
+    static finishedWaves: string[] = [];
     static lastDeps: Record<string, unknown> | null = null;
     static verbosityUpdates: string[] = [];
     static languageUpdates: string[] = [];
@@ -1678,6 +1682,15 @@ describe("kanban task lifecycle notices", () => {
     }
     updateLanguage(language: string): void {
       NoticeRecordingTelegram.languageUpdates.push(language);
+    }
+    onTaskStarted(task: TaskRecord): void {
+      NoticeRecordingTelegram.startedTasks.push(task.id);
+    }
+    onTaskFinished(task: TaskRecord, outcomeKind?: string): void {
+      NoticeRecordingTelegram.finishedTasks.push({ taskId: task.id, outcomeKind });
+    }
+    onWaveFinished(summary: { waveId: string }): void {
+      NoticeRecordingTelegram.finishedWaves.push(summary.waveId);
     }
     async sendNotice(text: string): Promise<boolean> {
       NoticeRecordingTelegram.notices.push(text);
@@ -2315,6 +2328,60 @@ describe("kanban task lifecycle notices", () => {
       await promise;
     }
   }, 15_000);
+
+  test("runDaemon forwards task_started, task_finished, and wave_finished to Telegram live progress hooks", async () => {
+    NoticeRecordingOrchestrator.calls = [];
+    NoticeRecordingOrchestrator.published = [];
+    NoticeRecordingTelegram.startedTasks = [];
+    NoticeRecordingTelegram.finishedTasks = [];
+    NoticeRecordingTelegram.finishedWaves = [];
+    const home = makeHome({ wsPort: 47408 });
+    writeFileSync(join(home, ".env"), "TELEGRAM_BOT_TOKEN=123456789:FAKE_TOKEN_FOR_TESTS_ONLY\n");
+    const log: string[] = [];
+
+    const promise = runDaemon({
+      homeDir: home,
+      deps: {
+        log: (message) => log.push(message),
+        KanbanDispatcher: ControlledDispatcher as unknown as typeof KanbanDispatcher,
+        HubOrchestrator: NoticeRecordingOrchestrator as unknown as typeof HubOrchestrator,
+        TelegramChannel: NoticeRecordingTelegram as unknown as typeof TelegramChannel,
+        Bot: FakeBot as unknown as typeof Bot,
+        startWsServer: async () => ({ port: 47408, url: "http://127.0.0.1:47408", close: async () => {} }),
+      },
+    });
+    try {
+      await pollUntil(() => log.some((line) => line.includes("daemon ready")));
+      const dispatcher = ControlledDispatcher.last!;
+      const db = dispatcher.deps.db as Parameters<typeof createTask>[0];
+
+      // Standalone task start + finish.
+      const solo = createTask(db, { title: "Solo progress", body: "", projectSlug: "demo", workflow: "single-pass" });
+      dispatcher.onEvent?.({ type: "task_started", task: solo });
+      const soloDone = completeTask(db, solo.id, "ok", 2000);
+      dispatcher.onEvent?.({ type: "task_finished", task: soloDone, outcome: { kind: "done" } });
+
+      // 2-task wave: first task triggers onTaskFinished, second (final) triggers onWaveFinished without double onTaskFinished.
+      const w1 = createTask(db, { title: "Wave A", body: "", projectSlug: "demo", workflow: "single-pass", waveId: "w_hook" });
+      const w2 = createTask(db, { title: "Wave B", body: "", projectSlug: "demo", workflow: "single-pass", waveId: "w_hook" });
+      dispatcher.onEvent?.({ type: "task_started", task: w1 });
+      const w1Done = completeTask(db, w1.id, "ok", 2010);
+      dispatcher.onEvent?.({ type: "task_finished", task: w1Done, outcome: { kind: "done" } });
+      dispatcher.onEvent?.({ type: "task_started", task: w2 });
+      const w2Done = completeTask(db, w2.id, "ok", 2020);
+      dispatcher.onEvent?.({ type: "task_finished", task: w2Done, outcome: { kind: "done" } });
+
+      expect(NoticeRecordingTelegram.startedTasks).toEqual([solo.id, w1.id, w2.id]);
+      expect(NoticeRecordingTelegram.finishedTasks).toEqual([
+        { taskId: solo.id, outcomeKind: "done" },
+        { taskId: w1.id, outcomeKind: "done" },
+      ]);
+      expect(NoticeRecordingTelegram.finishedWaves).toEqual(["w_hook"]);
+    } finally {
+      process.emit("SIGTERM", "SIGTERM");
+      await promise;
+    }
+  }, 15_000);
 });
 
 describe("MCP role-scoped server wiring", () => {
@@ -2610,6 +2677,30 @@ describe("MCP role-scoped server wiring", () => {
 });
 
 describe("daemon unified reloadConfig and setHubModel", () => {
+  class SpySupervisorPool extends WarmSupervisorPool {
+    static last: SpySupervisorPool | null = null;
+    resetCalls = 0;
+    closeCalls = 0;
+    private closing = false;
+    constructor(opts: WarmSupervisorPoolOptions) {
+      super(opts);
+      SpySupervisorPool.last = this;
+    }
+    override async reset(): Promise<void> {
+      if (!this.closing) this.resetCalls += 1;
+      await super.reset();
+    }
+    override async close(): Promise<void> {
+      this.closeCalls += 1;
+      this.closing = true;
+      try {
+        await super.close();
+      } finally {
+        this.closing = false;
+      }
+    }
+  }
+
   test("reloadConfig updates live config/meta/orchestrator atomically and rejects bad configs without mutation", async () => {
     const repo1 = mkdtempSync(join(tmpdir(), "herald-daemon-reload-r1-"));
     const repo2 = mkdtempSync(join(tmpdir(), "herald-daemon-reload-r2-"));
@@ -2825,6 +2916,520 @@ describe("daemon unified reloadConfig and setHubModel", () => {
       expect(missingRes.kind).toBe("failed");
       expect(missingRes.reason).toContain('Unknown project slug "does-not-exist"');
       expect(notices.some((n) => n.includes('Unknown project slug "does-not-exist"'))).toBe(true);
+    } finally {
+      process.emit("SIGTERM", "SIGTERM");
+      await promise;
+    }
+  }, 15_000);
+
+  test("coalesces a burst of 5 rapid reloads into 1 supervisorPool.reset() and 1 config reloaded log while applying live state immediately", async () => {
+    const repos = Array.from({ length: 6 }, (_, i) => {
+      const dir = mkdtempSync(join(tmpdir(), `herald-burst-r${i}-`));
+      tempDirs.push(dir);
+      return dir;
+    });
+    const baseCron = [{ id: "heartbeat", intervalSec: 3600, prompt: "ping" }];
+    const home = makeHome({
+      wsPort: 47410,
+      projects: [{ slug: "p0", paths: [repos[0]!] }],
+      cronJobs: baseCron,
+    });
+
+    let cronUpdateCalls = 0;
+    class SpyCronScheduler extends CronScheduler {
+      override updateJobs(jobs: CronSchedulerDeps["jobs"]): ReturnType<CronScheduler["updateJobs"]> {
+        cronUpdateCalls += 1;
+        return super.updateJobs(jobs);
+      }
+    }
+
+    SpySupervisorPool.last = null;
+    let wsOptions: { reloadConfig: () => ConfigReloadResult; getMeta: () => WsServerMeta } | null = null;
+    const log: string[] = [];
+    const promise = runDaemon({
+      homeDir: home,
+      deps: {
+        log: (message) => log.push(message),
+        KanbanDispatcher: FakeDispatcher as unknown as typeof KanbanDispatcher,
+        HubOrchestrator: FakeOrchestrator as unknown as typeof HubOrchestrator,
+        CronScheduler: SpyCronScheduler as unknown as typeof CronScheduler,
+        WarmSupervisorPool: SpySupervisorPool as unknown as typeof WarmSupervisorPool,
+        reloadDebounceMs: 80,
+        startWsServer: async (opts) => {
+          wsOptions = opts as unknown as { reloadConfig: () => ConfigReloadResult; getMeta: () => WsServerMeta };
+          return { port: 47410, url: "http://127.0.0.1:47410", close: async () => {} };
+        },
+      },
+    });
+
+    try {
+      await pollUntil(() => log.some((line) => line.includes("daemon ready")));
+      const pool = SpySupervisorPool.last!;
+      expect(pool).not.toBeNull();
+
+      // 1. Unchanged config reload returns ok immediately and skips side-effects / logs.
+      const noop = wsOptions!.reloadConfig();
+      expect(noop).toEqual({
+        ok: true,
+        reloaded: ["models", "projects", "mcp", "cron", "secrets"],
+        mcpCount: 0,
+        projectCount: 1,
+        cron: { ok: true, count: 1, added: [], removed: [], updated: [] },
+      });
+      await new Promise((resolve) => setTimeout(resolve, 120));
+      expect(pool.resetCalls).toBe(0);
+      expect(cronUpdateCalls).toBe(0);
+      expect(log.filter((line) => line.includes("config reloaded:"))).toHaveLength(0);
+
+      // 2. Burst of 5 reloads in <50ms: live state updates immediately on every call,
+      // while supervisorPool.reset() and the summary log coalesce to a single call.
+      const projects: Array<{ slug: string; paths: string[] }> = [{ slug: "p0", paths: [repos[0]!] }];
+      const burstStart = Date.now();
+      for (let i = 1; i <= 5; i += 1) {
+        projects.push({ slug: `p${i}`, paths: [repos[i]!] });
+        writeFileSync(
+          join(home, "config.json"),
+          JSON.stringify({
+            profile: "test",
+            wsPort: 47410,
+            projects,
+            cronJobs: baseCron,
+          }),
+        );
+        const res = wsOptions!.reloadConfig();
+        expect(res).toEqual({
+          ok: true,
+          reloaded: ["models", "projects", "mcp", "cron", "secrets"],
+          mcpCount: 0,
+          projectCount: i + 1,
+          cron: { ok: true, count: 1, added: [], removed: [], updated: [] },
+        });
+        expect(wsOptions!.getMeta().projects.map((p) => p.slug)).toEqual(projects.map((p) => p.slug));
+      }
+      expect(Date.now() - burstStart).toBeLessThan(50);
+
+      // Side-effects have not fired yet during the burst; cron was never re-registered.
+      expect(pool.resetCalls).toBe(0);
+      expect(cronUpdateCalls).toBe(0);
+      expect(log.filter((line) => line.includes("config reloaded:"))).toHaveLength(0);
+
+      // After trailing debounce window, exactly 1 reset and 1 coalesced summary log run.
+      await pollUntil(() => log.some((line) => line.includes("config reloaded:")), 2000);
+      await new Promise((resolve) => setTimeout(resolve, 120));
+      expect(pool.resetCalls).toBe(1);
+      expect(cronUpdateCalls).toBe(0);
+      const reloadLogs = log.filter((line) => line.includes("config reloaded:"));
+      expect(reloadLogs).toHaveLength(1);
+      expect(reloadLogs[0]).toContain("config reloaded: projects=6 mcp=0 cron=1 (coalesced 5 reloads)");
+
+      // 3. Another identical reload after flush stays a no-op.
+      const noopAfter = wsOptions!.reloadConfig();
+      expect(noopAfter.ok).toBe(true);
+      await new Promise((resolve) => setTimeout(resolve, 120));
+      expect(pool.resetCalls).toBe(1);
+      expect(log.filter((line) => line.includes("config reloaded:"))).toHaveLength(1);
+    } finally {
+      process.emit("SIGTERM", "SIGTERM");
+      await promise;
+    }
+  }, 15_000);
+
+  test("invalid config during a reload burst returns { ok: false, error } immediately without corrupting live state", async () => {
+    const repo1 = mkdtempSync(join(tmpdir(), "herald-bad-burst-r1-"));
+    const repo2 = mkdtempSync(join(tmpdir(), "herald-bad-burst-r2-"));
+    tempDirs.push(repo1, repo2);
+    const home = makeHome({
+      wsPort: 47411,
+      projects: [{ slug: "alpha", paths: [repo1] }],
+    });
+
+    SpySupervisorPool.last = null;
+    let wsOptions: { reloadConfig: () => ConfigReloadResult; getMeta: () => WsServerMeta } | null = null;
+    const log: string[] = [];
+    const promise = runDaemon({
+      homeDir: home,
+      deps: {
+        log: (message) => log.push(message),
+        KanbanDispatcher: FakeDispatcher as unknown as typeof KanbanDispatcher,
+        HubOrchestrator: FakeOrchestrator as unknown as typeof HubOrchestrator,
+        WarmSupervisorPool: SpySupervisorPool as unknown as typeof WarmSupervisorPool,
+        reloadDebounceMs: 80,
+        startWsServer: async (opts) => {
+          wsOptions = opts as unknown as { reloadConfig: () => ConfigReloadResult; getMeta: () => WsServerMeta };
+          return { port: 47411, url: "http://127.0.0.1:47411", close: async () => {} };
+        },
+      },
+    });
+
+    try {
+      await pollUntil(() => log.some((line) => line.includes("daemon ready")));
+      const pool = SpySupervisorPool.last!;
+
+      // Valid reload applies beta immediately and arms trailing debounce.
+      writeFileSync(
+        join(home, "config.json"),
+        JSON.stringify({
+          profile: "test",
+          wsPort: 47411,
+          projects: [
+            { slug: "alpha", paths: [repo1] },
+            { slug: "beta", paths: [repo2] },
+          ],
+        }),
+      );
+      expect(wsOptions!.reloadConfig().ok).toBe(true);
+      expect(wsOptions!.getMeta().projects.map((p) => p.slug)).toEqual(["alpha", "beta"]);
+
+      // Mid-burst corrupt JSON -> immediate error, live state preserved.
+      writeFileSync(join(home, "config.json"), "{ invalid");
+      const badJson = wsOptions!.reloadConfig();
+      expect(badJson.ok).toBe(false);
+      expect(wsOptions!.getMeta().projects.map((p) => p.slug)).toEqual(["alpha", "beta"]);
+
+      // Mid-burst empty projects -> immediate error, live state preserved.
+      writeFileSync(join(home, "config.json"), JSON.stringify({ profile: "test", wsPort: 47411, projects: [] }));
+      const emptyProjects = wsOptions!.reloadConfig();
+      expect(emptyProjects).toEqual({ ok: false, error: "at least one project is required" });
+      expect(wsOptions!.getMeta().projects.map((p) => p.slug)).toEqual(["alpha", "beta"]);
+
+      // Mid-burst invalid cron -> immediate error, live state preserved.
+      writeFileSync(
+        join(home, "config.json"),
+        JSON.stringify({
+          profile: "test",
+          wsPort: 47411,
+          projects: [{ slug: "alpha", paths: [repo1] }],
+          cronJobs: [{ id: "broken" }],
+        }),
+      );
+      const badCron = wsOptions!.reloadConfig();
+      expect(badCron.ok).toBe(false);
+      expect(wsOptions!.getMeta().projects.map((p) => p.slug)).toEqual(["alpha", "beta"]);
+
+      // The valid reload still flushes once cleanly after debounce.
+      await pollUntil(() => log.some((line) => line.includes("config reloaded:")), 2000);
+      await new Promise((resolve) => setTimeout(resolve, 120));
+      expect(pool.resetCalls).toBe(1);
+      const reloadLogs = log.filter((line) => line.includes("config reloaded:"));
+      expect(reloadLogs).toHaveLength(1);
+      expect(reloadLogs[0]).toContain("config reloaded: projects=2 mcp=0 cron=0");
+
+      // Subsequent invalid reload after flush emits no reset and no summary log.
+      writeFileSync(join(home, "config.json"), "{ still broken");
+      expect(wsOptions!.reloadConfig().ok).toBe(false);
+      await new Promise((resolve) => setTimeout(resolve, 120));
+      expect(pool.resetCalls).toBe(1);
+      expect(log.filter((line) => line.includes("config reloaded:"))).toHaveLength(1);
+    } finally {
+      process.emit("SIGTERM", "SIGTERM");
+      await promise;
+    }
+  }, 15_000);
+
+  test("shutdown cancels pending reload debounce timers cleanly without firing late resets or logs", async () => {
+    const repo1 = mkdtempSync(join(tmpdir(), "herald-shutdown-r1-"));
+    const repo2 = mkdtempSync(join(tmpdir(), "herald-shutdown-r2-"));
+    tempDirs.push(repo1, repo2);
+    const home = makeHome({
+      wsPort: 47412,
+      projects: [{ slug: "alpha", paths: [repo1] }],
+    });
+
+    SpySupervisorPool.last = null;
+    let wsOptions: { reloadConfig: () => ConfigReloadResult; getMeta: () => WsServerMeta } | null = null;
+    const log: string[] = [];
+    const promise = runDaemon({
+      homeDir: home,
+      deps: {
+        log: (message) => log.push(message),
+        KanbanDispatcher: FakeDispatcher as unknown as typeof KanbanDispatcher,
+        HubOrchestrator: FakeOrchestrator as unknown as typeof HubOrchestrator,
+        WarmSupervisorPool: SpySupervisorPool as unknown as typeof WarmSupervisorPool,
+        reloadDebounceMs: 80,
+        startWsServer: async (opts) => {
+          wsOptions = opts as unknown as { reloadConfig: () => ConfigReloadResult; getMeta: () => WsServerMeta };
+          return { port: 47412, url: "http://127.0.0.1:47412", close: async () => {} };
+        },
+      },
+    });
+
+    await pollUntil(() => log.some((line) => line.includes("daemon ready")));
+    const pool = SpySupervisorPool.last!;
+
+    writeFileSync(
+      join(home, "config.json"),
+      JSON.stringify({
+        profile: "test",
+        wsPort: 47412,
+        projects: [
+          { slug: "alpha", paths: [repo1] },
+          { slug: "beta", paths: [repo2] },
+        ],
+      }),
+    );
+    expect(wsOptions!.reloadConfig().ok).toBe(true);
+    expect(wsOptions!.getMeta().projects.map((p) => p.slug)).toEqual(["alpha", "beta"]);
+
+    // Shut down immediately while the 80ms debounce timer is pending.
+    process.emit("SIGTERM", "SIGTERM");
+    await promise;
+
+    // Wait well past the debounce window to confirm the timer was cancelled.
+    await new Promise((resolve) => setTimeout(resolve, 160));
+    expect(pool.closeCalls).toBe(1);
+    expect(pool.resetCalls).toBe(0);
+    expect(log.filter((line) => line.includes("config reloaded:"))).toHaveLength(0);
+  }, 15_000);
+});
+
+describe("autonomous coordinator wake (hub.wakeOn) in runDaemon", () => {
+  test("wakes coordinator on subscribed failures/blocks/wave_finished, coalesces bursts, ignores cancelled tasks, and enforces loop guard", async () => {
+    const home = makeHome({
+      wsPort: 47413,
+      hub: { wakeOn: ["task_failed", "task_blocked", "wave_finished"] },
+    });
+
+    const systemTurns: Array<{ prompt: string; reason?: string }> = [];
+    const notices: string[] = [];
+    let onHumanInputCb: (() => void) | undefined;
+    let dispatcherInstance: { onEvent?: (event: unknown) => void; db: ReturnType<typeof openDatabase> } | null = null;
+
+    class WakeSpyDispatcher {
+      approvals = {};
+      onEvent?: (event: unknown) => void;
+      db: ReturnType<typeof openDatabase>;
+      constructor(deps: { db: ReturnType<typeof openDatabase> }) {
+        this.db = deps.db;
+        dispatcherInstance = this;
+      }
+      async start() { return []; }
+      async stop() {}
+      wake(): void {}
+    }
+
+    class WakeSpyOrchestrator {
+      approvalBroker = { onResolved: undefined as unknown };
+      hasPendingSystemTurn = false;
+      constructor(deps: { onHumanInput?: () => void }) {
+        onHumanInputCb = deps.onHumanInput;
+      }
+      enqueueSystemTurn(prompt: string, opts?: { reason?: string }) {
+        systemTurns.push({ prompt, reason: opts?.reason });
+        return { ok: true, queued: systemTurns.length };
+      }
+      postSystemMessage(text: string) {
+        notices.push(text);
+      }
+      publishMessage() {}
+      subscribe(): () => void { return () => {}; }
+      async stop() {}
+    }
+
+    const log: string[] = [];
+    const promise = runDaemon({
+      homeDir: home,
+      deps: {
+        log: (m) => log.push(m),
+        KanbanDispatcher: WakeSpyDispatcher as unknown as typeof KanbanDispatcher,
+        HubOrchestrator: WakeSpyOrchestrator as unknown as typeof HubOrchestrator,
+        coordinatorWake: { coalesceMs: 25, cooldownMs: 0, maxConsecutiveWakes: 2 },
+        startWsServer: async () => ({ port: 47413, url: "http://127.0.0.1:47413", close: async () => {} }),
+      },
+    });
+
+    try {
+      await pollUntil(() => log.some((line) => line.includes("daemon ready")));
+      const db = dispatcherInstance!.db;
+
+      // 1. Wave with 1 done + 1 failed -> task_failed and wave_finished coalesce into ONE wake.
+      const tDone = createTask(db, { title: "Step 1", body: "", projectSlug: "demo", workflow: "single-pass", waveId: "w_auto" });
+      completeTask(db, tDone.id, "ok");
+      const tFail = createTask(db, { title: "Step 2", body: "", projectSlug: "demo", workflow: "single-pass", waveId: "w_auto" });
+      failTask(db, tFail.id, "unit tests failed");
+      dispatcherInstance!.onEvent?.({
+        type: "task_finished",
+        task: getTask(db, tFail.id)!,
+        outcome: { kind: "failed", reason: "unit tests failed" },
+      });
+
+      await pollUntil(() => systemTurns.length === 1);
+      expect(systemTurns[0]!.prompt).toContain("[System event — autonomous coordinator wake");
+      expect(systemTurns[0]!.prompt).toContain(tFail.id);
+      expect(systemTurns[0]!.prompt).toContain("Wave finished: w_auto (1 done, 1 failed, 0 cancelled, total 2)");
+
+      // 2. Cancelled task NEVER triggers a wake.
+      const tCancel = createTask(db, { title: "Cancelled one", body: "", projectSlug: "demo", workflow: "single-pass" });
+      const cancelledTask = { ...getTask(db, tCancel.id)!, status: "cancelled" as const };
+      dispatcherInstance!.onEvent?.({
+        type: "task_finished",
+        task: cancelledTask,
+        outcome: { kind: "stopped", reason: "cancelled" },
+      });
+      await new Promise((r) => setTimeout(r, 60));
+      expect(systemTurns).toHaveLength(1);
+
+      // 3. Worker-triggered `herald task block` (outcome.kind="stopped", reason="blocked", status="blocked") -> wakes (hits cap 2/2).
+      const tBlk = createTask(db, { title: "Need product input", body: "", projectSlug: "demo", workflow: "single-pass" });
+      blockTask(db, tBlk.id, "Should we enable feature X?", null);
+      dispatcherInstance!.onEvent?.({
+        type: "task_finished",
+        task: getTask(db, tBlk.id)!,
+        outcome: { kind: "stopped", reason: "blocked" },
+      });
+      await pollUntil(() => systemTurns.length === 2);
+      expect(systemTurns[1]!.prompt).toContain(`Task blocked: ${tBlk.id}`);
+      expect(systemTurns[1]!.prompt).toContain("Should we enable feature X?");
+
+      // 4. Third consecutive autonomous wake without human input is suppressed by loop guard.
+      const tFail2 = createTask(db, { title: "Capped fail", body: "", projectSlug: "demo", workflow: "single-pass" });
+      failTask(db, tFail2.id, "still failing");
+      dispatcherInstance!.onEvent?.({
+        type: "task_finished",
+        task: getTask(db, tFail2.id)!,
+        outcome: { kind: "failed", reason: "still failing" },
+      });
+      await new Promise((r) => setTimeout(r, 60));
+      expect(systemTurns).toHaveLength(2);
+      expect(notices.some((n) => n.includes("Autonomous coordinator wake paused"))).toBe(true);
+
+      // 5. Human input resets the loop guard, allowing subsequent wakes.
+      onHumanInputCb?.();
+      const tFail3 = createTask(db, { title: "After human reply", body: "", projectSlug: "demo", workflow: "single-pass" });
+      failTask(db, tFail3.id, "new error");
+      dispatcherInstance!.onEvent?.({
+        type: "task_finished",
+        task: getTask(db, tFail3.id)!,
+        outcome: { kind: "failed", reason: "new error" },
+      });
+      await pollUntil(() => systemTurns.length === 3);
+      expect(systemTurns[2]!.prompt).toContain(tFail3.id);
+    } finally {
+      process.emit("SIGTERM", "SIGTERM");
+      await promise;
+    }
+  }, 15_000);
+
+  test("shutdown cancels buffered autonomous coordinator wakes", async () => {
+    const home = makeHome({
+      wsPort: 47414,
+      hub: { wakeOn: ["task_failed"] },
+    });
+
+    const systemTurns: string[] = [];
+    let dispatcherInstance: { onEvent?: (event: unknown) => void; db: ReturnType<typeof openDatabase> } | null = null;
+
+    class WakeSpyDispatcher {
+      approvals = {};
+      onEvent?: (event: unknown) => void;
+      db: ReturnType<typeof openDatabase>;
+      constructor(deps: { db: ReturnType<typeof openDatabase> }) {
+        this.db = deps.db;
+        dispatcherInstance = this;
+      }
+      async start() { return []; }
+      async stop() {}
+      wake(): void {}
+    }
+
+    class WakeSpyOrchestrator {
+      approvalBroker = { onResolved: undefined as unknown };
+      enqueueSystemTurn(prompt: string) {
+        systemTurns.push(prompt);
+        return { ok: true, queued: systemTurns.length };
+      }
+      postSystemMessage() {}
+      publishMessage() {}
+      subscribe(): () => void { return () => {}; }
+      async stop() {}
+    }
+
+    const log: string[] = [];
+    const promise = runDaemon({
+      homeDir: home,
+      deps: {
+        log: (m) => log.push(m),
+        KanbanDispatcher: WakeSpyDispatcher as unknown as typeof KanbanDispatcher,
+        HubOrchestrator: WakeSpyOrchestrator as unknown as typeof HubOrchestrator,
+        coordinatorWake: { coalesceMs: 120, cooldownMs: 0 },
+        startWsServer: async () => ({ port: 47414, url: "http://127.0.0.1:47414", close: async () => {} }),
+      },
+    });
+
+    await pollUntil(() => log.some((line) => line.includes("daemon ready")));
+    const db = dispatcherInstance!.db;
+    const tFail = createTask(db, { title: "Shutdown fail", body: "", projectSlug: "demo", workflow: "single-pass" });
+    failTask(db, tFail.id, "failed right before shutdown");
+    dispatcherInstance!.onEvent?.({
+      type: "task_finished",
+      task: getTask(db, tFail.id)!,
+      outcome: { kind: "failed", reason: "failed right before shutdown" },
+    });
+
+    // Shut down while coalesce timer is pending -> wake must NOT fire.
+    process.emit("SIGTERM", "SIGTERM");
+    await promise;
+    await new Promise((r) => setTimeout(r, 180));
+    expect(systemTurns).toEqual([]);
+  }, 15_000);
+
+  test("hub.wakeOn=[] suppresses all autonomous coordinator wakes in runDaemon", async () => {
+    const home = makeHome({
+      wsPort: 47415,
+      hub: { wakeOn: [] },
+    });
+
+    const systemTurns: string[] = [];
+    let dispatcherInstance: { onEvent?: (event: unknown) => void; db: ReturnType<typeof openDatabase> } | null = null;
+
+    class WakeSpyDispatcher {
+      approvals = {};
+      onEvent?: (event: unknown) => void;
+      db: ReturnType<typeof openDatabase>;
+      constructor(deps: { db: ReturnType<typeof openDatabase> }) {
+        this.db = deps.db;
+        dispatcherInstance = this;
+      }
+      async start() { return []; }
+      async stop() {}
+      wake(): void {}
+    }
+
+    class WakeSpyOrchestrator {
+      approvalBroker = { onResolved: undefined as unknown };
+      enqueueSystemTurn(prompt: string) {
+        systemTurns.push(prompt);
+        return { ok: true, queued: systemTurns.length };
+      }
+      postSystemMessage() {}
+      publishMessage() {}
+      subscribe(): () => void { return () => {}; }
+      async stop() {}
+    }
+
+    const log: string[] = [];
+    const promise = runDaemon({
+      homeDir: home,
+      deps: {
+        log: (m) => log.push(m),
+        KanbanDispatcher: WakeSpyDispatcher as unknown as typeof KanbanDispatcher,
+        HubOrchestrator: WakeSpyOrchestrator as unknown as typeof HubOrchestrator,
+        coordinatorWake: { coalesceMs: 15, cooldownMs: 0 },
+        startWsServer: async () => ({ port: 47415, url: "http://127.0.0.1:47415", close: async () => {} }),
+      },
+    });
+
+    try {
+      await pollUntil(() => log.some((line) => line.includes("daemon ready")));
+      const db = dispatcherInstance!.db;
+      const tFail = createTask(db, { title: "Disabled fail", body: "", projectSlug: "demo", workflow: "single-pass", waveId: "w_off" });
+      failTask(db, tFail.id, "boom");
+      dispatcherInstance!.onEvent?.({
+        type: "task_finished",
+        task: getTask(db, tFail.id)!,
+        outcome: { kind: "failed", reason: "boom" },
+      });
+      await new Promise((r) => setTimeout(r, 60));
+      expect(systemTurns).toEqual([]);
     } finally {
       process.emit("SIGTERM", "SIGTERM");
       await promise;

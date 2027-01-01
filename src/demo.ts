@@ -146,13 +146,13 @@ export async function startDemoServer(opts?: { port?: number }): Promise<DemoSer
   );
   appendMessage(
     db,
-    { role: "assistant", source: "system", content: "▶ Task started in isolated git worktree" },
+    { role: "system", source: "system", content: "▶ Task started in isolated git worktree" },
     now - 360,
   );
   appendMessage(
     db,
     {
-      role: "assistant",
+      role: "system",
       source: "system",
       content:
         "Gemini Models\tWeekly Limit Remaining\t88%\t2026-12-31T12:00:00Z\n" +

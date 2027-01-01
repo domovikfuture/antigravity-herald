@@ -70,6 +70,7 @@ import {
 } from "./state";
 import { createOrFindPullRequest, extractPrUrl } from "./pr";
 import {
+  cleanStaleWorktreesBlockingBranch,
   ensureTaskWorktree,
   getCurrentWorktreeBranch,
   getDiffAndCommits,
@@ -79,6 +80,7 @@ import {
   isInsideDirectory,
   pushBranch as pushBranchDefault,
   runWorktreeSetup,
+  type StaleWorktreeBlockConflict,
   type TaskWorktree,
 } from "./worktree";
 
@@ -542,6 +544,8 @@ export interface ApprovalPending {
   kind: "tool" | "question";
   createdAt: number;
   reason?: string;
+  /** Set when an approval was escalated by the AI Supervisor in `auto` mode. */
+  supervisorReason?: string;
   suggestedRule?: PermissionRuleSpec | null;
 }
 
@@ -554,6 +558,8 @@ export interface ApprovalRequestInput {
   /** Already-redacted preview; redacted again defensively. */
   preview: string;
   reason?: string;
+  /** AI Supervisor escalation reason, redacted and surfaced prominently in prompts. */
+  supervisorReason?: string;
   suggestedRule?: PermissionRuleSpec | null;
   /** Aborts when the agent cancels; a fired signal denies the request. */
   signal?: AbortSignal;
@@ -619,6 +625,16 @@ export class ApprovalBroker {
    */
   onResolved?: (event: ApprovalResolvedEvent) => void;
 
+  private readonly resolvedListeners = new Set<(event: ApprovalResolvedEvent) => void>();
+
+  /** Registers an additional settlement listener without replacing `onResolved`. */
+  addResolvedListener(listener: (event: ApprovalResolvedEvent) => void): () => void {
+    this.resolvedListeners.add(listener);
+    return () => {
+      this.resolvedListeners.delete(listener);
+    };
+  }
+
   constructor(db: Database, secrets: string[] = [], now?: () => number) {
     this.db = db;
     this.secrets = [...secrets];
@@ -644,6 +660,10 @@ export class ApprovalBroker {
       },
       this.now(),
     );
+    const safeSupervisorReason =
+      typeof input.supervisorReason === "string" && input.supervisorReason.trim().length > 0
+        ? redactSecrets(input.supervisorReason.trim(), this.secrets)
+        : undefined;
     const pending: ApprovalPending = {
       approvalId: record.id,
       taskId: input.taskId,
@@ -652,6 +672,7 @@ export class ApprovalBroker {
       kind: input.kind,
       createdAt: record.createdAt,
       ...(input.reason !== undefined ? { reason: redactSecrets(input.reason, this.secrets) } : {}),
+      ...(safeSupervisorReason !== undefined ? { supervisorReason: safeSupervisorReason } : {}),
       ...(input.suggestedRule !== undefined ? { suggestedRule: input.suggestedRule } : {}),
     };
     const entry: BrokerEntry = { pending, resolved: false, decision: null, scope: "once", waiters: [] };
@@ -686,7 +707,10 @@ export class ApprovalBroker {
     entry.resolved = true;
     if (record === null) {
       // Row missing or already resolved elsewhere; still release the waiter.
-      this.finishEntry(entry, decision, "external", "once");
+      const existing = getApprovalRecord(this.db, approvalId);
+      const existingDecision: "allow" | "deny" =
+        existing?.status === "approved" ? "allow" : existing?.status === "denied" || existing?.status === "timeout" || existing?.status === "cancelled" ? "deny" : decision;
+      this.finishEntry(entry, existingDecision, existing?.resolvedBy ?? "external", "once");
       return { ok: false, reason: "already_resolved" };
     }
     this.finishEntry(entry, decision, source, effectiveScope);
@@ -736,7 +760,8 @@ export class ApprovalBroker {
             entry.resolved = true;
             // The row was settled outside this process (e.g. `herald task
             // cancel`); report who the row says settled it when known.
-            this.finishEntry(entry, "deny", record?.resolvedBy ?? "external", "once");
+            const resolvedDecision: "allow" | "deny" = record?.status === "approved" ? "allow" : "deny";
+            this.finishEntry(entry, resolvedDecision, record?.resolvedBy ?? "external", "once");
           }
         } catch {
           // Database closed under us (shutdown): release the waiter and drop
@@ -758,16 +783,25 @@ export class ApprovalBroker {
     return this.waitDecisionWithScope(approvalId, timeoutMs, onTimeout).then((r) => r.decision);
   }
 
-  /** Returns in-memory metadata (`reason`, `suggestedRule`) for a pending approval. */
+  /** Returns in-memory metadata (`reason`, `supervisorReason`, `suggestedRule`) for a pending approval. */
   getPendingMeta(
     approvalId: string,
-  ): { reason?: string; suggestedRule?: PermissionRuleSpec | null; title?: string; kind?: "tool" | "question" } | null {
+  ): {
+    reason?: string;
+    supervisorReason?: string;
+    suggestedRule?: PermissionRuleSpec | null;
+    title?: string;
+    kind?: "tool" | "question";
+  } | null {
     const entry = this.entries.get(approvalId);
     if (entry === undefined || entry.resolved) return null;
     return {
       title: entry.pending.title,
       kind: entry.pending.kind,
       ...(entry.pending.reason !== undefined ? { reason: entry.pending.reason } : {}),
+      ...(entry.pending.supervisorReason !== undefined
+        ? { supervisorReason: entry.pending.supervisorReason }
+        : {}),
       ...(entry.pending.suggestedRule !== undefined ? { suggestedRule: entry.pending.suggestedRule } : {}),
     };
   }
@@ -828,16 +862,24 @@ export class ApprovalBroker {
       waiter.resolve({ decision, scope });
     }
     this.emitChange();
+    const resolvedEvent: ApprovalResolvedEvent = {
+      approvalId: entry.pending.approvalId,
+      taskId: entry.pending.taskId,
+      decision,
+      scope,
+      source,
+    };
+    for (const listener of [...this.resolvedListeners]) {
+      try {
+        listener(resolvedEvent);
+      } catch {
+        // A broken listener must never break the approval flow.
+      }
+    }
     const listener = this.onResolved;
     if (listener === undefined) return;
     try {
-      listener({
-        approvalId: entry.pending.approvalId,
-        taskId: entry.pending.taskId,
-        decision,
-        scope,
-        source,
-      });
+      listener(resolvedEvent);
     } catch {
       // A broken listener must never break the approval flow.
     }
@@ -1079,6 +1121,8 @@ export interface WorkerDeps {
   ) => void;
   /** Optional live activity callback invoked on stage transitions, tool calls, text excerpts, and judge verdicts. */
   onActivity?: (event: TaskActivityEvent) => void;
+  /** Optional diagnostic logger (e.g. stale worktree auto-cleanup). */
+  onLog?: (message: string) => void;
   /** Optional persistence hook invoked when a user approves a suggested rule with scope `"always"`. */
   onPersistRule?: (rule: PermissionRuleSpec, projectSlug?: string) => void | Promise<void>;
   /** Unix seconds; default Date.now()/1000. */
@@ -1204,7 +1248,7 @@ export async function runTaskPipeline(
     try {
       stored = appendMessage(
         deps.db,
-        { taskId: taskInput.id, role: "assistant", source: "system", content },
+        { taskId: taskInput.id, role: "system", source: "system", content },
         nowSecOf(deps),
       );
     } catch {
@@ -1317,6 +1361,10 @@ async function runPipelineInner(deps: WorkerDeps, taskInput: TaskRecord, opts: R
         });
         return;
       }
+      if (event.type === "text_reset") {
+        pendingDelta = event.text;
+        return;
+      }
       if (event.type === "text_delta") {
         pendingDelta += event.text;
         const nowMs = Date.now();
@@ -1337,7 +1385,7 @@ async function runPipelineInner(deps: WorkerDeps, taskInput: TaskRecord, opts: R
     options?: { excludeSource?: "cli" | "telegram" },
   ): void => {
     const content = redact(text);
-    const message = appendMessage(db, { taskId, role: "assistant", source: "system", content }, now());
+    const message = appendMessage(db, { taskId, role: "system", source: "system", content }, now());
     try {
       deps.notify?.(content, taskId, message, options);
     } catch {
@@ -1388,6 +1436,7 @@ async function runPipelineInner(deps: WorkerDeps, taskInput: TaskRecord, opts: R
 
   let workerSessionClosed = false;
   const closeWorkerSession = async (): Promise<void> => {
+    deps.runner.clearSessionRules?.();
     if (workerSessionClosed || sessionId === null) return;
     workerSessionClosed = true;
     await closeSessionBestEffort(deps.runner, sessionId);
@@ -1421,7 +1470,13 @@ async function runPipelineInner(deps: WorkerDeps, taskInput: TaskRecord, opts: R
       };
     } else {
       emitActivity("worktree", "stage", "Preparing worktree");
-      const repoPath = deps.project.paths[0]!;
+      const repoPath = deps.project.paths[0];
+      if (repoPath === undefined || repoPath.length === 0) {
+        throw new Error(
+          `Project "${deps.project.slug}" has no repository paths configured. ` +
+          `Register a git repository or use \`--project ${GENERAL_PROJECT_SLUG}\` for non-git operational tasks.`,
+        );
+      }
       const kind = resolveWorkspaceKind(task, repoPath);
       wt = await ensureTaskWorktree({
         taskId: task.id,
@@ -1469,6 +1524,66 @@ async function runPipelineInner(deps: WorkerDeps, taskInput: TaskRecord, opts: R
       }
     }
 
+    const maybeCleanBlockingWorktrees = async (
+      phase: "worktree" | "finalizer",
+    ): Promise<StaleWorktreeBlockConflict[]> => {
+      if (isGeneralTask) return [];
+      try {
+        const cleaned = await cleanStaleWorktreesBlockingBranch({
+          repoPath: wt.repoPath,
+          defaultBranch: deps.project.defaultBranch,
+          db,
+          excludeWorktreePath: wt.worktreePath,
+          currentTaskId: task.id,
+          onLog: (msg) => deps.onLog?.(redact(msg)),
+          now,
+        });
+        if (cleaned.removed.length > 0) {
+          const paths = cleaned.removed.map((entry) => redact(entry.worktreePath)).join(", ");
+          emitActivity(
+            phase,
+            "stage",
+            `Auto-removed ${cleaned.removed.length} stale clean worktree(s) blocking ${deps.project.defaultBranch}: ${paths}`,
+          );
+          try {
+            insertTaskEvent(
+              db,
+              task.id,
+              "stale_worktree_cleaned",
+              {
+                defaultBranch: deps.project.defaultBranch,
+                removed: cleaned.removed.map((entry) => ({
+                  worktreePath: redact(entry.worktreePath),
+                  taskId: entry.taskId,
+                  status: entry.status,
+                })),
+              },
+              now(),
+            );
+          } catch {
+            // Audit event failure must not fail execution.
+          }
+        }
+        if (cleaned.conflicts.length > 0) {
+          const details = cleaned.conflicts
+            .map((c) => `${redact(c.worktreePath)} (${redact(c.reason)})`)
+            .join("; ");
+          emitActivity(
+            phase,
+            "stage",
+            `Warning: "${deps.project.defaultBranch}" is held by worktree ${details}`,
+          );
+        }
+        return cleaned.conflicts;
+      } catch {
+        return [];
+      }
+    };
+
+    if (!isGeneralTask) {
+      await maybeCleanBlockingWorktrees("worktree");
+    }
+
     // -------------------------------------------------------------- session
     if (opts.signal?.aborted || isTaskCancelled()) {
       return { kind: "stopped", reason: "cancelled" };
@@ -1487,6 +1602,7 @@ async function runPipelineInner(deps: WorkerDeps, taskInput: TaskRecord, opts: R
     const handlePermissionRequest = async (request: AcpPermissionRequest): Promise<"allow" | "deny"> => {
       if (request.signal.aborted) return "deny";
       let safeReason = redact(request.reason);
+      let supervisorReason: string | undefined;
 
       if (request.supervisorEligible === true && deps.supervisor !== undefined) {
         const supervisorAbort = new AbortController();
@@ -1538,6 +1654,7 @@ async function runPipelineInner(deps: WorkerDeps, taskInput: TaskRecord, opts: R
           return "deny";
         }
         emitActivity("worker", "stage", `⚠ escalated to human: ${safeTitle} (${safeVerdictReason})`);
+        supervisorReason = safeVerdictReason;
         safeReason = `Escalated by hub (${safeVerdictReason})${safeReason ? ` · ${safeReason}` : ""}`;
       }
 
@@ -1549,6 +1666,7 @@ async function runPipelineInner(deps: WorkerDeps, taskInput: TaskRecord, opts: R
         kind: request.kind,
         preview: request.preview,
         reason: safeReason,
+        ...(supervisorReason !== undefined ? { supervisorReason } : {}),
         suggestedRule: request.suggestedRule ?? null,
         signal: request.signal,
       });
@@ -1574,7 +1692,7 @@ async function runPipelineInner(deps: WorkerDeps, taskInput: TaskRecord, opts: R
         );
         if (decision === "allow" && (scope === "session" || scope === "always") && pending.suggestedRule) {
           deps.runner.addSessionRule?.(pending.suggestedRule);
-          if (scope === "always") {
+          if (scope === "always" && pending.suggestedRule.sessionOnly !== true) {
             try {
               await deps.onPersistRule?.(pending.suggestedRule, deps.project.slug);
             } catch {
@@ -1724,6 +1842,7 @@ async function runPipelineInner(deps: WorkerDeps, taskInput: TaskRecord, opts: R
           return { kind: "stopped", reason: "blocked" };
         }
         case "stopped": {
+          deps.runner.clearSessionRules?.();
           if (sessionId !== null) {
             try {
               await deps.runner.cancel(sessionId);
@@ -2226,6 +2345,7 @@ async function runPipelineInner(deps: WorkerDeps, taskInput: TaskRecord, opts: R
         await closeWorkerSession();
         return { kind: "stopped", reason: "cancelled" };
       }
+      const blockingConflicts = await maybeCleanBlockingWorktrees("finalizer");
       const runFinalizerFn = deps.runFinalizer ?? defaultRunFinalizer;
       const finStartMs = Date.now();
       let finAttemptId: number | null = null;
@@ -2270,10 +2390,16 @@ async function runPipelineInner(deps: WorkerDeps, taskInput: TaskRecord, opts: R
         return { kind: "stopped", reason: "cancelled" };
       }
       if (finalized.exitCode !== 0) {
+        const conflictSuffix =
+          blockingConflicts.length > 0
+            ? `\nConflicting worktree holding "${deps.project.defaultBranch}": ${blockingConflicts
+                .map((c) => `${c.worktreePath} (${c.reason})`)
+                .join("; ")}`
+            : "";
         blockTask(
           db,
           task.id,
-          redact(`Finalizer command failed (exit ${finalized.exitCode}): ${tail(finalized.stderr, 2000)}`),
+          redact(`Finalizer command failed (exit ${finalized.exitCode}): ${tail(finalized.stderr, 2000)}${conflictSuffix}`),
           sessionId,
           now(),
         );

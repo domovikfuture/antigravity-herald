@@ -85,6 +85,16 @@ const telegramSchema = z
   })
   .prefault({});
 
+export const HUB_WAKE_EVENTS = ["task_failed", "task_blocked", "wave_finished"] as const;
+export type HubWakeEvent = (typeof HUB_WAKE_EVENTS)[number];
+export const DEFAULT_HUB_WAKE_ON: readonly HubWakeEvent[] = ["task_failed", "wave_finished"];
+
+const hubSchema = z
+  .object({
+    wakeOn: z.array(z.enum(HUB_WAKE_EVENTS)).default([...DEFAULT_HUB_WAKE_ON]),
+  })
+  .prefault({});
+
 export const DEFAULT_ACP_COMMAND = ["agy", "acp", "--stdio"] as const;
 
 const acpSchema = z
@@ -310,6 +320,7 @@ const projectSchema = z
     name: z.string().optional(),
     paths: z.array(z.string().min(1)).min(1),
     defaultBranch: z.string().default("main"),
+    group: z.string().trim().min(1, { message: "must not be blank" }).optional(),
     workflowFile: z.string().optional(),
     skillsRepo: skillsRepoModeSchema.default("read"),
     mcpServers: mcpServerListSchema.optional(),
@@ -426,6 +437,7 @@ export const appConfigSchema = z.object({
   profile: z.string().default("default"),
   wsPort: z.number().int().min(1).max(65535).default(47310),
   acp: acpSchema,
+  hub: hubSchema,
   telegram: telegramSchema,
   notifications: notificationsSchema,
   voice: voiceSchema,
@@ -442,6 +454,7 @@ export const appConfigSchema = z.object({
 });
 
 export type AppConfig = z.infer<typeof appConfigSchema>;
+export type HubConfig = AppConfig["hub"];
 export type GuardrailsConfig = AppConfig["guardrails"];
 
 function unionStrings(base: ReadonlyArray<string>, extra?: ReadonlyArray<string>): string[] {

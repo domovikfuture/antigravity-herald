@@ -469,6 +469,52 @@ describe("AgyAcpRunner permission handling", () => {
     expect(requests[1]!.supervisorEligible).toBe(false);
   }, 20_000);
 
+  test("auto mode forwards projectPaths, updateProjectPaths, and hubHomeDir into permission checks", async () => {
+    // Use a non-tmp sibling path so removing it from projectPaths is not still inside os.tmpdir() scratch.
+    const siblingDir = "/opt/herald-test-sibling-project";
+    const hubHome = mkdtempSync(join(tmpdir(), "herald-runner-hubhome-"));
+    tempDirs.push(hubHome);
+
+    const { runner, root } = makeTestScope({
+      guardrails: { ...baseGuardrails, mode: "auto" },
+      projectPaths: [siblingDir],
+      hubHomeDir: hubHome,
+    });
+    const session = await runner.startSession({ cwd: root });
+    const requests: AcpPermissionRequest[] = [];
+
+    // Command inside registered sibling project is fast-path allowed (no permission request callback).
+    const siblingRes = await runner.sendPrompt(session.sessionId, `[permission:cat ${siblingDir}/README.md]`, {
+      onPermissionRequest: async (request): Promise<"allow" | "deny"> => {
+        requests.push(request);
+        return "deny";
+      },
+    });
+    expect(siblingRes.text).toContain("permission=allow");
+    expect(requests).toHaveLength(0);
+
+    // Editing Herald's own config.json triggers hard-floor ask with supervisorEligible: false.
+    await runner.sendPrompt(session.sessionId, `[permission:sed -i '' 's/a/b/' ${hubHome}/config.json]`, {
+      onPermissionRequest: async (request): Promise<"allow" | "deny"> => {
+        requests.push(request);
+        return "deny";
+      },
+    });
+    expect(requests).toHaveLength(1);
+    expect(requests[0]!.supervisorEligible).toBe(false);
+
+    // Removing the sibling from projectPaths via updateProjectPaths routes it back to supervisor.
+    runner.updateProjectPaths([]);
+    await runner.sendPrompt(session.sessionId, `[permission:cat ${siblingDir}/README.md]`, {
+      onPermissionRequest: async (request): Promise<"allow" | "deny"> => {
+        requests.push(request);
+        return "deny";
+      },
+    });
+    expect(requests).toHaveLength(2);
+    expect(requests[1]!.supervisorEligible).toBe(true);
+  }, 20_000);
+
   test("resolves through event.resolve once; later resolve calls return false", async () => {
     const { runner, root } = makeTestScope();
     const session = await runner.startSession({ cwd: root });
@@ -1336,5 +1382,120 @@ describe("C1 and I5 runner security controls", () => {
     );
     expect(perm?.decision).toBe("deny");
     expect(perm?.reason).toContain("read_only");
+  }, 20_000);
+});
+
+describe("AgyAcpRunner mid-turn retry and authoritative response buffer handling", () => {
+  test("resets stale partial buffer when a new messageId starts mid-turn without a tool call", async () => {
+    const { runner, root } = makeTestScope();
+    const session = await runner.startSession({ cwd: root });
+    const events: AcpTurnEvent[] = [];
+
+    const result = await runner.sendPrompt(session.sessionId, "[retry-mid-turn]", {
+      onEvent: (event) => events.push(event),
+    });
+
+    expect(result.text).toBe("Confirmed! Clean retried answer.");
+    expect(result.text).not.toContain("t_partial");
+    expect(result.text).not.toStartWith("\n");
+
+    const resets = events.filter(
+      (event): event is Extract<AcpTurnEvent, { type: "text_reset" }> => event.type === "text_reset",
+    );
+    expect(resets).toHaveLength(1);
+    expect(resets[0]!.text).toBe("");
+
+    const completed = events.find(
+      (event): event is Extract<AcpTurnEvent, { type: "completed" }> => event.type === "completed",
+    );
+    expect(completed?.text).toBe("Confirmed! Clean retried answer.");
+  }, 20_000);
+
+  test("resets aborted partial text when a new-messageId thought chunk starts a retry before tool calls", async () => {
+    const { runner, root } = makeTestScope();
+    const session = await runner.startSession({ cwd: root });
+    const events: AcpTurnEvent[] = [];
+
+    const result = await runner.sendPrompt(session.sessionId, "[retry-after-thought]", {
+      onEvent: (event) => events.push(event),
+    });
+
+    expect(result.text).toBe("Fresh answer after thought retry");
+    expect(result.text).not.toContain("Aborted partial");
+    const resets = events.filter(
+      (event): event is Extract<AcpTurnEvent, { type: "text_reset" }> => event.type === "text_reset",
+    );
+    expect(resets).toHaveLength(1);
+    expect(resets[0]!.text).toBe("");
+  }, 20_000);
+
+  test("preserves pre-tool text while discarding an aborted post-tool retry attempt", async () => {
+    const { runner, root } = makeTestScope();
+    const session = await runner.startSession({ cwd: root });
+    const events: AcpTurnEvent[] = [];
+
+    const result = await runner.sendPrompt(session.sessionId, "[retry-after-tool]", {
+      onEvent: (event) => events.push(event),
+    });
+
+    expect(result.text).toBe("Checking files...\nAll checks passed.");
+    expect(result.text).not.toContain("Stale");
+    const resets = events.filter(
+      (event): event is Extract<AcpTurnEvent, { type: "text_reset" }> => event.type === "text_reset",
+    );
+    expect(resets).toHaveLength(1);
+    expect(resets[0]!.text).toBe("Checking files...\n");
+  }, 20_000);
+
+  test("resets buffer on explicit _meta.reset flag even when messageId is unchanged", async () => {
+    const { runner, root } = makeTestScope();
+    const session = await runner.startSession({ cwd: root });
+    const events: AcpTurnEvent[] = [];
+
+    const result = await runner.sendPrompt(session.sessionId, "[retry-meta-reset]", {
+      onEvent: (event) => events.push(event),
+    });
+
+    expect(result.text).toBe("Clean replacement");
+    expect(result.text).not.toContain("Stale attempt");
+    const resets = events.filter(
+      (event): event is Extract<AcpTurnEvent, { type: "text_reset" }> => event.type === "text_reset",
+    );
+    expect(resets).toHaveLength(1);
+    expect(resets[0]!.text).toBe("");
+  }, 20_000);
+
+  test("replaces stale streamed chunks with authoritative session/prompt response text without concatenating", async () => {
+    const { runner, root } = makeTestScope();
+    const session = await runner.startSession({ cwd: root });
+    const events: AcpTurnEvent[] = [];
+
+    const result = await runner.sendPrompt(session.sessionId, "[response-authoritative]", {
+      onEvent: (event) => events.push(event),
+    });
+
+    expect(result.text).toBe("Authoritative final answer");
+    expect(result.text).not.toContain("Aborted partial");
+    const resets = events.filter(
+      (event): event is Extract<AcpTurnEvent, { type: "text_reset" }> => event.type === "text_reset",
+    );
+    expect(resets).toHaveLength(1);
+    expect(resets[0]!.text).toBe("Authoritative final answer");
+  }, 20_000);
+
+  test("does not duplicate text or emit spurious reset when response text matches streamed chunks", async () => {
+    const { runner, root } = makeTestScope();
+    const session = await runner.startSession({ cwd: root });
+    const events: AcpTurnEvent[] = [];
+
+    const result = await runner.sendPrompt(session.sessionId, "[response-authoritative-identical]", {
+      onEvent: (event) => events.push(event),
+    });
+
+    expect(result.text).toBe("Same final text");
+    const resets = events.filter(
+      (event): event is Extract<AcpTurnEvent, { type: "text_reset" }> => event.type === "text_reset",
+    );
+    expect(resets).toHaveLength(0);
   }, 20_000);
 });

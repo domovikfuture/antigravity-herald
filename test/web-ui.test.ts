@@ -1688,6 +1688,9 @@ describe("Embedded Local Web UI", () => {
           drawerTaskId: string | null;
           drawerDetail: { task: Record<string, unknown>; events: unknown[]; activity: unknown[] } | null;
           drawerDiff: { loading: boolean; error: string | null; data: Record<string, unknown> | null } | null;
+          chatFilter?: string;
+          seenMessageIds: Record<number, boolean>;
+          streaming: Record<string, unknown> | null;
         };
         GROUPS: Array<{ key: string; label: string; statuses: string[] }>;
         SLASH_COMMANDS: Array<{ cmd: string; description: string; clientOnly?: boolean }>;
@@ -1788,8 +1791,9 @@ describe("Embedded Local Web UI", () => {
       api.state.messages = [
         { id: 1, role: "user", source: "cli", content: "hi there", createdAt: 100 },
         { id: 2, role: "user", source: "telegram", content: "from phone", createdAt: 101 },
-        { id: 3, role: "assistant", source: "system", content: "▶ Task t_1 started", createdAt: 102 },
+        { id: 3, role: "system", source: "system", content: "▶ Task t_1 started", createdAt: 102 },
         { id: 4, role: "assistant", source: "system", content: "Here is the answer", createdAt: 103 },
+        { id: 5, role: "system", source: "system", content: "⏱ Approval timed out (30s) for \"git push\" — request denied automatically.", createdAt: 104 },
       ];
       api.state.messageTools[4] = [
         { toolCallId: "t1", status: "completed", startedAt: 1000, endedAt: 1400 },
@@ -1804,6 +1808,8 @@ describe("Embedded Local Web UI", () => {
       expect(txHtml).toContain("msg-user");
       expect(txHtml.match(/\[telegram\]/g)?.length).toBe(1);
       expect(txHtml).toContain("notice-chip");
+      expect(txHtml).toContain("notice-warn");
+      expect(txHtml).toContain("Approval timed out");
       expect(txHtml).toContain("assistant-dot");
       expect(txHtml).toContain("◆");
       expect(txHtml).toContain("2 tool calls");
@@ -1811,6 +1817,46 @@ describe("Embedded Local Web UI", () => {
       expect(txHtml).toContain("0.4s");
       expect(txHtml).toContain("1.2s");
       expect(txHtml).toContain('data-tool-group="msg:4" open');
+
+      // Chat filter hides role:'system' notices; events filter shows only notices
+      api.state.chatFilter = "chat";
+      api.renderTranscript(false);
+      const chatOnlyHtml = getEl("transcript").innerHTML;
+      expect(chatOnlyHtml).toContain("Here is the answer");
+      expect(chatOnlyHtml).not.toContain("▶ Task t_1 started");
+      expect(chatOnlyHtml).not.toContain("Approval timed out");
+
+      api.state.chatFilter = "events";
+      api.renderTranscript(false);
+      const eventsOnlyHtml = getEl("transcript").innerHTML;
+      expect(eventsOnlyHtml).toContain("▶ Task t_1 started");
+      expect(eventsOnlyHtml).toContain("Approval timed out");
+      expect(eventsOnlyHtml).not.toContain("Here is the answer");
+      api.state.chatFilter = "all";
+
+      // Mid-turn role:'system' notice buffers during streaming and does not steal tool calls on empty turn_completed
+      api.state.messages = [];
+      api.state.seenMessageIds = Object.create(null);
+      api.state.messageTools = Object.create(null);
+      api.handleHubEvent({ type: "turn_started", turnId: 99 });
+      api.handleHubEvent({
+        type: "turn_tool_call",
+        turnId: 99,
+        toolCall: { toolCallId: "tc-timeout", title: "bash", status: "in_progress" },
+      });
+      api.handleHubEvent({
+        type: "message",
+        message: { id: 901, role: "system", source: "system", content: "⏱ Approval timed out (30s) for \"bash\" — request denied automatically.", createdAt: 200 },
+      });
+      expect(api.state.streaming).not.toBeNull();
+      expect(api.state.messages).toEqual([]);
+      api.handleHubEvent({ type: "turn_completed", turnId: 99, text: "", cancelled: false });
+      expect(api.state.streaming).toBeNull();
+      expect(api.state.messages.map((m) => m.id)).toEqual([901]);
+      expect(api.state.messageTools[901]).toBeUndefined();
+      expect(getEl("transcript").innerHTML).toContain("notice-chip");
+      expect(getEl("transcript").innerHTML).not.toContain("msg-assistant");
+      api.state.boardSyncTimer = null;
 
       // 5. Empty-state overview card shows telemetry + optional mcpCount only when > 0
       api.state.messages = [];
@@ -1922,9 +1968,30 @@ describe("Embedded Local Web UI", () => {
         type: "approval_needed",
         approval: { id: "a_1", taskId: "t_run1", preview: "git push", createdAt: 210 },
       });
+      expect(api.state.pendingApprovals.some((a) => a.id === "a_1")).toBe(true);
       const approvalSyncTimers = timeouts.filter((t) => !t.cleared && t.delay === 150);
       expect(approvalSyncTimers.length).toBe(1);
       approvalSyncTimers[0]!.fn();
+      await Promise.resolve();
+      expect(fetchCalls).toContain("/api/tasks");
+      expect(fetchCalls).toContain("/api/status");
+
+      // approval_resolved removes the pending card immediately and triggers debounced board sync
+      api.state.pendingApprovals = [{ id: "a_1", taskId: "t_run1", preview: "git push", createdAt: 210 }];
+      fetchCalls.length = 0;
+      timeouts.length = 0;
+      api.handleHubEvent({
+        type: "approval_resolved",
+        approvalId: "a_1",
+        allowed: true,
+        resolvedBy: "telegram",
+        scope: "once",
+        taskId: "t_run1",
+      });
+      expect(api.state.pendingApprovals.some((a) => a.id === "a_1")).toBe(false);
+      const resolvedSyncTimers = timeouts.filter((t) => !t.cleared && t.delay === 150);
+      expect(resolvedSyncTimers.length).toBe(1);
+      resolvedSyncTimers[0]!.fn();
       await Promise.resolve();
       expect(fetchCalls).toContain("/api/tasks");
       expect(fetchCalls).toContain("/api/status");
@@ -2125,7 +2192,7 @@ describe("Embedded Local Web UI", () => {
       expect(api.state.drawerDiff).toBeNull();
       diffFetchOverride = null;
 
-      // 14. Scoped approval buttons + escaped reason/rule preview
+      // 14. Scoped approval buttons + supervisorReason before preview + sessionOnly rule hiding Always allow
       api.state.pendingApprovals = [
         {
           id: "ap_scoped",
@@ -2137,10 +2204,31 @@ describe("Embedded Local Web UI", () => {
           suggestedRule: { kind: "mcp_tool", key: "docs:<b>search</b>" },
           createdAt: 1,
         },
+        {
+          id: "ap_sup",
+          taskId: "t_wait2",
+          title: "run_shell_command",
+          preview: "ssh root@192.0.2.10 'docker ps'",
+          kind: "tool",
+          supervisorReason: "Connects to prod host <192.0.2.10>",
+          reason: "Escalated by hub (Connects to prod host <192.0.2.10>) · Remote/network command (ssh)",
+          suggestedRule: { kind: "command_prefix", pattern: "^ssh", label: "ssh root@192.0.2.10", sessionOnly: true },
+          createdAt: 2,
+        },
+        {
+          id: "ap_hub",
+          taskId: "",
+          title: "bun test",
+          preview: "bun test",
+          kind: "tool",
+          suggestedRule: { kind: "command_prefix", pattern: "^bun\\s+test", label: "bun test" },
+          createdAt: 3,
+        },
       ];
       api.renderApprovals();
       const approvalsHtml = getEl("approvals-bar").innerHTML;
       expect(approvalsHtml).toContain("Approve once");
+      expect(approvalsHtml).toContain("Approve for this task");
       expect(approvalsHtml).toContain("Allow for session");
       expect(approvalsHtml).toContain("Always allow");
       expect(approvalsHtml).toContain('data-approval-scope="session"');
@@ -2148,6 +2236,12 @@ describe("Embedded Local Web UI", () => {
       expect(approvalsHtml).not.toContain("<script>");
       expect(approvalsHtml).toContain("&lt;script&gt;");
       expect(approvalsHtml).not.toContain("<b>search</b>");
+      // Supervisor reason appears before the preview of ap_sup, and ap_sup has no Always allow button.
+      const supIdx = approvalsHtml.indexOf("<strong>Supervisor:</strong> Connects to prod host &lt;192.0.2.10&gt;");
+      const supPreviewIdx = approvalsHtml.indexOf("ssh root@192.0.2.10 &#39;docker ps&#39;");
+      expect(supIdx).toBeGreaterThan(-1);
+      expect(supPreviewIdx).toBeGreaterThan(supIdx);
+      expect(approvalsHtml).not.toContain('data-approval-id="ap_sup" data-approval-allow="1" data-approval-scope="always"');
 
       // 15. /usage fetches cached GET /api/usage (instant SWR); /usage refresh forces ?refresh=1
       fetchCalls.length = 0;

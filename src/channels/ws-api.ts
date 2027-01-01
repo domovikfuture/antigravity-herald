@@ -67,6 +67,7 @@ export interface ConfigApiSnapshot {
     slug: string;
     name: string;
     defaultBranch: string;
+    group?: string;
     paths: string[];
     guardrails?: AppConfig["projects"][number]["guardrails"];
     worktreeSetup?: WorktreeSetupConfig;

@@ -366,11 +366,22 @@ describe("runCli init", () => {
 // ---------------------------------------------------------------------------
 
 describe("runCli task", () => {
-  function taskHome(): { home: string; io: FakeIO } {
+  function makeGitRepoDir(prefix: string): string {
+    const dir = makeTempDir(prefix);
+    const proc = Bun.spawnSync(["git", "init", "--initial-branch=main", dir], {
+      stdout: "ignore",
+      stderr: "ignore",
+    });
+    if (proc.exitCode !== 0) throw new Error(`git init failed for ${dir}`);
+    return dir;
+  }
+
+  function taskHome(): { home: string; repo: string; io: FakeIO } {
     const home = makeTempDir("herald-task-");
-    writeConfig(home, { projects: [{ slug: "web", paths: [home] }] });
+    const repo = makeGitRepoDir("herald-task-repo-");
+    writeConfig(home, { projects: [{ slug: "web", paths: [repo] }] });
     const io = makeIO();
-    return { home, io };
+    return { home, repo, io };
   }
 
   test("task create prints the task JSON (default workflow gated)", async () => {
@@ -390,7 +401,8 @@ describe("runCli task", () => {
 
   test("task create without --workflow inherits execution.mode from the profile", async () => {
     const home = makeTempDir("herald-task-mode-");
-    writeConfig(home, { execution: { mode: "single-pass" }, projects: [{ slug: "web", paths: [home] }] });
+    const repo = makeGitRepoDir("herald-task-mode-repo-");
+    writeConfig(home, { execution: { mode: "single-pass" }, projects: [{ slug: "web", paths: [repo] }] });
     const io = makeIO();
     const code = await runCli(["--home", home, "task", "create", "--project", "web", "--title", "t"], io);
     expect(code).toBe(0);
@@ -475,12 +487,48 @@ describe("runCli task", () => {
     expect(io.err()).toContain("--title");
   });
 
+  test("task create fails fast with actionable hint when project path is not a git repo, while --project general still works", async () => {
+    const home = makeTempDir("herald-task-nongit-");
+    const umbrella = makeTempDir("herald-umbrella-pets-");
+    writeConfig(home, { projects: [{ slug: "pets", paths: [umbrella] }] });
+
+    const badIo = makeIO();
+    const badCode = await runCli(
+      ["--home", home, "task", "create", "--project", "pets", "--title", "Fix app"],
+      badIo,
+    );
+    expect(badCode).toBe(1);
+    expect(badIo.err()).toContain('Project "pets" path is not a git repository');
+    expect(badIo.err()).toContain(umbrella);
+    expect(badIo.err()).toContain("git sub-repo");
+    expect(badIo.err()).toContain("--project general");
+    expect(badIo.err()).not.toContain("exit 128");
+    expect(badIo.out()).toBe("");
+
+    // Verify no task was persisted for the rejected repo project.
+    const listIo = makeIO();
+    expect(await runCli(["--home", home, "task", "list"], listIo)).toBe(0);
+    expect(JSON.parse(listIo.out().trim())).toEqual([]);
+
+    // Non-git operational tasks via --project general must keep working cleanly.
+    const genIo = makeIO();
+    const genCode = await runCli(
+      ["--home", home, "task", "create", "--project", "general", "--title", "Operational check"],
+      genIo,
+    );
+    expect(genCode).toBe(0);
+    const created = lastJsonLine(genIo.out()) as { projectSlug: string; workflow: string; status: string };
+    expect(created.projectSlug).toBe("general");
+    expect(created.workflow).toBe("single-pass");
+    expect(created.status).toBe("ready");
+  });
+
   test("task list prints a JSON array and filters by --status and --project", async () => {
-    const { home, io } = taskHome();
+    const { home, repo, io } = taskHome();
     writeConfig(home, {
       projects: [
-        { slug: "web", paths: [home] },
-        { slug: "api", paths: [home] },
+        { slug: "web", paths: [repo] },
+        { slug: "api", paths: [repo] },
       ],
     });
     await runCli(["--home", home, "task", "create", "--project", "web", "--title", "a"], io);
@@ -2457,7 +2505,7 @@ describe("README CLI reference", () => {
   test("every top-level command and Task 11/12 flag of the help text is documented in README", () => {
     const help = helpText();
     // Top-level commands from the help's command list.
-    const commands = ["init", "doctor", "logs", "daemon", "chat", "ui", "task", "project", "cron", "memory", "send", "skill", "curator", "usage", "service"];
+    const commands = ["init", "doctor", "logs", "daemon", "chat", "ui", "task", "project", "cron", "memory", "send", "skill", "curator", "usage", "stats", "retro", "service"];
     for (const command of commands) {
       // Each command starts its own line in the help text (with or without flags).
       expect(help).toMatch(new RegExp(`\\n  ${command}(?: |\\n)`));
@@ -2602,6 +2650,10 @@ describe("README CLI reference", () => {
       "`memory`",
       "`kanban_*`",
       "would import",
+      // Multi-repo umbrella groups & --discover-subrepos
+      "--discover-subrepos",
+      "[--group <g>]",
+      "projects[].group",
     ]) {
       expect(readme).toContain(needle);
     }
@@ -2640,7 +2692,20 @@ describe("README CLI reference", () => {
     // pin the exact alias phrases so an undocumented alias cannot slip through.
     expect(readme).toContain("(aliases `/a`, `/d`)");
     expect(readme).toContain("(`/quit`, `/q`)");
-    expect([...HubOrchestrator.CHAT_COMMANDS]).toEqual(["new", "stop", "usage", "tasks", "skills", "loop", "search", "model", "intake", "sleep"]);
+    expect([...HubOrchestrator.CHAT_COMMANDS]).toEqual([
+      "new",
+      "stop",
+      "usage",
+      "tasks",
+      "skills",
+      "loop",
+      "search",
+      "model",
+      "intake",
+      "sleep",
+      "task",
+      "wave",
+    ]);
     for (const name of HubOrchestrator.CHAT_COMMANDS) {
       expect(readme).toContain(`/${name}`);
     }
@@ -3958,7 +4023,8 @@ describe("help text", () => {
   test("lists the Task 11 commands and flags", () => {
     const text = helpText();
     for (const needle of [
-      "doctor [--json]",
+      "doctor [--json] [--fix] [--network]",
+      "retro [--days <1..90>] [--json]",
       "logs [--task <id>] [--lines <n>] [--json]",
       "task retry <id>",
       "task cancel <id>",
@@ -4750,5 +4816,92 @@ describe("v0.13.0 CLI parity: permissions set-sandbox, stats, webhooks test", ()
     const dry = JSON.parse(dryIo.out());
     expect(dry.ok).toBe(true);
     expect(dry.target).toBe("99.0.0");
+  });
+
+  test("retro runs offline (text + --json) and validates --days; doctor --network runs mocked network probes", async () => {
+    const home = makeTempDir("herald-cli-retro-");
+    writeConfig(home, { projects: [{ slug: "app", paths: [home] }] });
+
+    // Empty home (no hub.db) succeeds cleanly
+    const emptyText = makeIO();
+    expect(await runCli(["--home", home, "retro"], emptyText)).toBe(0);
+    expect(emptyText.out()).toContain("Herald retro (last 7d) [no hub.db]");
+
+    // Seed a task + approval and verify --json & text
+    const nowSec = Math.floor(Date.now() / 1000);
+    const db = openDatabase(join(home, "hub.db"));
+    try {
+      const t = createTask(db, { title: "Audit pipeline", projectSlug: "app", workflow: "single-pass" }, nowSec - 200);
+      startTask(db, t.id, { workspacePath: home, branchName: "feat/audit" }, nowSec - 180);
+      db.query("UPDATE tasks SET status = 'done', completed_at = ?, updated_at = ? WHERE id = ?").run(
+        nowSec - 60,
+        nowSec - 60,
+        t.id,
+      );
+      db.query(
+        "INSERT INTO approvals (id, task_id, preview, status, resolved_by, created_at, resolved_at) VALUES (?, ?, ?, 'approved', 'telegram', ?, ?)",
+      ).run("ap_cli_1", t.id, "bun test", nowSec - 150, nowSec - 110);
+    } finally {
+      db.close();
+    }
+
+    const retroJson = makeIO({ now: () => nowSec });
+    expect(await runCli(["--home", home, "retro", "--days", "14", "--json"], retroJson)).toBe(0);
+    const parsed = JSON.parse(retroJson.out()) as {
+      days: number;
+      tasks: { done: number; longestDurationSec: number | null };
+      approvals: { total: number; byChannel: { telegram: number }; waitTime: { totalSec: number; medianSec: number | null } };
+    };
+    expect(parsed.days).toBe(14);
+    expect(parsed.tasks.done).toBe(1);
+    expect(parsed.tasks.longestDurationSec).toBe(120);
+    expect(parsed.approvals.total).toBe(1);
+    expect(parsed.approvals.byChannel.telegram).toBe(1);
+    expect(parsed.approvals.waitTime.totalSec).toBe(40);
+    expect(parsed.approvals.waitTime.medianSec).toBe(40);
+
+    const badLow = makeIO();
+    expect(await runCli(["--home", home, "retro", "--days", "0"], badLow)).toBe(1);
+    expect(badLow.err()).toContain("invalid --days");
+
+    const badHigh = makeIO();
+    expect(await runCli(["--home", home, "retro", "--days", "91"], badHigh)).toBe(1);
+    expect(badHigh.err()).toContain("invalid --days");
+
+    const badAlpha = makeIO();
+    expect(await runCli(["--home", home, "retro", "--days", "abc"], badAlpha)).toBe(1);
+    expect(badAlpha.err()).toContain("invalid --days");
+
+    // doctor --network via mocked doctorDeps (100% offline)
+    const netIo = makeIO({
+      doctorDeps: {
+        platform: "darwin",
+        bunVersion: "1.4.0",
+        node24BinDir: "/fake/nvm/v24.0.0/bin",
+        locateAgy: () => "/fake/bin/agy",
+        runAcpHandshake: async () => ({ ok: true, loadSession: true, systemPromptAppend: true }),
+        telegramGetMe: async () => ({ ok: true, id: 1, username: "bot" }),
+        readLaunchdState: async () => ({
+          installed: true,
+          loaded: true,
+          running: true,
+          pid: 123,
+          lastExitCode: 0,
+          plistPath: "/Users/someone/Library/LaunchAgents/com.herald.default.plist",
+          print: { code: 0, stdout: "", stderr: "" },
+        }),
+        quickCheck: () => ({ ok: true, detail: "quick_check: ok" }),
+        probeLocalProxyPorts: async (targets) => targets.map((t) => ({ ...t, open: false })),
+        probeGitHub: async () => ({
+          ssh: { ok: true, available: true, detail: "Hi octocat! You've successfully authenticated" },
+          gh: { ok: true, available: true, detail: "Logged in to github.com" },
+        }),
+      },
+    });
+    expect(await runCli(["--home", home, "doctor", "--network", "--json"], netIo)).toBe(0);
+    const doctorPayload = JSON.parse(netIo.out()) as { ok: boolean; checks: Array<{ id: string; status: string }> };
+    expect(doctorPayload.ok).toBe(true);
+    expect(doctorPayload.checks.map((c) => c.id)).toContain("network-proxy");
+    expect(doctorPayload.checks.map((c) => c.id)).toContain("network-github");
   });
 });

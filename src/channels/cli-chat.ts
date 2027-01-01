@@ -439,6 +439,14 @@ export function createChatRenderer(write: (text: string) => void): ChatRenderer 
           };
           break;
         }
+        case "turn_text_reset": {
+          if (turn === null || event.turnId !== turn.turnId) break;
+          if (turn.streamed.length > 0 && !turn.streamed.endsWith("\n")) write("\n");
+          turn.streamed = event.text;
+          if (event.text.length > 0) write(event.text);
+          turn.lastWasToolCall = false;
+          break;
+        }
         case "turn_text_delta": {
           if (turn === null || event.turnId !== turn.turnId) break;
           if (turn.lastWasToolCall) {
@@ -494,16 +502,35 @@ export function createChatRenderer(write: (text: string) => void): ChatRenderer 
         case "approval_needed": {
           const approval = event.approval;
           const scope = approval.taskId === null ? "hub turn" : `task ${approval.taskId}`;
-          const lines = [
-            `🔐 APPROVAL REQUIRED  ${approval.approvalId}  (${scope})`,
-            `   ${approval.title}`,
-          ];
-          if (approval.reason) lines.push(`   Reason: ${approval.reason}`);
+          const lines = [`🔐 APPROVAL REQUIRED  ${approval.approvalId}  (${scope})`];
+          const supReason =
+            typeof approval.supervisorReason === "string" && approval.supervisorReason.trim().length > 0
+              ? approval.supervisorReason.trim()
+              : "";
+          if (supReason.length > 0) {
+            lines.push(`   Supervisor: ${supReason}`);
+          }
+          lines.push(`   ${approval.title}`);
+          if (approval.reason) {
+            const prefix = `Escalated by hub (${supReason})`;
+            const cleanedReason =
+              supReason.length > 0 && approval.reason.trim() === prefix
+                ? ""
+                : supReason.length > 0 && approval.reason.trim().startsWith(`${prefix} · `)
+                  ? approval.reason.trim().slice(prefix.length + 3).trim()
+                  : approval.reason;
+            if (cleanedReason.length > 0) lines.push(`   Reason: ${cleanedReason}`);
+          }
           lines.push(`   ${approval.preview}`);
           if (approval.suggestedRule) {
             lines.push(`   Rule: ${formatPermissionRuleLabel(approval.suggestedRule)}`);
+            const sessionFlag = approval.taskId !== null ? "--session (for this task)" : "--session";
+            const alwaysPart =
+              approval.suggestedRule.sessionOnly === true
+                ? ""
+                : `  |  /approve ${approval.approvalId} --always`;
             lines.push(
-              `   → /approve ${approval.approvalId}  |  /approve ${approval.approvalId} --session  |  /approve ${approval.approvalId} --always  |  /deny ${approval.approvalId}`,
+              `   → /approve ${approval.approvalId}  |  /approve ${approval.approvalId} ${sessionFlag}${alwaysPart}  |  /deny ${approval.approvalId}`,
             );
           } else {
             lines.push(`   → /approve ${approval.approvalId}   |   /deny ${approval.approvalId}`);
@@ -584,6 +611,12 @@ export interface CliChatOptions {
     | { ok: true; audioBytes: Uint8Array; mimeType: string; fileName: string }
     | { ok: false; error: string }
   >;
+  /**
+   * Grace window (ms) after an approval card first renders during which bare
+   * approval shortcuts (`Enter`, `y`, `1`, `n`, `2`, `Esc`, etc.) are ignored
+   * to prevent accidental instant approvals; default 400 ms.
+   */
+  approvalGraceMs?: number;
 }
 
 /** Exit codes returned by runCliChat. */

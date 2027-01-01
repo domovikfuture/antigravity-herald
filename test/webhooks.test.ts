@@ -227,4 +227,140 @@ describe("Slack & Discord outgoing webhooks", () => {
       db.close();
     }
   });
+
+  test("WebhookNotifier applies exponential backoff per target URL, suppresses duplicate logs, emits periodic + recovery summaries, and resets on URL change or sendTest", async () => {
+    let clock = 1_000_000;
+    let slackFail = true;
+    let discordFail = false;
+    let slackCalls = 0;
+    let discordCalls = 0;
+    const logs: string[] = [];
+
+    const slackUrl = "http://127.0.0.1:49999/secret-slack-hook";
+    const discordUrl = "http://127.0.0.1:49999/secret-discord-hook";
+
+    const notifier = new WebhookNotifier({
+      slackWebhookUrl: slackUrl,
+      discordWebhookUrl: discordUrl,
+      events: ["done", "failed"],
+      secrets: [],
+      nowMs: () => clock,
+      initialBackoffMs: 1_000,
+      maxBackoffMs: 8_000,
+      summaryIntervalMs: 5_000,
+      log: (msg) => logs.push(msg),
+      fetchImpl: async (input) => {
+        const url = String(input);
+        if (url.includes("slack")) {
+          slackCalls += 1;
+          if (slackFail) throw new Error(`connect ECONNREFUSED ${url}`);
+          return new Response("ok", { status: 200 });
+        }
+        discordCalls += 1;
+        if (discordFail) return new Response("err", { status: 503 });
+        return new Response("ok", { status: 200 });
+      },
+    });
+
+    const evt = { kind: "done" as const, title: "Done", body: "ok" };
+
+    // 1. First failure logs once with backoff duration; discord succeeds unaffected.
+    await notifier.notify(evt);
+    expect(slackCalls).toBe(1);
+    expect(discordCalls).toBe(1);
+    expect(logs).toHaveLength(1);
+    expect(logs[0]).toContain("slack webhook delivery error");
+    expect(logs[0]).toContain("backing off for 1s");
+    expect(logs[0]).not.toContain(slackUrl);
+
+    // 2. Subsequent events within the 1s backoff window do NOT call fetch or spam logs.
+    clock += 200;
+    await notifier.notify(evt);
+    clock += 200;
+    await notifier.notify(evt);
+    expect(slackCalls).toBe(1);
+    expect(discordCalls).toBe(3); // discord keeps receiving normally
+    expect(logs).toHaveLength(1);
+
+    // 3. After 1s, probe fails -> doubles backoff to 2s without duplicating identical error log.
+    clock += 700; // +1100ms total
+    await notifier.notify(evt);
+    expect(slackCalls).toBe(2);
+    expect(logs).toHaveLength(1);
+
+    // 4. Suppressed events during the 2s window do not fetch.
+    clock += 1_000;
+    await notifier.notify(evt);
+    expect(slackCalls).toBe(2);
+    expect(logs).toHaveLength(1);
+
+    // 5. After summaryIntervalMs (5s) passes, a single periodic summary is logged.
+    clock += 4_500; // past both 2s backoff and 5s summary interval
+    await notifier.notify(evt);
+    expect(slackCalls).toBe(3);
+    expect(logs).toHaveLength(2);
+    expect(logs[1]).toContain("3 consecutive failures");
+    expect(logs[1]).toContain("3 suppressed");
+    expect(logs[1]).toContain("backing off for 4s");
+
+    // 6. When slack recovers after the 4s backoff expires, a single recovery summary is logged.
+    slackFail = false;
+    clock += 4_100;
+    await notifier.notify(evt);
+    expect(slackCalls).toBe(4);
+    expect(logs).toHaveLength(3);
+    expect(logs[2]).toContain("slack webhook recovered after 3 failure(s)");
+    expect(logs[2]).toContain("3 event(s) suppressed");
+
+    // 7. Subsequent deliveries after recovery run immediately with no extra logs.
+    clock += 100;
+    await notifier.notify(evt);
+    expect(slackCalls).toBe(5);
+    expect(logs).toHaveLength(3);
+
+    // 8. Re-enter backoff on discord, verify unchanged URL keeps backoff while URL change resets it.
+    discordFail = true;
+    await notifier.notify(evt);
+    const callsBeforeReload = discordCalls;
+    const logsBeforeReload = logs.length;
+
+    // Reload with SAME discord URL keeps backoff active.
+    notifier.updateConfig({
+      slackWebhookUrl: slackUrl,
+      discordWebhookUrl: discordUrl,
+      events: ["done", "failed"],
+      secrets: [],
+    });
+    clock += 100;
+    await notifier.notify(evt);
+    expect(discordCalls).toBe(callsBeforeReload);
+    expect(logs).toHaveLength(logsBeforeReload);
+
+    // Reload with NEW discord URL resets backoff immediately.
+    discordFail = false;
+    notifier.updateConfig({
+      slackWebhookUrl: slackUrl,
+      discordWebhookUrl: "http://127.0.0.1:49999/new-discord-hook",
+      events: ["done", "failed"],
+      secrets: [],
+    });
+    clock += 100;
+    await notifier.notify(evt);
+    expect(discordCalls).toBe(callsBeforeReload + 1);
+
+    // 9. sendTest() resets backoff immediately so the next notify() runs without waiting.
+    slackFail = true;
+    await notifier.notify(evt);
+    const slackAfterFail = slackCalls;
+    slackFail = false;
+    const testRes = await notifier.sendTest("demo");
+    expect(testRes).toEqual({ ok: true, sent: ["slack", "discord"] });
+    const slackAfterTest = slackCalls;
+    // Immediately following notify() succeeds without waiting for prior backoff window.
+    await notifier.notify(evt);
+    expect(slackCalls).toBe(slackAfterTest + 1);
+    expect(slackAfterTest).toBe(slackAfterFail + 1);
+    expect(logs.join("\n")).not.toContain(slackUrl);
+    expect(logs.join("\n")).not.toContain(discordUrl);
+  });
 });

@@ -6,12 +6,14 @@
 // inherited by git or its credential helpers. Pushes never use --force and are
 // refused outright for default-looking branch names.
 
+import type { Database } from "bun:sqlite";
 import { existsSync, lstatSync, mkdirSync, realpathSync, statSync, symlinkSync, writeFileSync } from "node:fs";
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { spawn } from "node:child_process";
 import type { WorktreeSetupConfig } from "../config";
 import { buildSafeAcpEnv } from "../acp/env";
 import { redactSecrets } from "../redact";
+import { GENERAL_PROJECT_SLUG, getTask, markTaskWorktreePruned, type TaskRecord } from "./state";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -164,6 +166,7 @@ function isDefaultLookingBranch(branchName: string): boolean {
 interface WorktreeListEntry {
   path: string;
   branch: string | null;
+  prunable: boolean;
 }
 
 /** Parses `git worktree list --porcelain` output into entries. */
@@ -173,9 +176,11 @@ function parseWorktreeList(raw: string): WorktreeListEntry[] {
   for (const line of raw.split("\n")) {
     if (line.startsWith("worktree ")) {
       if (current !== null) entries.push(current);
-      current = { path: line.slice("worktree ".length).trim(), branch: null };
+      current = { path: line.slice("worktree ".length).trim(), branch: null, prunable: false };
     } else if (line.startsWith("branch ") && current !== null) {
       current.branch = line.slice("branch ".length).trim();
+    } else if (line.startsWith("prunable") && current !== null) {
+      current.prunable = true;
     } else if (line.trim().length === 0 && current !== null) {
       entries.push(current);
       current = null;
@@ -183,6 +188,103 @@ function parseWorktreeList(raw: string): WorktreeListEntry[] {
   }
   if (current !== null) entries.push(current);
   return entries;
+}
+
+/** Symlink-tolerant path containment check (handles macOS /var vs /private/var). */
+function isInsideDirectoryReal(parentDir: string, candidate: string): boolean {
+  let realParent = resolve(parentDir);
+  let realCandidate = resolve(candidate);
+  try {
+    realParent = realpathSync(parentDir);
+  } catch {
+    // Keep resolved path when parentDir does not exist yet.
+  }
+  try {
+    realCandidate = realpathSync(candidate);
+  } catch {
+    // When candidate itself was deleted, try resolving its parent directory.
+    try {
+      realCandidate = join(realpathSync(dirname(candidate)), basename(candidate));
+    } catch {
+      // Keep resolved path.
+    }
+  }
+  return isInsideDirectory(realParent, realCandidate);
+}
+
+// ---------------------------------------------------------------------------
+// Repository validation
+// ---------------------------------------------------------------------------
+
+/** Error thrown when a repo-backed task targets a path that is not a git repository. */
+export class NotGitRepositoryError extends Error {
+  readonly projectSlug: string;
+  readonly repoPath: string;
+
+  constructor(projectSlug: string, repoPath: string) {
+    super(formatNotGitRepositoryMessage(projectSlug, repoPath));
+    this.name = "NotGitRepositoryError";
+    this.projectSlug = projectSlug;
+    this.repoPath = repoPath;
+  }
+}
+
+/** Actionable message explaining why a non-git project path cannot run a repo task. */
+export function formatNotGitRepositoryMessage(projectSlug: string, repoPath: string): string {
+  return (
+    `Project "${projectSlug}" path is not a git repository: ${repoPath}. ` +
+    `Target a git sub-repo (register it with \`herald project add <slug> --path <repo-dir>\`), ` +
+    `or use \`--project ${GENERAL_PROJECT_SLUG}\` for non-git operational tasks.`
+  );
+}
+
+/**
+ * Checks whether `dirPath` is a git repository root (exists as a directory,
+ * has a `.git` file or directory, and `git rev-parse --is-inside-work-tree`
+ * succeeds with `"true"`).
+ */
+export async function checkGitRepository(
+  dirPath: string,
+): Promise<{ ok: true } | { ok: false; reason: "missing" | "not_directory" | "not_git_repo" }> {
+  let stat: ReturnType<typeof statSync>;
+  try {
+    stat = statSync(dirPath);
+  } catch {
+    return { ok: false, reason: "missing" };
+  }
+  if (!stat.isDirectory()) {
+    return { ok: false, reason: "not_directory" };
+  }
+  if (!existsSync(join(dirPath, ".git"))) {
+    return { ok: false, reason: "not_git_repo" };
+  }
+  const probe = await runGit(dirPath, ["rev-parse", "--is-inside-work-tree"]);
+  if (probe.exitCode !== 0 || probe.stdout.trim() !== "true") {
+    return { ok: false, reason: "not_git_repo" };
+  }
+  return { ok: true };
+}
+
+/**
+ * Throws an actionable error when `repoPath` is missing, not a directory, or
+ * not a git repository root.
+ */
+export async function assertGitRepository(projectSlug: string, repoPath: string): Promise<void> {
+  const check = await checkGitRepository(repoPath);
+  if (check.ok) return;
+  if (check.reason === "missing") {
+    throw new Error(
+      `Project "${projectSlug}" path does not exist: ${repoPath}. ` +
+      `Update its path in config.json or use \`--project ${GENERAL_PROJECT_SLUG}\` for non-git operational tasks.`,
+    );
+  }
+  if (check.reason === "not_directory") {
+    throw new Error(
+      `Project "${projectSlug}" path is not a directory: ${repoPath}. ` +
+      `Target a git repository directory or use \`--project ${GENERAL_PROJECT_SLUG}\` for non-git operational tasks.`,
+    );
+  }
+  throw new NotGitRepositoryError(projectSlug, repoPath);
 }
 
 // ---------------------------------------------------------------------------
@@ -203,7 +305,10 @@ function parseWorktreeList(raw: string): WorktreeListEntry[] {
 export async function ensureTaskWorktree(opts: EnsureTaskWorktreeOptions): Promise<TaskWorktree> {
   const repoPath = opts.project.paths[0];
   if (repoPath === undefined || repoPath.length === 0) {
-    throw new Error(`Project ${opts.project.slug} has no repository paths configured`);
+    throw new Error(
+      `Project "${opts.project.slug}" has no repository paths configured. ` +
+      `Register a git repository or use \`--project ${GENERAL_PROJECT_SLUG}\` for non-git operational tasks.`,
+    );
   }
   const kind = opts.workspaceKind ?? "worktree";
 
@@ -220,6 +325,10 @@ export async function ensureTaskWorktree(opts: EnsureTaskWorktreeOptions): Promi
     }
     if (!stat.isDirectory()) {
       throw new Error(`Workspace path is not a directory: ${workspacePath}`);
+    }
+    const repoCheck = await checkGitRepository(workspacePath);
+    if (!repoCheck.ok && repoCheck.reason === "not_git_repo") {
+      throw new NotGitRepositoryError(opts.project.slug, workspacePath);
     }
     const head = await runGit(workspacePath, ["rev-parse", "--abbrev-ref", "HEAD"]);
     const branch =
@@ -239,7 +348,9 @@ export async function ensureTaskWorktree(opts: EnsureTaskWorktreeOptions): Promi
     };
   }
 
-  // Kind "worktree" (default).
+  // Kind "worktree" (default): fail fast before fetching or creating `.worktrees/`.
+  await assertGitRepository(opts.project.slug, repoPath);
+
   const worktreesDir = opts.worktreesDir ?? join(repoPath, ".worktrees");
   const worktreePath = join(worktreesDir, opts.taskId);
   const desiredBranch = sanitizeBranchName(opts.branchName ?? `herald/${opts.taskId}`);
@@ -534,27 +645,323 @@ export async function pushBranch(
   return { stdout: result.stdout, stderr: result.stderr };
 }
 
+const SAFE_STALE_TASK_STATUSES = new Set(["done", "cancelled"]);
+
+export interface StaleWorktreeBlockConflict {
+  worktreePath: string;
+  branchName: string;
+  taskId: string | null;
+  status: string | null;
+  reason: string;
+}
+
+export interface RemovedStaleWorktree {
+  worktreePath: string;
+  branchName: string;
+  taskId: string | null;
+  status: string | null;
+}
+
+export interface CleanStaleWorktreesResult {
+  removed: RemovedStaleWorktree[];
+  conflicts: StaleWorktreeBlockConflict[];
+}
+
+export interface CleanStaleWorktreesOptions {
+  repoPath: string;
+  defaultBranch: string;
+  db?: Database;
+  /** Never remove this worktree (typically the active caller's own worktree). */
+  excludeWorktreePath?: string | null;
+  /** Never remove the worktree belonging to this task id. */
+  currentTaskId?: string | null;
+  /** Optional set of active task IDs when `db` is not supplied. */
+  activeTaskIds?: ReadonlySet<string>;
+  /** Default `<repoPath>/.worktrees`. */
+  worktreesDir?: string;
+  /** Optional logger for removals and safe refusals. */
+  onLog?: (message: string) => void;
+  /** Unix seconds; default Math.floor(Date.now() / 1000). */
+  now?: () => number;
+}
+
+function findTaskForWorktreePath(db: Database, worktreePath: string): TaskRecord | null {
+  try {
+    const rows = db
+      .query<{ id: string; workspace_path: string }, []>(
+        "SELECT id, workspace_path FROM tasks WHERE workspace_path IS NOT NULL ORDER BY updated_at DESC",
+      )
+      .all();
+    for (const row of rows) {
+      if (samePath(row.workspace_path, worktreePath)) {
+        const task = getTask(db, row.id);
+        if (task !== null) return task;
+      }
+    }
+    const baseName = basename(worktreePath);
+    if (baseName.length > 0) {
+      return getTask(db, baseName);
+    }
+  } catch {
+    // Closed or unreadable DB: fall back to conservative handling in caller.
+  }
+  return null;
+}
+
+/**
+ * Inspects `git worktree list --porcelain` for any secondary worktree holding
+ * `defaultBranch`. If the blocking worktree is Herald-managed (strictly inside
+ * `<repo>/.worktrees/`), corresponds to a `done` / `cancelled` task (or no
+ * active task), has a completely clean working tree (`git status --porcelain`
+ * empty), and has no unmerged commits ahead of `defaultBranch`, removes it
+ * safely with `git worktree remove` (never `--force`) and logs the removal.
+ *
+ * Dirty, active, ahead-of-base, or non-managed worktrees are NEVER removed and
+ * are returned in `conflicts` with their exact path and reason.
+ */
+export async function cleanStaleWorktreesBlockingBranch(
+  opts: CleanStaleWorktreesOptions,
+): Promise<CleanStaleWorktreesResult> {
+  const shortBranch = opts.defaultBranch.replace(/^refs\/heads\//, "");
+  const targetRef = `refs/heads/${shortBranch}`;
+  const managedRoot = opts.worktreesDir ?? join(opts.repoPath, ".worktrees");
+  const nowSec = (): number => Math.floor((opts.now ?? (() => Date.now() / 1000))());
+
+  const listed = await runGit(opts.repoPath, ["worktree", "list", "--porcelain"]);
+  if (listed.exitCode !== 0) {
+    return { removed: [], conflicts: [] };
+  }
+
+  const blocking = parseWorktreeList(listed.stdout).filter(
+    (entry) =>
+      entry.branch === targetRef &&
+      !samePath(entry.path, opts.repoPath) &&
+      (opts.excludeWorktreePath == null || !samePath(entry.path, opts.excludeWorktreePath)),
+  );
+
+  const removed: RemovedStaleWorktree[] = [];
+  const conflicts: StaleWorktreeBlockConflict[] = [];
+
+  for (const entry of blocking) {
+    const insideManaged = isInsideDirectoryReal(managedRoot, entry.path);
+    const task = opts.db !== undefined ? findTaskForWorktreePath(opts.db, entry.path) : null;
+    const guessedId = task?.id ?? basename(entry.path);
+
+    if (!insideManaged) {
+      const reason = `worktree is outside managed .worktrees directory`;
+      opts.onLog?.(`Refusing to remove worktree blocking "${shortBranch}": ${entry.path} (${reason})`);
+      conflicts.push({
+        worktreePath: entry.path,
+        branchName: shortBranch,
+        taskId: task?.id ?? null,
+        status: task?.status ?? null,
+        reason,
+      });
+      continue;
+    }
+
+    if (opts.currentTaskId != null && (task?.id === opts.currentTaskId || guessedId === opts.currentTaskId)) {
+      const reason = `belongs to current task ${opts.currentTaskId}`;
+      opts.onLog?.(`Refusing to remove worktree blocking "${shortBranch}": ${entry.path} (${reason})`);
+      conflicts.push({
+        worktreePath: entry.path,
+        branchName: shortBranch,
+        taskId: opts.currentTaskId,
+        status: task?.status ?? "in_progress",
+        reason,
+      });
+      continue;
+    }
+
+    if (task !== null && !SAFE_STALE_TASK_STATUSES.has(task.status)) {
+      const reason = `task ${task.id} is still ${task.status}`;
+      opts.onLog?.(`Refusing to remove worktree blocking "${shortBranch}": ${entry.path} (${reason})`);
+      conflicts.push({
+        worktreePath: entry.path,
+        branchName: shortBranch,
+        taskId: task.id,
+        status: task.status,
+        reason,
+      });
+      continue;
+    }
+
+    if (task === null && opts.activeTaskIds?.has(guessedId)) {
+      const reason = `task ${guessedId} is still active`;
+      opts.onLog?.(`Refusing to remove worktree blocking "${shortBranch}": ${entry.path} (${reason})`);
+      conflicts.push({
+        worktreePath: entry.path,
+        branchName: shortBranch,
+        taskId: guessedId,
+        status: "active",
+        reason,
+      });
+      continue;
+    }
+
+    // If the directory is already missing on disk (prunable), prune its stale registration.
+    if (!existsSync(entry.path) || entry.prunable) {
+      const pruned = await runGit(opts.repoPath, ["worktree", "prune"]);
+      if (pruned.exitCode === 0) {
+        if (opts.db !== undefined && task !== null) {
+          try {
+            markTaskWorktreePruned(opts.db, task.id, nowSec());
+          } catch {
+            // Best-effort metadata update.
+          }
+        }
+        opts.onLog?.(
+          `Pruned missing stale worktree registration blocking "${shortBranch}": ${entry.path} (task=${task?.id ?? "none"}, status=${task?.status ?? "none"})`,
+        );
+        removed.push({
+          worktreePath: entry.path,
+          branchName: shortBranch,
+          taskId: task?.id ?? null,
+          status: task?.status ?? null,
+        });
+        continue;
+      }
+    }
+
+    // Must have a completely clean working tree (fail closed on unreadable status).
+    const status = await runGit(entry.path, ["status", "--porcelain"]);
+    if (status.exitCode !== 0) {
+      const detail = status.stderr.trim() || status.stdout.trim() || `exit ${status.exitCode}`;
+      const reason = `unable to verify clean working tree (${detail})`;
+      opts.onLog?.(`Refusing to remove worktree blocking "${shortBranch}": ${entry.path} (${reason})`);
+      conflicts.push({
+        worktreePath: entry.path,
+        branchName: shortBranch,
+        taskId: task?.id ?? null,
+        status: task?.status ?? null,
+        reason,
+      });
+      continue;
+    }
+    if (status.stdout.trim().length > 0) {
+      const reason = "dirty working tree";
+      opts.onLog?.(`Refusing to remove worktree blocking "${shortBranch}": ${entry.path} (${reason})`);
+      conflicts.push({
+        worktreePath: entry.path,
+        branchName: shortBranch,
+        taskId: task?.id ?? null,
+        status: task?.status ?? null,
+        reason,
+      });
+      continue;
+    }
+
+    // Must have zero unmerged commits ahead of defaultBranch (fail closed).
+    const ahead = await runGit(entry.path, ["rev-list", "--count", `${targetRef}..HEAD`]);
+    const aheadCount = ahead.exitCode === 0 ? Number.parseInt(ahead.stdout.trim(), 10) : Number.NaN;
+    const isAncestor = await runGit(entry.path, ["merge-base", "--is-ancestor", "HEAD", targetRef]);
+    if (ahead.exitCode !== 0 || Number.isNaN(aheadCount) || aheadCount > 0 || isAncestor.exitCode !== 0) {
+      const reason =
+        !Number.isNaN(aheadCount) && aheadCount > 0
+          ? `${aheadCount} unmerged commit(s) ahead of ${shortBranch}`
+          : `unable to verify commits against ${shortBranch}`;
+      opts.onLog?.(`Refusing to remove worktree blocking "${shortBranch}": ${entry.path} (${reason})`);
+      conflicts.push({
+        worktreePath: entry.path,
+        branchName: shortBranch,
+        taskId: task?.id ?? null,
+        status: task?.status ?? null,
+        reason,
+      });
+      continue;
+    }
+
+    // Safe to remove without --force so git independently guards against concurrent dirtiness.
+    const rm = await runGit(opts.repoPath, ["worktree", "remove", entry.path]);
+    if (rm.exitCode !== 0) {
+      const detail = (rm.stderr.trim() || rm.stdout.trim() || `exit ${rm.exitCode}`).slice(0, 300);
+      const reason = `git worktree remove failed: ${detail}`;
+      opts.onLog?.(`Failed to auto-remove stale worktree blocking "${shortBranch}": ${entry.path} (${reason})`);
+      conflicts.push({
+        worktreePath: entry.path,
+        branchName: shortBranch,
+        taskId: task?.id ?? null,
+        status: task?.status ?? null,
+        reason,
+      });
+      continue;
+    }
+
+    if (opts.db !== undefined && task !== null) {
+      try {
+        markTaskWorktreePruned(opts.db, task.id, nowSec());
+      } catch {
+        // Best-effort metadata update.
+      }
+    }
+    opts.onLog?.(
+      `Auto-removed stale clean worktree blocking "${shortBranch}": ${entry.path} (task=${task?.id ?? "none"}, status=${task?.status ?? "none"})`,
+    );
+    removed.push({
+      worktreePath: entry.path,
+      branchName: shortBranch,
+      taskId: task?.id ?? null,
+      status: task?.status ?? null,
+    });
+  }
+
+  return { removed, conflicts };
+}
+
+export interface MergeBranchIntoBaseOptions {
+  noFF?: boolean;
+  ffOnly?: boolean;
+  db?: Database;
+  currentTaskId?: string | null;
+  excludeWorktreePath?: string | null;
+  activeTaskIds?: ReadonlySet<string>;
+  onLog?: (message: string) => void;
+}
+
 /**
  * Merges `branchName` into `baseRef` inside the main checkout (`repoPath`).
- * Refuses to run on a dirty checkout, checks out `baseRef` when needed, and
- * merges with `--no-ff` by default. Throws on non-zero exit. Never uses --force.
+ * Refuses to run on a dirty checkout, auto-removes any stale clean completed
+ * Herald-managed worktree blocking `baseRef` (refusing safely with the exact
+ * conflicting path when dirty or active), checks out `baseRef` when needed,
+ * and merges with `--no-ff` by default (or `--ff-only` when requested).
+ * Throws on non-zero exit. Never uses --force.
  */
 export async function mergeBranchIntoBase(
   repoPath: string,
   branchName: string,
   baseRef: string,
-  opts?: { noFF?: boolean },
+  opts?: MergeBranchIntoBaseOptions,
 ): Promise<{ stdout: string; stderr: string }> {
   const status = await runGit(repoPath, ["status", "--porcelain"]);
   if (status.exitCode === 0 && status.stdout.trim().length > 0) {
     throw new Error(`Refusing to merge: the checkout at ${repoPath} is dirty`);
   }
+  const shortBaseRef = baseRef.replace(/^refs\/heads\//, "");
   const current = await runGit(repoPath, ["rev-parse", "--abbrev-ref", "HEAD"]);
   const currentBranch = current.stdout.trim();
-  if (currentBranch !== baseRef) {
-    await runGitOk(repoPath, ["checkout", baseRef], `checkout ${baseRef}`);
+  if (currentBranch !== shortBaseRef) {
+    const cleaned = await cleanStaleWorktreesBlockingBranch({
+      repoPath,
+      defaultBranch: shortBaseRef,
+      db: opts?.db,
+      currentTaskId: opts?.currentTaskId,
+      excludeWorktreePath: opts?.excludeWorktreePath,
+      activeTaskIds: opts?.activeTaskIds,
+      onLog: opts?.onLog,
+    });
+    if (cleaned.conflicts.length > 0) {
+      const details = cleaned.conflicts
+        .map((c) => `${c.worktreePath} (${c.reason})`)
+        .join("; ");
+      throw new Error(
+        `Refusing to land on "${shortBaseRef}": branch is held by conflicting worktree ${details}`,
+      );
+    }
+    await runGitOk(repoPath, ["checkout", shortBaseRef], `checkout ${shortBaseRef}`);
   }
-  const args = ["merge", ...(opts?.noFF === false ? [] : ["--no-ff"]), branchName];
+  const mergeFlags =
+    opts?.ffOnly === true ? ["--ff-only"] : opts?.noFF === false ? [] : ["--no-ff"];
+  const args = ["merge", ...mergeFlags, branchName];
   const merge = await runGitOk(repoPath, args, "merge");
   return { stdout: merge.stdout, stderr: merge.stderr };
 }

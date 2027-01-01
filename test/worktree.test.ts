@@ -1,13 +1,19 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, lstatSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { openDatabase } from "../src/db";
+import { cancelTask, completeTask, createTask, failTask, getTask, startTask } from "../src/kanban/state";
 import {
+  assertGitRepository,
+  checkGitRepository,
+  cleanStaleWorktreesBlockingBranch,
   ensureTaskWorktree,
   getDiffAndCommits,
   hasGitRemote,
   isInsideDirectory,
   mergeBranchIntoBase,
+  NotGitRepositoryError,
   pushBranch,
   removeTaskWorktree,
   runWorktreeSetup,
@@ -465,5 +471,266 @@ describe("runWorktreeSetup", () => {
         secrets: [],
       }),
     ).rejects.toThrow("escapes workspace");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// checkGitRepository / assertGitRepository / non-git fail-fast
+// ---------------------------------------------------------------------------
+
+describe("git repository validation", () => {
+  test("checkGitRepository accepts normal repos and linked worktrees", async () => {
+    const { repoPath } = setupRepo();
+    expect(await checkGitRepository(repoPath)).toEqual({ ok: true });
+
+    const wt = await ensureTaskWorktree({
+      taskId: "t_gitcheck01",
+      project: { slug: "sample", paths: [repoPath], defaultBranch: "main" },
+    });
+    // Linked worktrees use a `.git` file instead of a directory.
+    expect(lstatSync(join(wt.worktreePath, ".git")).isFile()).toBe(true);
+    expect(await checkGitRepository(wt.worktreePath)).toEqual({ ok: true });
+  });
+
+  test("checkGitRepository and assertGitRepository classify non-git, corrupt, missing, and file paths", async () => {
+    const root = makeRoot();
+    const umbrella = join(root, "pets");
+    const subRepo = join(umbrella, "app");
+    mkdirSync(subRepo, { recursive: true });
+    expectOk(gitSync(subRepo, ["init", "--initial-branch=main"]), "init sub-repo");
+
+    expect(await checkGitRepository(umbrella)).toEqual({ ok: false, reason: "not_git_repo" });
+    await expect(assertGitRepository("pets", umbrella)).rejects.toThrow(NotGitRepositoryError);
+    await expect(assertGitRepository("pets", umbrella)).rejects.toThrow(/not a git repository/i);
+    await expect(assertGitRepository("pets", umbrella)).rejects.toThrow(/--project general/);
+
+    const corrupt = join(root, "corrupt");
+    mkdirSync(join(corrupt, ".git"), { recursive: true });
+    expect(await checkGitRepository(corrupt)).toEqual({ ok: false, reason: "not_git_repo" });
+    await expect(assertGitRepository("corrupt", corrupt)).rejects.toThrow(NotGitRepositoryError);
+
+    const missing = join(root, "does-not-exist");
+    expect(await checkGitRepository(missing)).toEqual({ ok: false, reason: "missing" });
+    await expect(assertGitRepository("gone", missing)).rejects.toThrow(/does not exist/);
+
+    const plainFile = join(root, "README.txt");
+    writeFileSync(plainFile, "not a dir\n");
+    expect(await checkGitRepository(plainFile)).toEqual({ ok: false, reason: "not_directory" });
+    await expect(assertGitRepository("fileproj", plainFile)).rejects.toThrow(/not a directory/);
+  });
+
+  test("ensureTaskWorktree fails fast without raw exit 128 or stray .worktrees dir for non-git paths", async () => {
+    const root = makeRoot();
+    const umbrella = join(root, "pets");
+    mkdirSync(join(umbrella, "subrepo"), { recursive: true });
+    const project = { slug: "pets", paths: [umbrella], defaultBranch: "main" };
+
+    let caught: unknown;
+    try {
+      await ensureTaskWorktree({ taskId: "t_nongit01ab", project });
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(NotGitRepositoryError);
+    const msg = (caught as Error).message;
+    expect(msg).toContain('Project "pets" path is not a git repository');
+    expect(msg).toContain(umbrella);
+    expect(msg).toContain("--project general");
+    expect(msg).not.toContain("exit 128");
+    expect(existsSync(join(umbrella, ".worktrees"))).toBe(false);
+
+    // Nested folder without .git inside a parent git repo must also fail fast.
+    const { repoPath } = setupRepo();
+    const nested = join(repoPath, "packages", "notes");
+    mkdirSync(nested, { recursive: true });
+    await expect(
+      ensureTaskWorktree({
+        taskId: "t_nested01ab",
+        project: { slug: "notes", paths: [nested], defaultBranch: "main" },
+      }),
+    ).rejects.toThrow(NotGitRepositoryError);
+    expect(existsSync(join(nested, ".worktrees"))).toBe(false);
+
+    // dir mode with branchName on a non-git path must also throw NotGitRepositoryError (not raw rev-parse exit 128).
+    await expect(
+      ensureTaskWorktree({
+        taskId: "t_nongitdir1",
+        project,
+        workspaceKind: "dir",
+        workspacePath: umbrella,
+        branchName: "feat/test",
+      }),
+    ).rejects.toThrow(NotGitRepositoryError);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// cleanStaleWorktreesBlockingBranch & mergeBranchIntoBase stale auto-cleanup
+// ---------------------------------------------------------------------------
+
+describe("cleanStaleWorktreesBlockingBranch", () => {
+  /** Moves main checkout onto a detached HEAD and checks out `defaultBranch` in a secondary worktree. */
+  function holdDefaultBranchInWorktree(
+    repoPath: string,
+    worktreePath: string,
+    defaultBranch = "main",
+  ): void {
+    expectOk(gitSync(repoPath, ["checkout", "--detach", defaultBranch]), "detach main checkout");
+    mkdirSync(join(repoPath, ".worktrees"), { recursive: true });
+    expectOk(gitSync(repoPath, ["worktree", "add", worktreePath, defaultBranch]), "worktree add defaultBranch");
+  }
+
+  test("auto-removes a clean done worktree holding defaultBranch and lets mergeBranchIntoBase land cleanly", async () => {
+    const { repoPath } = setupRepo();
+    const db = openDatabase(":memory:");
+    try {
+      const project = { slug: "sample", paths: [repoPath], defaultBranch: "main" };
+      const activeWt = await ensureTaskWorktree({ taskId: "t_active01ab", project });
+      commitFile(activeWt.worktreePath, "feature.txt", "new feature\n", "feat: add feature");
+
+      const doneTask = createTask(db, { projectSlug: "sample", title: "Old done task", workflow: "single-pass" }, 1000);
+      const stalePath = join(repoPath, ".worktrees", doneTask.id);
+      holdDefaultBranchInWorktree(repoPath, stalePath, "main");
+      startTask(
+        db,
+        doneTask.id,
+        { workspacePath: stalePath, branchName: "main", baseCommit: activeWt.baseCommit },
+        1001,
+      );
+      completeTask(db, doneTask.id, "done", 1002);
+
+      const logs: string[] = [];
+      await mergeBranchIntoBase(repoPath, activeWt.branchName, "main", {
+        db,
+        currentTaskId: "t_active01ab",
+        excludeWorktreePath: activeWt.worktreePath,
+        onLog: (msg) => logs.push(msg),
+      });
+
+      // Stale done worktree was removed and logged; main checkout landed the feature commit.
+      expect(existsSync(stalePath)).toBe(false);
+      expect(gitSync(repoPath, ["worktree", "list", "--porcelain"]).stdout).not.toContain(doneTask.id);
+      expect(gitSync(repoPath, ["rev-parse", "--abbrev-ref", "HEAD"]).stdout.trim()).toBe("main");
+      expect(gitSync(repoPath, ["log", "--format=%s", "main"]).stdout).toContain("feat: add feature");
+      expect(logs.some((line) => line.includes("Auto-removed stale clean worktree") && line.includes(doneTask.id))).toBe(true);
+      expect(getTask(db, doneTask.id)!.worktreePrunedAt).not.toBeNull();
+    } finally {
+      db.close();
+    }
+  });
+
+  test("auto-removes clean cancelled and untracked (orphan) managed worktrees holding a custom defaultBranch", async () => {
+    const { repoPath } = setupRepo();
+    expectOk(gitSync(repoPath, ["branch", "production", "main"]), "create production branch");
+    const db = openDatabase(":memory:");
+    try {
+      // 1. Clean cancelled task holding `production`
+      const cancelled = createTask(db, { projectSlug: "sample", title: "Cancelled task", workflow: "single-pass" }, 1000);
+      const cancelledPath = join(repoPath, ".worktrees", cancelled.id);
+      holdDefaultBranchInWorktree(repoPath, cancelledPath, "production");
+      startTask(db, cancelled.id, { workspacePath: cancelledPath, branchName: "production", baseCommit: "HEAD" }, 1001);
+      cancelTask(db, cancelled.id, "cli", 1002);
+
+      const res1 = await cleanStaleWorktreesBlockingBranch({
+        repoPath,
+        defaultBranch: "production",
+        db,
+      });
+      expect(res1.conflicts).toEqual([]);
+      expect(res1.removed).toHaveLength(1);
+      expect(res1.removed[0]!.taskId).toBe(cancelled.id);
+      expect(existsSync(cancelledPath)).toBe(false);
+
+      // 2. Clean untracked worktree (no task row in DB) holding `production`
+      const orphanPath = join(repoPath, ".worktrees", "t_orphan99ab");
+      holdDefaultBranchInWorktree(repoPath, orphanPath, "production");
+      const res2 = await cleanStaleWorktreesBlockingBranch({
+        repoPath,
+        defaultBranch: "production",
+        db,
+      });
+      expect(res2.conflicts).toEqual([]);
+      expect(res2.removed).toHaveLength(1);
+      expect(res2.removed[0]!.taskId).toBeNull();
+      expect(existsSync(orphanPath)).toBe(false);
+    } finally {
+      db.close();
+    }
+  });
+
+  test("refuses safely and reports exact conflicting path when blocking worktree is dirty", async () => {
+    const { repoPath } = setupRepo();
+    const db = openDatabase(":memory:");
+    try {
+      const project = { slug: "sample", paths: [repoPath], defaultBranch: "main" };
+      const activeWt = await ensureTaskWorktree({ taskId: "t_active02ab", project });
+      commitFile(activeWt.worktreePath, "feature.txt", "feature\n", "feat: feature");
+
+      const doneTask = createTask(db, { projectSlug: "sample", title: "Dirty done task", workflow: "single-pass" }, 1000);
+      const dirtyPath = join(repoPath, ".worktrees", doneTask.id);
+      holdDefaultBranchInWorktree(repoPath, dirtyPath, "main");
+      startTask(db, doneTask.id, { workspacePath: dirtyPath, branchName: "main", baseCommit: activeWt.baseCommit }, 1001);
+      completeTask(db, doneTask.id, "done", 1002);
+      // Uncommitted file makes the worktree dirty.
+      writeFileSync(join(dirtyPath, "wip.txt"), "do not lose me\n");
+
+      const logs: string[] = [];
+      await expect(
+        mergeBranchIntoBase(repoPath, activeWt.branchName, "main", {
+          db,
+          currentTaskId: "t_active02ab",
+          onLog: (msg) => logs.push(msg),
+        }),
+      ).rejects.toThrow(new RegExp(`${doneTask.id}.*dirty working tree`));
+
+      // Dirty worktree and its uncommitted file MUST be preserved.
+      expect(existsSync(dirtyPath)).toBe(true);
+      expect(readFileSync(join(dirtyPath, "wip.txt"), "utf8")).toBe("do not lose me\n");
+      expect(logs.some((line) => line.includes(doneTask.id) && line.includes("dirty working tree"))).toBe(true);
+    } finally {
+      db.close();
+    }
+  });
+
+  test("refuses safely when blocking worktree belongs to an active or failed task, or sits outside .worktrees/", async () => {
+    const { root, repoPath } = setupRepo();
+    const db = openDatabase(":memory:");
+    try {
+      // 1. Active in_progress task holding main
+      const inProg = createTask(db, { projectSlug: "sample", title: "Still running", workflow: "single-pass" }, 1000);
+      const inProgPath = join(repoPath, ".worktrees", inProg.id);
+      holdDefaultBranchInWorktree(repoPath, inProgPath, "main");
+      startTask(db, inProg.id, { workspacePath: inProgPath, branchName: "main", baseCommit: "HEAD" }, 1001);
+
+      const resActive = await cleanStaleWorktreesBlockingBranch({ repoPath, defaultBranch: "main", db });
+      expect(resActive.removed).toEqual([]);
+      expect(resActive.conflicts).toHaveLength(1);
+      expect(resActive.conflicts[0]!.worktreePath).toContain(inProg.id);
+      expect(resActive.conflicts[0]!.reason).toContain("in_progress");
+      expect(existsSync(inProgPath)).toBe(true);
+
+      // 2. Failed task holding main is also preserved (operator may inspect/retry)
+      failTask(db, inProg.id, "boom", 1002);
+      const resFailed = await cleanStaleWorktreesBlockingBranch({ repoPath, defaultBranch: "main", db });
+      expect(resFailed.removed).toEqual([]);
+      expect(resFailed.conflicts).toHaveLength(1);
+      expect(resFailed.conflicts[0]!.reason).toContain("failed");
+      expect(existsSync(inProgPath)).toBe(true);
+
+      // Remove it cleanly so we can test an external (non-managed) worktree holding main.
+      expectOk(gitSync(repoPath, ["worktree", "remove", inProgPath]), "remove temp wt");
+
+      // 3. Worktree outside `<repo>/.worktrees/` is NEVER auto-removed
+      const externalPath = join(root, "manual-worktree");
+      expectOk(gitSync(repoPath, ["worktree", "add", externalPath, "main"]), "worktree add external");
+      const resExternal = await cleanStaleWorktreesBlockingBranch({ repoPath, defaultBranch: "main", db });
+      expect(resExternal.removed).toEqual([]);
+      expect(resExternal.conflicts).toHaveLength(1);
+      expect(resExternal.conflicts[0]!.worktreePath).toContain("manual-worktree");
+      expect(resExternal.conflicts[0]!.reason).toContain("outside managed");
+      expect(existsSync(externalPath)).toBe(true);
+    } finally {
+      db.close();
+    }
   });
 });

@@ -3,7 +3,10 @@
 
 import { afterEach, describe, expect, test } from "bun:test";
 import type { Database } from "bun:sqlite";
-import { Bot } from "grammy";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Bot, InputFile } from "grammy";
 import type { Update } from "grammy/types";
 import { openDatabase } from "../src/db";
 import { appConfigSchema, type AppConfig, type TelegramLanguage, type TelegramVerbosity } from "../src/config";
@@ -16,12 +19,32 @@ import {
   type StartSessionOptions,
   type StartSessionResult,
 } from "../src/acp/runner";
-import { createTask, blockTask, getApprovalRecord, getTask, listTaskEvents } from "../src/kanban/state";
+import {
+  blockTask,
+  completeTask,
+  createTask,
+  createWaveTasks,
+  failTask,
+  getApprovalRecord,
+  getTask,
+  getWaveSummary,
+  insertTaskEvent,
+  listTaskEvents,
+  saveTaskDiffSnapshot,
+  startTask,
+} from "../src/kanban/state";
+import type { TaskDiffSnapshot } from "../src/kanban/worktree";
 import { HubOrchestrator, type HubDeps, type HubEvent } from "../src/hub/orchestrator";
 import {
   TelegramChannel,
   dedupeApprovalPreview,
+  formatProgressBar,
+  formatProgressElapsed,
+  extractExecutiveSummary,
+  markdownToTelegramHtml,
+  parseDiffStat,
   splitMessage,
+  taskStatusIcon,
   truncateHtml,
   BLOCKED_QUESTION_EVENT,
 } from "../src/channels/telegram";
@@ -92,7 +115,7 @@ interface TurnScript {
   /** Delay between deltas so the edit throttle has time to fire. */
   deltaDelayMs?: number;
   /** Optional hook run after deltas and before the turn returns/throws. */
-  beforeComplete?: (emitDelta: (text: string) => void) => Promise<void>;
+  beforeComplete?: (emitDelta: (text: string) => void, emitReset: (text: string) => void) => Promise<void>;
   permission?: { title: string; preview: string; kind?: "tool" | "question" };
   throw?: Error;
 }
@@ -143,9 +166,14 @@ class FakeRunner implements AgentRunner {
       }
     }
     if (script.beforeComplete !== undefined) {
-      await script.beforeComplete((text) => {
-        opts?.onEvent?.({ type: "text_delta", sessionId, text });
-      });
+      await script.beforeComplete(
+        (text) => {
+          opts?.onEvent?.({ type: "text_delta", sessionId, text });
+        },
+        (text) => {
+          opts?.onEvent?.({ type: "text_reset", sessionId, text });
+        },
+      );
     }
     if (script.throw !== undefined) throw script.throw;
     return { sessionId, stopReason: "end_turn", text: script.text ?? "ok", cancelled: false };
@@ -179,9 +207,17 @@ type ScriptedFailure = {
   parameters?: { retry_after?: number };
 };
 
+interface SentDocument {
+  chatId: number;
+  filename: string | undefined;
+  caption: string | undefined;
+  content: string;
+}
+
 class TelegramMock {
   readonly calls: RecordedCall[] = [];
   readonly sent: SentMessage[] = [];
+  readonly sentDocuments: SentDocument[] = [];
   private nextMessageId = 1000;
   private readonly liveText = new Map<number, string>();
   private readonly scripts = new Map<string, (ScriptedFailure | null)[]>();
@@ -235,6 +271,26 @@ class TelegramMock {
       if (method === "getMe") return { ok: true, result: BOT_INFO };
       if (method === "deleteWebhook") return { ok: true, result: true };
       if (method === "answerCallbackQuery") return { ok: true, result: true };
+      if (method === "sendDocument") {
+        const doc = record.document as InputFile | undefined;
+        let content = "";
+        if (doc instanceof InputFile) {
+          const raw = (doc as unknown as { fileData?: unknown }).fileData;
+          if (raw instanceof Uint8Array) content = Buffer.from(raw).toString("utf8");
+          else if (typeof raw === "string") content = raw;
+        }
+        this.sentDocuments.push({
+          chatId: Number(record.chat_id),
+          filename: doc instanceof InputFile ? doc.filename : undefined,
+          caption: typeof record.caption === "string" ? record.caption : undefined,
+          content,
+        });
+        const messageId = this.nextMessageId++;
+        return {
+          ok: true,
+          result: { message_id: messageId, chat: { id: Number(record.chat_id) }, date: 1700000000 },
+        };
+      }
       if (method === "sendMessage" || method === "editMessageText") {
         const text = String(record.text ?? "");
         if (text.length > 4096) {
@@ -348,6 +404,9 @@ interface HarnessOptions {
   chatId?: number;
   allowedUserIds?: number[];
   editThrottleMs?: number;
+  progressThrottleMs?: number;
+  now?: () => number;
+  nowMs?: () => number;
   approvalTimeoutMs?: number;
   runUsage?: () => Promise<string>;
   withBotInfo?: boolean;
@@ -362,13 +421,17 @@ interface HarnessOptions {
   transcribeVoice?: (
     filePath: string,
   ) => Promise<{ ok: true; text: string; backend: string } | { ok: false; error: string; hint?: string }>;
+  getTaskDiff?: (task: import("../src/kanban/state").TaskRecord) => Promise<TaskDiffSnapshot>;
 }
 
 let activeDb: Database | null = null;
+const tempHomes: string[] = [];
 
 function makeHarness(scripts: TurnScript[] = [], options: HarnessOptions = {}): Harness {
   const db = openDatabase(":memory:");
   activeDb = db;
+  const tempHome = mkdtempSync(join(tmpdir(), "herald-tg-test-"));
+  tempHomes.push(tempHome);
   const runner = new FakeRunner(scripts);
   const events: HubEvent[] = [];
   const wakes = { count: 0 };
@@ -394,8 +457,12 @@ function makeHarness(scripts: TurnScript[] = [], options: HarnessOptions = {}): 
     db,
     secrets: [SECRET],
     allowedUserIds: options.allowedUserIds ?? [OWNER_ID],
+    inboxDir: join(tempHome, "inbox"),
     ...(options.chatId !== undefined ? { chatId: options.chatId } : {}),
     editThrottleMs: options.editThrottleMs,
+    ...(options.progressThrottleMs !== undefined ? { progressThrottleMs: options.progressThrottleMs } : {}),
+    ...(options.now !== undefined ? { now: options.now } : {}),
+    ...(options.nowMs !== undefined ? { nowMs: options.nowMs } : {}),
     ...(options.sleep !== undefined ? { sleep: options.sleep } : {}),
     ...(options.retry429CapMs !== undefined ? { retry429CapMs: options.retry429CapMs } : {}),
     ...(options.retry429Max !== undefined ? { retry429Max: options.retry429Max } : {}),
@@ -406,6 +473,7 @@ function makeHarness(scripts: TurnScript[] = [], options: HarnessOptions = {}): 
     },
     log: options.log ?? (() => {}), // failures are asserted via calls or the recorder
     ...(options.transcribeVoice !== undefined ? { transcribeVoice: options.transcribeVoice } : {}),
+    ...(options.getTaskDiff !== undefined ? { getTaskDiff: options.getTaskDiff } : {}),
   });
   return { db, orch, runner, channel, mock, events, wakes };
 }
@@ -415,6 +483,9 @@ afterEach(async () => {
   if (activeDb !== null) {
     activeDb.close();
     activeDb = null;
+  }
+  for (const dir of tempHomes.splice(0)) {
+    rmSync(dir, { recursive: true, force: true });
   }
 });
 
@@ -756,7 +827,7 @@ describe("telegram channel", () => {
     expect(stripped).toContain(codeBody);
   });
 
-  test("sendNotice of fenced text sends payloads under the hard limit with balanced fences", async () => {
+  test("sendNotice of fenced text renders balanced HTML <pre><code> blocks under the hard limit", async () => {
     const h = makeHarness([], { chatId: CHAT_ID });
     const { text, codeBody } = makeFencedText();
     const ok = await h.channel.sendNotice(text);
@@ -766,11 +837,12 @@ describe("telegram channel", () => {
     expect(payloads.length).toBeGreaterThan(1);
     for (const payload of payloads) {
       expect(payload.length).toBeLessThanOrEqual(4096);
-      expect(countFenceLines(payload) % 2).toBe(0);
+      expect(countFenceLines(payload)).toBe(0);
+      expect((payload.match(/<pre>/g) ?? []).length).toBe((payload.match(/<\/pre>/g) ?? []).length);
+      expect((payload.match(/<code\b/g) ?? []).length).toBe((payload.match(/<\/code>/g) ?? []).length);
     }
-    const stripped = payloads
-      .map((payload) => payload.split("\n").filter((line) => !fencePattern.test(line)).join("\n"))
-      .join("\n");
+    expect(payloads[0]).toContain("<b>Report</b>");
+    const stripped = payloads.map((payload) => payload.replace(/<[^>]*>/g, "")).join("\n");
     expect(stripped).toContain(codeBody);
   });
 
@@ -1149,11 +1221,18 @@ describe("telegram channel", () => {
     await pollUntil(() => h.mock.sent.length === 2);
 
     const doneCard = h.mock.sent[0]!.text;
-    expect(doneCard).toStartWith("✅ Done (demo): Ship feature");
+    expect(doneCard).toStartWith("✅ <b>Done (demo): Ship feature</b>");
     expect(doneCard).toContain("Implemented cleanly with tests.");
-    expect(doneCard.split("\n").length).toBeLessThanOrEqual(3);
     expect(doneCard).not.toStartWith(`Task ${task.id}`);
     expect(doneCard).not.toStartWith(task.id);
+    expect(doneCard).not.toContain(`Details: herald task show ${task.id}`);
+    const doneSend = h.mock.byMethod("sendMessage")[0]!;
+    const doneKb = (doneSend.payload.reply_markup as { inline_keyboard: Array<Array<{ callback_data: string }>> }).inline_keyboard;
+    expect(doneKb.flat().map((b) => b.callback_data)).toEqual([
+      `task_report:${task.id}`,
+      `task_diff:${task.id}`,
+      `task_timeline:${task.id}`,
+    ]);
 
     const waveCard = h.mock.sent[1]!.text;
     expect(waveCard).toBe("🏁 Wave w1 finished: 2 done, 0 failed, 0 cancelled");
@@ -1191,9 +1270,9 @@ describe("telegram channel", () => {
     await pollUntil(() => h.mock.sent.length === 4);
 
     const texts = h.mock.sent.map((m) => m.text);
-    expect(texts.some((t) => t.startsWith("❌ Failed (demo): Fix billing") && t.includes("Push rejected"))).toBe(true);
+    expect(texts.some((t) => t.startsWith("❌ <b>Failed (demo): Fix billing</b>") && t.includes("Push rejected"))).toBe(true);
     expect(texts.some((t) => t === "🏁 Wave w2 finished: 1 done, 1 failed, 0 cancelled")).toBe(true);
-    expect(texts.some((t) => t.startsWith("❓ Blocked (demo): Fix billing") && t.includes("Use staging key?"))).toBe(true);
+    expect(texts.some((t) => t.startsWith("❓ <b>Blocked (demo): Fix billing</b>") && t.includes("Use staging key?"))).toBe(true);
     expect(texts.some((t) => t.includes("🔐 Approval required"))).toBe(true);
   });
 
@@ -1229,7 +1308,7 @@ describe("telegram channel", () => {
     expect(approvalText).not.toContain("… (truncated)");
   });
 
-  test("truncates long blocked/failed judge reports and done summaries with Details hint while keeping full content in hub.db", async () => {
+  test("puts extended blocked/failed/done details into <blockquote expandable> with inline buttons instead of CLI hints while keeping full content in hub.db", async () => {
     const h = makeHarness([], { chatId: CHAT_ID, verbosity: "normal" });
     const task = createTask(h.db, { title: "Add OAuth", projectSlug: "demo", workflow: "gated", body: "" });
     const judgeIssues = Array.from(
@@ -1244,15 +1323,23 @@ describe("telegram channel", () => {
     expect(sentBlocked).toBe(true);
 
     const blockedMsg = h.mock.sent[0]!.text;
-    const blockedLines = blockedMsg.split("\n");
-    expect(blockedLines).toHaveLength(3);
-    expect(blockedLines[0]).toBe("❓ Blocked (demo): Add OAuth");
-    expect(blockedLines[0]).not.toContain(task.id);
-    expect(blockedLines[1]!.length).toBeLessThanOrEqual(352);
-    expect(blockedLines[1]).toEndWith("…");
-    expect(blockedLines[1]).toContain("Judge did not pass after 2 round(s).");
-    expect(blockedLines[2]).toBe(`Details: herald task show ${task.id}`);
-    expect(blockedMsg.length).toBeLessThan(500);
+    expect(blockedMsg).toStartWith("❓ <b>Blocked (demo): Add OAuth</b>");
+    expect(blockedMsg).toContain("Judge did not pass after 2 round(s).");
+    expect(blockedMsg).toContain("<blockquote expandable>");
+    expect(blockedMsg).toContain("</blockquote>");
+    expect(blockedMsg).not.toContain(`Details: herald task show ${task.id}`);
+    expect(blockedMsg.length).toBeLessThanOrEqual(4096);
+    const blockedKb = (
+      h.mock.byMethod("sendMessage")[0]!.payload.reply_markup as {
+        inline_keyboard: Array<Array<{ callback_data: string }>>;
+      }
+    ).inline_keyboard;
+    expect(blockedKb.flat().map((b) => b.callback_data)).toEqual([
+      `task_report:${task.id}`,
+      `task_diff:${task.id}`,
+      `task_timeline:${task.id}`,
+      `task_retry:${task.id}`,
+    ]);
 
     // Full judge report remains untouched in hub.db.
     expect(getTask(h.db, task.id)?.resultSummary).toBe(fullJudgeBlock);
@@ -1261,33 +1348,44 @@ describe("telegram channel", () => {
       .get(task.id) as { content: string } | null;
     expect(dbBlockedRow?.content).toBe(fullJudgeBlock);
 
-    // Long failed notice is also compacted with Details hint, full text kept in hub.db.
+    // Long failed notice uses <blockquote expandable> + Retry button, full text kept in hub.db.
     const fullFailed = `Task ${task.id} failed: ${judgeIssues}`;
     h.orch.postSystemMessage(fullFailed);
     await pollUntil(() => h.mock.sent.length === 2);
     const failedMsg = h.mock.sent[1]!.text;
-    const failedLines = failedMsg.split("\n");
-    expect(failedLines).toHaveLength(3);
-    expect(failedLines[0]).toBe("❌ Failed (demo): Add OAuth");
-    expect(failedLines[1]!.length).toBeLessThanOrEqual(352);
-    expect(failedLines[1]).toEndWith("…");
-    expect(failedLines[2]).toBe(`Details: herald task show ${task.id}`);
+    expect(failedMsg).toStartWith("❌ <b>Failed (demo): Add OAuth</b>");
+    expect(failedMsg).toContain("<blockquote expandable>");
+    expect(failedMsg).not.toContain(`Details: herald task show ${task.id}`);
+    const failedKb = (
+      h.mock.byMethod("sendMessage")[1]!.payload.reply_markup as {
+        inline_keyboard: Array<Array<{ callback_data: string }>>;
+      }
+    ).inline_keyboard;
+    expect(failedKb.flat().map((b) => b.callback_data)).toContain(`task_retry:${task.id}`);
     const dbFailedRow = h.db
       .query("SELECT content FROM messages WHERE content = ?")
       .get(fullFailed) as { content: string } | null;
     expect(dbFailedRow?.content).toBe(fullFailed);
 
-    // Long done notice is also compacted with Details hint.
+    // Long done notice uses <blockquote expandable> + Report/Diff/Timeline buttons (no Retry).
     const fullDone = `Task ${task.id} done (demo): Add OAuth · branch: herald/${task.id} (pushed)\n\n${judgeIssues}\n\nCommits:\n• deadbee feat: add oauth`;
     h.orch.postSystemMessage(fullDone);
     await pollUntil(() => h.mock.sent.length === 3);
     const doneMsg = h.mock.sent[2]!.text;
-    const doneLines = doneMsg.split("\n");
-    expect(doneLines).toHaveLength(3);
-    expect(doneLines[0]).toBe("✅ Done (demo): Add OAuth");
-    expect(doneLines[1]!.length).toBeLessThanOrEqual(352);
-    expect(doneLines[1]).toEndWith("…");
-    expect(doneLines[2]).toBe(`Details: herald task show ${task.id}`);
+    expect(doneMsg).toStartWith("✅ <b>Done (demo): Add OAuth</b>");
+    expect(doneMsg).toContain("<blockquote expandable>");
+    expect(doneMsg).toContain("<code>deadbee</code>");
+    expect(doneMsg).not.toContain(`Details: herald task show ${task.id}`);
+    const doneKb = (
+      h.mock.byMethod("sendMessage")[2]!.payload.reply_markup as {
+        inline_keyboard: Array<Array<{ callback_data: string }>>;
+      }
+    ).inline_keyboard;
+    expect(doneKb.flat().map((b) => b.callback_data)).toEqual([
+      `task_report:${task.id}`,
+      `task_diff:${task.id}`,
+      `task_timeline:${task.id}`,
+    ]);
   });
 
   test("truncates long approval previews to ~300 chars with suffix in normal and quiet modes without leaking secrets", async () => {
@@ -1329,8 +1427,9 @@ describe("telegram channel", () => {
       expect(sent).toBe(true);
       expect(h.mock.sent).toHaveLength(1);
       const compactCard = h.mock.sent[0]!;
-      expect(compactCard.text).toStartWith("❓ Blocked (demo): Migrate schema");
-      expect(compactCard.text).toContain(`Details: herald task show ${task.id}`);
+      expect(compactCard.text).toStartWith("❓ <b>Blocked (demo): Migrate schema</b>");
+      expect(compactCard.text).toContain("<blockquote expandable>");
+      expect(compactCard.text).not.toContain(`Details: herald task show ${task.id}`);
 
       const questionEvents = listTaskEvents(h.db, task.id).filter((e) => e.kind === BLOCKED_QUESTION_EVENT);
       expect(questionEvents).toHaveLength(1);
@@ -1427,7 +1526,7 @@ describe("telegram channel", () => {
     expect(approvalText).toContain("… (обрезано)");
     expect(approvalText).toContain(`Терминал: /approve ${pending.approvalId} | /deny ${pending.approvalId}`);
     const kb = (approvalCall.payload.reply_markup as { inline_keyboard: Array<Array<{ text: string; callback_data: string }>> }).inline_keyboard;
-    expect(kb[0]!.map((b) => b.text)).toEqual(["✅ Один раз", "🔁 На сессию"]);
+    expect(kb[0]!.map((b) => b.text)).toEqual(["✅ Один раз", "🔁 На эту задачу"]);
     expect(kb[1]!.map((b) => b.text)).toEqual(["💾 Всегда", "❌ Отклонить"]);
 
     // Approve callback toast & resolution suffix
@@ -1448,13 +1547,20 @@ describe("telegram channel", () => {
     expect(await h.channel.sendNotice("🏁 Wave w7 finished: 3 done, 1 failed, 0 cancelled")).toBe(true);
 
     const last4 = h.mock.sent.slice(-4).map((m) => m.text);
-    expect(last4[0]).toStartWith("✅ Готово (demo): Fix auth");
-    expect(last4[0]).toContain(`Подробнее: herald task show ${task.id}`);
-    expect(last4[1]).toStartWith("❌ Ошибка (demo): Fix auth");
-    expect(last4[1]).toContain(`Подробнее: herald task show ${task.id}`);
-    expect(last4[2]).toStartWith("❓ Заблокирована (demo): Fix auth");
-    expect(last4[2]).toContain(`Подробнее: herald task show ${task.id}`);
+    expect(last4[0]).toStartWith("✅ <b>Готово (demo): Fix auth</b>");
+    expect(last4[0]).toContain("<blockquote expandable>");
+    expect(last4[0]).not.toContain(`Подробнее: herald task show ${task.id}`);
+    expect(last4[1]).toStartWith("❌ <b>Ошибка (demo): Fix auth</b>");
+    expect(last4[1]).toContain("<blockquote expandable>");
+    expect(last4[2]).toStartWith("❓ <b>Заблокирована (demo): Fix auth</b>");
+    expect(last4[2]).toContain("<blockquote expandable>");
     expect(last4[3]).toBe("🏁 Волна w7 завершена: 3 готово, 1 ошибок, 0 отменено");
+
+    const ruSendCalls = h.mock.byMethod("sendMessage").slice(-4);
+    const ruDoneKb = (ruSendCalls[0]!.payload.reply_markup as { inline_keyboard: Array<Array<{ text: string }>> }).inline_keyboard;
+    expect(ruDoneKb.flat().map((b) => b.text)).toEqual(["📄 Полный отчёт", "📊 Diff / Файлы", "🕒 Таймлайн"]);
+    const ruFailedKb = (ruSendCalls[1]!.payload.reply_markup as { inline_keyboard: Array<Array<{ text: string }>> }).inline_keyboard;
+    expect(ruFailedKb.flat().map((b) => b.text)).toEqual(["📄 Полный отчёт", "📊 Diff / Файлы", "🕒 Таймлайн", "🔁 Повторить"]);
 
     // Non-text hint
     await h.channel.handleIncomingUpdate(nonTextUpdate(OWNER_ID));
@@ -1487,7 +1593,11 @@ describe("telegram channel", () => {
     expect(String(h.mock.byMethod("editMessageText").at(-1)!.payload.text)).toContain("❌ 已通过 Telegram 拒绝");
 
     expect(await h.channel.sendNotice(`Task ${task.id} done (demo): Ship i18n\n\nAll tests pass.`)).toBe(true);
-    expect(h.mock.sent.at(-1)!.text).toStartWith("✅ 已完成 (demo): Ship i18n");
+    expect(h.mock.sent.at(-1)!.text).toStartWith("✅ <b>已完成 (demo): Ship i18n</b>");
+    const zhDoneKb = (
+      h.mock.byMethod("sendMessage").at(-1)!.payload.reply_markup as { inline_keyboard: Array<Array<{ text: string }>> }
+    ).inline_keyboard;
+    expect(zhDoneKb.flat().map((b) => b.text)).toEqual(["📄 完整报告", "📊 变更 / 文件", "🕒 时间线"]);
     expect(await h.channel.sendNotice("🏁 Wave w9 finished: 2 done, 0 failed, 1 cancelled")).toBe(true);
     expect(h.mock.sent.at(-1)!.text).toBe("🏁 批次 w9 已完成：2 完成，0 失败，1 取消");
 
@@ -1674,5 +1784,1352 @@ describe("telegram channel", () => {
     expect(secondCard).toContain("/work/repo");
     expect(secondCard).toContain("paths: /work/repo");
     expect(secondCard).not.toContain("CommandLine");
+  });
+
+  // --------------------------------- cross-channel approval_resolved sync
+
+  test("external resolution (CLI/Web/timeout/cancel) removes Telegram inline keyboard and marks prompt resolved", async () => {
+    const h = makeHarness([], { chatId: CHAT_ID, approvalTimeoutMs: 60_000 });
+
+    // 1. CLI approval clears buttons, appends "✅ Approved via CLI", and later Telegram click is a clean no-op.
+    const pendingCli = h.orch.approvalBroker.register({
+      taskId: null,
+      title: "Run shell",
+      kind: "tool",
+      preview: "git status",
+    });
+    await pollUntil(() => h.mock.byMethod("sendMessage").some((c) => c.payload.reply_markup !== undefined));
+    const cliPrompt = h.mock.sent.at(-1)!;
+    const cliWaiter = h.orch.approvalBroker.waitDecisionWithScope(pendingCli.approvalId, 5000);
+
+    expect(h.orch.resolveApproval(pendingCli.approvalId, true, "cli", "once")).toMatchObject({ ok: true });
+    expect(await cliWaiter).toEqual({ decision: "allow", scope: "once" });
+    await pollUntil(() => h.mock.byMethod("editMessageText").length === 1);
+
+    const cliEdit = h.mock.byMethod("editMessageText")[0]!;
+    expect(cliEdit.payload.message_id).toBe(cliPrompt.messageId);
+    expect(cliEdit.payload.reply_markup).toEqual({ inline_keyboard: [] });
+    expect(String(cliEdit.payload.text)).toContain("✅ Approved via CLI");
+
+    // Stale Telegram click after external resolution must NOT re-edit the message.
+    await h.channel.handleIncomingUpdate(
+      callbackUpdate(OWNER_ID, `approve:${pendingCli.approvalId}`, cliPrompt.messageId),
+    );
+    await sleep(40);
+    expect(h.mock.byMethod("editMessageText")).toHaveLength(1);
+    expect(h.mock.byMethod("answerCallbackQuery").at(-1)!.payload.text).toBe("Already resolved elsewhere");
+
+    // 2. Web denial clears buttons and appends "❌ Denied via Web".
+    const pendingWeb = h.orch.approvalBroker.register({
+      taskId: null,
+      title: "Run shell",
+      kind: "tool",
+      preview: "rm -rf /tmp/foo",
+    });
+    await pollUntil(() => h.mock.sent.length === 2);
+    const webPrompt = h.mock.sent.at(-1)!;
+    expect(h.orch.resolveApproval(pendingWeb.approvalId, false, "web", "once")).toMatchObject({ ok: true });
+    await pollUntil(() => h.mock.byMethod("editMessageText").length === 2);
+    const webEdit = h.mock.byMethod("editMessageText")[1]!;
+    expect(webEdit.payload.message_id).toBe(webPrompt.messageId);
+    expect(webEdit.payload.reply_markup).toEqual({ inline_keyboard: [] });
+    expect(String(webEdit.payload.text)).toContain("❌ Denied via Web");
+
+    // 3. Timeout clears buttons and appends "⏱ Timed out".
+    const pendingTimeout = h.orch.approvalBroker.register({
+      taskId: null,
+      title: "Run shell",
+      kind: "tool",
+      preview: "sleep 10",
+    });
+    await pollUntil(() => h.mock.sent.length === 3);
+    const timeoutPrompt = h.mock.sent.at(-1)!;
+    const timedOut = await h.orch.approvalBroker.waitDecisionWithScope(pendingTimeout.approvalId, 25);
+    expect(timedOut).toEqual({ decision: "deny", scope: "once" });
+    await pollUntil(() => h.mock.byMethod("editMessageText").length === 3);
+    const timeoutEdit = h.mock.byMethod("editMessageText")[2]!;
+    expect(timeoutEdit.payload.message_id).toBe(timeoutPrompt.messageId);
+    expect(timeoutEdit.payload.reply_markup).toEqual({ inline_keyboard: [] });
+    expect(String(timeoutEdit.payload.text)).toContain("⏱ Timed out");
+
+    // 4. System cancel (abort/shutdown) clears buttons and appends "🚫 Cancelled".
+    const abort = new AbortController();
+    h.orch.approvalBroker.register({
+      taskId: null,
+      title: "Run shell",
+      kind: "tool",
+      preview: "echo cancelled",
+      signal: abort.signal,
+    });
+    await pollUntil(() => h.mock.sent.length === 4);
+    const cancelPrompt = h.mock.sent.at(-1)!;
+    abort.abort();
+    await pollUntil(() => h.mock.byMethod("editMessageText").length === 4);
+    const cancelEdit = h.mock.byMethod("editMessageText")[3]!;
+    expect(cancelEdit.payload.message_id).toBe(cancelPrompt.messageId);
+    expect(cancelEdit.payload.reply_markup).toEqual({ inline_keyboard: [] });
+    expect(String(cancelEdit.payload.text)).toContain("🚫 Cancelled");
+  });
+
+  test("external resolution uses localized suffix and cleans up even if prompt sendMessage is still in flight", async () => {
+    const h = makeHarness([], { chatId: CHAT_ID, language: "ru", approvalTimeoutMs: 60_000 });
+    const sendGate = h.mock.deferNext("sendMessage");
+
+    const pending = h.orch.approvalBroker.register({
+      taskId: null,
+      title: "Run shell",
+      kind: "tool",
+      preview: "bun test",
+      suggestedRule: { kind: "command_prefix", pattern: "^bun\\s+test(?:\\s|$)", label: "bun test" },
+    });
+    await sendGate.started;
+
+    // Resolve via CLI BEFORE sendMessage has finished populating promptMessages.
+    expect(h.orch.resolveApproval(pending.approvalId, true, "cli", "session")).toMatchObject({ ok: true });
+    sendGate.release();
+
+    await pollUntil(() => h.mock.byMethod("editMessageText").length === 1);
+    const edit = h.mock.byMethod("editMessageText")[0]!;
+    expect(edit.payload.reply_markup).toEqual({ inline_keyboard: [] });
+    expect(String(edit.payload.text)).toContain("🔁 Разрешено на сессию через CLI");
+  });
+
+  test("external resolution of a Kanban dispatcher task approval clears Telegram inline buttons", async () => {
+    const { KanbanDispatcher } = await import("../src/kanban/dispatcher");
+    const db = openDatabase(":memory:");
+    activeDb = db;
+    const config = makeConfig();
+    const dispatcher = new KanbanDispatcher({
+      db,
+      config,
+      secrets: [SECRET],
+      pipeline: async () => {},
+    });
+    const orch = new HubOrchestrator({
+      db,
+      config,
+      secrets: [SECRET],
+      runnerFactory: () => new FakeRunner([]),
+      cwd: HUB_CWD,
+      dispatcher,
+    });
+    const bot = new Bot(TOKEN, { botInfo: { ...BOT_INFO } });
+    const mock = new TelegramMock();
+    mock.install(bot);
+    const channel = new TelegramChannel({
+      bot,
+      orchestrator: orch,
+      db,
+      secrets: [SECRET],
+      allowedUserIds: [OWNER_ID],
+      chatId: CHAT_ID,
+      log: () => {},
+    });
+
+    try {
+      const task = createTask(db, { title: "Kanban approval sync", projectSlug: "demo", workflow: "gated", body: "" });
+      const pending = dispatcher.approvals.register({
+        taskId: task.id,
+        title: "git push",
+        kind: "tool",
+        preview: "git push origin feature",
+      });
+      await pollUntil(() => mock.sent.length === 1);
+      const prompt = mock.sent[0]!;
+
+      expect(orch.resolveApproval(pending.approvalId, true, "cli", "once")).toMatchObject({ ok: true });
+      await pollUntil(() => mock.byMethod("editMessageText").length === 1);
+      const edit = mock.byMethod("editMessageText")[0]!;
+      expect(edit.payload.message_id).toBe(prompt.messageId);
+      expect(edit.payload.reply_markup).toEqual({ inline_keyboard: [] });
+      expect(String(edit.payload.text)).toContain("✅ Approved via CLI");
+    } finally {
+      await channel.stop();
+      await orch.stop();
+    }
+  });
+
+  // -------------------------------- mid-turn retry reset & preview recovery
+
+  test("streaming preview with unclosed markdown recovers from 400 parse errors and updates on mid-turn reset + final", async () => {
+    const h = makeHarness(
+      [
+        {
+          deltas: ["Draft:\n2. **`t_abc123 <unclosed"],
+          beforeComplete: async (emitDelta, emitReset) => {
+            // Wait until the aborted partial preview has been sent (after 400 plain-text fallback).
+            await pollUntil(() => h.mock.sent.length === 1);
+            // Mid-turn retry resets the buffer and streams the clean retried answer.
+            emitReset("");
+            emitDelta("Confirmed! Clean retried answer with <tag> & `code`.");
+            await pollUntil(() => h.mock.byMethod("editMessageText").length >= 2);
+          },
+          text: "Confirmed! Clean retried answer with <tag> & `code`.",
+        },
+      ],
+      { chatId: CHAT_ID, editThrottleMs: 15 },
+    );
+
+    // Simulate HTTP 400 parse errors on both initial preview send and retried edit.
+    h.mock.scriptNext("sendMessage", [
+      { ok: false, error_code: 400, description: "Bad Request: can't parse entities: Can't find end of entity" },
+      null,
+    ]);
+    h.mock.scriptNext("editMessageText", [
+      { ok: false, error_code: 400, description: "Bad Request: can't parse entities: Unsupported start tag" },
+      null,
+    ]);
+
+    await h.channel.handleIncomingUpdate(textUpdate(OWNER_ID, "run wave"));
+    await h.orch.idle();
+    await sleep(60);
+
+    // Initial preview fell back to plain text (no parse_mode, decoded entities).
+    const sends = h.mock.byMethod("sendMessage");
+    expect(sends).toHaveLength(2);
+    expect(sends[0]!.payload.parse_mode).toBe("HTML");
+    expect(sends[1]!.payload.parse_mode).toBeUndefined();
+    expect(sends[1]!.payload.text).toBe("Draft:\n2. **`t_abc123 <unclosed");
+
+    // Retried edit also fell back to plain text and cleanly replaced the aborted preview.
+    const edits = h.mock.byMethod("editMessageText");
+    expect(edits.length).toBeGreaterThanOrEqual(2);
+    expect(edits[0]!.payload.parse_mode).toBe("HTML");
+    expect(edits[0]!.payload.text).toBe("Confirmed! Clean retried answer with &lt;tag&gt; &amp; <code>code</code>.");
+    expect(edits[1]!.payload.parse_mode).toBeUndefined();
+    expect(edits[1]!.payload.message_id).toBe(h.mock.sent[0]!.messageId);
+    expect(edits[1]!.payload.text).toBe("Confirmed! Clean retried answer with <tag> & code.");
+    expect(String(edits[1]!.payload.text)).not.toContain("t_abc123");
+  });
+
+  test("mid-turn turn_text_reset before preview throttle fires suppresses aborted partial draft completely", async () => {
+    const h = makeHarness(
+      [
+        {
+          deltas: ["2. **`t_aborted_never_sent"],
+          beforeComplete: async (emitDelta, emitReset) => {
+            // Reset arrives before editThrottleMs (80ms) fires.
+            await sleep(15);
+            emitReset("");
+            emitDelta("Clean retried final.");
+          },
+          text: "Clean retried final.",
+        },
+      ],
+      { chatId: CHAT_ID, editThrottleMs: 80 },
+    );
+
+    await h.channel.handleIncomingUpdate(textUpdate(OWNER_ID, "fast retry"));
+    await h.orch.idle();
+    await sleep(120);
+
+    const allTexts = [
+      ...h.mock.sendMessagePayloads(),
+      ...h.mock.byMethod("editMessageText").map((c) => String(c.payload.text)),
+    ];
+    expect(allTexts.some((t) => t.includes("t_aborted_never_sent"))).toBe(false);
+    expect(allTexts.some((t) => t.includes("Clean retried final."))).toBe(true);
+  });
+
+  test("turn_completed falls back to a fresh sendMessage when editing the stuck preview fails for a non-noop reason", async () => {
+    const h = makeHarness(
+      [
+        {
+          deltas: ["2. **`t_stuck_partial"],
+          beforeComplete: async () => {
+            await pollUntil(() => h.mock.sent.length === 1);
+          },
+          text: "Confirmed! Full final reply.",
+        },
+      ],
+      { chatId: CHAT_ID, editThrottleMs: 15 },
+    );
+
+    // Both HTML edit and plain-text retry fail (e.g. preview message deleted/uneditable).
+    h.mock.scriptNext("editMessageText", [
+      { ok: false, error_code: 400, description: "Bad Request: message to edit not found" },
+      { ok: false, error_code: 400, description: "Bad Request: message to edit not found" },
+    ]);
+
+    await h.channel.handleIncomingUpdate(textUpdate(OWNER_ID, "deliver final"));
+    await h.orch.idle();
+    await sleep(60);
+
+    // Preview send + fresh final sendMessage fallback so user always sees the final answer.
+    expect(h.mock.sent).toHaveLength(2);
+    expect(h.mock.sent[0]!.text).toBe("2. **`t_stuck_partial");
+    expect(h.mock.sent[1]!.text).toBe("Confirmed! Full final reply.");
+  });
+
+  test("plain-text edit retry hitting 'message is not modified' is treated as noop without duplicate send", async () => {
+    const logs: string[] = [];
+    const h = makeHarness(
+      [
+        {
+          deltas: ["partial draft"],
+          beforeComplete: async () => {
+            await pollUntil(() => h.mock.sent.length === 1);
+          },
+          text: "final text",
+        },
+      ],
+      { chatId: CHAT_ID, editThrottleMs: 15, log: (m) => logs.push(m) },
+    );
+
+    h.mock.scriptNext("editMessageText", [
+      { ok: false, error_code: 400, description: "Bad Request: can't parse entities" },
+      { ok: false, error_code: 400, description: "Bad Request: message is not modified" },
+    ]);
+
+    await h.channel.handleIncomingUpdate(textUpdate(OWNER_ID, "noop check"));
+    await h.orch.idle();
+    await sleep(60);
+
+    expect(h.mock.sent).toHaveLength(1);
+    expect(h.mock.byMethod("editMessageText")).toHaveLength(2);
+    expect(logs.some((m) => m.includes("editMessageText failed"))).toBe(false);
+  });
+
+  test("entity-heavy streaming preview is clamped under Telegram's 4096-char hard limit", async () => {
+    const entityHeavy = "<&>".repeat(1500);
+    const h = makeHarness(
+      [
+        {
+          deltas: [entityHeavy],
+          beforeComplete: async () => {
+            await pollUntil(() => h.mock.sent.length === 1);
+          },
+          text: "done",
+        },
+      ],
+      { chatId: CHAT_ID, editThrottleMs: 15 },
+    );
+
+    await h.channel.handleIncomingUpdate(textUpdate(OWNER_ID, "entities"));
+    await h.orch.idle();
+    await sleep(60);
+
+    expect(h.mock.sent).toHaveLength(1);
+    expect(h.mock.sent[0]!.text.length).toBeLessThanOrEqual(4096);
+    const edits = h.mock.byMethod("editMessageText");
+    expect(edits.at(-1)?.payload.text).toBe("done");
+  });
+
+  test("delivers role:'system' approval timeout notice cleanly when hub turn ends empty", async () => {
+    const h = makeHarness(
+      [
+        {
+          permission: { title: "Run deploy", preview: "deploy.sh prod" },
+          text: "",
+        },
+      ],
+      { chatId: CHAT_ID, approvalTimeoutMs: 30 },
+    );
+    await h.orch.handleUserMessage("telegram", "deploy now");
+    await h.orch.idle();
+    await pollUntil(
+      () => h.mock.sendMessagePayloads().some((text) => text.includes("Approval timed out")),
+      2000,
+    );
+    const payloads = h.mock.sendMessagePayloads().join("\n");
+    expect(payloads).toContain("Approval timed out");
+    expect(payloads).toContain("deploy.sh prod");
+  });
+
+  test("renders supervisorReason prominently before preview, uses Approve for this task for taskId !== null, and hides Always for sessionOnly rules", async () => {
+    const h = makeHarness([{ text: "done" }], { chatId: CHAT_ID, approvalTimeoutMs: 60_000, language: "en" });
+    const task = createTask(h.db, { title: "Check prod", projectSlug: "demo", workflow: "single-pass", body: "" });
+    const pending = h.orch.approvalBroker.register({
+      taskId: task.id,
+      title: "run_shell_command",
+      kind: "tool",
+      preview: "# boilerplate comment\n\nSSH=(ssh -i ~/.ssh/id_ed25519 root@192.0.2.10)\n\"${SSH[@]}\" \"docker ps\"",
+      reason: "Escalated by hub (Connects to prod server via SSH) · Remote/network command (ssh) requires supervisor review",
+      supervisorReason: "Connects to prod server via SSH",
+      suggestedRule: {
+        kind: "command_prefix",
+        pattern: "^ssh.*root@192\\.0\\.2\\.10(?:\\s|$)",
+        label: "ssh root@192.0.2.10",
+        sessionOnly: true,
+      },
+    });
+    const sent = await h.channel.sendApprovalPrompt(pending);
+    expect(sent).toBe(true);
+    const call = h.mock.byMethod("sendMessage").at(-1)!;
+    const text = String(call.payload.text);
+
+    // Supervisor reason appears prominently at the top BEFORE Scope, Tool, and preview.
+    const supIdx = text.indexOf("<b>🤖 Supervisor:</b> Connects to prod server via SSH");
+    const scopeIdx = text.indexOf(`Scope: task ${task.id}`);
+    const preIdx = text.indexOf("<pre><code>");
+    expect(supIdx).toBeGreaterThan(-1);
+    expect(supIdx).toBeLessThan(scopeIdx);
+    expect(supIdx).toBeLessThan(preIdx);
+    // Redundant `Escalated by hub (...)` prefix is stripped from Reason line.
+    expect(text).toContain("Reason: Remote/network command (ssh) requires supervisor review");
+    expect(text).not.toContain("Escalated by hub (");
+    // Leading comment/blank lines trimmed from preview without hiding executable commands.
+    expect(text).not.toContain("# boilerplate comment");
+    expect(text).toContain("SSH=(ssh -i ~/.ssh/id_ed25519 root@192.0.2.10)");
+
+    // Keyboard shows Approve for this task on approve_session and omits Always for sessionOnly rule.
+    const keyboard = (
+      call.payload.reply_markup as { inline_keyboard: Array<Array<{ text: string; callback_data: string }>> }
+    ).inline_keyboard;
+    expect(keyboard).toHaveLength(2);
+    expect(keyboard[0]!).toEqual([
+      { text: "✅ Once", callback_data: `approve_once:${pending.approvalId}` },
+      { text: "🔁 Approve for this task", callback_data: `approve_session:${pending.approvalId}` },
+    ]);
+    expect(keyboard[1]!).toEqual([
+      { text: "❌ Deny", callback_data: `deny:${pending.approvalId}` },
+    ]);
+
+    const waiter = h.orch.approvalBroker.waitDecisionWithScope(pending.approvalId, 5000);
+    await h.channel.handleIncomingUpdate(
+      callbackUpdate(OWNER_ID, `approve_session:${pending.approvalId}`, 1),
+    );
+    expect(await waiter).toEqual({ decision: "allow", scope: "session" });
+    await pollUntil(() => h.mock.byMethod("editMessageText").length === 1);
+    expect(String(h.mock.byMethod("editMessageText")[0]!.payload.text)).toContain(
+      "🔁 Approved for this task via Telegram",
+    );
+    expect(String(h.mock.byMethod("answerCallbackQuery").at(-1)!.payload.text)).toBe(
+      "🔁 Approved for this task",
+    );
+
+    // Russian i18n renders localized supervisor label & task-scoped button.
+    h.channel.updateLanguage("ru");
+    const pendingRu = h.orch.approvalBroker.register({
+      taskId: task.id,
+      title: "run_shell_command",
+      kind: "tool",
+      preview: "psql -h db.internal -c 'SELECT 1'",
+      supervisorReason: "Запрос к прод-БД",
+      suggestedRule: { kind: "command_prefix", pattern: "^psql", label: "psql -h db.internal", sessionOnly: true },
+    });
+    expect(await h.channel.sendApprovalPrompt(pendingRu)).toBe(true);
+    const ruCall = h.mock.byMethod("sendMessage").at(-1)!;
+    expect(String(ruCall.payload.text)).toContain("<b>🤖 Супервайзер:</b> Запрос к прод-БД");
+    const ruKb = (
+      ruCall.payload.reply_markup as { inline_keyboard: Array<Array<{ text: string; callback_data: string }>> }
+    ).inline_keyboard;
+    expect(ruKb[0]![1]!.text).toBe("🔁 На эту задачу");
+  });
+
+  // ------------------------------------- live editable progress status cards
+
+  test("progress formatting helpers render elapsed times, progress bars, and task status icons", () => {
+    expect(formatProgressElapsed(-5)).toBe("0s");
+    expect(formatProgressElapsed(0)).toBe("0s");
+    expect(formatProgressElapsed(45)).toBe("45s");
+    expect(formatProgressElapsed(60)).toBe("1m");
+    expect(formatProgressElapsed(135)).toBe("2m 15s");
+    expect(formatProgressElapsed(3600)).toBe("1h");
+    expect(formatProgressElapsed(4325)).toBe("1h 12m");
+
+    expect(formatProgressBar(0, 4)).toBe("░░░░░░░░");
+    expect(formatProgressBar(1, 4)).toBe("▓▓░░░░░░");
+    expect(formatProgressBar(2, 4)).toBe("▓▓▓▓░░░░");
+    expect(formatProgressBar(4, 4)).toBe("▓▓▓▓▓▓▓▓");
+    expect(formatProgressBar(0, 0)).toBe("░░░░░░░░");
+
+    expect(taskStatusIcon("done")).toBe("✅");
+    expect(taskStatusIcon("in_progress")).toBe("⏳");
+    expect(taskStatusIcon("waiting_approval")).toBe("⏸");
+    expect(taskStatusIcon("ready")).toBe("⏸");
+    expect(taskStatusIcon("todo")).toBe("⏸");
+    expect(taskStatusIcon("blocked")).toBe("🚧");
+    expect(taskStatusIcon("failed")).toBe("❌");
+    expect(taskStatusIcon("cancelled")).toBe("🚫");
+  });
+
+  test("standalone task live progress card reuses one editable message, redacts secrets, and clears tracker on completion", async () => {
+    let clockSec = 1_700_000_000;
+    let clockMs = clockSec * 1000;
+    const h = makeHarness([], {
+      chatId: CHAT_ID,
+      verbosity: "normal",
+      progressThrottleMs: 30_000,
+      now: () => clockSec,
+      nowMs: () => clockMs,
+    });
+
+    const task = createTask(
+      h.db,
+      { title: `Ship auth ${SECRET}`, projectSlug: "demo", workflow: "gated", body: "" },
+      clockSec,
+    );
+    const started = startTask(h.db, task.id, undefined, clockSec);
+    h.channel.onTaskStarted(started);
+    await pollUntil(() => h.mock.sent.length === 1);
+
+    const cardMsgId = h.mock.sent[0]!.messageId;
+    expect(h.mock.sent[0]!.text).toContain("⏳ <b>Running</b> (demo)");
+    expect(h.mock.sent[0]!.text).toContain(`<code>${task.id}</code>`);
+    expect(h.mock.sent[0]!.text).toContain("Ship auth [REDACTED]");
+    expect(h.mock.sent[0]!.text).not.toContain(SECRET);
+
+    // Phase transition: worktree -> worker edits immediately on the SAME message.
+    clockSec += 15;
+    clockMs = clockSec * 1000;
+    h.channel.onTaskActivity({
+      taskId: task.id,
+      phase: "worktree",
+      kind: "stage",
+      summary: "Preparing worktree",
+      timestamp: clockSec,
+    });
+    await pollUntil(() => h.mock.byMethod("editMessageText").length === 1);
+    expect(h.mock.sent).toHaveLength(1);
+    const edit1 = h.mock.byMethod("editMessageText")[0]!;
+    expect(edit1.payload.message_id).toBe(cardMsgId);
+    expect(String(edit1.payload.text)).toContain("Phase: <code>worktree</code>");
+    expect(String(edit1.payload.text)).toContain("Elapsed: 15s");
+
+    // Transition to worker with a tool_call containing a secret.
+    clockSec += 60;
+    clockMs = clockSec * 1000;
+    h.channel.onTaskActivity({
+      taskId: task.id,
+      phase: "worker",
+      kind: "tool_call",
+      summary: `edit_file src/auth.ts TOKEN=${SECRET}`,
+      timestamp: clockSec,
+    });
+    await pollUntil(() => h.mock.byMethod("editMessageText").length === 2);
+    const edit2 = String(h.mock.byMethod("editMessageText")[1]!.payload.text);
+    expect(edit2).toContain("Phase: <code>worker</code> · Elapsed: 1m 15s");
+    expect(edit2).toContain("Last tool: <code>edit_file src/auth.ts TOKEN=[REDACTED]</code>");
+    expect(edit2).not.toContain(SECRET);
+
+    // Phase transition worker -> judge clears stale worker tool summary and edits immediately.
+    clockSec += 30;
+    clockMs = clockSec * 1000;
+    h.channel.onTaskActivity({
+      taskId: task.id,
+      phase: "judge",
+      kind: "stage",
+      summary: "Running judge (round 1/2)",
+      timestamp: clockSec,
+    });
+    await pollUntil(() => h.mock.byMethod("editMessageText").length === 3);
+    const edit3 = String(h.mock.byMethod("editMessageText")[2]!.payload.text);
+    expect(edit3).toContain("Phase: <code>judge</code> · Elapsed: 1m 45s");
+    expect(edit3).not.toContain("Last tool:");
+
+    // Complete task -> ONE final clean edit and tracker cleared.
+    clockSec += 45;
+    clockMs = clockSec * 1000;
+    const doneTask = completeTask(h.db, task.id, "All tests green", clockSec);
+    h.channel.onTaskFinished(doneTask, "done");
+    await pollUntil(() => h.mock.byMethod("editMessageText").length === 4);
+    const finalEdit = String(h.mock.byMethod("editMessageText")[3]!.payload.text);
+    expect(finalEdit).toContain("✅ <b>Done</b> (demo)");
+    expect(finalEdit).toContain(`<code>${task.id}</code>`);
+    expect(finalEdit).toContain("Elapsed: 2m 30s");
+
+    // Subsequent duplicate finish call is a clean no-op.
+    h.channel.onTaskFinished(doneTask, "done");
+    await sleep(30);
+    expect(h.mock.byMethod("editMessageText")).toHaveLength(4);
+    expect(h.mock.sent).toHaveLength(1);
+
+    // Next standalone task gets a brand-new card (new message_id).
+    const task2 = createTask(h.db, { title: "Second task", projectSlug: "demo", workflow: "single-pass", body: "" }, clockSec);
+    const started2 = startTask(h.db, task2.id, undefined, clockSec);
+    h.channel.onTaskStarted(started2);
+    await pollUntil(() => h.mock.sent.length === 2);
+    expect(h.mock.sent[1]!.messageId).not.toBe(cardMsgId);
+    expect(h.mock.sent[1]!.text).toContain("Second task");
+  });
+
+  test("throttles steady-state task_activity ticks and edits immediately on phase/state transitions", async () => {
+    let clockSec = 1_700_000_000;
+    let clockMs = clockSec * 1000;
+    const h = makeHarness([], {
+      chatId: CHAT_ID,
+      verbosity: "normal",
+      progressThrottleMs: 50,
+      now: () => clockSec,
+      nowMs: () => clockMs,
+    });
+
+    const task = createTask(h.db, { title: "Throttle check", projectSlug: "demo", workflow: "gated", body: "" }, clockSec);
+    const started = startTask(h.db, task.id, undefined, clockSec);
+    h.channel.onTaskStarted(started);
+    await pollUntil(() => h.mock.sent.length === 1);
+
+    // Phase change to worker triggers immediate edit #1.
+    clockSec += 2;
+    clockMs += 2_000;
+    h.channel.onTaskActivity({
+      taskId: task.id,
+      phase: "worker",
+      kind: "stage",
+      summary: "Running worker",
+      timestamp: clockSec,
+    });
+    await pollUntil(() => h.mock.byMethod("editMessageText").length === 1);
+
+    // Burst of 5 tool_call ticks inside the throttle window must NOT fire immediately;
+    // they collapse into ONE trailing edit showing the latest tool.
+    for (let i = 1; i <= 5; i++) {
+      clockMs += 5; // stays well within progressThrottleMs (50 ms)
+      h.channel.onTaskActivity({
+        taskId: task.id,
+        phase: "worker",
+        kind: "tool_call",
+        summary: `tool_${i}`,
+        timestamp: clockSec,
+      });
+    }
+    await sleep(15);
+    expect(h.mock.byMethod("editMessageText")).toHaveLength(1);
+
+    // After the trailing throttle window expires, exactly ONE coalesced edit fires with tool_5.
+    await pollUntil(() => h.mock.byMethod("editMessageText").length === 2, 1000);
+    expect(String(h.mock.byMethod("editMessageText")[1]!.payload.text)).toContain("tool_5");
+    expect(String(h.mock.byMethod("editMessageText")[1]!.payload.text)).not.toContain("tool_1");
+
+    // State transition: approval_needed -> immediate edit showing waiting_approval (without waiting 50ms).
+    const pending = h.orch.approvalBroker.register({
+      taskId: task.id,
+      title: "git push",
+      kind: "tool",
+      preview: "git push origin feature",
+    });
+    await pollUntil(() =>
+      h.mock.byMethod("editMessageText").some((c) => String(c.payload.text).includes("Waiting approval")),
+    );
+    const waitingEdit = h.mock
+      .byMethod("editMessageText")
+      .find((c) => String(c.payload.text).includes("Waiting approval"))!;
+    expect(waitingEdit.payload.message_id).toBe(h.mock.sent[0]!.messageId);
+    expect(String(waitingEdit.payload.text)).toContain("⏸ <b>Waiting approval</b>");
+
+    // State transition: approval_resolved -> immediate edit returning to Running.
+    h.orch.resolveApproval(pending.approvalId, true, "cli", "once");
+    await pollUntil(() => {
+      const progressEdits = h.mock
+        .byMethod("editMessageText")
+        .filter((c) => c.payload.message_id === h.mock.sent[0]!.messageId);
+      return progressEdits.length >= 4;
+    });
+    const progressEditsAfterApprove = h.mock
+      .byMethod("editMessageText")
+      .filter((c) => c.payload.message_id === h.mock.sent[0]!.messageId);
+    expect(String(progressEditsAfterApprove.at(-1)!.payload.text)).toContain("⏳ <b>Running</b>");
+
+    // State transition: blocked -> immediate edit showing Blocked (🚧).
+    const blockedTask = blockTask(h.db, task.id, "Need API key", "s_1", clockSec + 10);
+    h.channel.onTaskFinished(blockedTask, "blocked");
+    await pollUntil(() => {
+      const progressEdits = h.mock
+        .byMethod("editMessageText")
+        .filter((c) => c.payload.message_id === h.mock.sent[0]!.messageId);
+      return progressEdits.some((c) => String(c.payload.text).includes("🚧 <b>Blocked</b>"));
+    });
+
+    await h.channel.stop();
+  });
+
+  test("wave live progress card tracks [done/total], per-task icons, active task phase/tool/elapsed, and finalizes cleanly", async () => {
+    let clockSec = 1_700_000_000;
+    let clockMs = clockSec * 1000;
+    const h = makeHarness([], {
+      chatId: CHAT_ID,
+      verbosity: "normal",
+      progressThrottleMs: 30_000,
+      now: () => clockSec,
+      nowMs: () => clockMs,
+    });
+
+    const waveTasks = createWaveTasks(
+      h.db,
+      "w_progress",
+      [
+        { key: "a", title: "Setup schema", projectSlug: "demo", workflow: "single-pass" },
+        { key: "b", title: "Build API", projectSlug: "demo", workflow: "gated", dependsOn: ["a"] },
+        { key: "c", title: "Write docs", projectSlug: "demo", workflow: "single-pass" },
+        { key: "d", title: "Deploy staging", projectSlug: "demo", workflow: "single-pass" },
+      ],
+      clockSec,
+    );
+    const [tA, tB, tC, tD] = waveTasks as [
+      (typeof waveTasks)[0],
+      (typeof waveTasks)[0],
+      (typeof waveTasks)[0],
+      (typeof waveTasks)[0],
+    ];
+
+    // Task A starts -> posts ONE wave card.
+    const startedA = startTask(h.db, tA.id, undefined, clockSec);
+    h.channel.onTaskStarted(startedA);
+    await pollUntil(() => h.mock.sent.length === 1);
+    const waveMsgId = h.mock.sent[0]!.messageId;
+    expect(h.mock.sent[0]!.text).toContain("⏳ <b>Wave w_progress</b> [0/4] ░░░░░░░░");
+    expect(h.mock.sent[0]!.text).toContain(`⏳ <code>${tA.id}</code> Setup schema`);
+    expect(h.mock.sent[0]!.text).toContain(`⏸ <code>${tB.id}</code> Build API`);
+
+    // Task A finishes, Task B starts, Task C blocks, Task D fails -> all edit the SAME wave message.
+    clockSec += 60;
+    clockMs = clockSec * 1000;
+    const doneA = completeTask(h.db, tA.id, "Schema ready", clockSec);
+    h.channel.onTaskFinished(doneA, "done");
+    const startedB = startTask(h.db, tB.id, undefined, clockSec);
+    h.channel.onTaskStarted(startedB);
+    blockTask(h.db, tC.id, "Need copy", "s_c", clockSec);
+    failTask(h.db, tD.id, "Deploy error", clockSec);
+
+    clockSec += 125;
+    clockMs = clockSec * 1000;
+    h.channel.onTaskActivity({
+      taskId: tB.id,
+      phase: "worker",
+      kind: "tool_call",
+      summary: "edit_file src/api.ts",
+      timestamp: clockSec,
+    });
+    await pollUntil(() =>
+      h.mock.byMethod("editMessageText").some((c) => String(c.payload.text).includes("edit_file src/api.ts")),
+    );
+
+    // Still ONLY ONE sent message for the entire wave!
+    expect(h.mock.sent).toHaveLength(1);
+    const activeWaveText = String(h.mock.byMethod("editMessageText").at(-1)!.payload.text);
+    expect(h.mock.byMethod("editMessageText").at(-1)!.payload.message_id).toBe(waveMsgId);
+    expect(activeWaveText).toContain("⏳ <b>Wave w_progress</b> [1/4] ▓▓░░░░░░");
+    expect(activeWaveText).toContain(`✅ <code>${tA.id}</code> Setup schema`);
+    expect(activeWaveText).toContain(`⏳ <code>${tB.id}</code> Build API · <code>worker</code> · 2m 5s`);
+    expect(activeWaveText).toContain("🔧 <code>edit_file src/api.ts</code>");
+    expect(activeWaveText).toContain(`🚧 <code>${tC.id}</code> Write docs`);
+    expect(activeWaveText).toContain(`❌ <code>${tD.id}</code> Deploy staging`);
+
+    // Finish remaining wave tasks and finalize wave.
+    clockSec += 60;
+    clockMs = clockSec * 1000;
+    completeTask(h.db, tB.id, "API done", clockSec);
+    failTask(h.db, tC.id, "Skipped", clockSec);
+    const summary = getWaveSummary(h.db, "w_progress");
+    expect(summary.finished).toBe(true);
+    h.channel.onWaveFinished(summary);
+    await pollUntil(() =>
+      h.mock.byMethod("editMessageText").some((c) => String(c.payload.text).includes("🏁 <b>Wave w_progress</b>")),
+    );
+
+    const finalWaveText = String(h.mock.byMethod("editMessageText").at(-1)!.payload.text);
+    expect(finalWaveText).toContain("🏁 <b>Wave w_progress</b> [2/4] ▓▓▓▓░░░░ · Finished");
+    expect(finalWaveText).toContain("Wave w_progress finished: 2 done, 2 failed, 0 cancelled");
+    expect(finalWaveText).toContain("Elapsed: 4m 5s");
+
+    // Next wave gets a fresh card (new message_id).
+    const nextWaveTasks = createWaveTasks(
+      h.db,
+      "w_next",
+      [{ key: "x", title: "Fresh wave task", projectSlug: "demo", workflow: "single-pass" }],
+      clockSec,
+    );
+    const startedX = startTask(h.db, nextWaveTasks[0]!.id, undefined, clockSec);
+    h.channel.onTaskStarted(startedX);
+    await pollUntil(() => h.mock.sent.length === 2);
+    expect(h.mock.sent[1]!.messageId).not.toBe(waveMsgId);
+    expect(h.mock.sent[1]!.text).toContain("Wave w_next");
+  });
+
+  test("tolerates Telegram 400 'message is not modified' cleanly on live progress edits without error logs", async () => {
+    const logs: string[] = [];
+    let clockSec = 1_700_000_000;
+    let clockMs = clockSec * 1000;
+    const h = makeHarness([], {
+      chatId: CHAT_ID,
+      verbosity: "normal",
+      progressThrottleMs: 30_000,
+      now: () => clockSec,
+      nowMs: () => clockMs,
+      log: (m) => logs.push(m),
+    });
+
+    const task = createTask(h.db, { title: "Not modified test", projectSlug: "demo", workflow: "single-pass", body: "" }, clockSec);
+    const started = startTask(h.db, task.id, undefined, clockSec);
+    h.channel.onTaskStarted(started);
+    await pollUntil(() => h.mock.sent.length === 1);
+
+    // Force Telegram API to reply 400 "message is not modified" on the next edit.
+    h.mock.scriptNext("editMessageText", [
+      { ok: false, error_code: 400, description: "Bad Request: message is not modified" },
+      null,
+    ]);
+
+    clockSec += 10;
+    clockMs = clockSec * 1000;
+    h.channel.onTaskActivity({
+      taskId: task.id,
+      phase: "worker",
+      kind: "stage",
+      summary: "Running worker",
+      timestamp: clockSec,
+    });
+    await pollUntil(() => h.mock.byMethod("editMessageText").length === 1);
+    await sleep(30);
+
+    // No plain-text retry, no failure log, no duplicate message.
+    expect(h.mock.byMethod("editMessageText")).toHaveLength(1);
+    expect(h.mock.sent).toHaveLength(1);
+    expect(logs.some((line) => line.includes("editMessageText failed"))).toBe(false);
+
+    // Subsequent finalization edit still succeeds on the same message.
+    clockSec += 20;
+    clockMs = clockSec * 1000;
+    const done = completeTask(h.db, task.id, "Done", clockSec);
+    h.channel.onTaskFinished(done, "done");
+    await pollUntil(() => h.mock.byMethod("editMessageText").length === 2);
+    expect(String(h.mock.byMethod("editMessageText")[1]!.payload.text)).toContain("✅ <b>Done</b>");
+  });
+
+  test("quiet verbosity suppresses live progress cards completely and non-English locales localize labels", async () => {
+    let clockSec = 1_700_000_000;
+    const quiet = makeHarness([], {
+      chatId: CHAT_ID,
+      verbosity: "quiet",
+      now: () => clockSec,
+    });
+    const qTask = createTask(quiet.db, { title: "Quiet task", projectSlug: "demo", workflow: "single-pass", body: "" }, clockSec);
+    const qStarted = startTask(quiet.db, qTask.id, undefined, clockSec);
+    quiet.channel.onTaskStarted(qStarted);
+    quiet.channel.onTaskActivity({
+      taskId: qTask.id,
+      phase: "worker",
+      kind: "tool_call",
+      summary: "read_file README.md",
+      timestamp: clockSec,
+    });
+    const qDone = completeTask(quiet.db, qTask.id, "Done", clockSec + 5);
+    quiet.channel.onTaskFinished(qDone, "done");
+    await sleep(40);
+    expect(quiet.mock.calls).toHaveLength(0);
+    await quiet.channel.stop();
+    quiet.db.close();
+    activeDb = null;
+
+    // Russian locale renders localized labels on live progress card.
+    const ru = makeHarness([], {
+      chatId: CHAT_ID,
+      verbosity: "normal",
+      language: "ru",
+      progressThrottleMs: 30_000,
+      now: () => clockSec,
+    });
+    const ruTask = createTask(ru.db, { title: "Локализация", projectSlug: "demo", workflow: "gated", body: "" }, clockSec);
+    const ruStarted = startTask(ru.db, ruTask.id, undefined, clockSec);
+    ru.channel.onTaskStarted(ruStarted);
+    await pollUntil(() => ru.mock.sent.length === 1);
+    expect(ru.mock.sent[0]!.text).toContain("⏳ <b>В работе</b> (demo)");
+
+    clockSec += 65;
+    ru.channel.onTaskActivity({
+      taskId: ruTask.id,
+      phase: "worker",
+      kind: "tool_call",
+      summary: "bun test",
+      timestamp: clockSec,
+    });
+    await pollUntil(() => ru.mock.byMethod("editMessageText").length === 1);
+    const ruEdit = String(ru.mock.byMethod("editMessageText")[0]!.payload.text);
+    expect(ruEdit).toContain("Этап: <code>worker</code> · Время: 1m 5s");
+    expect(ruEdit).toContain("Инструмент: <code>bun test</code>");
+
+    const ruDone = completeTask(ru.db, ruTask.id, "Готово", clockSec + 10);
+    ru.channel.onTaskFinished(ruDone, "done");
+    await pollUntil(() => ru.mock.byMethod("editMessageText").length === 2);
+    expect(String(ru.mock.byMethod("editMessageText")[1]!.payload.text)).toContain("✅ <b>Готово</b> (demo)");
+    await ru.channel.stop();
+  });
+
+  test("task_activity forwarded from KanbanDispatcher via HubOrchestrator updates and finalizes the live progress card", async () => {
+    const { KanbanDispatcher } = await import("../src/kanban/dispatcher");
+    const db = openDatabase(":memory:");
+    activeDb = db;
+    const config = makeConfig();
+    let clockSec = 1_700_000_000;
+    const dispatcher = new KanbanDispatcher({
+      db,
+      config,
+      secrets: [SECRET],
+      pipeline: async () => {},
+      now: () => clockSec,
+    });
+    const orch = new HubOrchestrator({
+      db,
+      config,
+      secrets: [SECRET],
+      runnerFactory: () => new FakeRunner([]),
+      cwd: HUB_CWD,
+      dispatcher,
+    });
+    const bot = new Bot(TOKEN, { botInfo: { ...BOT_INFO } });
+    const mock = new TelegramMock();
+    mock.install(bot);
+    const channel = new TelegramChannel({
+      bot,
+      orchestrator: orch,
+      db,
+      secrets: [SECRET],
+      allowedUserIds: [OWNER_ID],
+      chatId: CHAT_ID,
+      verbosity: "normal",
+      progressThrottleMs: 30_000,
+      now: () => clockSec,
+      log: () => {},
+    });
+
+    try {
+      const task = createTask(db, { title: "Dispatcher stream", projectSlug: "demo", workflow: "single-pass", body: "" }, clockSec);
+      const started = startTask(db, task.id, undefined, clockSec);
+      channel.onTaskStarted(started);
+      await pollUntil(() => mock.sent.length === 1);
+
+      clockSec += 20;
+      dispatcher.recordActivity({
+        taskId: task.id,
+        phase: "worker",
+        kind: "tool_call",
+        summary: "read_file src/daemon.ts",
+        timestamp: clockSec,
+      });
+      await pollUntil(() => mock.byMethod("editMessageText").length === 1);
+      const activeEdit = String(mock.byMethod("editMessageText")[0]!.payload.text);
+      expect(activeEdit).toContain("Dispatcher stream");
+      expect(activeEdit).toContain("Phase: <code>worker</code>");
+      expect(activeEdit).toContain("read_file src/daemon.ts");
+
+      clockSec += 40;
+      completeTask(db, task.id, "Done", clockSec);
+      dispatcher.recordActivity({
+        taskId: task.id,
+        phase: "done",
+        kind: "stage",
+        summary: "Task done",
+        timestamp: clockSec,
+      });
+      await pollUntil(() => mock.byMethod("editMessageText").length === 2);
+      expect(String(mock.byMethod("editMessageText")[1]!.payload.text)).toContain("✅ <b>Done</b>");
+      expect(mock.sent).toHaveLength(1);
+    } finally {
+      await channel.stop();
+      await orch.stop();
+    }
+  });
+
+  test("large waves (> 12 tasks) collapse to a compact icon strip plus active tasks under Telegram hard limit", async () => {
+    const clockSec = 1_700_000_000;
+    const h = makeHarness([], {
+      chatId: CHAT_ID,
+      verbosity: "normal",
+      now: () => clockSec,
+    });
+    const specs = Array.from({ length: 15 }, (_, idx) => ({
+      key: `k${idx}`,
+      title: `Task number ${idx + 1}`,
+      projectSlug: "demo",
+      workflow: "single-pass" as const,
+    }));
+    const tasks = createWaveTasks(h.db, "w_large", specs, clockSec);
+    completeTask(h.db, tasks[0]!.id, "ok", clockSec);
+    const active = startTask(h.db, tasks[1]!.id, undefined, clockSec);
+    h.channel.onTaskStarted(active);
+    await pollUntil(() => h.mock.sent.length === 1);
+
+    const card = h.mock.sent[0]!.text;
+    expect(card.length).toBeLessThanOrEqual(4096);
+    expect(card).toContain("⏳ <b>Wave w_large</b> [1/15]");
+    const stripLine = card.split("\n")[1]!;
+    expect([...stripLine].filter((c) => c === "✅")).toHaveLength(1);
+    expect([...stripLine].filter((c) => c === "⏳")).toHaveLength(1);
+    expect([...stripLine].filter((c) => c === "⏸")).toHaveLength(13);
+    expect(card).toContain(`⏳ <code>${active.id}</code> Task number 2`);
+    const inactiveNonShown = tasks.find((t) => t.id !== tasks[0]!.id && t.id !== active.id)!;
+    expect(card).not.toContain(`<code>${inactiveNonShown.id}</code>`);
+  });
+
+  // ----------------------------------------- Markdown-to-Telegram HTML
+
+  test("markdownToTelegramHtml converts Markdown safely, escapes HTML entities, and preserves snake_case identifiers", () => {
+    const md = [
+      "### Summary of `t_1923f7eeb335`",
+      "",
+      "Updated **bold** and *italic* and _also italic_ and ***both*** with `a < b & c > d`.",
+      "Identifiers foo_bar_baz and HERALD_HOME stay intact, and raw <script>alert(1)</script> is escaped.",
+      "- First item with [docs](https://example.com/a?x=1&y=2)",
+      "- Second item with **nested `x**y` code**",
+      "> Quoted note with *emphasis*",
+      "",
+      "```ts",
+      "const x = a < b && c > d; // **not bold**",
+      "```",
+    ].join("\n");
+
+    const html = markdownToTelegramHtml(md);
+    expect(html).toContain("<b>Summary of <code>t_1923f7eeb335</code></b>");
+    expect(html).toContain("<b>bold</b>");
+    expect(html).toContain("<i>italic</i>");
+    expect(html).toContain("<i>also italic</i>");
+    expect(html).toContain("<b><i>both</i></b>");
+    expect(html).toContain("<code>a &lt; b &amp; c &gt; d</code>");
+    expect(html).toContain("foo_bar_baz and HERALD_HOME");
+    expect(html).toContain("&lt;script&gt;alert(1)&lt;/script&gt;");
+    expect(html).not.toContain("<script>");
+    expect(html).toContain('• First item with <a href="https://example.com/a?x=1&amp;y=2">docs</a>');
+    expect(html).toContain("• Second item with <b>nested <code>x**y</code> code</b>");
+    expect(html).toContain("<blockquote>Quoted note with <i>emphasis</i></blockquote>");
+    expect(html).toContain(
+      '<pre><code class="language-ts">const x = a &lt; b &amp;&amp; c &gt; d; // **not bold**</code></pre>',
+    );
+
+    // allowBlockquote: false avoids nested <blockquote> inside <blockquote expandable>.
+    const flat = markdownToTelegramHtml("> nested quote", { allowBlockquote: false });
+    expect(flat).not.toContain("<blockquote>");
+    expect(flat).toContain("│ nested quote");
+
+    // Unclosed markdown delimiters emit literal escaped text without broken HTML tags.
+    const unclosed = markdownToTelegramHtml("Unclosed **bold and `code and <tag>");
+    expect(unclosed).toBe("Unclosed **bold and `code and &lt;tag&gt;");
+  });
+
+  test("hub replies render Markdown as Telegram HTML and fall back to plain text on 400 parse errors", async () => {
+    const h = makeHarness(
+      [
+        { text: "### Done\n- Added **HTML** renderer with `escapeHtml(a < b)`" },
+        { text: "**Fallback** with <tag> & `code`" },
+      ],
+      { chatId: CHAT_ID },
+    );
+
+    await h.channel.handleIncomingUpdate(textUpdate(OWNER_ID, "status?"));
+    await h.orch.idle();
+    await pollUntil(() => h.mock.sent.length === 1);
+    const firstHtml = h.mock.sent[0]!.text;
+    expect(firstHtml).toContain("<b>Done</b>");
+    expect(firstHtml).toContain("• Added <b>HTML</b> renderer with <code>escapeHtml(a &lt; b)</code>");
+
+    // Script a 400 parse error for the second reply to verify plain-text fallback.
+    h.mock.scriptNext("sendMessage", [
+      { ok: false, error_code: 400, description: "Bad Request: can't parse entities" },
+      null,
+    ]);
+    await h.channel.handleIncomingUpdate(textUpdate(OWNER_ID, "fallback?"));
+    await h.orch.idle();
+    await pollUntil(() => h.mock.sent.length === 2);
+
+    const sends = h.mock.byMethod("sendMessage").slice(-2);
+    expect(sends[0]!.payload.parse_mode).toBe("HTML");
+    expect(sends[0]!.payload.text).toBe("<b>Fallback</b> with &lt;tag&gt; &amp; <code>code</code>");
+    expect(sends[1]!.payload.parse_mode).toBeUndefined();
+    expect(sends[1]!.payload.text).toBe("Fallback with <tag> & code");
+  });
+
+  // ----------------------------------------- Executive summary & diff stat
+
+  test("extractExecutiveSummary strips leading intermediate worker chatter when a final structured report follows", () => {
+    const raw = [
+      "Let me read the files and run tests first.",
+      "Tests are still running in the background; waiting for completion...",
+      "Waiting for background command to finish...",
+      "",
+      "## Summary",
+      "Upgraded Telegram rendering to **HTML** with expandable blockquotes.",
+      "Added inline action buttons and `/task` `/wave` commands.",
+      "",
+      "### Details",
+      "- `src/channels/telegram.ts`: HTML renderer and callbacks",
+      "- `test/telegram.test.ts`: regression coverage",
+    ].join("\n");
+
+    const extracted = extractExecutiveSummary(raw);
+    expect(extracted.summary).toContain("Upgraded Telegram rendering to **HTML**");
+    expect(extracted.summary).not.toContain("background");
+    expect(extracted.summary).not.toContain("Let me read");
+    expect(extracted.details).toContain("`src/channels/telegram.ts`");
+    expect(extracted.details).not.toContain("still running in the background");
+  });
+
+  test("parseDiffStat extracts changed file paths and insertion/deletion counts", () => {
+    const diff = [
+      "diff --git a/src/a.ts b/src/a.ts",
+      "--- a/src/a.ts",
+      "+++ b/src/a.ts",
+      "@@ -1,2 +1,3 @@",
+      "-old line",
+      "+new line 1",
+      "+new line 2",
+      "diff --git a/src/b.ts b/src/b.ts",
+      "--- a/src/b.ts",
+      "+++ b/src/b.ts",
+      "@@ -5,1 +5,0 @@",
+      "-removed",
+    ].join("\n");
+
+    const stat = parseDiffStat(diff);
+    expect(stat.totalAdded).toBe(2);
+    expect(stat.totalRemoved).toBe(2);
+    expect(stat.files).toEqual([
+      { path: "src/a.ts", added: 2, removed: 1 },
+      { path: "src/b.ts", added: 0, removed: 1 },
+    ]);
+  });
+
+  test("done card shows compact file/commit metadata and <blockquote expandable> details", async () => {
+    const h = makeHarness([], { chatId: CHAT_ID, verbosity: "normal" });
+    const task = createTask(h.db, { title: "Rich cards", projectSlug: "demo", workflow: "single-pass", body: "" });
+    startTask(h.db, task.id, { workspacePath: "/tmp/wt", branchName: "herald/rich" });
+    saveTaskDiffSnapshot(h.db, task.id, {
+      diff: [
+        "diff --git a/src/channels/telegram.ts b/src/channels/telegram.ts",
+        "--- a/src/channels/telegram.ts",
+        "+++ b/src/channels/telegram.ts",
+        "@@ -1,1 +1,3 @@",
+        "-old",
+        "+new1",
+        "+new2",
+      ].join("\n"),
+      commits: ["abc1234 feat: rich telegram cards", "def5678 test: add telegram tests"],
+    });
+    completeTask(h.db, task.id, "All done");
+
+    const notice = [
+      `Task ${task.id} done (demo): Rich cards · branch: herald/rich · PR: https://github.com/org/repo/pull/42`,
+      "",
+      "Waiting for background command to finish...",
+      "",
+      "## Summary",
+      "Implemented **Telegram HTML** cards.",
+      "",
+      "### Details",
+      "- Added expandable blockquote",
+      "- Added inline buttons",
+    ].join("\n");
+    expect(await h.channel.sendNotice(notice)).toBe(true);
+
+    const card = h.mock.sent.at(-1)!.text;
+    expect(card).toContain('✅ <b>Done (demo): Rich cards</b> · <a href="https://github.com/org/repo/pull/42">PR</a>');
+    expect(card).toContain("📁 1 files (+2/-1)");
+    expect(card).toContain("📝 2 commits");
+    expect(card).toContain("<code>herald/rich</code>");
+    expect(card).toContain("Implemented <b>Telegram HTML</b> cards.");
+    expect(card).not.toContain("Waiting for background command");
+    expect(card).toContain("<blockquote expandable>");
+    expect(card).toContain("<code>abc1234</code> feat: rich telegram cards");
+  });
+
+  // ----------------------------------------- Inline button callbacks
+
+  test("inline Details/Diff/Timeline/Retry callbacks work end-to-end and attach .md/.diff documents", async () => {
+    const sampleDiff = [
+      "diff --git a/src/app.ts b/src/app.ts",
+      "--- a/src/app.ts",
+      "+++ b/src/app.ts",
+      "@@ -1,1 +1,2 @@",
+      "-old",
+      "+new line",
+      `+secret=${SECRET}`,
+    ].join("\n");
+    const h = makeHarness([], {
+      chatId: CHAT_ID,
+      verbosity: "normal",
+      getTaskDiff: async () => ({
+        available: true,
+        branch: "herald/live",
+        baseBranch: "main",
+        diff: sampleDiff,
+        truncated: false,
+        commits: ["111aaaa feat: live commit"],
+        dirtyFiles: ["src/wip.ts"],
+      }),
+    });
+
+    // 1. Short failed task -> inline HTML Full Report, live Diff + .diff doc, Timeline, Retry
+    const task = createTask(h.db, { title: "Fix parser", projectSlug: "demo", workflow: "gated", body: "Parse inputs" });
+    startTask(h.db, task.id, { workspacePath: "/tmp/wt", branchName: "herald/fix" }, 1700000000);
+    insertTaskEvent(h.db, task.id, "judge_verdict", { verdict: "CHANGES_REQUESTED", reason: "Edge case" }, 1700000030);
+    failTask(h.db, task.id, `Parse failed with ${SECRET}`, 1700000060);
+
+    // [Full Report] for short report -> inline HTML message (no document)
+    await h.channel.handleIncomingUpdate(callbackUpdate(OWNER_ID, `task_report:${task.id}`, 1001));
+    await sleep(40);
+    expect(h.mock.sentDocuments).toHaveLength(0);
+    const shortReport = h.mock.sent.at(-1)!.text;
+    expect(shortReport).toContain("<b>Fix parser</b>");
+    expect(shortReport).toContain(task.id);
+    expect(shortReport).toContain("[REDACTED]");
+    expect(shortReport).not.toContain(SECRET);
+
+    // [Diff / Files] -> falls back to live getTaskDiff, lists files + commits + dirty + [Send .diff] button
+    await h.channel.handleIncomingUpdate(callbackUpdate(OWNER_ID, `task_diff:${task.id}`, 1001));
+    await sleep(40);
+    const diffMsg = h.mock.sent.at(-1)!.text;
+    expect(diffMsg).toContain("<b>📊 Diff / Files</b>");
+    expect(diffMsg).toContain("<code>src/app.ts</code> (+2/-1)");
+    expect(diffMsg).toContain("<code>111aaaa</code> feat: live commit");
+    expect(diffMsg).toContain("<code>src/wip.ts</code>");
+    const diffSend = h.mock.byMethod("sendMessage").at(-1)!;
+    const diffKb = (diffSend.payload.reply_markup as { inline_keyboard: Array<Array<{ callback_data: string }>> }).inline_keyboard;
+    expect(diffKb[0]![0]!.callback_data).toBe(`task_diff_file:${task.id}`);
+
+    // [Send .diff] -> sends redacted .diff document
+    await h.channel.handleIncomingUpdate(callbackUpdate(OWNER_ID, `task_diff_file:${task.id}`, 1002));
+    await sleep(40);
+    expect(h.mock.sentDocuments).toHaveLength(1);
+    expect(h.mock.sentDocuments[0]!.filename).toBe(`${task.id}.diff`);
+    expect(h.mock.sentDocuments[0]!.content).toContain("[REDACTED]");
+    expect(h.mock.sentDocuments[0]!.content).not.toContain(SECRET);
+
+    // [Timeline] -> shows chronological events
+    await h.channel.handleIncomingUpdate(callbackUpdate(OWNER_ID, `task_timeline:${task.id}`, 1001));
+    await sleep(40);
+    const timelineMsg = h.mock.sent.at(-1)!.text;
+    expect(timelineMsg).toContain("<b>🕒 Timeline</b>");
+    expect(timelineMsg).toContain("<b>judge_verdict</b>");
+    expect(timelineMsg).toContain("<b>failed</b>");
+    expect(timelineMsg).not.toContain(SECRET);
+
+    // [Retry] -> re-queues failed task, wakes dispatcher, updates keyboard
+    expect(getTask(h.db, task.id)?.status).toBe("failed");
+    await h.channel.handleIncomingUpdate(callbackUpdate(OWNER_ID, `task_retry:${task.id}`, 1001));
+    await sleep(40);
+    expect(getTask(h.db, task.id)?.status).toBe("ready");
+    expect(h.wakes.count).toBe(1);
+    expect(h.mock.byMethod("editMessageReplyMarkup")).toHaveLength(1);
+    expect(h.mock.sent.at(-1)!.text).toContain(`🔁 Task ${task.id} re-queued via Telegram`);
+
+    // Second [Retry] click on now-ready task answers gracefully without error
+    await h.channel.handleIncomingUpdate(callbackUpdate(OWNER_ID, `task_retry:${task.id}`, 1001));
+    expect(h.mock.byMethod("answerCallbackQuery").at(-1)!.payload.text).toBe("Cannot retry (ready)");
+
+    // 2. Large report (>3500 chars) -> attaches a .md document instead of huge inline text
+    const bigTask = createTask(h.db, { title: "Huge report", projectSlug: "demo", workflow: "single-pass", body: "" });
+    startTask(h.db, bigTask.id);
+    completeTask(h.db, bigTask.id, `Detail line with ${SECRET}.\n`.repeat(200));
+    await h.channel.handleIncomingUpdate(callbackUpdate(OWNER_ID, `task_report:${bigTask.id}`, 1005));
+    await sleep(40);
+    expect(h.mock.sentDocuments).toHaveLength(2);
+    expect(h.mock.sentDocuments[1]!.filename).toBe(`${bigTask.id}-report.md`);
+    expect(h.mock.sentDocuments[1]!.content).toContain("# Huge report");
+    expect(h.mock.sentDocuments[1]!.content).toContain("[REDACTED]");
+    expect(h.mock.sentDocuments[1]!.content).not.toContain(SECRET);
+  });
+
+  test("stranger callbacks for Details/Diff/Timeline/Retry/Wave are silently dropped with zero DB mutations", async () => {
+    const h = makeHarness([], { chatId: CHAT_ID });
+    const [task] = createWaveTasks(h.db, "w_sec", [
+      { key: "a", title: "Sensitive task", projectSlug: "demo", workflow: "single-pass" },
+    ]);
+    startTask(h.db, task!.id);
+    failTask(h.db, task!.id, "failed");
+
+    const callbacks = [
+      `task_report:${task!.id}`,
+      `task_diff:${task!.id}`,
+      `task_diff_file:${task!.id}`,
+      `task_timeline:${task!.id}`,
+      `task_retry:${task!.id}`,
+      `task_inspect:${task!.id}`,
+      "wave_report:w_sec",
+    ];
+    for (const data of callbacks) {
+      await h.channel.handleIncomingUpdate(callbackUpdate(999, data, 1001));
+    }
+    await sleep(40);
+
+    expect(h.mock.calls).toHaveLength(0);
+    expect(h.wakes.count).toBe(0);
+    expect(getTask(h.db, task!.id)?.status).toBe("failed");
+  });
+
+  // ----------------------------------------- Mobile /task & /wave commands
+
+  test("/task <id>, /task_<id>, /wave <id>, and /wave_<id> render rich HTML cards + inline buttons on Telegram", async () => {
+    const h = makeHarness([], { chatId: CHAT_ID });
+    const [t1, t2] = createWaveTasks(h.db, "w_42", [
+      { key: "api", title: "Build API", projectSlug: "demo", workflow: "single-pass" },
+      { key: "ui", title: "Build UI", projectSlug: "demo", workflow: "single-pass", dependsOn: ["api"] },
+    ]);
+    startTask(h.db, t1!.id, { workspacePath: "/tmp/wt", branchName: "herald/api" });
+    saveTaskDiffSnapshot(h.db, t1!.id, {
+      diff: "diff --git a/src/api.ts b/src/api.ts\n--- a/src/api.ts\n+++ b/src/api.ts\n@@ -1,0 +1,2 @@\n+a\n+b\n",
+      commits: ["aaa1111 feat: add api"],
+    });
+    completeTask(h.db, t1!.id, "Built **API** cleanly.\n\n- Added endpoint\n- Added tests");
+    startTask(h.db, t2!.id);
+    failTask(h.db, t2!.id, "Build failed on CSS");
+
+    // 1. /task <id>
+    await h.channel.handleIncomingUpdate(textUpdate(OWNER_ID, `/task ${t1!.id}`));
+    await sleep(40);
+    const taskCard = h.mock.sent.at(-1)!.text;
+    expect(taskCard).toStartWith("✅ <b>Done (demo): Build API</b>");
+    expect(taskCard).toContain("📁 1 files (+2/-0)");
+    expect(taskCard).toContain("📝 1 commits");
+    expect(taskCard).toContain("Built <b>API</b> cleanly.");
+    const t1Kb = (
+      h.mock.byMethod("sendMessage").at(-1)!.payload.reply_markup as {
+        inline_keyboard: Array<Array<{ callback_data: string }>>;
+      }
+    ).inline_keyboard;
+    expect(t1Kb.flat().map((b) => b.callback_data)).toEqual([
+      `task_report:${t1!.id}`,
+      `task_diff:${t1!.id}`,
+      `task_timeline:${t1!.id}`,
+    ]);
+
+    // 2. /task_<id> deep-link form (including @botname suffix!)
+    await h.channel.handleIncomingUpdate(textUpdate(OWNER_ID, `/task_${t2!.id}@${BOT_USERNAME}`));
+    await sleep(40);
+    const deepLinkCard = h.mock.sent.at(-1)!.text;
+    expect(deepLinkCard).toStartWith("❌ <b>Failed (demo): Build UI</b>");
+    expect(deepLinkCard).toContain("Build failed on CSS");
+    const t2Kb = (
+      h.mock.byMethod("sendMessage").at(-1)!.payload.reply_markup as {
+        inline_keyboard: Array<Array<{ callback_data: string }>>;
+      }
+    ).inline_keyboard;
+    expect(t2Kb.flat().map((b) => b.callback_data)).toContain(`task_retry:${t2!.id}`);
+
+    // 3. /wave <id> -> formatted wave card with /task_<id> deep links + buttons
+    await h.channel.handleIncomingUpdate(textUpdate(OWNER_ID, "/wave w_42"));
+    await sleep(40);
+    const waveCard = h.mock.sent.at(-1)!.text;
+    expect(waveCard).toContain("🏁 <b>Wave <code>w_42</code></b>");
+    expect(waveCard).toContain("✅ 1/2");
+    expect(waveCard).toContain(`/task_${t1!.id}`);
+    expect(waveCard).toContain(`/task_${t2!.id}`);
+    const waveKb = (
+      h.mock.byMethod("sendMessage").at(-1)!.payload.reply_markup as {
+        inline_keyboard: Array<Array<{ callback_data: string }>>;
+      }
+    ).inline_keyboard;
+    expect(waveKb.flat().map((b) => b.callback_data)).toContain("wave_report:w_42");
+    expect(waveKb.flat().map((b) => b.callback_data)).toContain(`task_inspect:${t2!.id}`);
+
+    // 4. Tapping wave_report:w_42 sends formatted wave report
+    await h.channel.handleIncomingUpdate(callbackUpdate(OWNER_ID, "wave_report:w_42", 1010));
+    await sleep(40);
+    expect(h.mock.sent.at(-1)!.text).toContain("<b>Wave <code>w_42</code></b>");
+
+    // 5. Bare /wave lists waves with /wave_<id> deep link; /wave_w_42 works too
+    await h.channel.handleIncomingUpdate(textUpdate(OWNER_ID, "/wave"));
+    await sleep(40);
+    expect(h.mock.sent.at(-1)!.text).toContain("/wave_w_42");
+
+    await h.channel.handleIncomingUpdate(textUpdate(OWNER_ID, "/wave_w_42"));
+    await sleep(40);
+    expect(h.mock.sent.at(-1)!.text).toContain("🏁 <b>Wave <code>w_42</code></b>");
+
+    // 6. Unknown task & wave reply cleanly without triggering a model turn
+    await h.channel.handleIncomingUpdate(textUpdate(OWNER_ID, "/task t_nope"));
+    await h.channel.handleIncomingUpdate(textUpdate(OWNER_ID, "/wave no_wave"));
+    await sleep(40);
+    expect(h.mock.sendMessagePayloads().some((t) => t.includes("Task t_nope not found."))).toBe(true);
+    expect(h.mock.sendMessagePayloads().some((t) => t.includes("Wave no_wave not found."))).toBe(true);
+    expect(h.runner.prompts).toHaveLength(0);
   });
 });

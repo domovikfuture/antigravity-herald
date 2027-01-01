@@ -298,7 +298,8 @@ export const WEB_UI_SCRIPT_WORKSPACE = String.raw`
         if (msg.isError || msg.role === "system" || (msg.role === "assistant" && isSystemNotice(msg))) {
           var visual = noticeVisual(msg);
           var rawText = String(msg.content || "").trimStart();
-          var hasLeadingGlyph = rawText.charAt(0) === "▶" || rawText.charAt(0) === "⏸" || rawText.charAt(0) === "✓" || rawText.charAt(0) === "✕";
+          var firstCh = rawText.charAt(0);
+          var hasLeadingGlyph = firstCh === "▶" || firstCh === "⏸" || firstCh === "✓" || firstCh === "✕" || firstCh === "⚠" || firstCh === "⏱" || (typeof rawText.codePointAt === "function" && rawText.codePointAt(0) === 0x1f3c1);
           var glyphHtml = hasLeadingGlyph ? "" : '<span class="notice-glyph" aria-hidden="true">' + visual.glyph + "</span>";
           return (
             '<div class="notice-chip ' + visual.cls + '">' +
@@ -494,19 +495,37 @@ export const WEB_UI_SCRIPT_WORKSPACE = String.raw`
         }
         bar.hidden = false;
         bar.innerHTML = state.pendingApprovals.map(function (ap) {
-          var scopeLabel = ap.taskId ? "Task " + ap.taskId : "Hub turn";
-          var reasonHtml = ap.reason
-            ? '<div class="approval-meta"><strong>Reason:</strong> ' + escapeHtml(ap.reason) + "</div>"
+          var isTask = Boolean(ap.taskId);
+          var scopeLabel = isTask ? "Task " + ap.taskId : "Hub turn";
+          var supReason = typeof ap.supervisorReason === "string" ? ap.supervisorReason.trim() : "";
+          var supervisorHtml = supReason
+            ? '<div class="approval-meta approval-supervisor"><strong>Supervisor:</strong> ' + escapeHtml(supReason) + "</div>"
             : "";
-          var ruleText = ap.suggestedRule && ap.suggestedRule.key
-            ? (ap.suggestedRule.kind + ": " + ap.suggestedRule.key)
+          var rawReason = typeof ap.reason === "string" ? ap.reason.trim() : "";
+          if (supReason && rawReason) {
+            var dupPrefix = "Escalated by hub (" + supReason + ")";
+            if (rawReason === dupPrefix) rawReason = "";
+            else if (rawReason.indexOf(dupPrefix + " · ") === 0) rawReason = rawReason.slice(dupPrefix.length + 3).trim();
+          }
+          var reasonHtml = rawReason
+            ? '<div class="approval-meta"><strong>Reason:</strong> ' + escapeHtml(rawReason) + "</div>"
             : "";
+          var ruleText = "";
+          if (ap.suggestedRule) {
+            var r = ap.suggestedRule;
+            var detail = r.label || r.path || r.key || r.name || "";
+            if (detail) ruleText = r.kind + ": " + detail;
+          }
           var ruleHtml = ruleText
             ? '<div class="approval-meta mono"><strong>Rule:</strong> ' + escapeHtml(ruleText) + "</div>"
             : "";
+          var sessionBtnLabel = isTask ? "Approve for this task" : "Allow for session";
+          var canAlways = Boolean(ap.suggestedRule && !ap.suggestedRule.sessionOnly);
           var scopedBtns = ap.suggestedRule
-            ? '<button type="button" class="btn btn-sm" data-approval-id="' + escapeHtml(ap.id) + '" data-approval-allow="1" data-approval-scope="session">Allow for session</button>' +
-              '<button type="button" class="btn btn-sm" data-approval-id="' + escapeHtml(ap.id) + '" data-approval-allow="1" data-approval-scope="always">Always allow</button>'
+            ? '<button type="button" class="btn btn-sm" data-approval-id="' + escapeHtml(ap.id) + '" data-approval-allow="1" data-approval-scope="session">' + escapeHtml(sessionBtnLabel) + "</button>" +
+              (canAlways
+                ? '<button type="button" class="btn btn-sm" data-approval-id="' + escapeHtml(ap.id) + '" data-approval-allow="1" data-approval-scope="always">Always allow</button>'
+                : "")
             : "";
           return (
             '<div class="approval-card">' +
@@ -514,6 +533,7 @@ export const WEB_UI_SCRIPT_WORKSPACE = String.raw`
                 '<span><span class="status-dot warn" aria-hidden="true"></span> Approval required · ' + escapeHtml(scopeLabel) + "</span>" +
                 '<span class="badge badge-mono">' + escapeHtml(ap.id) + "</span>" +
               "</div>" +
+              supervisorHtml +
               '<div class="approval-preview">' + escapeHtml(ap.preview || ap.title || "") + "</div>" +
               reasonHtml + ruleHtml +
               '<div class="approval-actions">' +
@@ -1399,22 +1419,30 @@ export const WEB_UI_SCRIPT_WORKSPACE = String.raw`
           case "message": {
             var msg = event.message;
             if (!msg) return;
-            if (msg.role === "assistant" && state.streaming) {
+            if ((msg.role === "assistant" || msg.role === "system") && state.streaming) {
               if (msg.id && state.seenMessageIds[msg.id]) return;
               if (msg.id && state.activeTurnTrailing.some(function (m) { return m.id === msg.id; })) return;
               state.activeTurnTrailing.push(msg);
-              if (isSystemNotice(msg)) scheduleBoardSync();
+              if (msg.role === "system" || isSystemNotice(msg)) scheduleBoardSync();
               return;
             }
             if (upsertMessage(msg)) {
               renderTranscript(false);
-              if (isSystemNotice(msg)) scheduleBoardSync();
+              if (msg.role === "system" || isSystemNotice(msg)) scheduleBoardSync();
             }
             break;
           }
           case "turn_started": {
             if (state.activeTurnTrailing.length > 0 && flushTrailing().addedAny) renderTranscript(false);
             state.streaming = { turnId: event.turnId || 0, text: "", toolCalls: [], toolIndex: Object.create(null) };
+            updateStreamingDom();
+            break;
+          }
+          case "turn_text_reset": {
+            if (!state.streaming) {
+              state.streaming = { turnId: event.turnId || 0, text: "", toolCalls: [], toolIndex: Object.create(null) };
+            }
+            state.streaming.text = String(event.text || "");
             updateStreamingDom();
             break;
           }
@@ -1459,7 +1487,14 @@ export const WEB_UI_SCRIPT_WORKSPACE = String.raw`
                   }
                   return tc;
                 });
-                var lastMsg = flushed.batch.length > 0 ? flushed.batch[flushed.batch.length - 1] : null;
+                var lastMsg = null;
+                for (var tj = flushed.batch.length - 1; tj >= 0; tj -= 1) {
+                  var cand = flushed.batch[tj];
+                  if (cand && cand.role === "assistant" && !isSystemNotice(cand)) {
+                    lastMsg = cand;
+                    break;
+                  }
+                }
                 if (lastMsg && lastMsg.id) {
                   state.messageTools[lastMsg.id] = finalizedTools;
                   if (wasExpanded) state.expandedToolGroups["msg:" + lastMsg.id] = true;
@@ -1503,9 +1538,22 @@ export const WEB_UI_SCRIPT_WORKSPACE = String.raw`
                   title: ap.title || "",
                   preview: ap.preview || ap.title || "",
                   reason: ap.reason || "",
+                  supervisorReason: ap.supervisorReason || "",
                   suggestedRule: ap.suggestedRule || null,
                   createdAt: ap.createdAt || Math.floor(Date.now() / 1000)
                 });
+                renderApprovals();
+              }
+            }
+            scheduleBoardSync();
+            break;
+          }
+          case "approval_resolved": {
+            var resolvedId = event.approvalId || event.id;
+            if (resolvedId) {
+              var beforeLen = state.pendingApprovals.length;
+              state.pendingApprovals = state.pendingApprovals.filter(function (p) { return p.id !== resolvedId; });
+              if (state.pendingApprovals.length !== beforeLen) {
                 renderApprovals();
               }
             }
@@ -1658,7 +1706,7 @@ export const WEB_UI_SCRIPT_WORKSPACE = String.raw`
         apiFetch("/api/approvals/" + encodeURIComponent(approvalId), {
           method: "POST",
           headers: { "content-type": "application/json" },
-          body: JSON.stringify({ allow: allow, source: "cli", scope: effectiveScope })
+          body: JSON.stringify({ allow: allow, source: "web", scope: effectiveScope })
         })
           .then(function (res) {
             if (res.status === 401) { lockSession("Session expired. Re-enter daemon.token."); return; }

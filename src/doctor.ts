@@ -10,6 +10,7 @@
 //   missing project paths, unreachable Telegram) still exits 0 with hints.
 
 import { chmodSync, existsSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import * as net from "node:net";
 import * as path from "node:path";
 import { Database } from "bun:sqlite";
 import {
@@ -112,6 +113,32 @@ export interface SqliteQuickCheck {
   detail: string;
 }
 
+export interface LocalProxyProbeTarget {
+  host: string;
+  port: number;
+  label: string;
+}
+
+export interface LocalProxyListener {
+  host: string;
+  port: number;
+  open: boolean;
+  label: string;
+}
+
+export interface GitHubProbeResult {
+  ssh: {
+    ok: boolean;
+    available: boolean;
+    detail: string;
+  };
+  gh: {
+    ok: boolean;
+    available: boolean;
+    detail: string;
+  };
+}
+
 export interface DoctorOptions {
   homeDir: string;
   env: Record<string, string | undefined>;
@@ -138,6 +165,12 @@ export interface DoctorOptions {
   fetch?: typeof fetch;
   /** Default Date.now()/1000 (unix seconds); tests inject a fixed clock for the curator check. */
   now?: () => number;
+  /** When true (`herald doctor --network`), run proxy and GitHub connectivity diagnostics. */
+  network?: boolean;
+  /** Injectable local loopback port probe for `herald doctor --network`. */
+  probeLocalProxyPorts?: (targets: LocalProxyProbeTarget[]) => Promise<LocalProxyListener[]>;
+  /** Injectable non-destructive GitHub SSH + `gh auth status` probe for `herald doctor --network`. */
+  probeGitHub?: (opts: { env: Record<string, string | undefined>; secretValues: string[] }) => Promise<GitHubProbeResult>;
 }
 
 // ---------------------------------------------------------------------------
@@ -355,12 +388,315 @@ function checkAgyBinary(
   return { check: { id: "agy-binary", label, status: "ok", summary: `${bin} found at ${agyPath}` }, agyPath };
 }
 
+const PROXY_ENV_KEYS = [
+  "HTTP_PROXY",
+  "http_proxy",
+  "HTTPS_PROXY",
+  "https_proxy",
+  "ALL_PROXY",
+  "all_proxy",
+  "NO_PROXY",
+  "no_proxy",
+] as const;
+
+export const COMMON_LOCAL_PROXY_TARGETS: readonly LocalProxyProbeTarget[] = [
+  { host: "127.0.0.1", port: 7890, label: "Clash/Mihomo" },
+  { host: "127.0.0.1", port: 7897, label: "Clash Verge" },
+  { host: "127.0.0.1", port: 1080, label: "SOCKS5" },
+  { host: "127.0.0.1", port: 10808, label: "V2Ray/Xray SOCKS" },
+  { host: "127.0.0.1", port: 10809, label: "V2Ray/Xray HTTP" },
+  { host: "127.0.0.1", port: 8080, label: "HTTP proxy" },
+  { host: "127.0.0.1", port: 8118, label: "Privoxy/HTTP proxy" },
+  { host: "127.0.0.1", port: 2080, label: "sing-box/Nekoray" },
+] as const;
+
+const GEO_BLOCK_TEXT_RE =
+  /user\s+location\s+is\s+not\s+supported|not\s+available\s+in\s+your\s+(?:location|country|region)|geo[- ]?block(?:ed)?|region\s+restrictions?|FAILED_PRECONDITION.*location/i;
+
+const MACOS_TCC_TEXT_RE =
+  /\bEPERM\b|\bEACCES\b|operation\s+not\s+permitted|\bTCC\b|not\s+authorized\s+to\s+(?:access|open|read)|full\s+disk\s+access/i;
+
+/** True when an error or stderr tail indicates a provider geo-block / region restriction. */
+export function isGeoBlockErrorText(text: string): boolean {
+  return GEO_BLOCK_TEXT_RE.test(text);
+}
+
+/** True when an error or stderr tail indicates a macOS TCC / folder permission denial. */
+export function isMacosTccErrorText(text: string): boolean {
+  return MACOS_TCC_TEXT_RE.test(text);
+}
+
+/** Redacts embedded credentials (`user:pass@`) in proxy URLs so secrets never leak. */
+export function sanitizeProxyUrl(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) return "";
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.username.length > 0 || parsed.password.length > 0) {
+      const hostPort = parsed.port ? `${parsed.hostname}:${parsed.port}` : parsed.hostname;
+      return `${parsed.protocol}//[REDACTED]@${hostPort}${parsed.pathname === "/" ? "" : parsed.pathname}`;
+    }
+    return trimmed;
+  } catch {
+    return trimmed.replace(/([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)([^/@\s]+)@/g, "$1[REDACTED]@");
+  }
+}
+
+export interface ProxyEnvSummary {
+  /** Set env vars with sanitized values. */
+  vars: Array<{ key: string; value: string }>;
+  /** True when any of HTTP_PROXY / HTTPS_PROXY / ALL_PROXY (any case) is set. */
+  hasActiveProxy: boolean;
+  /** Case-variant mismatches like HTTP_PROXY !== http_proxy. */
+  caseMismatches: string[];
+  /** Invalid proxy URL entries. */
+  invalidUrls: Array<{ key: string; value: string }>;
+  /** Loopback host:port endpoints explicitly referenced by active proxy vars. */
+  configuredLoopbackPorts: Array<{ key: string; host: string; port: number }>;
+  /** True when a proxy is configured but NO_PROXY does not bypass localhost/127.0.0.1. */
+  missingLoopbackNoProxy: boolean;
+}
+
+const VALID_PROXY_PROTOCOLS = new Set(["http:", "https:", "socks:", "socks4:", "socks4a:", "socks5:", "socks5h:"]);
+
+/** Inspects proxy environment variables without exposing credentials. */
+export function inspectProxyEnv(env: Record<string, string | undefined>): ProxyEnvSummary {
+  const vars: Array<{ key: string; value: string }> = [];
+  const rawByKey = new Map<string, string>();
+  for (const key of PROXY_ENV_KEYS) {
+    const val = env[key]?.trim();
+    if (val !== undefined && val.length > 0) {
+      rawByKey.set(key, val);
+      const isNoProxy = key.toLowerCase() === "no_proxy";
+      vars.push({ key, value: isNoProxy ? val : sanitizeProxyUrl(val) });
+    }
+  }
+
+  const caseMismatches: string[] = [];
+  for (const [upper, lower] of [
+    ["HTTP_PROXY", "http_proxy"],
+    ["HTTPS_PROXY", "https_proxy"],
+    ["ALL_PROXY", "all_proxy"],
+    ["NO_PROXY", "no_proxy"],
+  ] as const) {
+    const u = rawByKey.get(upper);
+    const l = rawByKey.get(lower);
+    if (u !== undefined && l !== undefined && u !== l) {
+      caseMismatches.push(`${upper} != ${lower}`);
+    }
+  }
+
+  const invalidUrls: Array<{ key: string; value: string }> = [];
+  const configuredLoopbackPorts: Array<{ key: string; host: string; port: number }> = [];
+  let hasActiveProxy = false;
+
+  for (const key of ["HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"] as const) {
+    const raw = rawByKey.get(key);
+    if (raw === undefined) continue;
+    hasActiveProxy = true;
+    const candidate = raw.includes("://") ? raw : `http://${raw}`;
+    let parsed: URL;
+    try {
+      parsed = new URL(candidate);
+    } catch {
+      invalidUrls.push({ key, value: sanitizeProxyUrl(raw) });
+      continue;
+    }
+    if (!VALID_PROXY_PROTOCOLS.has(parsed.protocol) || parsed.hostname.length === 0) {
+      invalidUrls.push({ key, value: sanitizeProxyUrl(raw) });
+      continue;
+    }
+    const host = parsed.hostname.toLowerCase();
+    if (host === "127.0.0.1" || host === "localhost" || host === "::1" || host === "[::1]") {
+      const port = parsed.port.length > 0
+        ? Number.parseInt(parsed.port, 10)
+        : parsed.protocol === "https:"
+          ? 443
+          : parsed.protocol.startsWith("socks")
+            ? 1080
+            : 80;
+      if (Number.isInteger(port) && port > 0 && port <= 65535) {
+        configuredLoopbackPorts.push({ key, host: "127.0.0.1", port });
+      }
+    }
+  }
+
+  let missingLoopbackNoProxy = false;
+  if (hasActiveProxy) {
+    const noProxyRaw = rawByKey.get("NO_PROXY") ?? rawByKey.get("no_proxy") ?? "";
+    const tokens = new Set(
+      noProxyRaw
+        .split(",")
+        .map((t) => t.trim().toLowerCase())
+        .filter((t) => t.length > 0),
+    );
+    const hasLocalhost = tokens.has("localhost") || tokens.has("*");
+    const hasLoopbackIp = tokens.has("127.0.0.1") || tokens.has("127.0.0.0/8") || tokens.has("*");
+    missingLoopbackNoProxy = !hasLocalhost || !hasLoopbackIp;
+  }
+
+  return {
+    vars,
+    hasActiveProxy,
+    caseMismatches,
+    invalidUrls,
+    configuredLoopbackPorts,
+    missingLoopbackNoProxy,
+  };
+}
+
+function formatCompactProxyHint(summary: ProxyEnvSummary): string {
+  const active = summary.vars.filter((v) => v.key.toLowerCase() !== "no_proxy");
+  if (active.length === 0) return "";
+  return active.map((v) => `${v.key}=${v.value}`).join(", ");
+}
+
+/** Fast, non-destructive TCP loopback probe (250ms timeout per port). */
+export async function defaultProbeLocalProxyPorts(
+  targets: LocalProxyProbeTarget[],
+  timeoutMs = 250,
+): Promise<LocalProxyListener[]> {
+  const probeOne = (target: LocalProxyProbeTarget): Promise<LocalProxyListener> =>
+    new Promise((resolve) => {
+      let settled = false;
+      const done = (open: boolean): void => {
+        if (settled) return;
+        settled = true;
+        try {
+          socket.destroy();
+        } catch {
+          // Ignore close errors.
+        }
+        resolve({ ...target, open });
+      };
+      const socket = net.createConnection({ host: target.host, port: target.port });
+      socket.setTimeout(timeoutMs);
+      socket.once("connect", () => done(true));
+      socket.once("timeout", () => done(false));
+      socket.once("error", () => done(false));
+    });
+  return Promise.all(targets.map((target) => probeOne(target)));
+}
+
+async function runBoundedCommand(
+  cmd: string[],
+  env: Record<string, string | undefined>,
+  timeoutMs = 7_000,
+): Promise<{ code: number; stdout: string; stderr: string; timedOut: boolean }> {
+  const proc = Bun.spawn(cmd, {
+    env,
+    stdin: "ignore",
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    try {
+      proc.kill();
+    } catch {
+      // Already exited.
+    }
+  }, timeoutMs);
+  try {
+    const [stdout, stderr, code] = await Promise.all([
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+      proc.exited,
+    ]);
+    return { code, stdout, stderr, timedOut };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** Non-destructive GitHub SSH (`ssh -T git@github.com`) and `gh auth status` probe. */
+export async function defaultProbeGitHub(opts: {
+  env: Record<string, string | undefined>;
+  secretValues: string[];
+}): Promise<GitHubProbeResult> {
+  const redact = (text: string): string => redactSecrets(text, opts.secretValues);
+
+  let sshResult: GitHubProbeResult["ssh"];
+  const sshBin = locateOnPath("ssh", opts.env);
+  if (sshBin === null) {
+    sshResult = { ok: false, available: false, detail: "ssh not found on PATH" };
+  } else {
+    try {
+      const res = await runBoundedCommand(
+        [
+          sshBin,
+          "-T",
+          "-o",
+          "BatchMode=yes",
+          "-o",
+          "ConnectTimeout=5",
+          "-o",
+          "StrictHostKeyChecking=accept-new",
+          "git@github.com",
+        ],
+        opts.env,
+        7_000,
+      );
+      const combined = redact(`${res.stdout}\n${res.stderr}`).trim();
+      const firstLine = combined.split(/\r?\n/).map((l) => l.trim()).find((l) => l.length > 0) ?? "";
+      if (res.timedOut) {
+        sshResult = { ok: false, available: true, detail: "timed out connecting to github.com:22" };
+      } else if (/successfully authenticated/i.test(combined)) {
+        sshResult = { ok: true, available: true, detail: firstLine || "authenticated" };
+      } else {
+        sshResult = {
+          ok: false,
+          available: true,
+          detail: firstLine || `exit code ${res.code}`,
+        };
+      }
+    } catch (err) {
+      sshResult = { ok: false, available: true, detail: redact(errorMessage(err)) };
+    }
+  }
+
+  let ghResult: GitHubProbeResult["gh"];
+  const ghBin = locateOnPath("gh", opts.env);
+  if (ghBin === null) {
+    ghResult = { ok: false, available: false, detail: "gh CLI not installed" };
+  } else {
+    try {
+      const res = await runBoundedCommand([ghBin, "auth", "status"], opts.env, 7_000);
+      const combined = redact(`${res.stdout}\n${res.stderr}`).trim();
+      const summaryLine =
+        combined
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .find((l) => /logged in to|not logged in|failed|token/i.test(l)) ??
+        combined.split(/\r?\n/).map((l) => l.trim()).find((l) => l.length > 0) ??
+        "";
+      if (res.timedOut) {
+        ghResult = { ok: false, available: true, detail: "gh auth status timed out" };
+      } else if (res.code === 0) {
+        ghResult = { ok: true, available: true, detail: summaryLine || "authenticated" };
+      } else {
+        ghResult = { ok: false, available: true, detail: summaryLine || `exit code ${res.code}` };
+      }
+    } catch (err) {
+      ghResult = { ok: false, available: true, detail: redact(errorMessage(err)) };
+    }
+  }
+
+  return { ssh: sshResult, gh: ghResult };
+}
+
 async function checkAcpHandshake(
   opts: DoctorOptions,
   secretValues: string[],
   agyAvailable: boolean,
   acpCommand: readonly string[] = DEFAULT_ACP_COMMAND,
-): Promise<{ check: DoctorCheck; mcpCapabilities?: { http?: boolean; sse?: boolean }; models?: unknown }> {
+): Promise<{
+  check: DoctorCheck;
+  mcpCapabilities?: { http?: boolean; sse?: boolean };
+  models?: unknown;
+  geoBlocked?: boolean;
+}> {
   const effectiveCommand = opts.acpCommand ?? [...acpCommand];
   const commandDisplay = effectiveCommand.join(" ");
   const isDefault = isDefaultAcpCommand(effectiveCommand);
@@ -376,31 +712,67 @@ async function checkAcpHandshake(
   } catch (err) {
     result = { ok: false, error: errorMessage(err) };
   }
+  const proxySummary = inspectProxyEnv(opts.env);
+  const compactProxy = formatCompactProxyHint(proxySummary);
   if (result.ok) {
-    const detail = [
+    const detailLines = [
       `initialize + session/new OK; loadSession: ${result.loadSession === true ? "yes" : "no"}; systemPrompt.append: ${result.systemPromptAppend === true ? "yes" : "no"}`,
       result.models !== undefined ? `models: ${JSON.stringify(result.models).slice(0, 400)}` : "models: (not reported)",
-    ].join("\n");
+    ];
+    if (compactProxy.length > 0) {
+      detailLines.push(`proxy env active: ${compactProxy} (run \`herald doctor --network\` for full proxy diagnostics)`);
+    }
     return {
-      check: { id: "agy-acp", label, status: "ok", summary: `live \`${commandDisplay}\` initialize + session/new succeeded`, detail },
+      check: {
+        id: "agy-acp",
+        label,
+        status: "ok",
+        summary: `live \`${commandDisplay}\` initialize + session/new succeeded`,
+        detail: detailLines.join("\n"),
+      },
       ...(result.mcpCapabilities !== undefined ? { mcpCapabilities: result.mcpCapabilities } : {}),
       ...(result.models !== undefined ? { models: result.models } : {}),
     };
   }
-  const detail = [result.error !== undefined ? `error: ${result.error}` : "", result.stderrTail !== undefined && result.stderrTail.trim().length > 0 ? `stderr tail: ${result.stderrTail.trim()}` : ""]
-    .filter((line) => line.length > 0)
-    .join("\n");
+  const combinedErr = `${result.error ?? ""}\n${result.stderrTail ?? ""}`;
+  const geoBlocked = isGeoBlockErrorText(combinedErr);
+  const tccBlocked = (opts.platform ?? process.platform) === "darwin" && isMacosTccErrorText(combinedErr);
+  const detailLines = [
+    result.error !== undefined ? `error: ${result.error}` : "",
+    result.stderrTail !== undefined && result.stderrTail.trim().length > 0 ? `stderr tail: ${result.stderrTail.trim()}` : "",
+    compactProxy.length > 0 ? `active proxy env: ${compactProxy}` : "",
+  ].filter((line) => line.length > 0);
+  const detail = detailLines.join("\n");
+
+  let fix: string;
+  if (geoBlocked) {
+    fix =
+      "Region/geo-block restriction detected. Route `agy` through a supported region via VPN or proxy (HTTP_PROXY / HTTPS_PROXY / ALL_PROXY), then run `herald doctor --network` to verify proxy routing and local proxy listeners.";
+  } else if (tccBlocked) {
+    fix =
+      "macOS TCC permission denied (EPERM/EACCES). Grant Files & Folders (or Full Disk Access) in System Settings -> Privacy & Security to Terminal / Herald.app, run `herald doctor --fix`, or move repositories out of ~/Desktop, ~/Documents, and ~/Downloads.";
+  } else if (isDefault) {
+    fix =
+      "Run `agy` once in a terminal to finish first-run setup/login, then try `agy acp --stdio` by hand and re-run `herald doctor`." +
+      (compactProxy.length > 0 ? " Run `herald doctor --network` to verify your active proxy settings." : "");
+  } else {
+    fix = `Verify \`${commandDisplay}\` starts over stdio and speaks ACP protocol version 1, then re-run \`herald doctor\`.`;
+  }
+
   return {
     check: {
       id: "agy-acp",
       label,
       status: "fail",
-      summary: `\`${commandDisplay}\` did not complete the initialize/session handshake`,
+      summary: geoBlocked
+        ? `\`${commandDisplay}\` blocked by region/geo-block restriction`
+        : tccBlocked
+          ? `\`${commandDisplay}\` failed with macOS TCC permission error`
+          : `\`${commandDisplay}\` did not complete the initialize/session handshake`,
       ...(detail.length > 0 ? { detail } : {}),
-      fix: isDefault
-        ? "Run `agy` once in a terminal to finish first-run setup/login, then try `agy acp --stdio` by hand and re-run `herald doctor`."
-        : `Verify \`${commandDisplay}\` starts over stdio and speaks ACP protocol version 1, then re-run \`herald doctor\`.`,
+      fix,
     },
+    geoBlocked,
   };
 }
 
@@ -1022,13 +1394,18 @@ async function checkTelegram(
       token,
     };
   }
+  const proxySummary = inspectProxyEnv(opts.env);
+  const compactProxy = formatCompactProxyHint(proxySummary);
   return {
     check: {
       id: "telegram",
       label: "Telegram bot",
       status: "warn",
       summary: `Telegram API check failed (${result.error})`,
-      fix: "Check the network connection; the daemon retries automatically when api.telegram.org is reachable.",
+      ...(compactProxy.length > 0 ? { detail: `active proxy env: ${compactProxy}` } : {}),
+      fix:
+        "Check the network connection; the daemon retries automatically when api.telegram.org is reachable." +
+        (compactProxy.length > 0 ? " Run `herald doctor --network` to verify proxy routing." : ""),
     },
     token,
   };
@@ -1780,6 +2157,194 @@ export function checkModels(config: AppConfig | null, acpModels: unknown): Docto
   };
 }
 
+export async function checkNetworkProxy(
+  opts: DoctorOptions,
+  context: { geoBlocked?: boolean } = {},
+): Promise<DoctorCheck> {
+  const proxySummary = inspectProxyEnv(opts.env);
+
+  // Deduplicate probe targets (common local proxies + any configured loopback proxy ports).
+  const targetByPort = new Map<number, LocalProxyProbeTarget>();
+  for (const target of COMMON_LOCAL_PROXY_TARGETS) {
+    targetByPort.set(target.port, target);
+  }
+  for (const cfg of proxySummary.configuredLoopbackPorts) {
+    if (!targetByPort.has(cfg.port)) {
+      targetByPort.set(cfg.port, { host: cfg.host, port: cfg.port, label: `configured (${cfg.key})` });
+    }
+  }
+  const probe = opts.probeLocalProxyPorts ?? defaultProbeLocalProxyPorts;
+  const probed = await probe([...targetByPort.values()]);
+  const openListeners = probed.filter((item) => item.open);
+  const openPorts = new Set(openListeners.map((item) => item.port));
+
+  const detailLines: string[] = [];
+  const fixes: string[] = [];
+  let status: CheckStatus = "ok";
+
+  if (proxySummary.vars.length > 0) {
+    detailLines.push(`env: ${proxySummary.vars.map((v) => `${v.key}=${v.value}`).join("; ")}`);
+  } else {
+    detailLines.push("env: no HTTP_PROXY/HTTPS_PROXY/ALL_PROXY/NO_PROXY variables set");
+  }
+
+  if (openListeners.length > 0) {
+    detailLines.push(
+      `local proxy listeners: ${openListeners.map((l) => `${l.host}:${l.port} (${l.label})`).join(", ")}`,
+    );
+  } else {
+    detailLines.push("local proxy listeners: none detected on common ports");
+  }
+
+  const issues: string[] = [];
+
+  for (const bad of proxySummary.invalidUrls) {
+    status = worst(status, "warn");
+    issues.push(`invalid proxy URL in ${bad.key}`);
+    detailLines.push(`invalid URL: ${bad.key}=${bad.value}`);
+    fixes.push(`Fix or unset ${bad.key} (expected e.g. http://127.0.0.1:7890 or socks5://127.0.0.1:1080).`);
+  }
+
+  for (const mismatch of proxySummary.caseMismatches) {
+    status = worst(status, "warn");
+    issues.push(`case mismatch (${mismatch})`);
+    detailLines.push(`conflict: ${mismatch} have different values`);
+    fixes.push("Set matching values for uppercase and lowercase proxy variables (e.g. HTTPS_PROXY and https_proxy) or unset the unused one.");
+  }
+
+  const deadConfigured = proxySummary.configuredLoopbackPorts.filter((cfg) => !openPorts.has(cfg.port));
+  if (deadConfigured.length > 0) {
+    status = worst(status, "warn");
+    const desc = deadConfigured.map((c) => `${c.key} -> ${c.host}:${c.port}`).join(", ");
+    issues.push(`configured local proxy not listening (${desc})`);
+    detailLines.push(`unreachable local proxy: ${desc}`);
+    fixes.push(
+      openListeners.length > 0
+        ? `Point your proxy env vars to an active listener (${openListeners.map((l) => `${l.host}:${l.port}`).join(", ")}) or start the configured proxy.`
+        : "Start your local proxy service or unset stale HTTP_PROXY/HTTPS_PROXY/ALL_PROXY variables.",
+    );
+  }
+
+  if (proxySummary.missingLoopbackNoProxy) {
+    status = worst(status, "warn");
+    issues.push("NO_PROXY does not bypass localhost/127.0.0.1");
+    detailLines.push("warning: NO_PROXY should include localhost and 127.0.0.1 so local herald CLI/Web UI traffic bypasses the proxy");
+    fixes.push('Export NO_PROXY="localhost,127.0.0.1" alongside your proxy variables.');
+  }
+
+  if (openListeners.length >= 2) {
+    status = worst(status, "warn");
+    issues.push(`${openListeners.length} local proxy listeners active (possible conflict)`);
+    fixes.push(
+      "Multiple local proxies are listening simultaneously — verify which port routes traffic out of geo-blocked regions and stop unused proxy daemons.",
+    );
+  }
+
+  if (context.geoBlocked === true && !proxySummary.hasActiveProxy) {
+    status = worst(status, "warn");
+    issues.push("agy reported a geo-block error with no proxy configured");
+    if (openListeners.length > 0) {
+      const first = openListeners[0]!;
+      fixes.push(
+        `A local proxy is listening on ${first.host}:${first.port} (${first.label}) — try \`export HTTPS_PROXY=http://${first.host}:${first.port} HTTP_PROXY=http://${first.host}:${first.port} NO_PROXY=localhost,127.0.0.1\` and re-run \`herald doctor --network\`.`,
+      );
+    } else {
+      fixes.push(
+        "Connect a VPN or start a local proxy routing to a supported region, set HTTP_PROXY/HTTPS_PROXY (plus NO_PROXY=localhost,127.0.0.1), and re-run `herald doctor --network`.",
+      );
+    }
+  }
+
+  let summary: string;
+  if (issues.length > 0) {
+    summary = issues.join("; ");
+  } else if (proxySummary.hasActiveProxy) {
+    summary = `proxy configured (${formatCompactProxyHint(proxySummary)})${openListeners.length > 0 ? `, ${openListeners.length} local listener(s) active` : ""}`;
+  } else if (openListeners.length === 1) {
+    const only = openListeners[0]!;
+    summary = `direct env (no proxy vars); local proxy listener detected on ${only.host}:${only.port} (${only.label})`;
+  } else {
+    summary = "direct connection (no proxy env vars or local proxy listeners detected)";
+  }
+
+  return {
+    id: "network-proxy",
+    label: "network proxy",
+    status,
+    summary,
+    detail: detailLines.join("\n"),
+    ...(fixes.length > 0 ? { fix: [...new Set(fixes)].join(" ") } : {}),
+  };
+}
+
+export async function checkNetworkGitHub(
+  opts: DoctorOptions,
+  secretValues: string[],
+): Promise<DoctorCheck> {
+  const probe = opts.probeGitHub ?? defaultProbeGitHub;
+  const res = await probe({ env: opts.env, secretValues });
+  const detailLines = [
+    `SSH (git@github.com): ${res.ssh.ok ? "ok" : res.ssh.available ? "failed" : "unavailable"} — ${res.ssh.detail}`,
+    `gh auth status: ${res.gh.ok ? "ok" : res.gh.available ? "not authenticated" : "not installed"} — ${res.gh.detail}`,
+  ];
+
+  if (res.ssh.ok && res.gh.ok) {
+    return {
+      id: "network-github",
+      label: "GitHub connectivity",
+      status: "ok",
+      summary: "GitHub SSH and gh CLI authenticated",
+      detail: detailLines.join("\n"),
+    };
+  }
+  if (res.ssh.ok && !res.gh.available) {
+    return {
+      id: "network-github",
+      label: "GitHub connectivity",
+      status: "ok",
+      summary: "GitHub SSH authenticated (gh CLI not installed)",
+      detail: detailLines.join("\n"),
+    };
+  }
+  if (res.gh.ok && !res.ssh.available) {
+    return {
+      id: "network-github",
+      label: "GitHub connectivity",
+      status: "ok",
+      summary: "gh CLI authenticated (ssh not installed)",
+      detail: detailLines.join("\n"),
+    };
+  }
+  if (res.ssh.ok && res.gh.available && !res.gh.ok) {
+    return {
+      id: "network-github",
+      label: "GitHub connectivity",
+      status: "warn",
+      summary: "GitHub SSH OK; gh CLI not authenticated",
+      detail: detailLines.join("\n"),
+      fix: "Run `gh auth login` if you want Herald workflows to create or comment on GitHub PRs.",
+    };
+  }
+  if (res.gh.ok && res.ssh.available && !res.ssh.ok) {
+    return {
+      id: "network-github",
+      label: "GitHub connectivity",
+      status: "warn",
+      summary: "gh CLI authenticated; GitHub SSH failed",
+      detail: detailLines.join("\n"),
+      fix: "Verify your SSH key (`ssh-add -l`) or configure ssh.github.com:443 if port 22 is blocked by a firewall/proxy.",
+    };
+  }
+  return {
+    id: "network-github",
+    label: "GitHub connectivity",
+    status: "warn",
+    summary: "GitHub SSH and gh CLI unavailable or unauthenticated",
+    detail: detailLines.join("\n"),
+    fix: "Configure GitHub SSH (`ssh-keygen` / `ssh-add`) and/or run `gh auth login`. If behind a firewall or VPN, check proxy settings.",
+  };
+}
+
 /** Runs every check in order; never throws (a throwing check becomes a fail). */
 export async function runDoctor(opts: DoctorOptions): Promise<DoctorResult> {
   // Secrets come from .env + daemon.token independently of config.json, so
@@ -1822,6 +2387,7 @@ export async function runDoctor(opts: DoctorOptions): Promise<DoctorResult> {
   add(agy);
   let acpMcpCapabilities: { http?: boolean; sse?: boolean } | undefined;
   let acpModels: unknown;
+  let acpGeoBlocked = false;
   const effectiveAcpCommand = opts.acpCommand ?? acpCommand;
   const acpLabel = isDefaultAcpCommand(effectiveAcpCommand)
     ? "agy acp handshake"
@@ -1831,6 +2397,7 @@ export async function runDoctor(opts: DoctorOptions): Promise<DoctorResult> {
       const acpCheck = await checkAcpHandshake(opts, secretValues, agy.status === "ok", acpCommand);
       acpMcpCapabilities = acpCheck.mcpCapabilities;
       acpModels = acpCheck.models;
+      acpGeoBlocked = acpCheck.geoBlocked === true;
       return acpCheck.check;
     }),
   );
@@ -1868,6 +2435,19 @@ export async function runDoctor(opts: DoctorOptions): Promise<DoctorResult> {
   add(
     await guarded("models", "configured models", () => checkModels(config?.config ?? null, acpModels)),
   );
+
+  if (opts.network === true) {
+    add(
+      await guarded("network-proxy", "network proxy", () =>
+        checkNetworkProxy(opts, { geoBlocked: acpGeoBlocked }),
+      ),
+    );
+    add(
+      await guarded("network-github", "GitHub connectivity", () =>
+        checkNetworkGitHub(opts, secretValues),
+      ),
+    );
+  }
 
   return { checks, ok: checks.every((check) => check.status !== "fail") };
 }

@@ -395,4 +395,118 @@ describe("ws-server POST /api/reload and dynamic getMeta", () => {
     expect(DEFAULT_HTTP_IDLE_TIMEOUT_SEC).toBeGreaterThanOrEqual(60);
     expect(DEFAULT_HTTP_IDLE_TIMEOUT_SEC).toBeLessThanOrEqual(255);
   });
+
+  test("WS clients receive approval_resolved events when approvals settle via HTTP API", async () => {
+    const db = openDatabase(":memory:");
+    const orch = makeOrchestrator(db);
+    const server = await startWsServer({ port: 0, token: TOKEN, orchestrator: orch, db });
+    const received: Array<{ type: string; event?: Record<string, unknown> }> = [];
+    const ws = new WebSocket(`ws://127.0.0.1:${server.port}/ws`, {
+      headers: { authorization: `Bearer ${TOKEN}` },
+    });
+    try {
+      await new Promise<void>((resolve, reject) => {
+        ws.onopen = () => resolve();
+        ws.onerror = () => reject(new Error("ws failed to open"));
+      });
+      ws.onmessage = (ev) => {
+        received.push(JSON.parse(String(ev.data)) as { type: string; event?: Record<string, unknown> });
+      };
+
+      const pending = orch.approvalBroker.register({
+        taskId: null,
+        title: "Run command",
+        kind: "tool",
+        preview: "echo hi",
+      });
+      const res = await fetch(`${server.url}/api/approvals/${pending.approvalId}`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${TOKEN}`, "content-type": "application/json" },
+        body: JSON.stringify({ allow: true, source: "web", scope: "session" }),
+      });
+      expect(res.status).toBe(200);
+
+      const deadline = Date.now() + 2000;
+      while (Date.now() < deadline) {
+        if (received.some((f) => f.type === "event" && f.event?.type === "approval_resolved")) break;
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      const frame = received.find((f) => f.type === "event" && f.event?.type === "approval_resolved");
+      expect(frame?.event).toEqual({
+        type: "approval_resolved",
+        approvalId: pending.approvalId,
+        allowed: true,
+        resolvedBy: "web",
+        scope: "session",
+        taskId: null,
+      });
+    } finally {
+      ws.close();
+      await server.close();
+      await orch.stop();
+      db.close();
+    }
+  });
+
+  test("surfaces supervisorReason and sessionOnly suggestedRule in WS approval_needed event and GET /api/status", async () => {
+    const db = openDatabase(":memory:");
+    const orch = makeOrchestrator(db);
+    const server = await startWsServer({ port: 0, token: TOKEN, orchestrator: orch, db });
+    const received: Array<{ type: string; event?: Record<string, unknown> }> = [];
+    const ws = new WebSocket(`ws://127.0.0.1:${server.port}/ws`, {
+      headers: { authorization: `Bearer ${TOKEN}` },
+    });
+    try {
+      await new Promise<void>((resolve, reject) => {
+        ws.onopen = () => resolve();
+        ws.onerror = () => reject(new Error("ws failed to open"));
+      });
+      ws.onmessage = (ev) => {
+        received.push(JSON.parse(String(ev.data)) as { type: string; event?: Record<string, unknown> });
+      };
+
+      const pending = orch.approvalBroker.register({
+        taskId: null,
+        title: "run_shell_command",
+        kind: "tool",
+        preview: "ssh root@192.0.2.10 'docker ps'",
+        reason: "Escalated by hub (Connects to prod host via SSH) · Remote/network command (ssh)",
+        supervisorReason: "Connects to prod host via SSH",
+        suggestedRule: {
+          kind: "command_prefix",
+          pattern: "^ssh.*root@192\\.0\\.2\\.10(?:\\s|$)",
+          label: "ssh root@192.0.2.10",
+          sessionOnly: true,
+        },
+      });
+
+      const deadline = Date.now() + 2000;
+      while (Date.now() < deadline) {
+        if (received.some((f) => f.type === "event" && f.event?.type === "approval_needed")) break;
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      const wsEvent = received.find((f) => f.type === "event" && f.event?.type === "approval_needed")?.event as {
+        approval?: { approvalId?: string; supervisorReason?: string; suggestedRule?: { sessionOnly?: boolean; label?: string } };
+      };
+      expect(wsEvent?.approval?.approvalId).toBe(pending.approvalId);
+      expect(wsEvent?.approval?.supervisorReason).toBe("Connects to prod host via SSH");
+      expect(wsEvent?.approval?.suggestedRule?.sessionOnly).toBe(true);
+
+      const statusRes = await fetch(`${server.url}/api/status`, {
+        headers: { authorization: `Bearer ${TOKEN}` },
+      });
+      expect(statusRes.status).toBe(200);
+      const statusBody = (await statusRes.json()) as {
+        pendingApprovals: Array<{ id: string; supervisorReason?: string; suggestedRule?: { sessionOnly?: boolean } }>;
+      };
+      const entry = statusBody.pendingApprovals.find((a) => a.id === pending.approvalId);
+      expect(entry?.supervisorReason).toBe("Connects to prod host via SSH");
+      expect(entry?.suggestedRule?.sessionOnly).toBe(true);
+    } finally {
+      ws.close();
+      await server.close();
+      await orch.stop();
+      db.close();
+    }
+  });
 });
