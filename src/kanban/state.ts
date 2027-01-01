@@ -605,6 +605,12 @@ function cancelPendingApprovals(db: Database, taskId: string, source: string, no
   );
 }
 
+/** Maximum task body length included verbatim in the worker prompt before explicit truncation. */
+export const MAX_WORKER_TASK_BODY_CHARS = 64_000;
+
+/** Maximum task body length included verbatim in the judge prompt before explicit truncation. */
+export const MAX_JUDGE_TASK_BODY_CHARS = 32_000;
+
 /**
  * `herald task retry <id>`: moves a task out of a terminal outcome (failed,
  * cancelled, done) or an open question (blocked) back to `ready`, clearing the

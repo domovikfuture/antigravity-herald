@@ -25,12 +25,14 @@ import {
   ApprovalBroker,
   buildJudgePrompt,
   buildTaskPrompt,
+  detectWorkerBlocker,
   extractFinalSummaryExcerpt,
   formatDoneNotice,
   parseJudgeVerdict,
   runTaskPipeline,
   type FinalizerContext,
   type PipelineOutcome,
+  type WorkerBlockerKind,
   type WorkerDeps,
 } from "../src/kanban/worker";
 import { KanbanDispatcher, type DispatcherEvent } from "../src/kanban/dispatcher";
@@ -41,12 +43,16 @@ import {
   completeTask,
   createApprovalRecord,
   createTask,
+  failTask,
   getApprovalRecord,
   getTask,
   listTaskEvents,
   markWaitingApproval,
+  MAX_JUDGE_TASK_BODY_CHARS,
+  MAX_WORKER_TASK_BODY_CHARS,
   resolveApprovalRecord,
   resumeTaskFromApproval,
+  retryTask,
   scheduleQuotaRetry,
   setTaskSessionId,
   startTask,
@@ -437,6 +443,78 @@ describe("prompt builders", () => {
     expect(prompt).toContain("Security:");
     expect(prompt).toContain("Verdict: PASS");
     expect(prompt).toContain("Verdict: CHANGES_REQUESTED");
+    db.close();
+  });
+
+  test("buildTaskPrompt and buildJudgePrompt preserve a 10 KB SQL DDL retry feedback intact", () => {
+    const db = openDatabase(":memory:");
+    const originalBody = `Initial requirements:\n${"a".repeat(2_000)}`;
+    const baseTask = createTask(db, {
+      title: "Migrate schema",
+      body: originalBody,
+      projectSlug: "repo",
+      workflow: "gated",
+    });
+    failTask(db, baseTask.id, "schema missing");
+
+    const ddl = [
+      "-- Full migration DDL",
+      ...Array.from({ length: 40 }, (_, idx) => {
+        const n = String(idx).padStart(2, "0");
+        return `CREATE TABLE ddl_item_${n} (\n  id BIGSERIAL PRIMARY KEY,\n  tenant_id UUID NOT NULL,\n  label TEXT NOT NULL DEFAULT 'sentinel_${n}',\n  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()\n);\nCREATE INDEX idx_ddl_item_${n}_tenant ON ddl_item_${n}(tenant_id);`;
+      }),
+      "-- END_OF_DDL_SENTINEL",
+    ].join("\n\n");
+    expect(ddl.length).toBeGreaterThan(8_000);
+
+    const retried = retryTask(db, baseTask.id, "cli", undefined, ddl);
+    const config = makeConfig("/tmp/does-not-exist", { mode: "gated" });
+
+    const workerPrompt = buildTaskPrompt(retried, config.projects[0]!, "gated");
+    expect(workerPrompt).toContain(ddl);
+    expect(workerPrompt).toContain("CREATE TABLE ddl_item_00");
+    expect(workerPrompt).toContain("CREATE TABLE ddl_item_16");
+    expect(workerPrompt).toContain("-- END_OF_DDL_SENTINEL");
+    expect(workerPrompt).not.toContain("[truncated");
+
+    const judgePrompt = buildJudgePrompt({
+      task: retried,
+      diff: "diff --git a/schema.sql b/schema.sql\n+-- ok\n",
+      commits: ["abc1234 feat: schema"],
+      dirtyFiles: [],
+      repoChecks: [],
+      workerText: "done",
+    });
+    expect(judgePrompt).toContain(ddl);
+    expect(judgePrompt).toContain("-- END_OF_DDL_SENTINEL");
+    expect(judgePrompt).not.toContain("[truncated");
+    db.close();
+  });
+
+  test("buildTaskPrompt and buildJudgePrompt emit an explicit marker when body exceeds limit", () => {
+    const db = openDatabase(":memory:");
+    const hugeBody = "H".repeat(MAX_WORKER_TASK_BODY_CHARS + 500);
+    const task = createTask(db, {
+      title: "Huge body",
+      body: hugeBody,
+      projectSlug: "repo",
+      workflow: "gated",
+    });
+    const config = makeConfig("/tmp/does-not-exist", { mode: "gated" });
+
+    const workerPrompt = buildTaskPrompt(task, config.projects[0]!, "gated");
+    expect(workerPrompt).toContain("… [truncated 500 chars]");
+
+    const judgePrompt = buildJudgePrompt({
+      task,
+      diff: "",
+      commits: [],
+      dirtyFiles: [],
+      repoChecks: [],
+      workerText: "done",
+    });
+    const expectedDropped = hugeBody.length - MAX_JUDGE_TASK_BODY_CHARS;
+    expect(judgePrompt).toContain(`… [truncated ${expectedDropped} chars]`);
     db.close();
   });
 });
@@ -927,6 +1005,77 @@ describe("runTaskPipeline (gated)", () => {
     expect(kinds).not.toContain("completed");
     expect(kinds).not.toContain("failed");
     expect(kinds).not.toContain("blocked");
+  }, PIPELINE_TEST_TIMEOUT_MS);
+
+  test("local-only repo without origin remote skips push and completes as done", async () => {
+    let workerRunner: FakeRunner | undefined;
+    const h = makeHarness({
+      mode: "gated",
+      workerScripts: [
+        [
+          {
+            kind: "text",
+            text: "Implemented locally",
+            before: () => commitFile(workerRunner!.lastCwd, "local.txt", "local only\n", "feat: local commit"),
+          },
+        ],
+      ],
+      judgeScripts: [[{ kind: "text", text: "Verdict: PASS" }]],
+    });
+    workerRunner = h.runner;
+    expectOk(gitSync(h.repoPath, ["remote", "remove", "origin"]), "remote remove origin");
+    const notices: Array<{ text: string; taskId?: string }> = [];
+    h.deps.notify = (text, taskId) => notices.push({ text, taskId });
+    const task = makeTask(h.db, "gated");
+
+    const outcome = await runTaskPipeline(h.deps, task);
+
+    expect(outcome.kind).toBe("done");
+    const done = getTask(h.db, task.id)!;
+    expect(done.status).toBe("done");
+    expect(done.resultSummary).toContain("Judge: PASS");
+    expect(done.resultSummary).toContain("no origin remote configured — push skipped; branch ready for local merge");
+    expect(h.pushCalls).toHaveLength(0);
+    expect(notices).toHaveLength(1);
+    expect(notices[0]!.text).toContain(`branch: herald/${task.id}`);
+    expect(notices[0]!.text).not.toContain("(pushed)");
+    const events = listTaskEvents(h.db, task.id);
+    const skipped = events.find((event) => event.kind === "push_skipped");
+    expect(skipped?.payload).toEqual({
+      reason: "no_origin_remote",
+      remote: "origin",
+      branch: `herald/${task.id}`,
+    });
+  }, PIPELINE_TEST_TIMEOUT_MS);
+
+  test("repo with broken origin remote still fails with push_failed", async () => {
+    let workerRunner: FakeRunner | undefined;
+    const h = makeHarness({
+      mode: "gated",
+      workerScripts: [
+        [
+          {
+            kind: "text",
+            text: "Implemented with broken origin",
+            before: () => commitFile(workerRunner!.lastCwd, "broken.txt", "broken\n", "feat: commit before failed push"),
+          },
+        ],
+      ],
+      judgeScripts: [[{ kind: "text", text: "Verdict: PASS" }]],
+    });
+    workerRunner = h.runner;
+    const missingOrigin = join(h.repoPath, "..", "missing-origin.git");
+    expectOk(gitSync(h.repoPath, ["remote", "set-url", "origin", missingOrigin]), "remote set-url origin");
+    delete h.deps.pushBranch; // exercise real pushBranch against the broken remote
+    const task = makeTask(h.db, "gated");
+
+    const outcome = await runTaskPipeline(h.deps, task);
+
+    expect(outcome).toEqual({ kind: "failed", reason: "push_failed" });
+    const failed = getTask(h.db, task.id)!;
+    expect(failed.status).toBe("failed");
+    expect(failed.errorText).toMatch(/push failed/i);
+    expect(listTaskEvents(h.db, task.id).some((event) => event.kind === "push_skipped")).toBe(false);
   }, PIPELINE_TEST_TIMEOUT_MS);
 });
 
@@ -1784,20 +1933,83 @@ describe("v0.6.0 general tasks and workerFallback", () => {
   }, PIPELINE_TEST_TIMEOUT_MS);
 });
 
-describe("completion notice, summary tail preservation, and active-branch sync", () => {
-  test("extractFinalSummaryExcerpt preserves the final report when leading progress chatter is long", () => {
-    const chatter = Array.from({ length: 80 }, (_, i) => `Waiting for check step ${i + 1} to complete...`).join("\n\n");
-    const finalReport = "### Final Summary\n\nFixed duplicate purchase analytics and passed all checks.";
-    const excerpt = extractFinalSummaryExcerpt(`${chatter}\n\n${finalReport}`, 400);
+describe("completion notice, summary head preservation, and active-branch sync", () => {
+  test("extractFinalSummaryExcerpt preserves the opening summary and appends ellipsis on a clean boundary", () => {
+    const opening = "### Summary\n\nFixed portal waves rendering and updated regression tests.";
+    const trailing = Array.from(
+      { length: 30 },
+      (_, i) => `- Updated src/portal/portal-waves.service.ts#L${80 + i}-L${90 + i} for wave ${i + 1}`,
+    ).join("\n");
+    const excerpt = extractFinalSummaryExcerpt(`${opening}\n\n${trailing}`, 400);
 
-    expect(excerpt).toStartWith("…\n");
-    expect(excerpt).toContain(finalReport);
-    expect(excerpt).not.toContain("Waiting for check step 1 ");
+    expect(excerpt.length).toBeLessThanOrEqual(400);
+    expect(excerpt).toStartWith(opening);
+    expect(excerpt).toEndWith("\n…");
+    expect(excerpt).not.toStartWith("…");
+    expect(excerpt).not.toContain("…ortal/portal-waves.service.ts");
+    expect(excerpt).not.toContain("wave 30");
   });
 
-  test("done notification includes title, branch (pushed), PR URL, commits, and redacted summary tail", async () => {
-    const chatter = Array.from({ length: 60 }, (_, i) => `Intermediate progress line ${i + 1}`).join("\n\n");
-    const finalReport = `Finished cleanly with token=${SECRET}. PR: https://github.com/org/repo/pull/42`;
+  test("extractFinalSummaryExcerpt snaps to paragraph, line, and word boundaries and handles edge cases", () => {
+    expect(extractFinalSummaryExcerpt("short summary", 50)).toBe("short summary");
+    expect(extractFinalSummaryExcerpt("short summary", 0)).toBe("");
+    expect(extractFinalSummaryExcerpt("short summary", 1)).toBe("…");
+
+    // Paragraph boundary within the final 35% of the budget.
+    const paraText = "Opening line.\n\nSecond paragraph.\n\nThird long paragraph that exceeds the cap.";
+    expect(extractFinalSummaryExcerpt(paraText, 40)).toBe("Opening line.\n\nSecond paragraph.\n…");
+
+    // Line boundary within the final 20% of the budget.
+    const lineText = "Alpha summary line\nBeta detail line\nGamma overflow line";
+    expect(extractFinalSummaryExcerpt(lineText, 42)).toBe("Alpha summary line\nBeta detail line\n…");
+
+    // Word boundary on a single long line (never cuts mid-word).
+    const singleLine = "Implemented head truncation cleanly across worker completion summary notices";
+    const wordCut = extractFinalSummaryExcerpt(singleLine, 40);
+    expect(wordCut.length).toBeLessThanOrEqual(40);
+    expect(wordCut).toBe("Implemented head truncation cleanly…");
+
+    // Single unbroken token longer than maxChars falls back to hard cut + ellipsis.
+    expect(extractFinalSummaryExcerpt("abcdefghijklmnopqrstuvwxyz", 10)).toBe("abcdefghi…");
+
+    // Does not split a UTF-16 surrogate pair at the truncation boundary.
+    expect(extractFinalSummaryExcerpt("abc✅defghij", 11)).toBe("abc✅defghij");
+    const emojiCut = extractFinalSummaryExcerpt("abc😀defghij", 5);
+    expect(emojiCut).toBe("abc…");
+  });
+
+  test("formatDoneNotice keeps opening summary lines and appends ellipsis for long bodies", () => {
+    const opening = "Fixed portal wave status badge.\nAll unit tests passed.";
+    const longTail = Array.from(
+      { length: 40 },
+      (_, i) => `Reference ${i + 1}: [portal-waves.service.ts](src/portal/portal-waves.service.ts#L84-L92)`,
+    ).join("\n");
+    const text = formatDoneNotice({
+      taskId: "t_head1",
+      projectSlug: "sample",
+      title: "Fix badge",
+      isGeneralTask: false,
+      branchName: "herald/t_head1",
+      branchPushed: true,
+      workerText: `${opening}\n\n${longTail}`,
+      commits: ["abc1234 fix: badge"],
+      secrets: [],
+      maxBodyChars: 240,
+    });
+
+    expect(text).toStartWith(
+      `Task t_head1 done (sample): Fix badge · branch: herald/t_head1 (pushed)\n\n${opening}`,
+    );
+    expect(text).toContain("\n…\n\nCommits:\n• abc1234 fix: badge");
+    expect(text).not.toContain("…ortal/portal-waves.service.ts");
+  });
+
+  test("done notification includes title, branch (pushed), PR URL, commits, and redacted summary head", async () => {
+    const openingReport = `Finished cleanly with token=${SECRET}. PR: https://github.com/org/repo/pull/42`;
+    const details = Array.from(
+      { length: 60 },
+      (_, i) => `Detail line ${i + 1}: src/portal/portal-waves.service.ts#L84-L92)`,
+    ).join("\n\n");
     let workerRunner: FakeRunner | undefined;
     const h = makeHarness({
       mode: "gated",
@@ -1805,7 +2017,7 @@ describe("completion notice, summary tail preservation, and active-branch sync",
         [
           {
             kind: "text",
-            text: `${chatter}\n\n${finalReport}`,
+            text: `${openingReport}\n\n${details}`,
             before: () => commitFile(workerRunner!.lastCwd, "feature.txt", "done\n", "feat: implement feature"),
           },
         ],
@@ -1826,16 +2038,18 @@ describe("completion notice, summary tail preservation, and active-branch sync",
     expect(notices).toHaveLength(1);
     const body = notices[0]!.text;
     expect(body).toStartWith(
-      `Task ${task.id} done (sample): Ship rich done notice · branch: herald/${task.id} (pushed) · PR: https://github.com/org/repo/pull/42`,
+      `Task ${task.id} done (sample): Ship rich done notice · branch: herald/${task.id} (pushed) · PR: https://github.com/org/repo/pull/42\n\nFinished cleanly with token=[REDACTED].`,
     );
-    expect(body).toContain("Finished cleanly with token=[REDACTED]");
     expect(body).not.toContain(SECRET);
-    expect(body).toContain("Commits:\n• ");
+    expect(body).not.toContain("…ortal/");
+    expect(body).toContain("…\n\nCommits:\n• ");
     expect(body).toContain("feat: implement feature");
 
-    // DB result_summary also preserves the final report tail rather than cutting it off.
+    // DB result_summary also preserves the opening report head rather than cutting it off.
     const saved = getTask(h.db, task.id)!;
-    expect(saved.resultSummary).toContain("Finished cleanly with token=[REDACTED]");
+    expect(saved.resultSummary).toStartWith("Finished cleanly with token=[REDACTED].");
+    expect(saved.resultSummary).not.toContain(SECRET);
+    expect(saved.resultSummary).not.toStartWith("…");
   }, PIPELINE_TEST_TIMEOUT_MS);
 
   test("formatDoneNotice caps commit bullets at 5 and omits branch for general tasks", () => {
@@ -1906,5 +2120,296 @@ describe("completion notice, summary tail preservation, and active-branch sync",
     expect(h.finalizerCalls[0]!.ctx.branchName).toBe("custom-feature-branch");
     expect(getTask(h.db, task.id)!.branchName).toBe("custom-feature-branch");
     expect(notices[0]!.text).toContain("branch: custom-feature-branch (pushed)");
+  }, PIPELINE_TEST_TIMEOUT_MS);
+});
+
+// ---------------------------------------------------------------------------
+// False-done prevention (0 commits + blocker text / uncommitted changes)
+// ---------------------------------------------------------------------------
+
+describe("detectWorkerBlocker", () => {
+  test("detects Russian and English blocker, inability, awaiting-input, PTY, and clean-repo+missing-prereq signals", () => {
+    const positives: Array<[string, WorkerBlockerKind]> = [
+      ["Задача заблокирована: отсутствует SQL DDL таблицы events. Приложите DDL. git status чистый.", "blocker_declared"],
+      ["**Статус:** заблокирована — нет доступа к соседнему репозиторию.", "blocker_declared"],
+      ["Работа остаётся заблокированной до получения схемы.", "blocker_declared"],
+      ["Блокер: отсутствует файл миграции.", "blocker_declared"],
+      ["Task is blocked: missing cross-repo SQL DDL.", "blocker_declared"],
+      ["Status: BLOCKED\nWaiting on credentials.", "blocker_declared"],
+      ["Blocker: missing production schema.", "blocker_declared"],
+      ["Blocker: no access to database.", "blocker_declared"],
+      ["Не могу выполнить задачу без актуального SQL DDL.", "cannot_complete"],
+      ["Невозможно продолжить реализацию: отсутствует схема таблицы.", "cannot_complete"],
+      ["Cannot complete this task because the table DDL lives in another repository.", "cannot_complete"],
+      ["I'm unable to proceed without API credentials.", "cannot_complete"],
+      ["Пожалуйста, приложите SQL DDL и укажите нужную таблицу.", "awaiting_input"],
+      ["Жду вашего подтверждения перед применением изменений.", "awaiting_input"],
+      ["Please provide the missing migration DDL before continuing.", "awaiting_input"],
+      ["Awaiting user confirmation on which schema to target.", "awaiting_input"],
+      ["Возникла ошибка PTY при попытке запустить shell-команду.", "environment_error"],
+      ["PTY error: failed to spawn pseudo-terminal.", "environment_error"],
+      ["В этом репозитории нет SQL DDL для таблицы orders. `git status` чистый.", "no_changes_with_blocker_context"],
+      ["Missing cross-repo schema. Working tree is clean.", "no_changes_with_blocker_context"],
+    ];
+
+    for (const [text, expectedKind] of positives) {
+      const match = detectWorkerBlocker(text);
+      expect(match, `expected blocker match for: ${text}`).not.toBeNull();
+      expect(match!.kind).toBe(expectedKind);
+    }
+  });
+
+  test("ignores normal summaries, read-only audits, negated blockers, product bug descriptions, and fenced code", () => {
+    const negatives = [
+      "did it",
+      "Audited src/auth.ts and documented 3 findings. No code changes were made.",
+      "Проанализировал структуру репозитория. Блокеров нет. Изменений не вносил, git status чистый.",
+      "Blockers: none. Task is not blocked. Задача не заблокирована.",
+      "Блокеры: отсутствуют. Все проверки пройдены.",
+      "Found a bug where a user cannot complete checkout when the session token expires.",
+      "В ходе аудита обнаружено, что пользователь не может завершить оплату при истёкшем токене.",
+      "Checked the blocked tasks queue and verified the transition logic in src/kanban/state.ts.",
+      "The task was blocked earlier by an old flag, which is no longer active.",
+      "Verified state machine docs.\n```md\nStatus: BLOCKED\nЗадача заблокирована\n```\nAll invariants hold.",
+    ];
+
+    for (const text of negatives) {
+      expect(detectWorkerBlocker(text), `unexpected blocker match for: ${text}`).toBeNull();
+    }
+  });
+});
+
+describe("runTaskPipeline false-done guard", () => {
+  test("single-pass: worker exits with 0 commits + blocker text -> blocked (preserves redacted explanation, no cascade)", async () => {
+    const blockerReport = `Задача заблокирована: отсутствует SQL DDL (token=${SECRET}). Приложите DDL таблицы. git status чистый.`;
+    const h = makeHarness({
+      mode: "single-pass",
+      workerScripts: [[{ kind: "text", text: blockerReport }]],
+    });
+    const notices: string[] = [];
+    h.deps.notify = (text) => notices.push(text);
+    const parent = makeTask(h.db, "single-pass");
+    const child = createTask(
+      h.db,
+      { title: "Dependent wave step", body: "Runs after parent", projectSlug: "sample", workflow: "single-pass", dependsOn: [parent.id] },
+      1001,
+    );
+    expect(child.status).toBe("todo");
+
+    const outcome = await runTaskPipeline(h.deps, parent);
+
+    expect(outcome).toEqual({ kind: "blocked", reason: "worker_reported_blocker" });
+    const savedParent = getTask(h.db, parent.id)!;
+    expect(savedParent.status).toBe("blocked");
+    expect(savedParent.resultSummary).toContain("Задача заблокирована");
+    expect(savedParent.resultSummary).toContain("Приложите DDL таблицы");
+    expect(savedParent.resultSummary).not.toContain(SECRET);
+    expect(savedParent.resultSummary).toContain("[REDACTED]");
+    expect(savedParent.acpSessionId).not.toBeNull();
+    // Session stays open for resume via `herald task unblock`.
+    expect(h.runner.closedSessions).toHaveLength(0);
+    // No false done notice and NO dependent cascade.
+    expect(notices).toHaveLength(0);
+    expect(getTask(h.db, child.id)!.status).toBe("todo");
+    const eventKinds = listTaskEvents(h.db, parent.id).map((e) => e.kind);
+    expect(eventKinds).toContain("blocked");
+    expect(eventKinds).not.toContain("completed");
+  }, PIPELINE_TEST_TIMEOUT_MS);
+
+  test("gated: worker exits with 0 commits + blocker text -> blocked immediately before judge/push (no cascade)", async () => {
+    const h = makeHarness({
+      mode: "gated",
+      finalizerCommand: "open_pull_request.sh",
+      workerScripts: [[{ kind: "text", text: "Task is blocked: missing cross-repo SQL DDL. Please provide the table schema." }]],
+      judgeScripts: [[{ kind: "text", text: "Verdict: PASS" }]],
+    });
+    const notices: string[] = [];
+    h.deps.notify = (text) => notices.push(text);
+    const parent = makeTask(h.db, "gated");
+    const child = createTask(
+      h.db,
+      { title: "Dependent gated step", body: "Runs after parent", projectSlug: "sample", workflow: "gated", dependsOn: [parent.id] },
+      1001,
+    );
+
+    const outcome = await runTaskPipeline(h.deps, parent);
+
+    expect(outcome).toEqual({ kind: "blocked", reason: "worker_reported_blocker" });
+    expect(getTask(h.db, parent.id)!.status).toBe("blocked");
+    expect(getTask(h.db, parent.id)!.resultSummary).toContain("missing cross-repo SQL DDL");
+    // Judge, push, and finalizer were never invoked.
+    expect(h.judge.prompts).toHaveLength(0);
+    expect(h.pushCalls).toHaveLength(0);
+    expect(h.finalizerCalls).toHaveLength(0);
+    expect(notices).toHaveLength(0);
+    expect(getTask(h.db, child.id)!.status).toBe("todo");
+  }, PIPELINE_TEST_TIMEOUT_MS);
+
+  test("gated: worker reports blocker with 0 commits on follow-up round -> blocked without running next judge", async () => {
+    const h = makeHarness({
+      mode: "gated",
+      maxJudgeRounds: 2,
+      workerScripts: [
+        [{ kind: "text", text: "Initial pass complete." }],
+        [{ kind: "text", text: "Не могу выполнить правку: ошибка PTY при запуске тестов." }],
+      ],
+      judgeScripts: [
+        [{ kind: "text", text: "Verdict: CHANGES_REQUESTED\n- please run tests and commit" }],
+        [{ kind: "text", text: "Verdict: PASS" }],
+      ],
+    });
+    const parent = makeTask(h.db, "gated");
+    const child = createTask(
+      h.db,
+      { title: "Dependent after follow-up", body: "", projectSlug: "sample", workflow: "gated", dependsOn: [parent.id] },
+      1001,
+    );
+
+    const outcome = await runTaskPipeline(h.deps, parent);
+
+    expect(outcome).toEqual({ kind: "blocked", reason: "worker_reported_blocker" });
+    expect(h.judge.prompts).toHaveLength(1);
+    expect(h.pushCalls).toHaveLength(0);
+    expect(getTask(h.db, parent.id)!.status).toBe("blocked");
+    expect(getTask(h.db, parent.id)!.resultSummary).toContain("ошибка PTY");
+    expect(getTask(h.db, child.id)!.status).toBe("todo");
+  }, PIPELINE_TEST_TIMEOUT_MS);
+
+  test("single-pass and gated: worker exits with 0 commits and uncommitted dirty files -> blocked (no push, no cascade)", async () => {
+    for (const mode of ["single-pass", "gated"] as const) {
+      let workerRunner: FakeRunner | undefined;
+      const h = makeHarness({
+        mode,
+        workerScripts: [
+          [
+            {
+              kind: "text",
+              text: "Edited feature.txt and finished.",
+              before: () => writeFileSync(join(workerRunner!.lastCwd, "feature.txt"), "uncommitted change\n"),
+            },
+          ],
+        ],
+        judgeScripts: mode === "gated" ? [[{ kind: "text", text: "Verdict: PASS" }]] : [],
+      });
+      workerRunner = h.runner;
+      const parent = makeTask(h.db, mode);
+      const child = createTask(
+        h.db,
+        { title: `Dependent (${mode})`, body: "", projectSlug: "sample", workflow: mode, dependsOn: [parent.id] },
+        1001,
+      );
+
+      const outcome = await runTaskPipeline(h.deps, parent);
+
+      expect(outcome.kind).toBe("blocked");
+      expect(outcome.reason).toBe("uncommitted_changes");
+      const saved = getTask(h.db, parent.id)!;
+      expect(saved.status).toBe("blocked");
+      expect(saved.resultSummary).toContain("feature.txt");
+      expect(saved.resultSummary).toContain("Edited feature.txt and finished.");
+      expect(h.pushCalls).toHaveLength(0);
+      expect(h.finalizerCalls).toHaveLength(0);
+      expect(getTask(h.db, child.id)!.status).toBe("todo");
+    }
+  }, PIPELINE_TEST_TIMEOUT_MS);
+
+  test("single-pass: worker exits with 0 commits and empty output -> blocked (no cascade)", async () => {
+    const h = makeHarness({
+      mode: "single-pass",
+      workerScripts: [[{ kind: "text", text: "   \n  " }]],
+    });
+    const parent = makeTask(h.db, "single-pass");
+    const child = createTask(
+      h.db,
+      { title: "Dependent on empty", body: "", projectSlug: "sample", workflow: "single-pass", dependsOn: [parent.id] },
+      1001,
+    );
+
+    const outcome = await runTaskPipeline(h.deps, parent);
+
+    expect(outcome).toEqual({ kind: "blocked", reason: "worker_empty_output" });
+    expect(getTask(h.db, parent.id)!.status).toBe("blocked");
+    expect(getTask(h.db, child.id)!.status).toBe("todo");
+  }, PIPELINE_TEST_TIMEOUT_MS);
+
+  test("legitimate read-only git repo task with 0 commits and no blocker text -> still done", async () => {
+    const h = makeHarness({
+      mode: "single-pass",
+      workerScripts: [[{ kind: "text", text: "Audited auth middleware: found 2 minor issues. No code changes were made." }]],
+    });
+    const task = createTask(
+      h.db,
+      { title: "Read-only architecture audit", body: "Inspect auth middleware and summarize.", projectSlug: "sample", workflow: "single-pass" },
+      1000,
+    );
+
+    const outcome = await runTaskPipeline(h.deps, task);
+
+    expect(outcome.kind).toBe("done");
+    expect(getTask(h.db, task.id)!.status).toBe("done");
+    expect(getTask(h.db, task.id)!.resultSummary).toContain("Audited auth middleware");
+  }, PIPELINE_TEST_TIMEOUT_MS);
+
+  test("legitimate --project general task with 0 commits -> still done (even when summarizing blockers)", async () => {
+    const h = makeHarness({
+      mode: "gated",
+      workerScripts: [[{ kind: "text", text: "Daily digest: task t_999 is blocked on SQL DDL; please provide schema in ticket." }]],
+    });
+    const generalDir = mkdtempSync(join(tmpdir(), "herald-general-readonly-"));
+    roots.push(generalDir);
+    const task = createTask(
+      h.db,
+      { title: "Daily status digest", body: "Summarize current status", projectSlug: "general", workflow: "gated" },
+      1000,
+    );
+
+    const outcome = await runTaskPipeline(
+      {
+        ...h.deps,
+        workspaceKind: "none",
+        project: {
+          slug: "general",
+          name: "General",
+          paths: [generalDir],
+          defaultBranch: "main",
+          skillsRepo: "read",
+        },
+      },
+      task,
+    );
+
+    expect(outcome.kind).toBe("done");
+    expect(getTask(h.db, task.id)!.status).toBe("done");
+  }, PIPELINE_TEST_TIMEOUT_MS);
+
+  test("normal coding task with >= 1 commit -> done and promotes dependent task", async () => {
+    let workerRunner: FakeRunner | undefined;
+    const h = makeHarness({
+      mode: "gated",
+      workerScripts: [
+        [
+          {
+            kind: "text",
+            text: "Implemented migration. Please confirm staging deployment once merged.",
+            before: () => commitFile(workerRunner!.lastCwd, "migration.sql", "CREATE TABLE t (id INT);\n", "feat: add migration"),
+          },
+        ],
+      ],
+      judgeScripts: [[{ kind: "text", text: "Verdict: PASS" }]],
+    });
+    workerRunner = h.runner;
+    const parent = makeTask(h.db, "gated");
+    const child = createTask(
+      h.db,
+      { title: "Follow-up task", body: "", projectSlug: "sample", workflow: "gated", dependsOn: [parent.id] },
+      1001,
+    );
+
+    const outcome = await runTaskPipeline(h.deps, parent);
+
+    expect(outcome.kind).toBe("done");
+    expect(getTask(h.db, parent.id)!.status).toBe("done");
+    expect(h.pushCalls).toHaveLength(1);
+    expect(getTask(h.db, child.id)!.status).toBe("ready");
   }, PIPELINE_TEST_TIMEOUT_MS);
 });

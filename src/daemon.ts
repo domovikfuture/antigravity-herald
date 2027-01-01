@@ -1206,6 +1206,7 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
     orchestratorRef?.updateConfig?.(liveConfig, liveHubMcpServers);
     telegram?.updateSecrets(liveSecretValues);
     telegram?.updateVerbosity?.(liveConfig.telegram.verbosity);
+    telegram?.updateLanguage?.(liveConfig.telegram.language);
     const nextWebhooks = resolveWebhookUrls(liveConfig, liveSecrets);
     webhookNotifier.updateConfig({
       slackWebhookUrl: nextWebhooks.slackWebhookUrl,
@@ -1636,6 +1637,7 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
           maxInboundBytes: liveConfig.telegram.maxInboundBytes,
           longMessages: liveConfig.telegram.longMessages,
           verbosity: liveConfig.telegram.verbosity,
+          language: liveConfig.telegram.language,
           inboxDir: join(homeDir, "inbox"),
           wakeDispatcher: () => dispatcher.wake(),
           transcribeVoice: (filePath) =>

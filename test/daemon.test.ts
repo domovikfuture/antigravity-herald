@@ -1666,6 +1666,7 @@ describe("kanban task lifecycle notices", () => {
     static questions: Array<{ taskId: string; question: string }> = [];
     static lastDeps: Record<string, unknown> | null = null;
     static verbosityUpdates: string[] = [];
+    static languageUpdates: string[] = [];
     constructor(deps: unknown) {
       NoticeRecordingTelegram.lastDeps = deps as Record<string, unknown>;
     }
@@ -1674,6 +1675,9 @@ describe("kanban task lifecycle notices", () => {
     updateSecrets(_secrets: string[]): void {}
     updateVerbosity(verbosity: string): void {
       NoticeRecordingTelegram.verbosityUpdates.push(verbosity);
+    }
+    updateLanguage(language: string): void {
+      NoticeRecordingTelegram.languageUpdates.push(language);
     }
     async sendNotice(text: string): Promise<boolean> {
       NoticeRecordingTelegram.notices.push(text);
@@ -1980,6 +1984,7 @@ describe("kanban task lifecycle notices", () => {
   test("passes telegram.verbosity from config to TelegramChannel and updates it on reload", async () => {
     NoticeRecordingTelegram.lastDeps = null;
     NoticeRecordingTelegram.verbosityUpdates = [];
+    NoticeRecordingTelegram.languageUpdates = [];
     const home = makeHome({ wsPort: 47406 });
     writeFileSync(
       join(home, "config.json"),
@@ -1987,7 +1992,7 @@ describe("kanban task lifecycle notices", () => {
         profile: "test",
         projects: [{ slug: "demo", paths: ["/tmp/demo"] }],
         wsPort: 47406,
-        telegram: { verbosity: "quiet" },
+        telegram: { verbosity: "quiet", language: "ru" },
       }),
     );
     writeFileSync(join(home, ".env"), "TELEGRAM_BOT_TOKEN=123456789:FAKE_TOKEN_FOR_TESTS_ONLY\n");
@@ -2012,6 +2017,7 @@ describe("kanban task lifecycle notices", () => {
       await pollUntil(() => log.some((line) => line.includes("daemon ready")));
       const capturedDeps = NoticeRecordingTelegram.lastDeps as Record<string, unknown> | null;
       expect(capturedDeps?.verbosity).toBe("quiet");
+      expect(capturedDeps?.language).toBe("ru");
 
       writeFileSync(
         join(home, "config.json"),
@@ -2019,11 +2025,12 @@ describe("kanban task lifecycle notices", () => {
           profile: "test",
           projects: [{ slug: "demo", paths: ["/tmp/demo"] }],
           wsPort: 47406,
-          telegram: { verbosity: "verbose" },
+          telegram: { verbosity: "verbose", language: "zh-cn" },
         }),
       );
       reloadFn?.();
       expect(NoticeRecordingTelegram.verbosityUpdates).toEqual(["verbose"]);
+      expect(NoticeRecordingTelegram.languageUpdates).toEqual(["zh-cn"]);
     } finally {
       process.emit("SIGTERM", "SIGTERM");
       await promise;

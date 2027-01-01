@@ -620,6 +620,44 @@ describe("createTask validation", () => {
     expect(ev?.payload).toEqual({ from: "done", source: "cli", feedback: "Fix mobile padding" });
     db.close();
   });
+
+  test("retryTask preserves a ~10 KB SQL DDL feedback intact in body and retried event", () => {
+    const db = openDatabase(":memory:");
+    const tables = Array.from({ length: 32 }, (_, idx) => {
+      const n = String(idx).padStart(2, "0");
+      return [
+        `CREATE TABLE schema_tbl_${n} (`,
+        `  id BIGSERIAL PRIMARY KEY,`,
+        `  tenant_id UUID NOT NULL,`,
+        `  payload_json JSONB NOT NULL DEFAULT '{}'::jsonb,`,
+        `  note TEXT NOT NULL DEFAULT 'table_${n}_sentinel_end',`,
+        `  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()`,
+        `);`,
+        `CREATE INDEX idx_schema_tbl_${n}_tenant ON schema_tbl_${n}(tenant_id, created_at);`,
+      ].join("\n");
+    }).join("\n\n");
+    const ddl = `-- Migration DDL header\n${tables}\n-- Final DDL sentinel`;
+    expect(ddl.length).toBeGreaterThan(8_000);
+    expect(ddl.length).toBeLessThan(16_000);
+
+    const task = createTask(
+      db,
+      {
+        title: "Apply DDL migration",
+        body: "Original spec header\n" + "x".repeat(2_000),
+        projectSlug: "repo",
+        workflow: "gated",
+      },
+      100,
+    );
+    failTask(db, task.id, "missing schema", 110);
+    const retried = retryTask(db, task.id, "cli", 120, ddl);
+
+    expect(retried.body).toContain(`---\nRetry feedback:\n${ddl}`);
+    const ev = listTaskEvents(db, task.id).find((e) => e.kind === "retried");
+    expect(ev?.payload).toEqual({ from: "failed", source: "cli", feedback: ddl });
+    db.close();
+  });
 });
 
 describe("task waves (v0.7.0)", () => {

@@ -64,6 +64,7 @@ describe("loadConfig", () => {
       maxInboundBytes: 20_000_000,
       longMessages: "chunk",
       verbosity: "normal",
+      language: "en",
     });
   });
 
@@ -105,6 +106,21 @@ describe("loadConfig", () => {
     expect(config.telegram.maxInboundBytes).toBe(20_000_000);
     expect(config.telegram.longMessages).toBe("chunk");
     expect(config.telegram.verbosity).toBe("normal");
+    expect(config.telegram.language).toBe("en");
+  });
+
+  test("telegram.language accepts all 11 supported locales and rejects unknown values", () => {
+    const expected = ["en", "ru", "es", "de", "fr", "it", "pt", "nl", "pl", "zh-cn", "zh-tw"] as const;
+    for (const language of expected) {
+      const parsed = appConfigSchema.parse({ telegram: { language } });
+      expect(parsed.telegram.language).toBe(language);
+    }
+    const invalid = appConfigSchema.safeParse({ telegram: { language: "jp" } });
+    expect(invalid.success).toBe(false);
+    if (!invalid.success) {
+      const issuePaths = invalid.error.issues.map((issue) => issue.path.map(String).join(".")).join(";");
+      expect(issuePaths).toContain("telegram.language");
+    }
   });
 
   test("telegram.verbosity accepts quiet, normal, verbose and rejects unknown values", () => {

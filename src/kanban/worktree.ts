@@ -353,6 +353,17 @@ async function ensureLocalExclude(repoPath: string, pattern: string): Promise<vo
 // Diff / commits
 // ---------------------------------------------------------------------------
 
+/** Returns non-empty `git status --porcelain` lines for `worktreePath` (empty on error). */
+export async function getDirtyFiles(worktreePath: string): Promise<string[]> {
+  const status = await runGit(worktreePath, ["status", "--porcelain"]);
+  return status.exitCode === 0
+    ? status.stdout
+        .split("\n")
+        .map((line) => line.trimEnd())
+        .filter((line) => line.length > 0)
+    : [];
+}
+
 /** Commit subject lines and the three-dot diff of a task workspace vs baseRef. */
 export async function getDiffAndCommits(
   worktreePath: string,
@@ -395,14 +406,7 @@ export async function getDiffAndCommits(
   const diffTruncated = diff.stdoutTruncated === true;
   const diffText = diff.exitCode === 0 || diffTruncated ? diff.stdout : "";
 
-  const status = await runGit(worktreePath, ["status", "--porcelain"]);
-  const dirtyFiles =
-    status.exitCode === 0
-      ? status.stdout
-          .split("\n")
-          .map((line) => line.trimEnd())
-          .filter((line) => line.length > 0)
-      : [];
+  const dirtyFiles = await getDirtyFiles(worktreePath);
 
   return { diff: diffText, commits, dirtyFiles, ...(diffTruncated ? { diffTruncated: true } : {}) };
 }
@@ -496,6 +500,23 @@ export async function getTaskDiffSnapshot(
 // ---------------------------------------------------------------------------
 // Push / merge / cleanup
 // ---------------------------------------------------------------------------
+
+/**
+ * Returns `true` when `remote` is configured for push in the repository or
+ * worktree, `false` when git confirms no such remote exists (exit 2). For
+ * other git errors (e.g. exit 128 on a corrupt or missing repo) returns `true`
+ * so the subsequent push surfaces the real git failure instead of silently
+ * skipping.
+ */
+export async function hasGitRemote(
+  worktreePath: string,
+  remote: string = "origin",
+): Promise<boolean> {
+  const result = await runGit(worktreePath, ["remote", "get-url", "--push", remote]);
+  if (result.exitCode === 0) return true;
+  if (result.exitCode === 2) return false;
+  return true;
+}
 
 /**
  * `git push -u <remote> <branch>` from the worktree. Throws on non-zero exit.

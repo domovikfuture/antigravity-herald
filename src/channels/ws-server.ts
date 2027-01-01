@@ -26,6 +26,7 @@ import {
   listTaskEvents,
   listTasks,
   listWaves,
+  MAX_WORKER_TASK_BODY_CHARS,
   retryTask,
   setTaskPrUrl,
   unblockTask,
@@ -684,7 +685,12 @@ export async function startWsServer(opts: WsServerOptions): Promise<WsServerHand
         }
         const task = retryTask(db, taskId, "cli", undefined, feedback);
         wakeDispatcher();
-        return json(200, { task });
+        const trimmedBodyLen = task.body.trim().length;
+        const warning =
+          trimmedBodyLen > MAX_WORKER_TASK_BODY_CHARS
+            ? `task body is ${trimmedBodyLen} chars (exceeds worker prompt limit of ${MAX_WORKER_TASK_BODY_CHARS}); overflow will be truncated with a marker`
+            : undefined;
+        return json(200, warning ? { task, warning } : { task });
       }
       if (action === "cancel") {
         const task = cancelTask(db, taskId, "cli");

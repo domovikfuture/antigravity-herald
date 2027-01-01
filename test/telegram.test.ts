@@ -6,7 +6,7 @@ import type { Database } from "bun:sqlite";
 import { Bot } from "grammy";
 import type { Update } from "grammy/types";
 import { openDatabase } from "../src/db";
-import { appConfigSchema, type AppConfig, type TelegramVerbosity } from "../src/config";
+import { appConfigSchema, type AppConfig, type TelegramLanguage, type TelegramVerbosity } from "../src/config";
 import {
   AcpTurnError,
   type AcpPermissionRequest,
@@ -18,7 +18,19 @@ import {
 } from "../src/acp/runner";
 import { createTask, blockTask, getApprovalRecord, getTask, listTaskEvents } from "../src/kanban/state";
 import { HubOrchestrator, type HubDeps, type HubEvent } from "../src/hub/orchestrator";
-import { TelegramChannel, splitMessage, BLOCKED_QUESTION_EVENT } from "../src/channels/telegram";
+import {
+  TelegramChannel,
+  dedupeApprovalPreview,
+  splitMessage,
+  truncateHtml,
+  BLOCKED_QUESTION_EVENT,
+} from "../src/channels/telegram";
+import {
+  TELEGRAM_I18N,
+  TELEGRAM_LANGUAGES,
+  formatTemplate,
+  getTelegramStrings,
+} from "../src/channels/telegram-i18n";
 
 // ---------------------------------------------------------------------------
 // Fixtures
@@ -346,6 +358,7 @@ interface HarnessOptions {
   /** Log recorder (default: swallow log lines). */
   log?: (message: string) => void;
   verbosity?: TelegramVerbosity;
+  language?: TelegramLanguage;
   transcribeVoice?: (
     filePath: string,
   ) => Promise<{ ok: true; text: string; backend: string } | { ok: false; error: string; hint?: string }>;
@@ -387,6 +400,7 @@ function makeHarness(scripts: TurnScript[] = [], options: HarnessOptions = {}): 
     ...(options.retry429CapMs !== undefined ? { retry429CapMs: options.retry429CapMs } : {}),
     ...(options.retry429Max !== undefined ? { retry429Max: options.retry429Max } : {}),
     ...(options.verbosity !== undefined ? { verbosity: options.verbosity } : {}),
+    ...(options.language !== undefined ? { language: options.language } : {}),
     wakeDispatcher: () => {
       wakes.count += 1;
     },
@@ -476,7 +490,7 @@ describe("telegram channel", () => {
     const edits = h.mock.byMethod("editMessageText");
     expect(edits.some((c) => String(c.payload.text).includes("✅ Approved via Telegram"))).toBe(true);
     const edit = edits.find((c) => String(c.payload.text).includes("✅ Approved via Telegram"))!;
-    expect(edit.payload.reply_markup).toBeUndefined();
+    expect(edit.payload.reply_markup).toEqual({ inline_keyboard: [] });
     const record = getApprovalRecord(h.db, id);
     expect(record?.status).toBe("approved");
     expect(record?.resolvedBy).toBe("telegram");
@@ -868,7 +882,7 @@ describe("telegram channel", () => {
       .byMethod("editMessageText")
       .filter((c) => String(c.payload.text).includes("Approved via Telegram"));
     expect(approvedEdits).toHaveLength(1);
-    expect(approvedEdits[0]!.payload.reply_markup).toBeUndefined();
+    expect(approvedEdits[0]!.payload.reply_markup).toEqual({ inline_keyboard: [] });
     expect(
       h.mock.byMethod("editMessageText").some((c) => String(c.payload.text).includes("(already resolved)")),
     ).toBe(false);
@@ -1353,5 +1367,312 @@ describe("telegram channel", () => {
     expect(await h.channel.sendNotice(`▶ Task ${task.id} started (demo): Toggle test`)).toBe(true);
     expect(h.mock.sent).toHaveLength(2);
     expect(h.mock.sent[1]!.text).toBe(`▶ Task ${task.id} started (demo): Toggle test`);
+  });
+
+  // ----------------------------------------- telegram.language i18n
+
+  test("all 11 locales have complete, non-empty keys and placeholder parity with en", () => {
+    const expectedLocales: readonly TelegramLanguage[] = ["en", "ru", "es", "de", "fr", "it", "pt", "nl", "pl", "zh-cn", "zh-tw"];
+    expect([...TELEGRAM_LANGUAGES]).toEqual([...expectedLocales]);
+    expect(Object.keys(TELEGRAM_I18N).sort()).toEqual([...expectedLocales].sort());
+
+    const enKeys = Object.keys(TELEGRAM_I18N.en).sort();
+    const placeholders = (value: string): string[] =>
+      [...new Set([...value.matchAll(/\{([A-Za-z0-9_]+)\}/g)].map((m) => m[1]!))].sort();
+
+    for (const locale of TELEGRAM_LANGUAGES) {
+      const dict = TELEGRAM_I18N[locale];
+      expect(Object.keys(dict).sort(), `${locale} keys`).toEqual(enKeys);
+      for (const key of enKeys as Array<keyof typeof TELEGRAM_I18N.en>) {
+        const value = dict[key];
+        expect(typeof value, `${locale}.${key} type`).toBe("string");
+        expect(value.trim().length, `${locale}.${key} non-empty`).toBeGreaterThan(0);
+        expect(placeholders(value), `${locale}.${key} placeholders`).toEqual(placeholders(TELEGRAM_I18N.en[key]));
+      }
+    }
+  });
+
+  test("getTelegramStrings falls back to en for unknown or prototype values and formatTemplate avoids double interpolation", () => {
+    expect(getTelegramStrings(undefined)).toBe(TELEGRAM_I18N.en);
+    expect(getTelegramStrings("jp")).toBe(TELEGRAM_I18N.en);
+    expect(getTelegramStrings("toString")).toBe(TELEGRAM_I18N.en);
+    expect(getTelegramStrings("__proto__")).toBe(TELEGRAM_I18N.en);
+    expect(getTelegramStrings("ru")).toBe(TELEGRAM_I18N.ru);
+
+    expect(formatTemplate("{a} and {b}", { a: "{b}", b: "$&" })).toBe("{b} and $&");
+  });
+
+  test("renders Russian approval cards, buttons, resolution suffixes, toasts, and compact notices while keeping technical values untouched", async () => {
+    const h = makeHarness([], { chatId: CHAT_ID, verbosity: "normal", language: "ru", approvalTimeoutMs: 60_000 });
+    const task = createTask(h.db, { title: "Fix auth", projectSlug: "demo", workflow: "gated", body: "" });
+    const longBody = "Issue line in src/auth.ts. ".repeat(30);
+
+    // Scoped approval card (4 buttons)
+    const pending = h.orch.approvalBroker.register({
+      taskId: task.id,
+      title: "run_command",
+      kind: "tool",
+      preview: `git push origin main\n${"echo step\n".repeat(60)}`,
+      reason: "Policy <ask>",
+      suggestedRule: { kind: "mcp_tool", key: "docs:search" },
+    });
+    expect(await h.channel.sendApprovalPrompt(pending)).toBe(true);
+    const approvalCall = h.mock.byMethod("sendMessage").at(-1)!;
+    const approvalText = String(approvalCall.payload.text);
+    expect(approvalText).toContain("🔐 Требуется подтверждение");
+    expect(approvalText).toContain(`Контекст: задача ${task.id}`);
+    expect(approvalText).toContain("Инструмент: run_command");
+    expect(approvalText).toContain("Причина: Policy &lt;ask&gt;");
+    expect(approvalText).toContain("Правило: mcp docs:search");
+    expect(approvalText).toContain("… (обрезано)");
+    expect(approvalText).toContain(`Терминал: /approve ${pending.approvalId} | /deny ${pending.approvalId}`);
+    const kb = (approvalCall.payload.reply_markup as { inline_keyboard: Array<Array<{ text: string; callback_data: string }>> }).inline_keyboard;
+    expect(kb[0]!.map((b) => b.text)).toEqual(["✅ Один раз", "🔁 На сессию"]);
+    expect(kb[1]!.map((b) => b.text)).toEqual(["💾 Всегда", "❌ Отклонить"]);
+
+    // Approve callback toast & resolution suffix
+    const promptMsgId = h.mock.sent.at(-1)!.messageId;
+    await h.channel.handleIncomingUpdate(callbackUpdate(OWNER_ID, `approve_once:${pending.approvalId}`, promptMsgId));
+    await sleep(40);
+    expect(h.mock.byMethod("answerCallbackQuery").at(-1)!.payload.text).toBe("✅ Одобрено");
+    expect(String(h.mock.byMethod("editMessageText").at(-1)!.payload.text)).toContain("✅ Одобрено через Telegram");
+
+    // Duplicate click gets localized already-resolved toast
+    await h.channel.handleIncomingUpdate(callbackUpdate(OWNER_ID, `deny:${pending.approvalId}`, promptMsgId));
+    expect(h.mock.byMethod("answerCallbackQuery").at(-1)!.payload.text).toBe("Уже решено в другом месте");
+
+    // Compact done / failed / blocked / wave notices
+    expect(await h.channel.sendNotice(`Task ${task.id} done (demo): Fix auth · branch: feat/auth\n\n${longBody}`)).toBe(true);
+    expect(await h.channel.sendNotice(`Task ${task.id} failed (demo): ${longBody}`)).toBe(true);
+    expect(await h.channel.sendNotice(`⏸ Task ${task.id} blocked (demo): ${longBody}`)).toBe(true);
+    expect(await h.channel.sendNotice("🏁 Wave w7 finished: 3 done, 1 failed, 0 cancelled")).toBe(true);
+
+    const last4 = h.mock.sent.slice(-4).map((m) => m.text);
+    expect(last4[0]).toStartWith("✅ Готово (demo): Fix auth");
+    expect(last4[0]).toContain(`Подробнее: herald task show ${task.id}`);
+    expect(last4[1]).toStartWith("❌ Ошибка (demo): Fix auth");
+    expect(last4[1]).toContain(`Подробнее: herald task show ${task.id}`);
+    expect(last4[2]).toStartWith("❓ Заблокирована (demo): Fix auth");
+    expect(last4[2]).toContain(`Подробнее: herald task show ${task.id}`);
+    expect(last4[3]).toBe("🏁 Волна w7 завершена: 3 готово, 1 ошибок, 0 отменено");
+
+    // Non-text hint
+    await h.channel.handleIncomingUpdate(nonTextUpdate(OWNER_ID));
+    expect(h.mock.sent.at(-1)!.text).toBe(TELEGRAM_I18N.ru.nonTextHint);
+  });
+
+  test("renders zh-cn approval card, buttons, deny resolution, and compact notices and supports updateLanguage", async () => {
+    const h = makeHarness([], { chatId: CHAT_ID, verbosity: "normal", language: "zh-cn", approvalTimeoutMs: 60_000 });
+    const task = createTask(h.db, { title: "Ship i18n", projectSlug: "demo", workflow: "gated", body: "" });
+
+    const pending = h.orch.approvalBroker.register({
+      taskId: null,
+      title: "Run shell",
+      kind: "tool",
+      preview: "ls -la",
+    });
+    expect(await h.channel.sendApprovalPrompt(pending)).toBe(true);
+    const approvalCall = h.mock.byMethod("sendMessage").at(-1)!;
+    const approvalText = String(approvalCall.payload.text);
+    expect(approvalText).toContain("🔐 需要审批");
+    expect(approvalText).toContain("范围: Hub 对话轮次");
+    expect(approvalText).toContain("工具: Run shell");
+    const kb = (approvalCall.payload.reply_markup as { inline_keyboard: Array<Array<{ text: string; callback_data: string }>> }).inline_keyboard;
+    expect(kb[0]!.map((b) => b.text)).toEqual(["✅ 批准一次", "❌ 拒绝"]);
+
+    const promptMsgId = h.mock.sent.at(-1)!.messageId;
+    await h.channel.handleIncomingUpdate(callbackUpdate(OWNER_ID, `deny:${pending.approvalId}`, promptMsgId));
+    await sleep(40);
+    expect(h.mock.byMethod("answerCallbackQuery").at(-1)!.payload.text).toBe("❌ 已拒绝");
+    expect(String(h.mock.byMethod("editMessageText").at(-1)!.payload.text)).toContain("❌ 已通过 Telegram 拒绝");
+
+    expect(await h.channel.sendNotice(`Task ${task.id} done (demo): Ship i18n\n\nAll tests pass.`)).toBe(true);
+    expect(h.mock.sent.at(-1)!.text).toStartWith("✅ 已完成 (demo): Ship i18n");
+    expect(await h.channel.sendNotice("🏁 Wave w9 finished: 2 done, 0 failed, 1 cancelled")).toBe(true);
+    expect(h.mock.sent.at(-1)!.text).toBe("🏁 批次 w9 已完成：2 完成，0 失败，1 取消");
+
+    // Dynamic language switch via updateLanguage
+    h.channel.updateLanguage("es");
+    expect(await h.channel.sendNotice("🏁 Wave w9 finished: 2 done, 0 failed, 1 cancelled")).toBe(true);
+    expect(h.mock.sent.at(-1)!.text).toBe("🏁 Oleada w9 finalizada: 2 completadas, 0 fallidas, 1 canceladas");
+  });
+
+  test("resolving a near-4096-char approval prompt truncates HTML cleanly under 4096 chars and clears inline keyboard", async () => {
+    const logs: string[] = [];
+    const h = makeHarness([], { chatId: CHAT_ID, verbosity: "verbose", log: (m) => logs.push(m) });
+    const pending = h.orch.approvalBroker.register({
+      taskId: null,
+      title: "Run shell",
+      kind: "tool",
+      reason: "Check policy ".repeat(75), // ~975 chars
+      preview: `cmd && echo ${"<val>&".repeat(600)}`, // clamped to 3000 chars with entities
+    });
+    const sent = await h.channel.sendApprovalPrompt(pending);
+    expect(sent).toBe(true);
+    const lastSent = h.mock.sent.at(-1)!;
+    const totalSentLen = h.mock.sent.reduce((sum, m) => sum + m.text.length, 0);
+    expect(totalSentLen).toBeGreaterThan(4075);
+
+    const waiter = h.orch.approvalBroker.waitDecisionWithScope(pending.approvalId, 5000);
+    await h.channel.handleIncomingUpdate(
+      callbackUpdate(OWNER_ID, `approve:${pending.approvalId}`, lastSent.messageId),
+    );
+    expect(await waiter).toEqual({ decision: "allow", scope: "once" });
+    await sleep(60);
+
+    const edits = h.mock.byMethod("editMessageText");
+    expect(edits).toHaveLength(1);
+    const editedText = String(edits[0]!.payload.text);
+    expect(editedText.length).toBeLessThan(4096);
+    expect(editedText).toEndWith("\n\n✅ Approved via Telegram");
+    expect(editedText).toContain("…</code></pre>");
+    expect(editedText.slice(0, editedText.indexOf("…</code></pre>"))).not.toMatch(/&(?:[A-Za-z0-9#]{0,8})$/);
+    expect(edits[0]!.payload.reply_markup).toEqual({ inline_keyboard: [] });
+    expect(logs.some((m) => m.includes("editMessageText failed"))).toBe(false);
+    // Every <pre> / <code> tag remains balanced after truncation.
+    expect((editedText.match(/<pre>/g) ?? []).length).toBe((editedText.match(/<\/pre>/g) ?? []).length);
+    expect((editedText.match(/<code>/g) ?? []).length).toBe((editedText.match(/<\/code>/g) ?? []).length);
+  });
+
+  test("approval prompt plain-text retry after 400 parse error also clears inline keyboard", async () => {
+    const h = makeHarness([], { chatId: CHAT_ID });
+    const pending = h.orch.approvalBroker.register({
+      taskId: null,
+      title: "Run shell",
+      kind: "tool",
+      preview: "echo hello",
+    });
+    expect(await h.channel.sendApprovalPrompt(pending)).toBe(true);
+    const prompt = h.mock.sent.at(-1)!;
+    h.mock.scriptNext("editMessageText", [
+      { ok: false, error_code: 400, description: "Bad Request: can't parse entities" },
+      null,
+    ]);
+
+    const waiter = h.orch.approvalBroker.waitDecisionWithScope(pending.approvalId, 5000);
+    await h.channel.handleIncomingUpdate(callbackUpdate(OWNER_ID, `deny:${pending.approvalId}`, prompt.messageId));
+    expect(await waiter).toEqual({ decision: "deny", scope: "once" });
+    await sleep(60);
+
+    const edits = h.mock.byMethod("editMessageText");
+    expect(edits).toHaveLength(2);
+    expect(edits[0]!.payload.parse_mode).toBe("HTML");
+    expect(edits[0]!.payload.reply_markup).toEqual({ inline_keyboard: [] });
+    expect(edits[1]!.payload.parse_mode).toBeUndefined();
+    expect(edits[1]!.payload.reply_markup).toEqual({ inline_keyboard: [] });
+    expect(String(edits[1]!.payload.text)).toContain("❌ Denied via Telegram");
+    expect(String(edits[1]!.payload.text)).not.toContain("<pre>");
+  });
+
+  test("truncateHtml preserves entities, closes open tags, and never cuts mid-tag or surrogate pair", () => {
+    expect(truncateHtml("short", 10)).toBe("short");
+    expect(truncateHtml("anything", 0)).toBe("");
+
+    // Cuts between entities and closes open <pre><code> tags.
+    const entitiesHtml = `<pre><code>${"&lt;".repeat(10)}</code></pre>`;
+    const clampedEntities = truncateHtml(entitiesHtml, 38);
+    expect(clampedEntities.length).toBeLessThanOrEqual(38);
+    expect(clampedEntities).toBe(`<pre><code>${"&lt;".repeat(3)}…</code></pre>`);
+
+    // Never cuts mid-tag.
+    const tagHtml = `hello <a href="https://example.com">link</a> world`;
+    const clampedTag = truncateHtml(tagHtml, 20);
+    expect(clampedTag.length).toBeLessThanOrEqual(20);
+    expect(clampedTag).toBe("hello …");
+
+    // Never splits a UTF-16 surrogate pair (😀 is 2 code units).
+    const emojiHtml = "😀😀😀😀";
+    const clampedEmoji = truncateHtml(emojiHtml, 6);
+    expect(clampedEmoji.length).toBeLessThanOrEqual(6);
+    expect(clampedEmoji).toBe("😀😀…");
+  });
+
+  test("dedupeApprovalPreview removes repeated title header and redundant command JSON fields", () => {
+    const cmd = 'herald task create --project herald --title "Fix regex" --body "git push: false positive"';
+
+    // Exact title + single CommandLine field duplicating title -> omitted.
+    expect(
+      dedupeApprovalPreview(cmd, `${cmd}\n${JSON.stringify({ CommandLine: cmd }, null, 2)}`),
+    ).toBe("");
+
+    // "Running: <cmd>" prefix also matches the command field.
+    expect(
+      dedupeApprovalPreview(`Running: ${cmd}`, `Running: ${cmd}\n${JSON.stringify({ command: cmd }, null, 2)}`),
+    ).toBe("");
+
+    // Distinct extra JSON keys (e.g. Cwd, toolSummary) are preserved without repeating CommandLine.
+    expect(
+      dedupeApprovalPreview(
+        cmd,
+        `${cmd}\n${JSON.stringify({ CommandLine: cmd, Cwd: "/work/repo", toolSummary: "Create task" }, null, 2)}`,
+      ),
+    ).toBe(JSON.stringify({ Cwd: "/work/repo", toolSummary: "Create task" }, null, 2));
+
+    // Trailing paths line is preserved even when CommandLine is dropped.
+    expect(
+      dedupeApprovalPreview(
+        "Running: cat /etc/hosts",
+        `Running: cat /etc/hosts\n${JSON.stringify({ CommandLine: "cat /etc/hosts" }, null, 2)}\npaths: /etc/hosts`,
+      ),
+    ).toBe("paths: /etc/hosts");
+
+    // Generic tool title with distinct CommandLine drops only the duplicate header line.
+    expect(
+      dedupeApprovalPreview(
+        "run_command",
+        `run_command\n${JSON.stringify({ CommandLine: "git push origin :old" }, null, 2)}`,
+      ),
+    ).toBe(JSON.stringify({ CommandLine: "git push origin :old" }, null, 2));
+
+    // "(no input)" adds no info beyond the title.
+    expect(dedupeApprovalPreview("run_command", "run_command\n(no input)")).toBe("");
+    expect(dedupeApprovalPreview("run_command", "run_command\n(no input)\npaths: /etc/hosts")).toBe(
+      "paths: /etc/hosts",
+    );
+
+    // Truncated single-key JSON repeating a long title is omitted.
+    const longCmd = `herald task create --project herald --title "Long" --body "${"a".repeat(2100)}"`;
+    const truncatedPreview = `${longCmd}\n{\n  "CommandLine": "${JSON.stringify(longCmd).slice(1, 200)}… [truncated]`;
+    expect(dedupeApprovalPreview(longCmd, truncatedPreview)).toBe("");
+
+    // Previews that do not start with the title are left untouched.
+    expect(dedupeApprovalPreview("Run shell", "git push origin :old")).toBe("git push origin :old");
+  });
+
+  test("approval prompt renders the command once instead of repeating it three times", async () => {
+    const h = makeHarness([], { chatId: CHAT_ID, verbosity: "normal" });
+    const cmd = 'herald task create --project herald --title "Fix regex" --body "Check git push: pattern"';
+
+    const redundant = {
+      approvalId: "a_dedupe1",
+      taskId: null,
+      title: cmd,
+      kind: "tool" as const,
+      preview: `${cmd}\n${JSON.stringify({ CommandLine: cmd }, null, 2)}`,
+      reason: "Requires human approval",
+      createdAt: 0,
+    };
+    expect(await h.channel.sendApprovalPrompt(redundant)).toBe(true);
+    const firstCard = h.mock.sent[0]!.text;
+    const escapedCmd = cmd.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+    expect(firstCard.split(escapedCmd).length - 1).toBe(1);
+    expect(firstCard).toContain(`Tool: ${escapedCmd}`);
+    expect(firstCard).not.toContain("<pre><code>");
+
+    const withMeta = {
+      approvalId: "a_dedupe2",
+      taskId: null,
+      title: cmd,
+      kind: "tool" as const,
+      preview: `${cmd}\n${JSON.stringify({ CommandLine: cmd, Cwd: "/work/repo" }, null, 2)}\npaths: /work/repo`,
+      reason: "Requires human approval",
+      createdAt: 0,
+    };
+    expect(await h.channel.sendApprovalPrompt(withMeta)).toBe(true);
+    const secondCard = h.mock.sent[1]!.text;
+    expect(secondCard.split(escapedCmd).length - 1).toBe(1);
+    expect(secondCard).toContain("/work/repo");
+    expect(secondCard).toContain("paths: /work/repo");
+    expect(secondCard).not.toContain("CommandLine");
   });
 });

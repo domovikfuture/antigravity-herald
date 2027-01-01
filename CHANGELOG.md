@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.18.0] — 2027-01-01
+
+Add 11-locale Telegram i18n (`telegram.language`), `--feedback-file` without silent truncation, zero-commit false-`done` protection, gated no-`origin` skip-push, and approval card/guardrail fixes.
+
+### Added
+
+- **11-locale Telegram i18n (`src/channels/telegram-i18n.ts`, `src/config.ts`, `src/channels/telegram.ts`, `src/daemon.ts`, `README.md`, `test/config.test.ts`, `test/daemon.test.ts`, `test/telegram.test.ts`)**: add `telegram.language` supporting `en` (default), `ru`, `es`, `de`, `fr`, `it`, `pt`, `nl`, `pl`, `zh-cn`, and `zh-tw` for approval cards, buttons, resolution suffixes, toasts, and compact notices, with live config reload and full key/placeholder parity tests.
+- **No-truncation retry feedback & `--feedback-file` (`src/cli.ts`, `src/channels/ws-server.ts`, `src/kanban/state.ts`, `src/kanban/worker.ts`, `README.md`)**: stop silently cutting long `herald task retry --feedback` payloads (e.g. SQL DDL) mid-string, emit an explicit marker when hard limits are exceeded, and add `--feedback-file <path>` and `--feedback -` (stdin).
+- **Local-only repo support in `gated` mode (`src/kanban/worker.ts`, `src/kanban/worktree.ts`, `test/worker-pipeline.test.ts`, `test/worktree.test.ts`)**: when no `origin` remote is configured, skip `git push` after `Judge: PASS`, record a `push_skipped` event/note, and finish the task as `done` instead of failing with exit 128. Real push failures when `origin` exists still fail as `push_failed`.
+
+### Fixed
+
+- **False `done` on zero-commit blocked exits (`src/kanban/worker.ts`, `test/worker-pipeline.test.ts`)**: guard against workers exiting normally with 0 new commits and blocker/needs-input text (transitioning to `blocked` instead of cascading dependent waves), while keeping legitimate read-only/`general` tasks working.
+- **Head-first `Task done` summary truncation (`src/kanban/worker.ts`, `test/worker-pipeline.test.ts`)**: keep the opening lines of long `done` summaries and append `…` instead of slicing off the start mid-word.
+- **`editPromptMessage` `400 MESSAGE_TOO_LONG` & stuck inline keyboards (`src/channels/telegram.ts`, `test/telegram.test.ts`)**: safely HTML-truncate near-4096-char approval prompts (`truncateHtml`) before appending the resolution status line, and explicitly pass `reply_markup: { inline_keyboard: [] }` (including on plain-text fallback) so Telegram always clears the buttons.
+- **False-positive guardrail matches & triple-repeated approval cards (`src/acp/permissions.ts`, `src/channels/telegram.ts`, `test/permissions.test.ts`, `test/telegram.test.ts`)**: strip quoted prose flags on local `herald task` commands (handling `\"`/`\'` backslash escapes to prevent quote desync) and ignore safe quoted `-m` / `--message` URL paths (such as `/places`) during workspace-boundary path scans, while keeping real destructive commands, `git -C /outside`, `cat /etc/passwd`, and command substitutions strictly gated. Also deduplicate repeated title/command JSON fields in Telegram approval cards (`dedupeApprovalPreview`).
+
 ## [0.17.2] — 2026-12-31
 
 Add compact Telegram notification formatting with `telegram.verbosity` (`quiet` / `normal` / `verbose`) and stop duplicate plain-text `Approval needed` notices in Telegram.

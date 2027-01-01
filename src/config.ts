@@ -55,6 +55,21 @@ const telegramByteLimitSchema = z.number().int().min(1).max(HARD_MAX_ATTACHMENT_
 export const TELEGRAM_VERBOSITY_LEVELS = ["quiet", "normal", "verbose"] as const;
 export type TelegramVerbosity = (typeof TELEGRAM_VERBOSITY_LEVELS)[number];
 
+export const TELEGRAM_LANGUAGES = [
+  "en",
+  "ru",
+  "es",
+  "de",
+  "fr",
+  "it",
+  "pt",
+  "nl",
+  "pl",
+  "zh-cn",
+  "zh-tw",
+] as const;
+export type TelegramLanguage = (typeof TELEGRAM_LANGUAGES)[number];
+
 const telegramSchema = z
   .object({
     allowedUserIds: z.array(z.number().int()).default([]),
@@ -65,6 +80,8 @@ const telegramSchema = z
     longMessages: z.enum(["chunk", "document"]).default("chunk"),
     // Outbound notification filtering and compact formatting level.
     verbosity: z.enum(TELEGRAM_VERBOSITY_LEVELS).default("normal"),
+    // UI language for Telegram notices, approval cards, and button labels.
+    language: z.enum(TELEGRAM_LANGUAGES).default("en"),
   })
   .prefault({});
 

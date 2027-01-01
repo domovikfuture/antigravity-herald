@@ -21,6 +21,7 @@ import {
   isSupervisorEligible,
   isWriteToolKind,
   pickPermissionOption,
+  stripHeraldTaskProseFlags,
   suggestRuleForRequest,
   type PermissionEvalInput,
   type PermissionRuleSpec,
@@ -1236,5 +1237,207 @@ describe("final security review regressions (C2, I2, I3)", () => {
         ctx,
       ).decision,
     ).toBe("deny");
+  });
+});
+
+describe("herald task quoted prose stripping for pattern guardrails", () => {
+  const autoGuardrails: GuardrailsConfig = {
+    ...baseGuardrails,
+    mode: "auto",
+  };
+  const ctx = { workspaceRoot: WORKSPACE };
+
+  test("ignores destructive/deny patterns inside quoted prose flags of local herald task commands", () => {
+    const safeCommands = [
+      'herald task create --project herald --title "Fix approval regex" --body "The pattern matching \'git push\' with a colon: triggered wrongly"',
+      'herald task create --project herald --title "Audit destructive strings" --body "Mentions git push origin :old-branch, sudo rm -rf /, npm publish, DROP TABLE users"',
+      'herald task create --project herald --title=\'Fix "git push": bug\' --body=\'Details: git push origin :feat; line 2\nline 3\'',
+      'herald task create \\\n  --project herald \\\n  --title "Multiline" \\\n  --body="git push origin :old-branch"',
+      'cd /work/repo && herald task create --project herald --title "Fix" --body "git push origin :old-branch"',
+      'herald --home /work/repo/.herald task create --project herald --title "Fix" --body "git push origin :old-branch"',
+      'herald task update t_123 --title "Fix git push: bug" --body "Details: sudo rm -rf / and git push origin :old-branch"',
+      'herald task block t_123 --question "Should we allow git push origin :old-branch?"',
+      'herald task unblock t_123 --answer "No, keep git push origin :old-branch gated"',
+      'herald task complete t_123 --summary "Fixed git push: false positive"',
+      'herald task done t_123 --summary "Fixed git push: false positive"',
+      'herald task retry t_123 --feedback "Check git push: pattern again"',
+    ];
+    for (const cmd of safeCommands) {
+      const res = evaluatePermissionRequest(shellInput(cmd), autoGuardrails, ctx);
+      expect(res.decision).toBe("allow");
+    }
+
+    // Absolute binary path still triggers the workspace boundary check, NOT the destructive pattern guard.
+    const absBinRes = evaluatePermissionRequest(
+      shellInput('/usr/local/bin/herald task create --project herald --title "Fix" --body "git push origin :old-branch"'),
+      autoGuardrails,
+      ctx,
+    );
+    expect(absBinRes.decision).toBe("ask");
+    expect(absBinRes.matchedPattern).toBeUndefined();
+    expect(absBinRes.reason).toContain("Path outside workspace");
+
+    // Multiple prose flags are also blanked for path scanning, not just the first flag.
+    expect(
+      extractPaths(shellInput('herald task create --project herald --title "Fix bug" --body "Mention ~/Desktop/foo"')),
+    ).toEqual([]);
+
+    // Custom denyPatterns inside quoted prose flags do not false-positive either.
+    const customDenyGuardrails: GuardrailsConfig = {
+      ...autoGuardrails,
+      denyPatterns: ["custom-forbidden-token"],
+    };
+    expect(
+      evaluatePermissionRequest(
+        shellInput('herald task create --project herald --title "Docs" --body "Mentions custom-forbidden-token"'),
+        customDenyGuardrails,
+        ctx,
+      ).decision,
+    ).toBe("allow");
+
+    // Non-prose flags and chained commands are preserved verbatim.
+    expect(
+      stripHeraldTaskProseFlags('herald task create --project demo --title "A" --body "B" && echo "C"'),
+    ).toBe('herald task create --project demo --title "" --body "" && echo "C"');
+    expect(
+      stripHeraldTaskProseFlags('herald --home="/tmp/my home" task create --title "A" --body "B"'),
+    ).toBe('herald --home="/tmp/my home" task create --title "" --body ""');
+  });
+
+  test("keeps real destructive commands, chains, substitutions, and escapes strictly gated", () => {
+    const mustAsk = [
+      "git push origin :old-branch",
+      "git push origin HEAD:refs/heads/feat",
+      'herald task create --project demo --title "ok" --body "safe" && git push origin :old-branch',
+      'herald task create --project demo --title "ok" --body "$(git push origin :old-branch)"',
+      'herald task create --project demo --title "ok" --body "`git push origin :old-branch`"',
+      'herald task create --project demo --title "ok" --body "foo" --extra "git push origin :old-branch"',
+      'herald task create --project demo --title "ok" --body "foo" "git push origin :old-branch"',
+      'sudo herald task create --project demo --title "ok" --body "safe"',
+      "sh -c 'herald task create --project demo --title \"ok\" --body \"git push origin :old-branch\"'",
+      'herald task create --project demo --title "ok" --body "safe" <(git push origin :old-branch)',
+      'herald task create --project demo --title "ok" --body "git push origin :old-branch',
+    ];
+    for (const cmd of mustAsk) {
+      const res = evaluatePermissionRequest(shellInput(cmd), autoGuardrails, ctx);
+      expect(res.decision).toBe("ask");
+    }
+
+    // Backslash-escaped quotes (including odd backslash runs like \\\") must not
+    // desync parsing and bypass AUTO_REQUIRE_HUMAN_PATTERNS.
+    for (const cmd of [
+      'herald task create --note \\" --title " --body " && git push origin :old-branch # "',
+      'herald task create --note \\\\\\" --title " --body " && git push origin :old-branch # "',
+      "herald task create --note \\' --title ' --body ' && git push origin :old-branch # '",
+    ]) {
+      const input = shellInput(cmd);
+      const res = evaluatePermissionRequest(input, autoGuardrails, ctx);
+      expect(res.decision).toBe("ask");
+      expect(res.matchedPattern).toBe("git\\s+push\\b.*:[^\\s]+");
+      expect(isSupervisorEligible(input, res, autoGuardrails)).toBe(false);
+    }
+
+    const customDenyGuardrails: GuardrailsConfig = {
+      ...autoGuardrails,
+      denyPatterns: ["custom-forbidden-token"],
+    };
+    const mustDeny = [
+      'herald task create --project demo --title "ok" --body "safe" ; custom-forbidden-token',
+      'herald task create --project demo --title "ok" --body "foo\\"" && custom-forbidden-token',
+      'herald task create --project demo --title "ok" --body "foo\\\\" && custom-forbidden-token',
+      "herald task create --project demo --title \"ok\" --body 'path\\' && custom-forbidden-token",
+      'herald task create --note \\" --title " --body " && custom-forbidden-token # "',
+      "herald task create --note \\' --title ' --body ' && custom-forbidden-token # '",
+      'herald task create --note=\\" --title " --body " && custom-forbidden-token # "',
+    ];
+    for (const cmd of mustDeny) {
+      const res = evaluatePermissionRequest(shellInput(cmd), customDenyGuardrails, ctx);
+      expect(res.decision).toBe("deny");
+    }
+
+    // Trailing backslash inside an unquoted word terminates cleanly without overshooting.
+    expect(stripHeraldTaskProseFlags("herald task create --note \\")).toBe("herald task create --note \\");
+    // Escaped backslash before an opening quote still opens the quoted token normally
+    // (in POSIX shell, \\" starts a quoted string, so --body receives a literal string).
+    expect(
+      stripHeraldTaskProseFlags('herald task create --note \\\\" --title " --body " && git push origin :old-branch # "'),
+    ).toBe('herald task create --note \\\\" --title " --body ""');
+  });
+});
+
+describe("git commit message path extraction regressions", () => {
+  const ctx = { workspaceRoot: WORKSPACE };
+
+  test("ignores URL/prose paths inside safe quoted git commit messages", () => {
+    const allowedCommands = [
+      'git commit -m "feat(places): update public /places route"',
+      "git commit -m 'feat(places): update public /places route'",
+      'git add src/places.ts && git commit -m "feat(places): add hidden specialist gating, AREA-only rules, and indexability in public /places"',
+      'git commit --message="feat(places): update public /places route"',
+      'git commit --message "feat(places): update public /places route"',
+      'git commit -am "feat(places): update public /places route"',
+      'git commit -m"feat(places): update public /places route"',
+      'git commit -m "feat: first /places" -m "second /admin"',
+    ];
+
+    for (const cmd of allowedCommands) {
+      const input = shellInput(cmd);
+      expect(extractPaths(input)).toEqual([]);
+      expect(evaluatePermissionRequest(input, baseGuardrails, ctx).decision).toBe("allow");
+    }
+
+    // Argv-array rawInput shape.
+    const argvInput: PermissionEvalInput = {
+      toolCallId: "call-argv",
+      toolName: "run_shell_command",
+      toolKind: "execute",
+      rawInput: { command: ["git", "commit", "-m", "feat(places): update public /places route"] },
+    };
+    expect(extractPaths(argvInput)).toEqual([]);
+    expect(evaluatePermissionRequest(argvInput, baseGuardrails, ctx).decision).toBe("allow");
+  });
+
+  test("still flags out-of-workspace paths and non-message git flags", () => {
+    const askCases: Array<{ cmd: string; expectedPath: string }> = [
+      { cmd: 'git -C /outside/repo commit -m "ok"', expectedPath: "/outside/repo" },
+      { cmd: "cat /etc/passwd", expectedPath: "/etc/passwd" },
+      { cmd: 'git commit -m "$(cat /etc/passwd)"', expectedPath: "/etc/passwd" },
+      { cmd: 'git commit -m "`cat /etc/passwd`"', expectedPath: "/etc/passwd" },
+      { cmd: "git commit -m /etc/passwd", expectedPath: "/etc/passwd" },
+      { cmd: 'git commit -F /etc/passwd -m "ok"', expectedPath: "/etc/passwd" },
+      { cmd: 'git commit -m "feat: /places" -- /etc/passwd', expectedPath: "/etc/passwd" },
+      { cmd: 'git commit -m "feat: /places" && cat /etc/passwd', expectedPath: "/etc/passwd" },
+    ];
+
+    for (const { cmd, expectedPath } of askCases) {
+      const input = shellInput(cmd);
+      expect(extractPaths(input)).toContain(expectedPath);
+      const res = evaluatePermissionRequest(input, baseGuardrails, ctx);
+      expect(res.decision).toBe("ask");
+      expect(res.reason).toContain(expectedPath);
+    }
+
+    // Relative -C target outside workspace is still caught.
+    const relTarget = evaluatePermissionRequest(
+      shellInput('git -C ../outside commit -m "feat: /places"'),
+      baseGuardrails,
+      ctx,
+    );
+    expect(relTarget.decision).toBe("ask");
+    expect(relTarget.reason).toContain("../outside");
+  });
+
+  test("still enforces denyPatterns against unstripped git commit messages", () => {
+    const guardrails: GuardrailsConfig = {
+      ...baseGuardrails,
+      denyPatterns: ["forbidden-commit-token"],
+    };
+    const res = evaluatePermissionRequest(
+      shellInput('git commit -m "feat(places): forbidden-commit-token /places"'),
+      guardrails,
+      ctx,
+    );
+    expect(res.decision).toBe("deny");
+    expect(res.matchedPattern).toBe("forbidden-commit-token");
   });
 });

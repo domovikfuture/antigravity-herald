@@ -14,9 +14,10 @@ import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import * as path from "node:path";
 import { Bot, GrammyError, InlineKeyboard, InputFile } from "grammy";
 import type { Context } from "grammy";
-import type { Message, Update } from "grammy/types";
+import type { InlineKeyboardMarkup, Message, Update } from "grammy/types";
 import type { Database } from "bun:sqlite";
-import { defaultHomeDir, type TelegramVerbosity } from "../config";
+import { defaultHomeDir, type TelegramLanguage, type TelegramVerbosity } from "../config";
+import { formatTemplate, getTelegramStrings, type TelegramStrings } from "./telegram-i18n";
 import { getHubState, setHubState } from "../db";
 import { redactSecrets } from "../redact";
 import {
@@ -55,7 +56,6 @@ const DEFAULT_RETRY_AFTER_S = 1;
 const LONG_MESSAGE_CHAR_LIMIT = 4000;
 /** Caption length for documents sent in longMessages "document" mode. */
 const DOCUMENT_CAPTION_CHARS = 200;
-const NON_TEXT_HINT = "Only text messages, voice/audio notes, photos and documents are supported.";
 
 /** "yyyymmdd-hhmmss" (UTC) from unix seconds — prefix of every saved file name. */
 function utcTimestamp(unixSeconds: number): string {
@@ -107,6 +107,97 @@ function escapeChunks(text: string): string[] {
 /** Strips HTML tags for the plain-text retry after a 400 parse error. */
 function stripTags(text: string): string {
   return text.replace(/<[^>]*>/g, "");
+}
+
+const HTML_TAG_RE = /<(\/?)([A-Za-z][A-Za-z0-9]*)(?:\s[^>]*)?>/y;
+const HTML_ENTITY_RE = /&(?:#\d+|#x[0-9a-fA-F]+|[A-Za-z][A-Za-z0-9]*);/y;
+
+/**
+ * Truncates an HTML string to at most `maxLen` UTF-16 code units without
+ * cutting mid-tag, mid-entity, or mid-surrogate pair, closing any open tags.
+ */
+export function truncateHtml(html: string, maxLen: number): string {
+  if (html.length <= maxLen) return html;
+  if (maxLen <= 0) return "";
+  const ellipsis = "…";
+  const closeSuffix = (stack: readonly string[]): string => {
+    let s = "";
+    for (let j = stack.length - 1; j >= 0; j--) s += `</${stack[j]}>`;
+    return s;
+  };
+  let out = "";
+  const openTags: string[] = [];
+  let i = 0;
+  let truncated = false;
+  while (i < html.length) {
+    const ch0 = html[i]!;
+    if (ch0 === "<") {
+      HTML_TAG_RE.lastIndex = i;
+      const tagMatch = HTML_TAG_RE.exec(html);
+      if (tagMatch !== null) {
+        const token = tagMatch[0]!;
+        const isClosing = tagMatch[1] === "/";
+        const tagName = tagMatch[2]!.toLowerCase();
+        if (isClosing) {
+          const idx = openTags.lastIndexOf(tagName);
+          if (idx !== -1) {
+            const nextStack = openTags.slice(0, idx);
+            if (out.length + token.length + ellipsis.length + closeSuffix(nextStack).length > maxLen) {
+              truncated = true;
+              break;
+            }
+            out += token;
+            openTags.length = idx;
+          } else if (out.length + token.length + ellipsis.length + closeSuffix(openTags).length <= maxLen) {
+            out += token;
+          } else {
+            truncated = true;
+            break;
+          }
+        } else if (token.endsWith("/>")) {
+          if (out.length + token.length + ellipsis.length + closeSuffix(openTags).length > maxLen) {
+            truncated = true;
+            break;
+          }
+          out += token;
+        } else {
+          const nextStack = [...openTags, tagName];
+          if (out.length + token.length + ellipsis.length + closeSuffix(nextStack).length > maxLen) {
+            truncated = true;
+            break;
+          }
+          out += token;
+          openTags.push(tagName);
+        }
+        i += token.length;
+        continue;
+      }
+    }
+    if (ch0 === "&") {
+      HTML_ENTITY_RE.lastIndex = i;
+      const entityMatch = HTML_ENTITY_RE.exec(html);
+      if (entityMatch !== null) {
+        const token = entityMatch[0]!;
+        if (out.length + token.length + ellipsis.length + closeSuffix(openTags).length > maxLen) {
+          truncated = true;
+          break;
+        }
+        out += token;
+        i += token.length;
+        continue;
+      }
+    }
+    const cp = html.codePointAt(i)!;
+    const unit = cp > 0xffff ? html.slice(i, i + 2) : ch0;
+    if (out.length + unit.length + ellipsis.length + closeSuffix(openTags).length > maxLen) {
+      truncated = true;
+      break;
+    }
+    out += unit;
+    i += unit.length;
+  }
+  if (!truncated) return out;
+  return `${out}${ellipsis}${closeSuffix(openTags)}`;
 }
 
 // ---------------------------------------------------------------------------
@@ -220,14 +311,112 @@ function compactSummary(text: string, maxChars: number = COMPACT_SUMMARY_CHARS):
   return { text: `${cut.trimEnd()}…`, truncated: true };
 }
 
+const APPROVAL_COMMAND_KEYS = new Set(["command", "CommandLine", "cmd", "script"]);
+
+/**
+ * Strips redundant repetitions of `safeTitle` from an approval preview built
+ * by `formatPermissionPreview()` (its bare header line and any command JSON
+ * field whose value merely repeats `safeTitle`). Returns `""` when the preview
+ * adds no distinct information beyond the title.
+ */
+export function dedupeApprovalPreview(safeTitle: string, safePreview: string): string {
+  const trimmedTitle = safeTitle.trim();
+  const trimmedPreview = safePreview.trim();
+  if (trimmedPreview.length === 0 || trimmedPreview === trimmedTitle) {
+    return "";
+  }
+
+  let rest = safePreview;
+  if (safeTitle.length > 0 && rest.startsWith(`${safeTitle}\n`)) {
+    rest = rest.slice(safeTitle.length + 1).trimStart();
+  } else if (trimmedTitle.length > 0 && rest.startsWith(`${trimmedTitle}\n`)) {
+    rest = rest.slice(trimmedTitle.length + 1).trimStart();
+  } else {
+    return safePreview;
+  }
+
+  const trimmedRest = rest.trim();
+  if (trimmedRest.length === 0) return "";
+
+  const normalizedTitle = trimmedTitle.replace(/^Running:\s+/i, "");
+  const matchesTitle = (value: string): boolean => {
+    const trimmed = value.trim();
+    return trimmed === trimmedTitle || trimmed === normalizedTitle;
+  };
+
+  // Separate an optional trailing `paths: ...` line added by formatPermissionPreview.
+  let body = trimmedRest;
+  let pathsLine = "";
+  const pathsIdx = body.lastIndexOf("\npaths: ");
+  if (pathsIdx >= 0) {
+    pathsLine = body.slice(pathsIdx + 1).trim();
+    body = body.slice(0, pathsIdx).trim();
+  } else if (body.startsWith("paths: ")) {
+    return body;
+  }
+
+  if (body === "(no input)") {
+    return pathsLine;
+  }
+
+  // Parse a JSON rawInput object and drop command keys that merely repeat the title.
+  if (body.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(body) as unknown;
+      if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+        const record = parsed as Record<string, unknown>;
+        const remaining: Record<string, unknown> = {};
+        let dropped = false;
+        for (const [key, value] of Object.entries(record)) {
+          if (APPROVAL_COMMAND_KEYS.has(key) && typeof value === "string" && matchesTitle(value)) {
+            dropped = true;
+            continue;
+          }
+          remaining[key] = value;
+        }
+        if (dropped) {
+          const parts: string[] = [];
+          if (Object.keys(remaining).length > 0) {
+            parts.push(JSON.stringify(remaining, null, 2));
+          }
+          if (pathsLine.length > 0) {
+            parts.push(pathsLine);
+          }
+          return parts.join("\n");
+        }
+      }
+    } catch {
+      // Handle a single-key command JSON truncated by formatPermissionPreview.
+      const truncatedMatch = /^\{\s*"(?:command|CommandLine|cmd|script)"\s*:\s*"((?:\\.|[^"\\])*?)… \[truncated\]$/.exec(
+        body,
+      );
+      if (truncatedMatch !== null) {
+        const escapedFragment = truncatedMatch[1]!;
+        const titleJsonInner = JSON.stringify(trimmedTitle).slice(1, -1);
+        const normJsonInner = JSON.stringify(normalizedTitle).slice(1, -1);
+        if (
+          escapedFragment.length >= 10 &&
+          (titleJsonInner.startsWith(escapedFragment) || normJsonInner.startsWith(escapedFragment))
+        ) {
+          return pathsLine;
+        }
+      }
+    }
+  }
+
+  return trimmedRest;
+}
+
 /** Formats an already-redacted approval preview according to `verbosity`. */
-function formatApprovalPreview(safePreview: string, verbosity: TelegramVerbosity): string {
+function formatApprovalPreview(
+  safePreview: string,
+  verbosity: TelegramVerbosity,
+  t: TelegramStrings,
+): string {
   if (verbosity === "verbose") {
     const escapedPreview = escapeHtml(truncate(safePreview, APPROVAL_PREVIEW_CHARS));
-    // Keep the whole prompt under one chunk so no split can cut an entity/tag.
-    return escapedPreview.length > APPROVAL_PREVIEW_CHARS
-      ? `${escapedPreview.slice(0, APPROVAL_PREVIEW_CHARS - 1)}…`
-      : escapedPreview;
+    // Keep the whole prompt under one chunk without cutting an entity/tag.
+    return truncateHtml(escapedPreview, APPROVAL_PREVIEW_CHARS);
   }
   if (safePreview.length <= COMPACT_APPROVAL_PREVIEW_CHARS) {
     return escapeHtml(safePreview);
@@ -235,7 +424,7 @@ function formatApprovalPreview(safePreview: string, verbosity: TelegramVerbosity
   const slice = safePreview.slice(0, COMPACT_APPROVAL_PREVIEW_CHARS);
   const lastBreak = Math.max(slice.lastIndexOf("\n"), slice.lastIndexOf(" "));
   const cut = lastBreak >= Math.floor(COMPACT_APPROVAL_PREVIEW_CHARS * 0.75) ? slice.slice(0, lastBreak) : slice;
-  return escapeHtml(`${cut.trimEnd()}… (truncated)`);
+  return escapeHtml(`${cut.trimEnd()}… ${t.truncated}`);
 }
 
 /** Renders a concise 1–3 line card without putting a raw `t_…` id at the start of the headline. */
@@ -247,6 +436,7 @@ function formatCompactCard(opts: {
   title?: string | null;
   headlineSuffix?: string | null;
   body: string;
+  detailsLabel: string;
 }): string {
   const slug = opts.projectSlug?.trim() || null;
   const title = opts.title?.trim() || null;
@@ -270,7 +460,7 @@ function formatCompactCard(opts: {
     lines.push(summary.text);
   }
   if (summary.truncated) {
-    lines.push(`Details: herald task show ${opts.taskId}`);
+    lines.push(`${opts.detailsLabel}: herald task show ${opts.taskId}`);
   }
   return lines.join("\n");
 }
@@ -351,8 +541,10 @@ export function formatTelegramNotice(
   safeText: string,
   verbosity: TelegramVerbosity,
   lookupTask?: (taskId: string) => TaskRecord | null,
+  language: TelegramLanguage = "en",
 ): string | null {
   if (verbosity === "verbose") return safeText;
+  const t = getTelegramStrings(language);
   const trimmed = safeText.trimStart();
 
   // Background notices suppressed in both "normal" and "quiet".
@@ -384,12 +576,13 @@ export function formatTelegramNotice(
     const body = summaryBody.length > 0 ? summaryBody : rawBody;
     return formatCompactCard({
       emoji: "✅",
-      status: "Done",
+      status: t.statusDone,
       taskId,
       projectSlug,
       title: cleanedTitle || dbTask?.title || null,
       headlineSuffix: prUrl,
       body,
+      detailsLabel: t.details,
     });
   }
 
@@ -402,11 +595,12 @@ export function formatTelegramNotice(
     const dbTask = lookupTask?.(taskId) ?? null;
     return formatCompactCard({
       emoji: "❌",
-      status: "Failed",
+      status: t.statusFailed,
       taskId,
       projectSlug: failedMatch[2]?.trim() || dbTask?.projectSlug || null,
       title: dbTask?.title ?? null,
       body: failedMatch[3] ?? "",
+      detailsLabel: t.details,
     });
   }
   const timedOutMatch = /^(?:❌\s+|✕\s+)?Task\s+(t_[A-Za-z0-9_]+)\s+(timed out[\s\S]*)$/.exec(trimmed);
@@ -415,11 +609,12 @@ export function formatTelegramNotice(
     const dbTask = lookupTask?.(taskId) ?? null;
     return formatCompactCard({
       emoji: "❌",
-      status: "Failed",
+      status: t.statusFailed,
       taskId,
       projectSlug: dbTask?.projectSlug ?? null,
       title: dbTask?.title ?? null,
       body: timedOutMatch[2] ?? "",
+      detailsLabel: t.details,
     });
   }
 
@@ -428,19 +623,33 @@ export function formatTelegramNotice(
   if (blocked !== null) {
     return formatCompactCard({
       emoji: "❓",
-      status: "Blocked",
+      status: t.statusBlocked,
       taskId: blocked.taskId,
       projectSlug: blocked.projectSlug,
       title: blocked.title,
       body: blocked.body,
+      detailsLabel: t.details,
     });
   }
 
   // Wave finished notices: compact in both "normal" and "quiet".
   const waveMatch = /^🏁\s*Wave\s+([\s\S]+)$/.exec(trimmed);
   if (waveMatch !== null) {
-    const summary = compactSummary(waveMatch[1]!, COMPACT_SUMMARY_CHARS);
-    return `🏁 Wave ${summary.text}`;
+    const waveBody = waveMatch[1]!;
+    const structuredWave = /^(\S+)\s+finished:\s+(\d+)\s+done,\s+(\d+)\s+failed,\s+(\d+)\s+cancelled$/.exec(
+      waveBody.replace(/\s+/g, " ").trim(),
+    );
+    if (structuredWave !== null) {
+      const [, waveId, done, failed, cancelled] = structuredWave;
+      return `🏁 ${formatTemplate(t.waveFinished, {
+        waveId: waveId!,
+        done: done!,
+        failed: failed!,
+        cancelled: cancelled!,
+      })}`;
+    }
+    const summary = compactSummary(waveBody, COMPACT_SUMMARY_CHARS);
+    return `🏁 ${t.wave} ${summary.text}`;
   }
 
   // Quiet mode also suppresses non-actionable transient retry/resume notices.
@@ -459,19 +668,22 @@ export function formatTelegramTaskQuestion(
   safeQuestion: string,
   verbosity: TelegramVerbosity,
   lookupTask?: (taskId: string) => TaskRecord | null,
+  language: TelegramLanguage = "en",
 ): string {
+  const t = getTelegramStrings(language);
   if (verbosity === "verbose") {
-    return `❓ Task ${taskId} is blocked\n\n${safeQuestion}`;
+    return `${formatTemplate(t.taskBlockedVerbose, { taskId })}\n\n${safeQuestion}`;
   }
   const parsed = parseBlockedHeader(safeQuestion, lookupTask);
   const dbTask = lookupTask?.(taskId) ?? null;
   return formatCompactCard({
     emoji: "❓",
-    status: "Blocked",
+    status: t.statusBlocked,
     taskId,
     projectSlug: parsed?.projectSlug ?? dbTask?.projectSlug ?? null,
     title: parsed?.title ?? dbTask?.title ?? null,
     body: parsed !== null ? parsed.body : safeQuestion,
+    detailsLabel: t.details,
   });
 }
 
@@ -512,6 +724,8 @@ export interface TelegramChannelDeps {
   longMessages?: "chunk" | "document";
   /** Outbound notification filtering and compact formatting level; default "normal". */
   verbosity?: TelegramVerbosity;
+  /** UI language for notices, approval cards, and button labels; default "en". */
+  language?: TelegramLanguage;
   /** Where inbound files are saved (spec §3.4); default `<home>/inbox`. */
   inboxDir?: string;
   /** Optional local STT transcriber for inbound Telegram voice/audio notes (v0.9.1). */
@@ -563,6 +777,7 @@ export class TelegramChannel {
   private readonly maxInboundBytes: number;
   private readonly longMessages: "chunk" | "document";
   private verbosity: TelegramVerbosity;
+  private language: TelegramLanguage;
   private readonly inboxDir: string;
   private readonly promptMessages = new Map<string, PromptMessageRef>();
 
@@ -588,6 +803,7 @@ export class TelegramChannel {
     this.maxInboundBytes = deps.maxInboundBytes ?? DEFAULT_MAX_INBOUND_BYTES;
     this.longMessages = deps.longMessages ?? "chunk";
     this.verbosity = deps.verbosity ?? "normal";
+    this.language = deps.language ?? "en";
     this.inboxDir = deps.inboxDir ?? path.join(defaultHomeDir(), "inbox");
     // Middleware errors must never stop polling, even before start().
     this.bot.catch((err) => this.log(`telegram middleware error: ${describeError(err.error)}`));
@@ -614,6 +830,15 @@ export class TelegramChannel {
     this.verbosity = verbosity;
   }
 
+  /** Updates the live Telegram UI language (e.g. after `herald reload`). */
+  updateLanguage(language: TelegramLanguage): void {
+    this.language = language;
+  }
+
+  private get i18n(): TelegramStrings {
+    return getTelegramStrings(this.language);
+  }
+
   private safeGetTask(taskId: string): TaskRecord | null {
     try {
       return getTask(this.db, taskId);
@@ -625,7 +850,7 @@ export class TelegramChannel {
   /** Redacts, filters, and compacts an outbound notice for Telegram; returns null when suppressed. */
   private formatOutboundNotice(text: string): string | null {
     const safe = redactSecrets(text, this.secrets);
-    return formatTelegramNotice(safe, this.verbosity, (id) => this.safeGetTask(id));
+    return formatTelegramNotice(safe, this.verbosity, (id) => this.safeGetTask(id), this.language);
   }
 
   // ------------------------------------------------------------- lifecycle
@@ -794,10 +1019,18 @@ export class TelegramChannel {
     }
   }
 
-  private async apiEditMessageText(chatId: number, messageId: number, html: string): Promise<boolean> {
+  private async apiEditMessageText(
+    chatId: number,
+    messageId: number,
+    html: string,
+    extra?: { replyMarkup?: InlineKeyboardMarkup },
+  ): Promise<boolean> {
     try {
       await this.callWithRetry(() =>
-        this.bot.api.editMessageText(chatId, messageId, html, { parse_mode: "HTML" }),
+        this.bot.api.editMessageText(chatId, messageId, html, {
+          parse_mode: "HTML",
+          ...(extra?.replyMarkup !== undefined ? { reply_markup: extra.replyMarkup } : {}),
+        }),
       );
       return true;
     } catch (err) {
@@ -806,7 +1039,14 @@ export class TelegramChannel {
         // (no plain-text retry, no log).
         if (err.description.includes("message is not modified")) return true;
         try {
-          await this.callWithRetry(() => this.bot.api.editMessageText(chatId, messageId, stripTags(html)));
+          await this.callWithRetry(() =>
+            this.bot.api.editMessageText(
+              chatId,
+              messageId,
+              stripTags(html),
+              extra?.replyMarkup !== undefined ? { reply_markup: extra.replyMarkup } : undefined,
+            ),
+          );
           return true;
         } catch (retryErr) {
           this.log(`telegram editMessageText failed: ${describeError(retryErr)}`);
@@ -832,7 +1072,7 @@ export class TelegramChannel {
       const base = path.basename(filePath);
       const check = checkDeliverableFile(filePath, this.maxAttachmentBytes);
       if (!check.ok) {
-        notices.push(`⚠️ attachment not sent: ${base} (${check.reason})`);
+        notices.push(formatTemplate(this.i18n.attachmentNotSent, { name: base, reason: check.reason }));
         continue;
       }
       try {
@@ -844,7 +1084,7 @@ export class TelegramChannel {
           await this.callWithRetry(() => this.bot.api.sendDocument(chatId, file));
         }
       } catch (err) {
-        notices.push(`⚠️ attachment not sent: ${base} (${describeError(err)})`);
+        notices.push(formatTemplate(this.i18n.attachmentNotSent, { name: base, reason: describeError(err) }));
       }
     }
     if (notices.length > 0) await this.deliverChunkedText(notices.join("\n"));
@@ -923,35 +1163,40 @@ export class TelegramChannel {
       this.logNoChatIdOnce();
       return false;
     }
+    const t = this.i18n;
     const id = approval.approvalId;
     const safeTitle = redactSecrets(approval.title, this.secrets);
     const safePreview = redactSecrets(approval.preview, this.secrets);
-    const scopeLine = approval.taskId === null ? "Scope: hub turn" : `Scope: task ${escapeHtml(approval.taskId)}`;
-    const preview = formatApprovalPreview(safePreview, this.verbosity);
+    const distinctPreview = dedupeApprovalPreview(safeTitle, safePreview);
+    const scopeLine = approval.taskId === null
+      ? `${t.approvalScope}: ${t.approvalScopeHubTurn}`
+      : `${t.approvalScope}: ${formatTemplate(t.approvalScopeTask, { taskId: escapeHtml(approval.taskId) })}`;
     const lines = [
-      "🔐 Approval required",
+      t.approvalRequired,
       scopeLine,
-      `Tool: ${escapeHtml(safeTitle)}`,
+      `${t.approvalTool}: ${escapeHtml(safeTitle)}`,
     ];
     if (approval.reason) {
-      lines.push(`Reason: ${escapeHtml(redactSecrets(approval.reason, this.secrets))}`);
+      lines.push(`${t.approvalReason}: ${escapeHtml(redactSecrets(approval.reason, this.secrets))}`);
     }
     if (approval.suggestedRule) {
-      lines.push(`Rule: ${escapeHtml(redactSecrets(formatPermissionRuleLabel(approval.suggestedRule), this.secrets))}`);
+      lines.push(`${t.approvalRule}: ${escapeHtml(redactSecrets(formatPermissionRuleLabel(approval.suggestedRule), this.secrets))}`);
     }
-    lines.push(`<pre><code>${preview}</code></pre>`);
-    lines.push(`ID: ${escapeHtml(id)} · Terminal: /approve ${escapeHtml(id)} | /deny ${escapeHtml(id)}`);
+    if (distinctPreview.length > 0) {
+      lines.push(`<pre><code>${formatApprovalPreview(distinctPreview, this.verbosity, t)}</code></pre>`);
+    }
+    lines.push(`ID: ${escapeHtml(id)} · ${t.approvalTerminal}: /approve ${escapeHtml(id)} | /deny ${escapeHtml(id)}`);
     const text = lines.join("\n");
     const keyboard = approval.suggestedRule
       ? new InlineKeyboard()
-          .text("✅ Once", `approve_once:${id}`)
-          .text("🔁 Session", `approve_session:${id}`)
+          .text(t.btnOnce, `approve_once:${id}`)
+          .text(t.btnSession, `approve_session:${id}`)
           .row()
-          .text("💾 Always", `approve_always:${id}`)
-          .text("❌ Deny", `deny:${id}`)
+          .text(t.btnAlways, `approve_always:${id}`)
+          .text(t.btnDeny, `deny:${id}`)
       : new InlineKeyboard()
-          .text("✅ Approve once", `approve:${id}`)
-          .text("❌ Deny", `deny:${id}`);
+          .text(t.btnApproveOnce, `approve:${id}`)
+          .text(t.btnDeny, `deny:${id}`);
     const chunks = splitMessage(text);
     let lastMessageId: number | null = null;
     for (let i = 0; i < chunks.length; i++) {
@@ -978,6 +1223,7 @@ export class TelegramChannel {
       safeQuestion,
       this.verbosity,
       (id) => this.safeGetTask(id),
+      this.language,
     );
     const safe = redactSecrets(formatted, this.secrets);
     let lastMessageId: number | null = null;
@@ -991,7 +1237,7 @@ export class TelegramChannel {
     return true;
   }
 
-  /** Appends a status line to a stored prompt message, optionally dropping the keyboard. */
+  /** Appends a status line to a stored prompt message and explicitly clears the inline keyboard. */
   private async editPromptMessage(
     approvalId: string,
     appendText: string,
@@ -1001,9 +1247,13 @@ export class TelegramChannel {
     if (stored === undefined) return;
     if (options?.skipIfResolved && stored.resolved) return;
     stored.resolved = true;
-    const newText = stored.text + escapeHtml(appendText);
-    // Omitting reply_markup removes the inline keyboard.
-    const edited = await this.apiEditMessageText(stored.chatId, stored.messageId, newText);
+    const suffix = escapeHtml(appendText);
+    const maxBase = Math.max(0, TELEGRAM_HARD_LIMIT - 1 - suffix.length);
+    const newText = truncateHtml(stored.text, maxBase) + suffix;
+    // Explicitly pass an empty inline_keyboard so Telegram removes the buttons.
+    const edited = await this.apiEditMessageText(stored.chatId, stored.messageId, newText, {
+      replyMarkup: { inline_keyboard: [] },
+    });
     if (edited) stored.text = newText;
   }
 
@@ -1040,7 +1290,7 @@ export class TelegramChannel {
 
       // 4. Non-text messages.
       if (text === undefined || text.length === 0) {
-        await ctx.reply(redactSecrets(NON_TEXT_HINT, this.secrets));
+        await ctx.reply(redactSecrets(this.i18n.nonTextHint, this.secrets));
         return;
       }
 
@@ -1075,17 +1325,18 @@ export class TelegramChannel {
       if (taskId !== null) {
         const task = getTask(this.db, taskId);
         if (task !== null && task.status === "blocked") {
+          const t = this.i18n;
           unblockTask(this.db, taskId, text, "telegram", this.now());
           this.deps.wakeDispatcher?.();
-          await ctx.reply(redactSecrets(`✅ Task ${taskId} unblocked`, this.secrets));
+          await ctx.reply(redactSecrets(formatTemplate(t.taskUnblocked, { taskId }), this.secrets));
           void this.enqueue(async () => {
-            const html = escapeHtml(`${reply.text ?? "❓ Task question"}\n\n✅ Answered from Telegram`);
+            const html = escapeHtml(`${reply.text ?? t.taskQuestionFallback}\n\n${t.answeredFromTelegram}`);
             await this.apiEditMessageText(chatId, reply.message_id, html);
           });
           return;
         }
         const status = task?.status ?? "unknown";
-        await ctx.reply(redactSecrets(`Task ${taskId} is ${status}; the reply was ignored.`, this.secrets));
+        await ctx.reply(redactSecrets(formatTemplate(this.i18n.replyIgnored, { taskId, status }), this.secrets));
         return;
       }
     }
@@ -1101,16 +1352,11 @@ export class TelegramChannel {
     const fileId = voice?.file_id ?? audio?.file_id;
     const rawName = audio?.file_name ?? (voice ? `voice_${fileId}.ogg` : `audio_${fileId}.mp3`);
     if (!fileId) {
-      await ctx.reply(redactSecrets(NON_TEXT_HINT, this.secrets));
+      await ctx.reply(redactSecrets(this.i18n.nonTextHint, this.secrets));
       return;
     }
     if (!this.deps.transcribeVoice) {
-      await ctx.reply(
-        redactSecrets(
-          "⚠️ Voice transcription unavailable: install `mlx-whisper` or `whisper-cpp`, or configure `voice.command`.",
-          this.secrets,
-        ),
-      );
+      await ctx.reply(redactSecrets(this.i18n.voiceUnavailable, this.secrets));
       return;
     }
     const declaredSize = voice?.file_size ?? audio?.file_size;
@@ -1139,7 +1385,9 @@ export class TelegramChannel {
       const result = await this.deps.transcribeVoice(tempFile);
       if (!result.ok) {
         const hint = result.hint ? `\n${result.hint}` : "";
-        await ctx.reply(redactSecrets(`⚠️ Voice transcription failed: ${result.error}${hint}`, this.secrets));
+        await ctx.reply(
+          redactSecrets(`${formatTemplate(this.i18n.voiceFailed, { error: result.error })}${hint}`, this.secrets),
+        );
         return;
       }
       const transcript = result.text.trim();
@@ -1147,7 +1395,9 @@ export class TelegramChannel {
       await this.routeIncomingText(ctx, message, transcript);
     } catch (err) {
       this.log(redactSecrets(`telegram voice handler error: ${describeError(err)}`, this.secrets));
-      await ctx.reply(redactSecrets(`⚠️ Voice transcription failed: ${describeError(err)}`, this.secrets));
+      await ctx.reply(
+        redactSecrets(formatTemplate(this.i18n.voiceFailed, { error: describeError(err) }), this.secrets),
+      );
     } finally {
       if (tempFile) {
         try {
@@ -1162,7 +1412,7 @@ export class TelegramChannel {
   /** The ⚠️ line for an inbound file that is too large to download (spec §3.4). */
   private tooLargeLine(name: string, size: number): string {
     const limit = formatBytes(this.maxInboundBytes);
-    return `⚠️ ${name} is too large (${formatBytes(size)} > ${limit}); the limit is ${limit}`;
+    return formatTemplate(this.i18n.fileTooLarge, { name, size: formatBytes(size), limit });
   }
 
   /**
@@ -1180,7 +1430,7 @@ export class TelegramChannel {
     const fileId = photo?.file_id ?? document?.file_id;
     try {
       if (fileId === undefined) {
-        await ctx.reply(redactSecrets(NON_TEXT_HINT, this.secrets));
+        await ctx.reply(redactSecrets(this.i18n.nonTextHint, this.secrets));
         return;
       }
       const isPhoto = photo !== undefined;
@@ -1235,7 +1485,9 @@ export class TelegramChannel {
       const base =
         document?.file_name ?? (photo !== undefined ? `photo_${photo.file_id}` : "file");
       try {
-        await ctx.reply(redactSecrets(`⚠️ attachment not saved: ${base} (${describeError(err)})`, this.secrets));
+        await ctx.reply(
+          redactSecrets(formatTemplate(this.i18n.attachmentNotSaved, { name: base, reason: describeError(err) }), this.secrets),
+        );
       } catch (replyErr) {
         this.log(redactSecrets(`telegram media error reply failed: ${describeError(replyErr)}`, this.secrets));
       }
@@ -1255,9 +1507,10 @@ export class TelegramChannel {
       const query = ctx.callbackQuery;
       if (query === undefined || !this.isAllowed(query.from.id)) return; // silent drop for strangers
       const data = query.data ?? "";
+      const t = this.i18n;
       const match = /^(approve_once|approve_session|approve_always|approve|deny):([A-Za-z0-9_]+)$/.exec(data);
       if (match === null) {
-        await ctx.answerCallbackQuery({ text: "Unknown action" });
+        await ctx.answerCallbackQuery({ text: t.toastUnknownAction });
         return;
       }
       const action = match[1]!;
@@ -1276,20 +1529,20 @@ export class TelegramChannel {
         const stored = this.promptMessages.get(approvalId);
         if (stored !== undefined) stored.resolved = true;
         const suffix = !allow
-          ? "\n\n❌ Denied via Telegram"
+          ? `\n\n${t.resolvedDenied}`
           : scope === "session"
-            ? "\n\n🔁 Allowed for session via Telegram"
+            ? `\n\n${t.resolvedSession}`
             : scope === "always"
-              ? "\n\n💾 Always allowed via Telegram"
-              : "\n\n✅ Approved via Telegram";
+              ? `\n\n${t.resolvedAlways}`
+              : `\n\n${t.resolvedApproved}`;
         void this.enqueue(() => this.editPromptMessage(approvalId, suffix));
         const answerText = !allow
-          ? "❌ Denied"
+          ? t.toastDenied
           : scope === "session"
-            ? "🔁 Allowed for session"
+            ? t.toastSession
             : scope === "always"
-              ? "💾 Always allowed"
-              : "✅ Approved";
+              ? t.toastAlways
+              : t.toastApproved;
         await this.callWithRetry(() => ctx.answerCallbackQuery({ text: answerText }));
       } else if (outcome.reason === "already_resolved") {
         // Claim resolution synchronously before awaiting answerCallbackQuery so
@@ -1299,19 +1552,19 @@ export class TelegramChannel {
         if (stored !== undefined) stored.resolved = true;
         if (!alreadyClaimed) {
           void this.enqueue(() =>
-            this.editPromptMessage(approvalId, "\n\n(already resolved)", {
+            this.editPromptMessage(approvalId, `\n\n${t.alreadyResolvedSuffix}`, {
               skipIfResolved: stored === undefined,
             }),
           );
         }
-        await this.callWithRetry(() => ctx.answerCallbackQuery({ text: "Already resolved elsewhere" }));
+        await this.callWithRetry(() => ctx.answerCallbackQuery({ text: t.toastAlreadyResolved }));
       } else {
-        await this.callWithRetry(() => ctx.answerCallbackQuery({ text: "Unknown approval id" }));
+        await this.callWithRetry(() => ctx.answerCallbackQuery({ text: t.toastUnknownApprovalId }));
       }
     } catch (err) {
       this.log(`telegram callback handler error: ${describeError(err)}`);
       try {
-        await this.callWithRetry(() => ctx.answerCallbackQuery({ text: "Error" }));
+        await this.callWithRetry(() => ctx.answerCallbackQuery({ text: this.i18n.toastError }));
       } catch {
         // Best-effort answer only.
       }
@@ -1558,7 +1811,8 @@ export class TelegramChannel {
     event: Extract<HubEvent, { type: "turn_completed" }>,
   ): Promise<void> {
     const final = event.text.length > 0 ? event.text : turn.text;
-    const suffix = event.cancelled ? "\n\n⏹ stopped" : "";
+    const stoppedLabel = this.i18n.stopped;
+    const suffix = event.cancelled ? `\n\n${stoppedLabel}` : "";
     // Trailing entries equal to the final text are dropped: the orchestrator
     // emits the final text as an assistant message right before completion,
     // and turn_completed.files carries the same files. Other entries deliver
@@ -1603,7 +1857,7 @@ export class TelegramChannel {
       for (const extra of chunks.slice(1)) await this.apiSendMessage(chatId, extra);
       return;
     }
-    const text = final.length > 0 ? redactSecrets(final, this.secrets) + suffix : suffix.length > 0 ? "⏹ stopped" : "";
+    const text = final.length > 0 ? redactSecrets(final, this.secrets) + suffix : suffix.length > 0 ? stoppedLabel : "";
     if (text.length > 0) await this.deliverChunkedText(text);
   }
 

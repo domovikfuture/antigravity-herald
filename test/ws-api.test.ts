@@ -17,6 +17,7 @@ import {
   insertTaskEvent,
   listPermissionAudit,
   listTaskEvents,
+  MAX_WORKER_TASK_BODY_CHARS,
   resolveApprovalRecord,
 } from "../src/kanban/state";
 import { startWsServer } from "../src/channels/ws-server";
@@ -390,6 +391,46 @@ describe("v0.5.0 Control Plane APIs & Audit CLI", () => {
       const retried = ((await retryRes.json()) as { task: { status: string; body: string } }).task;
       expect(retried.status).toBe("ready");
       expect(retried.body).toContain("Retry feedback:\nAlso check mobile footer");
+
+      const longDdl = Array.from({ length: 80 }, (_, i) => {
+        const n = String(i).padStart(2, "0");
+        return `CREATE TABLE ws_tbl_${n} (id BIGSERIAL PRIMARY KEY, col_${n} TEXT NOT NULL DEFAULT 'ws_ok_${n}');`;
+      }).join("\n");
+      expect(longDdl.length).toBeGreaterThan(6_000);
+      const completeRes2 = await fetch(`${server.url}/api/tasks/${encodeURIComponent(generalTask.id)}/complete`, {
+        method: "POST",
+        headers: jsonAuth,
+        body: JSON.stringify({ summary: "done" }),
+      });
+      expect(completeRes2.status).toBe(200);
+      const longRetryRes = await fetch(`${server.url}/api/tasks/${encodeURIComponent(generalTask.id)}/retry`, {
+        method: "POST",
+        headers: jsonAuth,
+        body: JSON.stringify({ feedback: longDdl }),
+      });
+      expect(longRetryRes.status).toBe(200);
+      const longRetriedJson = (await longRetryRes.json()) as { task: { body: string }; warning?: string };
+      expect(longRetriedJson.task.body).toContain(`Retry feedback:\n${longDdl}`);
+      expect(longRetriedJson.warning).toBeUndefined();
+      const wsRetriedEv = listTaskEvents(db, generalTask.id).filter((e) => e.kind === "retried").at(-1);
+      expect(wsRetriedEv?.payload.feedback).toBe(longDdl);
+
+      const completeRes3 = await fetch(`${server.url}/api/tasks/${encodeURIComponent(generalTask.id)}/complete`, {
+        method: "POST",
+        headers: jsonAuth,
+        body: JSON.stringify({ summary: "done again" }),
+      });
+      expect(completeRes3.status).toBe(200);
+      const hugeFeedback = "Z".repeat(MAX_WORKER_TASK_BODY_CHARS + 50);
+      const hugeRetryRes = await fetch(`${server.url}/api/tasks/${encodeURIComponent(generalTask.id)}/retry`, {
+        method: "POST",
+        headers: jsonAuth,
+        body: JSON.stringify({ feedback: hugeFeedback }),
+      });
+      expect(hugeRetryRes.status).toBe(200);
+      const hugeRetriedJson = (await hugeRetryRes.json()) as { task: { body: string }; warning?: string };
+      expect(hugeRetriedJson.task.body).toContain(hugeFeedback);
+      expect(hugeRetriedJson.warning).toContain(String(MAX_WORKER_TASK_BODY_CHARS));
 
       const badProj = await fetch(`${server.url}/api/projects`, {
         method: "POST",

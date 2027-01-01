@@ -63,6 +63,7 @@ import {
   listTaskEvents,
   listTasks,
   listWaves,
+  MAX_WORKER_TASK_BODY_CHARS,
   retryTask,
   setTaskPrUrl,
   unblockTask,
@@ -503,7 +504,7 @@ export function helpText(): string {
     "  task list [--status <s>] [--project <slug>] [--wave <id>]",
     "  task show <id> [--markdown]",
     "  task complete|done <id> [--summary <text>] [--pr <url>]   manually mark a task done",
-    "  task retry <id> [--feedback <text>]  failed|cancelled|blocked|done -> ready (previous run cleared)",
+    "  task retry <id> [--feedback <text|-> | --feedback-file <path>]  failed|cancelled|blocked|done -> ready (previous run cleared)",
     "  task cancel <id>          todo|ready|in_progress|waiting_approval|blocked -> cancelled",
     "  task block <id> --question <q>",
     "  task unblock <id> --answer <a>",
@@ -1457,10 +1458,20 @@ async function cmdTask(
           return 1;
         }
         // The daemon may hold the write lock: retry SQLITE_BUSY with backoff.
-        const feedback = sub === "retry" ? flags.feedback?.[0]?.trim() || undefined : undefined;
+        let feedback: string | undefined;
+        if (sub === "retry") {
+          const loaded = await readRetryFeedback(io, flags);
+          if (!loaded.ok) return 1;
+          feedback = loaded.feedback;
+        }
         const transition = () => (sub === "retry" ? retryTask(db, id, "cli", undefined, feedback) : cancelTask(db, id, "cli"));
         try {
           const task = await withSqliteRetry(transition);
+          if (sub === "retry" && task.body.trim().length > MAX_WORKER_TASK_BODY_CHARS) {
+            io.stderr.write(
+              `warning: task body is ${task.body.trim().length} chars (exceeds worker prompt limit of ${MAX_WORKER_TASK_BODY_CHARS}); overflow will be truncated with a marker\n`,
+            );
+          }
           printJson(io.stdout, {
             ...task,
             note:
@@ -4134,6 +4145,54 @@ async function readStdinAll(io: CliIO): Promise<string> {
   return out;
 }
 
+/** Reads optional feedback for `task retry` from `--feedback <text|->` or `--feedback-file <path>`. */
+async function readRetryFeedback(
+  io: CliIO,
+  flags: Record<string, string[]>,
+): Promise<{ ok: true; feedback?: string } | { ok: false }> {
+  const hasInline = flags.feedback !== undefined;
+  const hasFile = flags["feedback-file"] !== undefined;
+  if (hasInline && hasFile) {
+    io.stderr.write("error: pass at most one of --feedback <text|-> or --feedback-file <path>\n");
+    return { ok: false };
+  }
+  if (hasFile) {
+    const rawPath = flags["feedback-file"]?.[0]?.trim() ?? "";
+    if (rawPath.length === 0) {
+      io.stderr.write("error: --feedback-file requires a non-empty file path\n");
+      return { ok: false };
+    }
+    const expanded = expandHome(rawPath, io.env);
+    let content: string;
+    try {
+      content = readFileSync(expanded, "utf8");
+    } catch (err) {
+      io.stderr.write(`error: cannot read ${expanded}: ${errorMessage(err)}\n`);
+      return { ok: false };
+    }
+    const trimmed = content.trim();
+    if (trimmed.length === 0) {
+      io.stderr.write(`error: feedback file "${expanded}" is empty\n`);
+      return { ok: false };
+    }
+    return { ok: true, feedback: trimmed };
+  }
+  if (hasInline) {
+    const raw = flags.feedback?.[0] ?? "";
+    if (raw.trim() === "-") {
+      const content = await readStdinAll(io);
+      const trimmed = content.trim();
+      if (trimmed.length === 0) {
+        io.stderr.write("error: --feedback - received empty stdin\n");
+        return { ok: false };
+      }
+      return { ok: true, feedback: trimmed };
+    }
+    return { ok: true, feedback: raw.trim() || undefined };
+  }
+  return { ok: true, feedback: undefined };
+}
+
 /** Body text for `skill create|patch`: exactly one of `--file <path>` | `--stdin`; null after printing the error. */
 async function readSkillText(io: CliIO, flags: Record<string, string[]>): Promise<string | null> {
   const file = flags.file?.[0];
@@ -5629,6 +5688,8 @@ export const VALUE_FLAGS: ReadonlySet<string> = new Set([
   "depends-on",
   "question",
   "answer",
+  "feedback",
+  "feedback-file",
   "path",
   "name",
   "default-branch",

@@ -193,7 +193,7 @@ const DIR_TARGET_RE = new RegExp(
  * must be resolved against the workspace root (the agent's cwd) to decide.
  */
 export function extractRelativeCommandTargets(input: PermissionEvalInput): string[] {
-  const text = commandText(input);
+  const text = sanitizedCommandTextForTargetScan(input);
   if (text.length === 0) return [];
   const seen = new Set<string>();
   const out: string[] = [];
@@ -305,19 +305,544 @@ function isMidRelativePathSegment(scanText: string, matchIndex: number): boolean
   return /^[\p{L}\p{N}_.-]+\//u.test(prefix);
 }
 
-/**
- * Blanks out quoted prose flag values on internal `herald task ...` commands
- * (e.g. `--question "... ~/Desktop/foo ..."`), ONLY when the quoted value
- * contains no command substitution (`$(` or backticks).
- */
-const HERALD_TASK_PROSE_FLAG_RE =
-  /(herald\s+task\s+(?:block|comment|status|show|list|unblock|create|add)\b[^;&|\n]*?)(--(?:question|summary|answer|note|title|body)(?:=|\s+))("(?:\\.|[^"])*"|'[^']*')/gi;
+interface ShellToken {
+  text: string;
+  start: number;
+  end: number;
+}
 
-function stripHeraldTaskProseFlags(cmd: string): string {
-  return cmd.replace(HERALD_TASK_PROSE_FLAG_RE, (full, prefix: string, flag: string, quoted: string) => {
-    if (quoted.includes("$(") || quoted.includes("`")) return full;
-    return `${prefix}${flag}""`;
-  });
+const SHELL_SEPARATOR_CHARS = new Set(["\n", ";", "&", "|", "(", ")"]);
+const ENV_ASSIGNMENT_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
+const GIT_GLOBAL_VALUE_FLAGS = new Set([
+  "-C",
+  "-c",
+  "--git-dir",
+  "--work-tree",
+  "--namespace",
+  "--super-prefix",
+  "--config-env",
+  "--attr-source",
+]);
+const GIT_GLOBAL_BOOL_FLAGS = new Set([
+  "-p",
+  "-P",
+  "--paginate",
+  "--no-pager",
+  "--bare",
+  "--no-replace-objects",
+  "--literal-pathspecs",
+  "--glob-pathspecs",
+  "--noglob-pathspecs",
+  "--icase-pathspecs",
+  "--no-optional-locks",
+  "--no-advice",
+  "--no-lazy-fetch",
+]);
+const GIT_GLOBAL_EQ_PREFIXES = [
+  "--git-dir=",
+  "--work-tree=",
+  "--namespace=",
+  "--super-prefix=",
+  "--config-env=",
+  "--exec-path=",
+  "--list-cmds=",
+  "--attr-source=",
+];
+const GIT_COMMIT_SHORT_VALUE_FLAGS = new Set(["F", "t", "c", "C"]);
+const GIT_COMMIT_LONG_VALUE_FLAGS = new Set([
+  "--file",
+  "--template",
+  "--reedit-message",
+  "--reuse-message",
+  "--fixup",
+  "--squash",
+  "--author",
+  "--date",
+  "--cleanup",
+  "--untracked-files",
+  "--trailer",
+  "--pathspec-from-file",
+]);
+
+/** Splits shell command text into per-command token arrays with exact offsets. */
+function tokenizeShellSegments(cmd: string): ShellToken[][] {
+  const segments: ShellToken[][] = [];
+  let current: ShellToken[] = [];
+  let i = 0;
+
+  while (i < cmd.length) {
+    const ch = cmd[i]!;
+    if (ch === " " || ch === "\t" || ch === "\r" || ch === "\f" || ch === "\v") {
+      i += 1;
+      continue;
+    }
+    if (SHELL_SEPARATOR_CHARS.has(ch)) {
+      if (current.length > 0) {
+        segments.push(current);
+        current = [];
+      }
+      if ((ch === "&" || ch === "|") && cmd[i + 1] === ch) {
+        i += 2;
+      } else {
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === "#") {
+      // Comment runs to end of line; do not parse prose inside it as commands.
+      while (i < cmd.length && cmd[i] !== "\n") i += 1;
+      continue;
+    }
+
+    const start = i;
+    while (i < cmd.length) {
+      const c = cmd[i]!;
+      if (
+        c === " " ||
+        c === "\t" ||
+        c === "\r" ||
+        c === "\f" ||
+        c === "\v" ||
+        SHELL_SEPARATOR_CHARS.has(c)
+      ) {
+        break;
+      }
+      if (c === "\\") {
+        i += i + 1 < cmd.length ? 2 : 1;
+      } else if (c === "'") {
+        i += 1;
+        while (i < cmd.length && cmd[i] !== "'") i += 1;
+        if (i < cmd.length) i += 1;
+      } else if (c === '"') {
+        i += 1;
+        while (i < cmd.length) {
+          if (cmd[i] === "\\" && i + 1 < cmd.length) {
+            i += 2;
+            continue;
+          }
+          if (cmd[i] === '"') {
+            i += 1;
+            break;
+          }
+          i += 1;
+        }
+      } else {
+        i += 1;
+      }
+    }
+    current.push({ text: cmd.slice(start, i), start, end: i });
+  }
+  if (current.length > 0) segments.push(current);
+  return segments;
+}
+
+/**
+ * True only when `text` is a single closed `'...'` or `"..."` literal with no
+ * trailing characters and no command substitution (`$(` or backticks).
+ */
+function isSafeQuotedLiteral(text: string): boolean {
+  if (text.length < 2) return false;
+  const quote = text[0];
+  if (quote === "'") {
+    if (text.indexOf("'", 1) !== text.length - 1) return false;
+  } else if (quote === '"') {
+    let i = 1;
+    let closedAt = -1;
+    while (i < text.length) {
+      if (text[i] === "\\" && i + 1 < text.length) {
+        i += 2;
+        continue;
+      }
+      if (text[i] === '"') {
+        closedAt = i;
+        break;
+      }
+      i += 1;
+    }
+    if (closedAt !== text.length - 1) return false;
+  } else {
+    return false;
+  }
+  return !text.includes("$(") && !text.includes("`");
+}
+
+/**
+ * Blanks out safe quoted message arguments (`-m <msg>`, `-am <msg>`,
+ * `-m<msg>`, `--message <msg>`, `--message=<msg>`) of `git commit` segments
+ * before path extraction, so URL/prose tokens like `/places` inside commit
+ * messages do not trigger false-positive workspace-boundary prompts.
+ *
+ * Non-message flags (`-C`, `-F`, `--template`, positional pathspecs after
+ * `--`), unquoted values, and quoted strings containing `$(` or backticks
+ * are left intact (fail-closed). Never used by `buildHaystack()`.
+ */
+function stripGitCommitMessages(cmd: string): string {
+  if (!cmd.includes("git")) return cmd;
+  const replacements: Array<{ start: number; end: number }> = [];
+
+  for (const tokens of tokenizeShellSegments(cmd)) {
+    let idx = 0;
+    while (idx < tokens.length && ENV_ASSIGNMENT_RE.test(tokens[idx]!.text)) {
+      idx += 1;
+    }
+    if (idx >= tokens.length || tokens[idx]!.text !== "git") continue;
+    idx += 1;
+
+    while (idx < tokens.length) {
+      const text = tokens[idx]!.text;
+      if (GIT_GLOBAL_VALUE_FLAGS.has(text)) {
+        idx += 2;
+        continue;
+      }
+      if (GIT_GLOBAL_BOOL_FLAGS.has(text) || GIT_GLOBAL_EQ_PREFIXES.some((p) => text.startsWith(p))) {
+        idx += 1;
+        continue;
+      }
+      break;
+    }
+
+    if (idx >= tokens.length || tokens[idx]!.text !== "commit") continue;
+    idx += 1;
+
+    while (idx < tokens.length) {
+      const tok = tokens[idx]!;
+      const text = tok.text;
+      if (text === "--") break;
+
+      if (text.startsWith("--message=")) {
+        const valueOffset = "--message=".length;
+        if (isSafeQuotedLiteral(text.slice(valueOffset))) {
+          replacements.push({ start: tok.start + valueOffset, end: tok.end });
+        }
+        idx += 1;
+        continue;
+      }
+      if (text === "--message") {
+        const next = tokens[idx + 1];
+        if (next && isSafeQuotedLiteral(next.text)) {
+          replacements.push({ start: next.start, end: next.end });
+          idx += 2;
+          continue;
+        }
+        idx += 1;
+        continue;
+      }
+      if (GIT_COMMIT_LONG_VALUE_FLAGS.has(text)) {
+        idx += 2;
+        continue;
+      }
+      if (text.startsWith("-") && !text.startsWith("--") && text.length >= 2) {
+        let consumedNext = false;
+        for (let c = 1; c < text.length; c += 1) {
+          const flag = text[c]!;
+          if (GIT_COMMIT_SHORT_VALUE_FLAGS.has(flag)) {
+            if (c === text.length - 1) consumedNext = true;
+            break;
+          }
+          if (flag === "m") {
+            if (c === text.length - 1) {
+              const next = tokens[idx + 1];
+              if (next && isSafeQuotedLiteral(next.text)) {
+                replacements.push({ start: next.start, end: next.end });
+                consumedNext = true;
+              }
+            } else if (isSafeQuotedLiteral(text.slice(c + 1))) {
+              replacements.push({ start: tok.start + c + 1, end: tok.end });
+            }
+            break;
+          }
+        }
+        idx += consumedNext ? 2 : 1;
+        continue;
+      }
+      idx += 1;
+    }
+  }
+
+  if (replacements.length === 0) return cmd;
+  let out = "";
+  let cursor = 0;
+  for (const rep of replacements) {
+    out += cmd.slice(cursor, rep.start) + '""';
+    cursor = rep.end;
+  }
+  out += cmd.slice(cursor);
+  return out;
+}
+
+/**
+ * Safe local `herald task` subcommands whose quoted prose flag values are
+ * database text payloads, never executed by the shell.
+ */
+const HERALD_TASK_SUBCOMMANDS = new Set([
+  "create",
+  "add",
+  "update",
+  "block",
+  "unblock",
+  "complete",
+  "done",
+  "retry",
+  "comment",
+  "cancel",
+  "status",
+  "show",
+  "list",
+]);
+
+/** Prose text flags on `herald task <subcmd>` whose quoted values may be blanked during pattern/path scans. */
+const HERALD_TASK_PROSE_FLAGS = new Set([
+  "--question",
+  "--summary",
+  "--answer",
+  "--note",
+  "--title",
+  "--body",
+  "--feedback",
+]);
+
+/** Reads a single- or double-quoted shell token starting at `start`; returns its exclusive end index or -1 if unclosed. */
+function scanQuotedToken(cmd: string, start: number): number {
+  const quote = cmd[start];
+  if (quote !== '"' && quote !== "'") return -1;
+  let i = start + 1;
+  while (i < cmd.length) {
+    const ch = cmd[i]!;
+    if (quote === '"' && ch === "\\") {
+      i += 2;
+      continue;
+    }
+    if (ch === quote) return i + 1;
+    i += 1;
+  }
+  return -1;
+}
+
+/** Skips horizontal whitespace and backslash-newline line continuations. */
+function skipShellSpaces(cmd: string, index: number): number {
+  let i = index;
+  while (i < cmd.length) {
+    const ch = cmd[i]!;
+    if (ch === " " || ch === "\t") {
+      i += 1;
+    } else if (ch === "\\" && cmd[i + 1] === "\n") {
+      i += 2;
+    } else if (ch === "\\" && cmd[i + 1] === "\r" && cmd[i + 2] === "\n") {
+      i += 3;
+    } else {
+      break;
+    }
+  }
+  return i;
+}
+
+/** Reads an unquoted shell word stopping at whitespace or shell metacharacters. */
+function scanUnquotedWord(cmd: string, start: number): number {
+  let i = start;
+  while (i < cmd.length) {
+    const ch = cmd[i]!;
+    if (ch === "\\") {
+      i = Math.min(i + 2, cmd.length);
+      continue;
+    }
+    if (/\s/.test(ch) || `;&|<>\`"'()`.includes(ch)) break;
+    if (ch === "$" && cmd[i + 1] === "(") break;
+    i += 1;
+  }
+  return i;
+}
+
+/** Whether `start` sits at a shell command boundary (start of string or after `;`, `&`, `|`, newline). */
+function isAtCommandBoundary(cmd: string, start: number): boolean {
+  let i = start - 1;
+  while (i >= 0) {
+    const ch = cmd[i]!;
+    if (ch === " " || ch === "\t") {
+      i -= 1;
+      continue;
+    }
+    if (ch === "\n" && cmd[i - 1] === "\\") {
+      i -= 2;
+      continue;
+    }
+    return ch === ";" || ch === "&" || ch === "|" || ch === "\n" || ch === "\r";
+  }
+  return true;
+}
+
+/** Whether a token names the `herald` binary (bare `herald` or a clean path ending in `/herald`). */
+function isHeraldBinaryToken(word: string): boolean {
+  return /^(?:\.?\/(?:[A-Za-z0-9._@+-]+\/)*)?herald$/i.test(word);
+}
+
+function applyReplacements(
+  source: string,
+  replacements: ReadonlyArray<{ start: number; end: number; text: string }>,
+): string {
+  if (replacements.length === 0) return source;
+  let out = "";
+  let pos = 0;
+  for (const rep of replacements) {
+    out += source.slice(pos, rep.start) + rep.text;
+    pos = rep.end;
+  }
+  out += source.slice(pos);
+  return out;
+}
+
+/**
+ * Blanks out quoted prose flag values on local `herald task <subcmd>` commands
+ * (e.g. `--question "... ~/Desktop/foo ..."` or `--body "... 'git push': foo ..."`),
+ * ONLY when the quoted value contains no command substitution (`$(` or backticks)
+ * and ONLY for flags inside that single command (stops at unquoted `;`, `&`, `|`,
+ * newline, `(`, `)`, `` ` ``, or `$(`).
+ */
+export function stripHeraldTaskProseFlags(cmd: string): string {
+  if (!/herald/i.test(cmd)) return cmd;
+  const replacements: Array<{ start: number; end: number; text: string }> = [];
+  let i = 0;
+
+  while (i < cmd.length) {
+    const ch = cmd[i]!;
+    if (ch === '"' || ch === "'") {
+      const end = scanQuotedToken(cmd, i);
+      if (end === -1) break;
+      i = end;
+      continue;
+    }
+    if (ch === "\\") {
+      i += 2;
+      continue;
+    }
+
+    const wordEnd = scanUnquotedWord(cmd, i);
+    if (wordEnd === i) {
+      i += 1;
+      continue;
+    }
+    const word = cmd.slice(i, wordEnd);
+    if (!isHeraldBinaryToken(word) || !isAtCommandBoundary(cmd, i)) {
+      i = wordEnd;
+      continue;
+    }
+
+    // Optional leading `--home <dir>` / `--home=<dir>` before `task`.
+    let cursor = skipShellSpaces(cmd, wordEnd);
+    const maybeHomeEnd = scanUnquotedWord(cmd, cursor);
+    const maybeHome = cmd.slice(cursor, maybeHomeEnd);
+    if (maybeHome === "--home") {
+      cursor = skipShellSpaces(cmd, maybeHomeEnd);
+      const q = cmd[cursor];
+      if (q === '"' || q === "'") {
+        const qEnd = scanQuotedToken(cmd, cursor);
+        if (qEnd === -1) break;
+        cursor = skipShellSpaces(cmd, qEnd);
+      } else {
+        const valEnd = scanUnquotedWord(cmd, cursor);
+        if (valEnd === cursor) {
+          i = cursor;
+          continue;
+        }
+        cursor = skipShellSpaces(cmd, valEnd);
+      }
+    } else if (maybeHome.startsWith("--home=")) {
+      const afterEq = cursor + "--home=".length;
+      if (cmd[afterEq] === '"' || cmd[afterEq] === "'") {
+        const qEnd = scanQuotedToken(cmd, afterEq);
+        if (qEnd === -1) break;
+        cursor = skipShellSpaces(cmd, qEnd);
+      } else {
+        cursor = skipShellSpaces(cmd, maybeHomeEnd);
+      }
+    }
+
+    const taskWordEnd = scanUnquotedWord(cmd, cursor);
+    if (cmd.slice(cursor, taskWordEnd).toLowerCase() !== "task") {
+      i = wordEnd;
+      continue;
+    }
+    cursor = skipShellSpaces(cmd, taskWordEnd);
+    const subWordEnd = scanUnquotedWord(cmd, cursor);
+    const sub = cmd.slice(cursor, subWordEnd).toLowerCase();
+    if (!HERALD_TASK_SUBCOMMANDS.has(sub)) {
+      i = subWordEnd > wordEnd ? subWordEnd : wordEnd;
+      continue;
+    }
+    cursor = skipShellSpaces(cmd, subWordEnd);
+
+    // Scan arguments of this single `herald task <subcmd>` invocation.
+    while (cursor < cmd.length) {
+      cursor = skipShellSpaces(cmd, cursor);
+      if (cursor >= cmd.length) break;
+      const cur = cmd[cursor]!;
+      if (
+        cur === ";" ||
+        cur === "&" ||
+        cur === "|" ||
+        cur === "\n" ||
+        cur === "\r" ||
+        cur === "`" ||
+        cur === "(" ||
+        cur === ")"
+      ) {
+        break;
+      }
+      if (cur === "$" && cmd[cursor + 1] === "(") {
+        break;
+      }
+      if (cur === '"' || cur === "'") {
+        const qEnd = scanQuotedToken(cmd, cursor);
+        if (qEnd === -1) return applyReplacements(cmd, replacements);
+        cursor = qEnd;
+        continue;
+      }
+      const tokEnd = scanUnquotedWord(cmd, cursor);
+      if (tokEnd === cursor) {
+        cursor += 1;
+        continue;
+      }
+      const tok = cmd.slice(cursor, tokEnd);
+      const eqIdx = tok.indexOf("=");
+      if (eqIdx > 0) {
+        const flagName = tok.slice(0, eqIdx).toLowerCase();
+        const afterEq = cursor + eqIdx + 1;
+        const q = cmd[afterEq];
+        if (q === '"' || q === "'") {
+          const qEnd = scanQuotedToken(cmd, afterEq);
+          if (qEnd === -1) return applyReplacements(cmd, replacements);
+          if (HERALD_TASK_PROSE_FLAGS.has(flagName)) {
+            const quoted = cmd.slice(afterEq, qEnd);
+            if (!quoted.includes("$(") && !quoted.includes("`")) {
+              replacements.push({ start: afterEq, end: qEnd, text: '""' });
+            }
+          }
+          cursor = qEnd;
+          continue;
+        }
+        cursor = tokEnd;
+        continue;
+      }
+      if (HERALD_TASK_PROSE_FLAGS.has(tok.toLowerCase())) {
+        const valStart = skipShellSpaces(cmd, tokEnd);
+        const q = cmd[valStart];
+        if (q === '"' || q === "'") {
+          const qEnd = scanQuotedToken(cmd, valStart);
+          if (qEnd === -1) return applyReplacements(cmd, replacements);
+          const quoted = cmd.slice(valStart, qEnd);
+          if (!quoted.includes("$(") && !quoted.includes("`")) {
+            replacements.push({ start: valStart, end: qEnd, text: '""' });
+          }
+          cursor = qEnd;
+          continue;
+        }
+      }
+      cursor = tokEnd;
+    }
+
+    i = cursor;
+  }
+
+  return applyReplacements(cmd, replacements);
 }
 
 /**
@@ -333,13 +858,137 @@ function stripNvmPathExport(cmd: string): string {
 }
 
 /**
+ * Returns the shell command string with safe `git commit` message arguments
+ * (and internal herald prose flags / benign nvm PATH exports) blanked out,
+ * supporting string, argv-array, and object-field `rawInput` shapes.
+ */
+function sanitizedCommandTextForTargetScan(input: PermissionEvalInput): string {
+  const raw = input.rawInput;
+  if (typeof raw === "string") return sanitizeCommandStringForPathScan(raw);
+  if (Array.isArray(raw) && raw.every((item) => typeof item === "string")) {
+    return stripGitCommitMessagesFromArgv(raw as string[]).join(" ");
+  }
+  if (raw !== null && typeof raw === "object") {
+    for (const key of ["command", "CommandLine", "cmd", "script"]) {
+      const value = (raw as Record<string, unknown>)[key];
+      if (typeof value === "string") return sanitizeCommandStringForPathScan(value);
+      if (Array.isArray(value) && value.every((item) => typeof item === "string")) {
+        return stripGitCommitMessagesFromArgv(value as string[]).join(" ");
+      }
+    }
+  }
+  return commandText(input);
+}
+
+/**
+ * Argv-array counterpart of `stripGitCommitMessages`: blanks safe `-m`,
+ * `-am`, `-m<msg>`, `--message`, and `--message=<msg>` values in a
+ * `["git", "commit", ...]` array without touching `-C`, `-F`, `--`, or
+ * values containing command substitution (`$(` or backticks).
+ */
+function stripGitCommitMessagesFromArgv(argv: ReadonlyArray<string>): string[] {
+  let idx = 0;
+  while (idx < argv.length && ENV_ASSIGNMENT_RE.test(argv[idx]!)) idx += 1;
+  if (idx >= argv.length || argv[idx] !== "git") return argv as string[];
+  idx += 1;
+
+  while (idx < argv.length) {
+    const text = argv[idx]!;
+    if (GIT_GLOBAL_VALUE_FLAGS.has(text)) {
+      idx += 2;
+      continue;
+    }
+    if (GIT_GLOBAL_BOOL_FLAGS.has(text) || GIT_GLOBAL_EQ_PREFIXES.some((p) => text.startsWith(p))) {
+      idx += 1;
+      continue;
+    }
+    break;
+  }
+
+  if (idx >= argv.length || argv[idx] !== "commit") return argv as string[];
+  idx += 1;
+
+  const isSafeArgvValue = (val: string): boolean => !val.includes("$(") && !val.includes("`");
+  let out: string[] | null = null;
+  const setAt = (index: number, value: string): void => {
+    if (out === null) out = [...argv];
+    out[index] = value;
+  };
+
+  while (idx < argv.length) {
+    const text = argv[idx]!;
+    if (text === "--") break;
+
+    if (text.startsWith("--message=")) {
+      if (isSafeArgvValue(text.slice("--message=".length))) setAt(idx, "--message=");
+      idx += 1;
+      continue;
+    }
+    if (text === "--message") {
+      const next = argv[idx + 1];
+      if (next !== undefined && isSafeArgvValue(next)) {
+        setAt(idx + 1, "");
+        idx += 2;
+        continue;
+      }
+      idx += 1;
+      continue;
+    }
+    if (GIT_COMMIT_LONG_VALUE_FLAGS.has(text)) {
+      idx += 2;
+      continue;
+    }
+    if (text.startsWith("-") && !text.startsWith("--") && text.length >= 2) {
+      let consumedNext = false;
+      for (let c = 1; c < text.length; c += 1) {
+        const flag = text[c]!;
+        if (GIT_COMMIT_SHORT_VALUE_FLAGS.has(flag)) {
+          if (c === text.length - 1) consumedNext = true;
+          break;
+        }
+        if (flag === "m") {
+          if (c === text.length - 1) {
+            const next = argv[idx + 1];
+            if (next !== undefined && isSafeArgvValue(next)) {
+              setAt(idx + 1, "");
+              consumedNext = true;
+            }
+          } else if (isSafeArgvValue(text.slice(c + 1))) {
+            setAt(idx, text.slice(0, c + 1));
+          }
+          break;
+        }
+      }
+      idx += consumedNext ? 2 : 1;
+      continue;
+    }
+    idx += 1;
+  }
+
+  return out ?? (argv as string[]);
+}
+
+function sanitizeCommandStringForPathScan(value: string): string {
+  return stripNvmPathExport(stripHeraldTaskProseFlags(stripGitCommitMessages(value)));
+}
+
+/**
  * Strips non-path UI labels (for shell tools) or source-code/content/query
- * fields (for non-shell tools) before scanning `rawInput` for paths. Never
- * used by `buildHaystack()`, so deny/ask patterns still inspect everything.
+ * fields (for non-shell tools) before scanning `rawInput` for paths. Pattern
+ * matching uses `sanitizeForPatternMatch()` instead so UI labels remain visible.
  */
 function sanitizeRawInputForPathScan(input: PermissionEvalInput): unknown {
   const raw = input.rawInput;
-  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+  if (typeof raw === "string") {
+    return isShellLikeTool(input) ? sanitizeCommandStringForPathScan(raw) : raw;
+  }
+  if (Array.isArray(raw)) {
+    if (isShellLikeTool(input) && raw.every((item) => typeof item === "string")) {
+      return stripGitCommitMessagesFromArgv(raw as string[]);
+    }
+    return raw;
+  }
+  if (raw === null || typeof raw !== "object") {
     return raw;
   }
   const record = raw as Record<string, unknown>;
@@ -347,14 +996,17 @@ function sanitizeRawInputForPathScan(input: PermissionEvalInput): unknown {
     const out: Record<string, unknown> = {};
     for (const [key, value] of Object.entries(record)) {
       if (SHELL_LABEL_KEYS.has(key)) continue;
-      if (
-        typeof value === "string" &&
-        (key === "command" || key === "CommandLine" || key === "cmd" || key === "script")
-      ) {
-        out[key] = stripNvmPathExport(stripHeraldTaskProseFlags(value));
-      } else {
-        out[key] = value;
+      if (key === "command" || key === "CommandLine" || key === "cmd" || key === "script") {
+        if (typeof value === "string") {
+          out[key] = sanitizeCommandStringForPathScan(value);
+          continue;
+        }
+        if (Array.isArray(value) && value.every((item) => typeof item === "string")) {
+          out[key] = stripGitCommitMessagesFromArgv(value as string[]);
+          continue;
+        }
       }
+      out[key] = value;
     }
     return out;
   }
@@ -473,18 +1125,76 @@ export const AUTO_REQUIRE_HUMAN_PATTERNS: readonly string[] = [
   "\\brm\\s+(?:[^\\n]*\\s)?(?:-f|--force)\\b[^\\n]*\\s(?:-r|--recursive)\\b\\s+(?:/|~|\\$HOME|\\.\\.)",
 ];
 
+/**
+ * Blanks quoted prose flag values of safe local `herald task <subcmd>` commands
+ * before building the pattern-matching haystack, while keeping all other
+ * commands, shell chains, substitutions, and non-command fields untouched.
+ */
+function sanitizeForPatternMatch(input: PermissionEvalInput): {
+  title: string | null;
+  cmd: string | null;
+  rawInput: unknown;
+} {
+  const rawTitle = input.title ?? null;
+  const raw = input.rawInput;
+  if (!isShellLikeTool(input)) {
+    return {
+      title: rawTitle,
+      cmd: hasCommandField(raw) ? commandText(input) : null,
+      rawInput: raw,
+    };
+  }
+
+  let rawCmd: string | null = null;
+  let strippedCmd: string | null = null;
+  let nextRawInput: unknown = raw;
+
+  if (typeof raw === "string") {
+    rawCmd = raw;
+    strippedCmd = stripHeraldTaskProseFlags(raw);
+    nextRawInput = strippedCmd;
+  } else if (raw !== null && typeof raw === "object" && !Array.isArray(raw)) {
+    const record = raw as Record<string, unknown>;
+    let changed = false;
+    const out: Record<string, unknown> = { ...record };
+    for (const key of ["command", "CommandLine", "cmd", "script"]) {
+      const value = record[key];
+      if (typeof value === "string") {
+        const stripped = stripHeraldTaskProseFlags(value);
+        if (rawCmd === null) {
+          rawCmd = value;
+          strippedCmd = stripped;
+        }
+        if (stripped !== value) {
+          out[key] = stripped;
+          changed = true;
+        }
+      }
+    }
+    if (changed) nextRawInput = out;
+  }
+
+  const nextTitle =
+    rawTitle !== null && rawCmd !== null && strippedCmd !== null && strippedCmd !== rawCmd
+      ? rawTitle.replaceAll(rawCmd, strippedCmd)
+      : rawTitle;
+  const nextCmd = hasCommandField(nextRawInput) ? commandText({ ...input, rawInput: nextRawInput }) : null;
+
+  return { title: nextTitle, cmd: nextCmd, rawInput: nextRawInput };
+}
+
 /** Builds the haystack that deny/ask patterns are matched against. */
 function buildHaystack(input: PermissionEvalInput): string {
+  const sanitized = sanitizeForPatternMatch(input);
   let serialized = "";
-  if (input.rawInput !== undefined && input.rawInput !== null) {
+  if (sanitized.rawInput !== undefined && sanitized.rawInput !== null) {
     try {
-      serialized = JSON.stringify(input.rawInput) ?? "";
+      serialized = JSON.stringify(sanitized.rawInput) ?? "";
     } catch {
       serialized = "";
     }
   }
-  const cmd = hasCommandField(input.rawInput) ? commandText(input) : null;
-  return [input.toolName ?? null, input.title ?? null, cmd, serialized, ...(input.paths ?? [])]
+  return [input.toolName ?? null, sanitized.title, sanitized.cmd, serialized, ...(input.paths ?? [])]
     .filter((part) => typeof part === "string" && part.length > 0)
     .join("\n");
 }

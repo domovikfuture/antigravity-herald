@@ -54,6 +54,8 @@ import {
   getTask,
   insertTaskEvent,
   markWaitingApproval,
+  MAX_JUDGE_TASK_BODY_CHARS,
+  MAX_WORKER_TASK_BODY_CHARS,
   recordTaskAttemptStart,
   resolveApprovalRecord,
   resumeTaskFromApproval,
@@ -71,7 +73,9 @@ import {
   ensureTaskWorktree,
   getCurrentWorktreeBranch,
   getDiffAndCommits,
+  getDirtyFiles,
   getTaskDiffSnapshot,
+  hasGitRemote,
   isInsideDirectory,
   pushBranch as pushBranchDefault,
   runWorktreeSetup,
@@ -91,6 +95,12 @@ function truncate(text: string, max: number): string {
   return text.length <= max ? text : text.slice(0, max);
 }
 
+/** Truncates to `max` characters with an explicit marker showing how many chars were dropped. */
+function truncateWithMarker(text: string, max: number): string {
+  if (text.length <= max) return text;
+  return `${text.slice(0, max)}\n… [truncated ${text.length - max} chars]`;
+}
+
 /** Keeps the tail of `text` (for stderr/stdout excerpts). */
 function tail(text: string, max = 2000): string {
   const trimmed = text.trim();
@@ -98,25 +108,54 @@ function tail(text: string, max = 2000): string {
 }
 
 /**
- * Returns the trailing final summary from `text` up to `maxChars` characters,
- * snapping forward to a paragraph or line break near the start of the slice so
- * leading intermediate progress chatter never hides the final report.
+ * Returns the leading summary excerpt from `text` up to `maxChars` characters,
+ * snapping back to a paragraph, line, or word boundary and appending `…` so
+ * long completion notices preserve the opening summary instead of slicing off
+ * the start mid-word.
  */
 export function extractFinalSummaryExcerpt(text: string, maxChars: number): string {
   const trimmed = text.trim();
   if (maxChars <= 0) return "";
   if (trimmed.length <= maxChars) return trimmed;
-  let slice = trimmed.slice(trimmed.length - maxChars);
-  const paraIdx = slice.indexOf("\n\n");
-  if (paraIdx !== -1 && paraIdx < Math.floor(slice.length * 0.35)) {
-    slice = slice.slice(paraIdx + 2).trimStart();
-  } else {
-    const lineIdx = slice.indexOf("\n");
-    if (lineIdx !== -1 && lineIdx < Math.floor(slice.length * 0.2)) {
-      slice = slice.slice(lineIdx + 1).trimStart();
+  if (maxChars === 1) return "…";
+
+  const budget = maxChars - 1;
+  let slice = trimmed.slice(0, budget);
+  const lastCode = slice.charCodeAt(slice.length - 1);
+  if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+    slice = slice.slice(0, -1);
+  }
+
+  const paraIdx = slice.lastIndexOf("\n\n");
+  if (paraIdx >= Math.floor(budget * 0.65)) {
+    const cut = slice.slice(0, paraIdx).trimEnd();
+    if (cut.length > 0) return `${cut}\n…`;
+  }
+
+  const lineIdx = slice.lastIndexOf("\n");
+  if (lineIdx >= Math.floor(budget * 0.8)) {
+    const cut = slice.slice(0, lineIdx).trimEnd();
+    if (cut.length > 0) return `${cut}\n…`;
+  }
+
+  const nextChar = trimmed[slice.length];
+  if (nextChar !== undefined && !/\s/.test(nextChar) && !/\s$/.test(slice)) {
+    let wsIdx = -1;
+    for (let i = slice.length - 1; i >= Math.floor(budget * 0.75); i--) {
+      if (/\s/.test(slice[i]!)) {
+        wsIdx = i;
+        break;
+      }
+    }
+    if (wsIdx !== -1) {
+      const cut = slice.slice(0, wsIdx).trimEnd();
+      if (cut.length > 0) {
+        return slice[wsIdx] === "\n" ? `${cut}\n…` : `${cut}…`;
+      }
     }
   }
-  return `…\n${slice}`;
+
+  return `${slice.trimEnd()}…`;
 }
 
 export interface DoneNoticeInput {
@@ -193,7 +232,7 @@ function defaultWorkflowInstructions(workflow: TaskWorkflow): string {
   }
   lines.push(
     "Node >= 24 is already on PATH; do not manually export ~/.nvm to PATH.",
-    'If you need a business or product decision, stop and ask by running: herald task block <task-id> --question "your question".',
+    'If you are blocked (missing files, schema, access, environment error, or need a business or product decision), stop and ask by running: herald task block <task-id> --question "your question".',
   );
   lines.push("End your final message with a short summary of what you did.");
   return lines.join("\n");
@@ -226,8 +265,9 @@ export function buildTaskPrompt(
     `Task id: ${task.id}`,
     `Title: ${task.title}`,
   ];
-  if (task.body.trim().length > 0) {
-    lines.push("", "Body:", truncate(task.body.trim(), 8000));
+  const trimmedBody = task.body.trim();
+  if (trimmedBody.length > 0) {
+    lines.push("", "Body:", truncateWithMarker(trimmedBody, MAX_WORKER_TASK_BODY_CHARS));
   }
   lines.push("", "Workflow instructions:", instructions);
   return `${lines.join("\n")}\n`;
@@ -259,8 +299,9 @@ export function buildJudgePrompt(input: JudgePromptInput): string {
     `Task id: ${input.task.id}`,
     `Title: ${input.task.title}`,
   ];
-  if (input.task.body.trim().length > 0) {
-    lines.push(`Body: ${truncate(input.task.body.trim(), 2000)}`);
+  const trimmedBody = input.task.body.trim();
+  if (trimmedBody.length > 0) {
+    lines.push(`Body: ${truncateWithMarker(trimmedBody, MAX_JUDGE_TASK_BODY_CHARS)}`);
   }
   lines.push(
     "",
@@ -321,6 +362,171 @@ export function parseJudgeVerdict(text: string): { verdict: JudgeVerdict; issues
     .join("\n")
     .trim();
   return { verdict: "CHANGES_REQUESTED", issues: issues.length > 0 ? issues : text.trim() };
+}
+
+// ---------------------------------------------------------------------------
+// False-done / unreported-blocker detection (for git repo tasks with 0 commits)
+// ---------------------------------------------------------------------------
+
+export type WorkerBlockerKind =
+  | "blocker_declared"
+  | "cannot_complete"
+  | "awaiting_input"
+  | "environment_error"
+  | "no_changes_with_blocker_context";
+
+export interface WorkerBlockerMatch {
+  kind: WorkerBlockerKind;
+  match: string;
+}
+
+/** Strips fenced code blocks and light markdown decoration before prose matching. */
+function normalizeWorkerProse(text: string): string {
+  return text
+    .replace(/```[\s\S]*?```/g, " ")
+    .replace(/~~~[\s\S]*?~~~/g, " ")
+    .replace(/`+/g, "")
+    .replace(/\*\*|__/g, "")
+    .replace(/[ \t]+/g, " ")
+    .trim();
+}
+
+const WORKER_BLOCKER_PATTERNS: ReadonlyArray<{ kind: WorkerBlockerKind; re: RegExp }> = [
+  // Explicit "task / work / I am blocked" declarations (RU + EN)
+  {
+    kind: "blocker_declared",
+    re: /(?:^|[^\p{L}])(?:задач[ауеи]|работ[ауеы]|выполнение|реализаци[яюи]|продолжение)\s+(?:сейчас\s+|пока\s+|оста[её]тся\s+|фактически\s+|временно\s+)?заблокирован(?:а|о|ы|н(?:ый|ая|ое|ые|ой|ым|ыми))?(?![\p{L}])/iu,
+  },
+  {
+    kind: "blocker_declared",
+    re: /(?:^|[^\p{L}])я\s+(?:сейчас\s+|пока\s+)?заблокирован[а]?(?![\p{L}])/iu,
+  },
+  {
+    kind: "blocker_declared",
+    re: /(?:^|\n)\s*(?:[⏸🚫⛔⚠️❗#*\-•]+\s*)?(?:статус\s*[:—-]\s*)?заблокирован[ао]?(?:\s*[:—.\-!(]|$)/imu,
+  },
+  {
+    kind: "blocker_declared",
+    re: /(?:^|\n)\s*(?:[⏸🚫⛔⚠️❗#*\-•]+\s*)?блокер(?:ы)?\s*[:—-]\s*(?!(?:нет|отсутству(?:ет|ют)|не\s+обнаружен[аоы]?|не\s+найден[аоы]?|0|—|-|none|n\/a)(?:\s*[.,;!?](?:\s|$)|\s*(?:\n|$)))\S/imu,
+  },
+  {
+    kind: "blocker_declared",
+    re: /(?:^|[^a-z])(?:this\s+)?(?:task|work|implementation|execution|progress)\s+(?:is\s+|remains\s+|is\s+currently\s+)?blocked\b/i,
+  },
+  {
+    kind: "blocker_declared",
+    re: /(?:^|[^a-z])(?:i\s+am|i'm)\s+(?:currently\s+)?blocked\b/i,
+  },
+  {
+    kind: "blocker_declared",
+    re: /(?:^|\n)\s*(?:[⏸🚫⛔⚠️❗#*\-•]+\s*)?(?:status\s*[:—-]\s*)?blocked(?:\s+(?:by|on)\b|\s*[:—.\-!(]|$)/im,
+  },
+  {
+    kind: "blocker_declared",
+    re: /(?:^|\n)\s*(?:[⏸🚫⛔⚠️❗#*\-•]+\s*)?blockers?\s*[:—-]\s*(?!(?:none|no|n\/a|0|—|-)(?:\s*[.,;!?](?:\s|$)|\s*(?:\n|$)))\S/im,
+  },
+  // Explicit inability to complete / proceed / implement (RU + EN)
+  {
+    kind: "cannot_complete",
+    re: /(?:^|[^\p{L}])(?:не\s+(?:могу|уда[её]тся|удалось|получается)|невозможно)\s+(?:безопасно\s+|корректно\s+|полноценно\s+)?(?:выполнить|завершить|продолжить|реализовать|приступить|внести\s+изменения|сделать\s+изменения|довести\s+до\s+конца)(?![\p{L}])/iu,
+  },
+  {
+    kind: "cannot_complete",
+    re: /(?:^|[^\p{L}])(?:задача|работа|выполнение)\s+не\s+может\s+быть\s+(?:выполнен[ао]?|завершен[ао]?|продолжен[ао]?|реализован[ао]?)(?![\p{L}])/iu,
+  },
+  {
+    kind: "cannot_complete",
+    re: /(?:^|[^\p{L}])(?:выполнение|работа)\s+(?:остановлен[ао]?|приостановлен[ао]?|прерван[ао]?)(?![\p{L}])/iu,
+  },
+  {
+    kind: "cannot_complete",
+    re: /(?:^|[^\p{L}])останавливаю(?:сь)?\s+(?:работу|выполнение|задачу|без\s+изменений|до\s+получения)(?![\p{L}])/iu,
+  },
+  {
+    kind: "cannot_complete",
+    re: /(?:^|[.\n;]\s*|:\s*)(?:i\s+)?(?:cannot|can't|unable\s+to|could\s+not|couldn't)\s+(?:safely\s+|properly\s+)?(?:complete|finish|proceed|continue|implement|execute|make\s+changes)\b/i,
+  },
+  {
+    kind: "cannot_complete",
+    re: /(?:^|[^a-z])(?:i\s+am|i'm|worker\s+is)\s+unable\s+to\s+(?:safely\s+|properly\s+)?(?:complete|finish|proceed|continue|implement|execute|make\s+changes)\b/i,
+  },
+  {
+    kind: "cannot_complete",
+    re: /(?:^|[^a-z])(?:cannot|can't|unable\s+to|could\s+not|couldn't)\s+(?:safely\s+|properly\s+)?(?:complete|finish|proceed\s+with|continue\s+with|implement)\s+(?:this\s+|the\s+)?(?:task|work|change|changes|fix|migration|implementation|feature|request)\b/i,
+  },
+  {
+    kind: "cannot_complete",
+    re: /(?:^|[^a-z])(?:stopping|halting|pausing)\s+(?:here|work|execution|without\s+(?:making\s+)?changes|until|pending)\b/i,
+  },
+  // Explicit requests for human input / missing files / confirmation (RU + EN)
+  {
+    kind: "awaiting_input",
+    re: /(?:^|[^\p{L}])(?:пожалуйста,?\s+)?(?:приложите|предоставьте|пришлите)(?![\p{L}])/iu,
+  },
+  {
+    kind: "awaiting_input",
+    re: /(?:^|[^\p{L}])(?:уточните|укажите|подтвердите),?\s+(?:пожалуйста|как|какой|какую|какие|нужно\s+ли|стоит\s+ли|где|что|схему|ddl|доступ)(?![\p{L}])/iu,
+  },
+  {
+    kind: "awaiting_input",
+    re: /(?:^|[^\p{L}])(?:жду|ожидаю|в\s+ожидании)\s+(?:вашего\s+|ваших\s+|от\s+вас\s+)?(?:ответа|подтверждения|уточнения|вводных|данных|инструкций|решения|доступа|файлов?|схем[уы]|ddl|sql|разблокировки)(?![\p{L}])/iu,
+  },
+  {
+    kind: "awaiting_input",
+    re: /(?:^|[^\p{L}])(?:требу(?:ется|ются)|нужн[аоы])\s+(?:ваш[аеи]?\s+|от\s+вас\s+)?(?:ответ|подтверждение|решение|вводные|доступ|разъяснение|вмешательство|разблокировка)(?![\p{L}])/iu,
+  },
+  {
+    kind: "awaiting_input",
+    re: /(?:^|[^\p{L}])(?:требу(?:ется|ются)|нужн[аоы])\s+(?:ваш[аеи]?\s+|от\s+вас\s+)уточнение(?![\p{L}])/iu,
+  },
+  {
+    kind: "awaiting_input",
+    re: /(?:^|[^a-z])(?:awaiting|waiting\s+(?:for|on))\s+(?:your\s+|user\s+|human\s+|operator\s+)?(?:input|response|answer|confirmation|clarification|decision|approval|access|credentials|details|files?|schema|ddl|guidance|instructions)\b/i,
+  },
+  {
+    kind: "awaiting_input",
+    re: /(?:^|[^a-z])(?:needs?|requires?|requiring)\s+(?:your\s+|user\s+|human\s+|operator\s+)?(?:input|response|answer|confirmation|clarification|decision|approval|access|intervention|unblocking)\b/i,
+  },
+  {
+    kind: "awaiting_input",
+    re: /(?:^|[^a-z])please\s+(?:provide|attach|share|supply|specify|clarify|confirm|grant|unblock)\b/i,
+  },
+  // Explicit PTY / shell / environment failure preventing work (RU + EN)
+  {
+    kind: "environment_error",
+    re: /(?:^|[^a-z])(?:pty\s+(?:error|failed|failure|unavailable|denied)|failed\s+to\s+spawn\s+pty|shell\s+execution\s+(?:failed|unavailable|blocked|denied)|unable\s+to\s+(?:run|execute)\s+(?:shell|commands?))\b/i,
+  },
+  {
+    kind: "environment_error",
+    re: /(?:^|[^\p{L}])(?:ошибк[аеиу]\s+pty|pty[\s-]+ошибк|сбо[йя]\s+pty|не\s+удалось\s+запустить\s+(?:шелл|shell|терминал|команды?))(?![\p{L}])/iu,
+  },
+];
+
+const NO_CHANGES_MADE_RE =
+  /(?:git\s+status\s+(?:чист|(?:is\s+)?clean)|рабоч\S+\s+дерев\S+\s+чист|working\s+tree\s+(?:is\s+)?clean|коммитов\s+не\s+(?:делал|создавал|было)|изменений\s+не\s+(?:вносил|вносилось|делал|было)|ничего\s+не\s+(?:менял|изменял|коммитил)|no\s+(?:commits?|changes?)\s+(?:were\s+)?made|made\s+no\s+(?:commits?|changes?)|left\s+(?:the\s+)?(?:repo|worktree|workspace)\s+clean)/iu;
+
+const MISSING_PREREQUISITE_RE =
+  /(?:отсутству(?:ет|ют)|нет\s+доступа|нет\s+(?:sql|ddl|схем|таблиц|файла|файлов|репозитория|ключ|токена|кредов)|недоступ(?:ен|на|ны)|не\s+хватает|недостающ|ошибк[аи]\s+(?:доступа|окружения|запуска|авторизации|сети|pty)|missing\s+(?:sql|ddl|schema|table|file|files|repo|repository|access|credentials|token|key|env|context|input|details|information)|no\s+access|access\s+denied|permission\s+denied|not\s+available\s+in\s+this\s+repo|outside\s+this\s+repo|cross-repo)/iu;
+
+/**
+ * Inspects a worker's final response for explicit blocker / awaiting-input /
+ * inability-to-proceed signals when a git repo task exits with 0 new commits
+ * without having called `herald task block`.
+ */
+export function detectWorkerBlocker(text: string): WorkerBlockerMatch | null {
+  const prose = normalizeWorkerProse(text);
+  if (prose.length === 0) return null;
+  for (const { kind, re } of WORKER_BLOCKER_PATTERNS) {
+    const m = re.exec(prose);
+    if (m !== null) {
+      return { kind, match: m[0].trim() };
+    }
+  }
+  const cleanMatch = NO_CHANGES_MADE_RE.exec(prose);
+  if (cleanMatch !== null && MISSING_PREREQUISITE_RE.test(prose)) {
+    return { kind: "no_changes_with_blocker_context", match: cleanMatch[0].trim() };
+  }
+  return null;
 }
 
 // ---------------------------------------------------------------------------
@@ -1203,6 +1409,7 @@ async function runPipelineInner(deps: WorkerDeps, taskInput: TaskRecord, opts: R
     const isGeneralTask =
       deps.workspaceKind === "none" || task.projectSlug === GENERAL_PROJECT_SLUG;
     let wt: TaskWorktree;
+    let baselineDirtyFiles = new Set<string>();
     if (isGeneralTask) {
       const hubRoot = deps.homeDir ?? defaultHomeDir();
       wt = {
@@ -1234,6 +1441,14 @@ async function runPipelineInner(deps: WorkerDeps, taskInput: TaskRecord, opts: R
           signal: turnAbort.signal,
           reused: wt.reused,
         });
+      }
+      if (kind === "dir" || (deps.project.worktreeSetup !== undefined && !wt.reused)) {
+        baselineDirtyFiles = new Set(await getDirtyFiles(wt.worktreePath));
+      } else if (deps.project.worktreeSetup !== undefined) {
+        for (const rel of deps.project.worktreeSetup.symlinkFiles) {
+          const normalized = rel.replace(/^\/+|\/+$/g, "");
+          if (normalized.length > 0) baselineDirtyFiles.add(`?? ${normalized}`);
+        }
       }
     }
     deps.runner.setWorkspaceRoot?.(wt.worktreePath);
@@ -1586,11 +1801,81 @@ async function runPipelineInner(deps: WorkerDeps, taskInput: TaskRecord, opts: R
       }
     };
 
+    const checkFalseDoneGuard = async (
+      workerText: string,
+      guardOpts: { checkDirtyFiles: boolean; judgeText?: string },
+    ): Promise<{ outcome: PipelineOutcome } | { commits: string[]; dirtyFiles: string[] }> => {
+      if (isGeneralTask) {
+        return { commits: [], dirtyFiles: [] };
+      }
+      const blockerMatch = detectWorkerBlocker(workerText);
+      const isEmptyText = workerText.trim().length === 0;
+      if (!guardOpts.checkDirtyFiles && blockerMatch === null && !isEmptyText) {
+        return { commits: [], dirtyFiles: [] };
+      }
+      const current = getTask(db, task.id);
+      if (current === null || current.status === "cancelled" || current.startedAt !== task.startedAt) {
+        await closeWorkerSession();
+        return { outcome: { kind: "stopped", reason: "task cancelled or re-claimed while running" } };
+      }
+      await syncActiveWorktreeBranch();
+      const { commits, dirtyFiles } = await getDiffAndCommits(wt.worktreePath, wt.baseCommit, {
+        preferredBaseRef: `origin/${deps.project.defaultBranch}`,
+      });
+      if (commits.length > 0) {
+        return { commits, dirtyFiles };
+      }
+
+      const newDirtyFiles = dirtyFiles.filter((entry) => !baselineDirtyFiles.has(entry));
+      let blockReason: "worker_reported_blocker" | "uncommitted_changes" | "worker_empty_output" | null = null;
+      let question = "";
+      let activitySummary = "";
+
+      if (blockerMatch !== null) {
+        blockReason = "worker_reported_blocker";
+        const explanation = extractFinalSummaryExcerpt(redact(workerText).trim(), 4000);
+        question = redact(
+          `⏸ Task ${task.id} (${deps.project.slug}) blocked — worker exited with 0 commits and reported a blocker:\n${explanation}`,
+        );
+        activitySummary = "Worker reported a blocker with 0 commits";
+      } else if (guardOpts.checkDirtyFiles && newDirtyFiles.length > 0) {
+        blockReason = "uncommitted_changes";
+        const shownFiles = newDirtyFiles.slice(0, 15).map((f) => `• ${redact(f)}`).join("\n");
+        const more = newDirtyFiles.length > 15 ? `\n• … (+${newDirtyFiles.length - 15} more)` : "";
+        const explanation = extractFinalSummaryExcerpt(redact(workerText).trim(), 2000);
+        question = redact(
+          `⏸ Task ${task.id} (${deps.project.slug}) blocked — worker exited with 0 commits and ${newDirtyFiles.length} uncommitted file(s):\n${shownFiles}${more}${explanation.length > 0 ? `\n\nWorker report:\n${explanation}` : ""}`,
+        );
+        activitySummary = `Worker left ${newDirtyFiles.length} uncommitted file(s) with 0 commits`;
+      } else if (isEmptyText && newDirtyFiles.length === 0) {
+        blockReason = "worker_empty_output";
+        question = redact(
+          `⏸ Task ${task.id} (${deps.project.slug}) blocked — worker exited with 0 commits and empty output.`,
+        );
+        activitySummary = "Worker exited with 0 commits and empty output";
+      }
+
+      if (blockReason === null) {
+        return { commits, dirtyFiles };
+      }
+
+      blockTask(db, task.id, question, sessionId, now());
+      opts.onStage?.("blocked", { reason: blockReason });
+      emitActivity("blocked", "stage", activitySummary);
+      const maskedJudgeText = guardOpts.judgeText === undefined ? undefined : redact(guardOpts.judgeText);
+      return {
+        outcome:
+          maskedJudgeText === undefined
+            ? { kind: "blocked", reason: blockReason }
+            : { kind: "blocked", reason: blockReason, judgeText: maskedJudgeText },
+      };
+    };
+
     const completeAsDone = async (
       workerText: string,
       extra: string,
       judgeText?: string,
-      extraOpts?: { prUrl?: string | null; branchPushed?: boolean },
+      extraOpts?: { prUrl?: string | null; branchPushed?: boolean; commits?: string[] },
     ): Promise<PipelineOutcome> => {
       // `herald task cancel` while this worker was running: the user's
       // transition wins — never resurrect the task as done. A cancel followed
@@ -1604,9 +1889,10 @@ async function runPipelineInner(deps: WorkerDeps, taskInput: TaskRecord, opts: R
       await syncActiveWorktreeBranch();
       const commits = isGeneralTask
         ? []
-        : (await getDiffAndCommits(wt.worktreePath, wt.baseCommit, {
-            preferredBaseRef: `origin/${deps.project.defaultBranch}`,
-          })).commits;
+        : (extraOpts?.commits ??
+            (await getDiffAndCommits(wt.worktreePath, wt.baseCommit, {
+              preferredBaseRef: `origin/${deps.project.defaultBranch}`,
+            })).commits);
       // Save a redacted diff snapshot so the Web UI remains readable after worktree GC.
       if (!isGeneralTask) {
         try {
@@ -1692,12 +1978,28 @@ async function runPipelineInner(deps: WorkerDeps, taskInput: TaskRecord, opts: R
     };
 
     // ------------------------------------------------------------- pipeline
+    const emitBodyTruncationWarning = (role: "worker" | "judge", limit: number): void => {
+      const len = task.body.trim().length;
+      if (len > limit) {
+        emitActivity(
+          role,
+          "stage",
+          `Warning: task body is ${len} chars (exceeds ${limit}); overflow truncated in ${role} prompt`,
+        );
+      }
+    };
+
     if (isGeneralTask || task.workflow === "single-pass") {
       opts.onStage?.("worker");
       emitActivity("worker", "stage", isGeneralTask ? "Running general task" : "Running worker (single-pass)");
+      emitBodyTruncationWarning("worker", MAX_WORKER_TASK_BODY_CHARS);
       const turn = await runWorkerTurn(buildTaskPrompt(task, deps.project, "single-pass", workflowText));
       if (turn.type !== "ok") return await handleTurnFailure(turn);
-      return await completeAsDone(turn.text, "");
+      const guard = await checkFalseDoneGuard(turn.text, { checkDirtyFiles: true });
+      if ("outcome" in guard) return guard.outcome;
+      return await completeAsDone(turn.text, "", undefined, {
+        ...(isGeneralTask ? {} : { commits: guard.commits }),
+      });
     }
 
     // Gated: worker -> judge loop -> deterministic finalizer.
@@ -1707,11 +2009,16 @@ async function runPipelineInner(deps: WorkerDeps, taskInput: TaskRecord, opts: R
 
     opts.onStage?.("worker");
     emitActivity("worker", "stage", "Running worker");
+    emitBodyTruncationWarning("worker", MAX_WORKER_TASK_BODY_CHARS);
     let workerText: string;
     {
       const turn = await runWorkerTurn(buildTaskPrompt(task, deps.project, "gated", workflowText));
       if (turn.type !== "ok") return await handleTurnFailure(turn);
       workerText = turn.text;
+    }
+    {
+      const guard = await checkFalseDoneGuard(workerText, { checkDirtyFiles: false });
+      if ("outcome" in guard) return guard.outcome;
     }
 
     let judgeTextFinal = "";
@@ -1726,6 +2033,7 @@ async function runPipelineInner(deps: WorkerDeps, taskInput: TaskRecord, opts: R
         : [];
       const preferredBaseRef = `origin/${deps.project.defaultBranch}`;
       const { diff, commits, dirtyFiles } = await getDiffAndCommits(wt.worktreePath, wt.baseCommit, { preferredBaseRef });
+      if (round === 1) emitBodyTruncationWarning("judge", MAX_JUDGE_TASK_BODY_CHARS);
       const judgePrompt = buildJudgePrompt({ task, diff, commits, dirtyFiles, repoChecks, workerText });
 
       const runJudgeOnce = async (
@@ -1833,6 +2141,8 @@ async function runPipelineInner(deps: WorkerDeps, taskInput: TaskRecord, opts: R
         const turn = await runWorkerTurn(buildFollowUpPrompt(issues));
         if (turn.type !== "ok") return await handleTurnFailure(turn);
         workerText = turn.text;
+        const guard = await checkFalseDoneGuard(workerText, { checkDirtyFiles: false });
+        if ("outcome" in guard) return guard.outcome;
         continue;
       }
       // Exhausted all judge rounds without a pass.
@@ -1861,27 +2171,54 @@ async function runPipelineInner(deps: WorkerDeps, taskInput: TaskRecord, opts: R
       await closeWorkerSession();
       return { kind: "stopped", reason: "cancelled" };
     }
+    const prePushGuard = await checkFalseDoneGuard(workerText, {
+      checkDirtyFiles: true,
+      judgeText: judgeTextFinal,
+    });
+    if ("outcome" in prePushGuard) return prePushGuard.outcome;
+
     opts.onStage?.("finalizer");
     emitActivity("finalizer", "stage", "Running finalizer");
     await syncActiveWorktreeBranch();
-    const pushBranchFn = deps.pushBranch ?? pushBranchDefault;
-    try {
-      await pushBranchFn(wt.worktreePath, wt.branchName);
-    } catch (err) {
-      if (opts.signal?.aborted || isTaskCancelled()) {
-        await closeWorkerSession();
-        return { kind: "stopped", reason: "cancelled" };
+    const hasOrigin = await hasGitRemote(wt.worktreePath, "origin");
+    let branchPushed = false;
+    let pushNote = "";
+    if (!hasOrigin) {
+      const skipNote = "no origin remote configured — push skipped; branch ready for local merge";
+      pushNote = `\n${skipNote}`;
+      try {
+        insertTaskEvent(
+          db,
+          task.id,
+          "push_skipped",
+          { reason: "no_origin_remote", remote: "origin", branch: wt.branchName },
+          now(),
+        );
+      } catch {
+        // Audit event failure must not fail completion.
       }
-      const message = describeError(err);
-      failTask(db, task.id, redact(message), now());
-      notify(task.id, `Task ${task.id} failed: ${message}`);
-      opts.onStage?.("failed", { reason: "push_failed" });
-      emitActivity("failed", "stage", `Push failed: ${singleLineExcerpt(message, 90)}`);
-      await closeWorkerSession();
-      return { kind: "failed", reason: "push_failed" };
+      emitActivity("finalizer", "stage", skipNote);
+    } else {
+      const pushBranchFn = deps.pushBranch ?? pushBranchDefault;
+      try {
+        await pushBranchFn(wt.worktreePath, wt.branchName);
+        branchPushed = true;
+      } catch (err) {
+        if (opts.signal?.aborted || isTaskCancelled()) {
+          await closeWorkerSession();
+          return { kind: "stopped", reason: "cancelled" };
+        }
+        const message = describeError(err);
+        failTask(db, task.id, redact(message), now());
+        notify(task.id, `Task ${task.id} failed: ${message}`);
+        opts.onStage?.("failed", { reason: "push_failed" });
+        emitActivity("failed", "stage", `Push failed: ${singleLineExcerpt(message, 90)}`);
+        await closeWorkerSession();
+        return { kind: "failed", reason: "push_failed" };
+      }
     }
 
-    const { commits } = await getDiffAndCommits(wt.worktreePath, wt.baseCommit);
+    const commits = prePushGuard.commits;
     const summary = buildSummary(deps.secrets, workerText, commits);
 
     if (finalizerCommand.trim().length > 0) {
@@ -1946,13 +2283,13 @@ async function runPipelineInner(deps: WorkerDeps, taskInput: TaskRecord, opts: R
       }
       return await completeAsDone(
         workerText,
-        `\nJudge: PASS\nFinalizer output:\n${tail(finalized.stdout, 4000)}`,
+        `\nJudge: PASS${pushNote}\nFinalizer output:\n${tail(finalized.stdout, 4000)}`,
         judgeTextFinal,
-        { branchPushed: true },
+        { branchPushed, commits },
       );
     }
 
-    return await completeAsDone(workerText, "\nJudge: PASS", judgeTextFinal, { branchPushed: true });
+    return await completeAsDone(workerText, `\nJudge: PASS${pushNote}`, judgeTextFinal, { branchPushed, commits });
   } finally {
     timeoutController.cancel();
   }

@@ -26,7 +26,7 @@ import {
 import type { LaunchctlRunner } from "../src/service/launchd";
 import { createRedactingSystemctlRunner, type SystemctlRunner } from "../src/service/systemd";
 import { openDatabase } from "../src/db";
-import { appendMessage, createTask, createWaveTasks, failTask, insertTaskEvent, startTask } from "../src/kanban/state";
+import { appendMessage, createTask, createWaveTasks, failTask, insertTaskEvent, listTaskEvents, MAX_WORKER_TASK_BODY_CHARS, startTask } from "../src/kanban/state";
 import { appendMemoryFact, MEMORY_TEMPLATES, memoryContributionChars, memoryEntryLines, PROJECT_MEMORY_TEMPLATE, removeMemoryLines, type MemoryFileKind } from "../src/memory";
 import { CONSOLIDATE_SYSTEM_PROMPT_APPEND } from "../src/memory/consolidate";
 import type { AgentRunner, StartSessionOptions } from "../src/acp/runner";
@@ -3690,6 +3690,110 @@ describe("task retry / task cancel", () => {
     const subIo = makeIO();
     expect(await runCli(["--home", home, "task", "explode"], subIo)).toBe(1);
     expect(subIo.err()).toContain("approve|deny|retry|cancel");
+  });
+
+  test("task retry preserves long SQL DDL via --feedback=, --feedback-file, and --feedback -", async () => {
+    const ddl = [
+      "-- DDL migration header (starts with double dash)",
+      ...Array.from({ length: 30 }, (_, idx) => {
+        const n = String(idx).padStart(2, "0");
+        return `CREATE TABLE retry_tbl_${n} (\n  id BIGSERIAL PRIMARY KEY,\n  owner_id UUID NOT NULL,\n  marker TEXT NOT NULL DEFAULT 'tbl_${n}_ok',\n  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()\n);\nCREATE INDEX idx_retry_tbl_${n}_owner ON retry_tbl_${n}(owner_id);`;
+      }),
+      "-- DDL_END_MARKER",
+    ].join("\n\n");
+    expect(ddl.length).toBeGreaterThan(6_000);
+
+    // 1. Inline --feedback=<ddl> (leading `--` must not be swallowed as a flag).
+    {
+      const { home, id } = homeWithTask(true);
+      const io = makeIO();
+      expect(await runCli(["--home", home, "task", "retry", id, `--feedback=${ddl}`], io)).toBe(0);
+      const parsed = JSON.parse(io.out()) as { body: string };
+      expect(parsed.body).toContain(ddl);
+      const db = openDatabase(join(home, "hub.db"));
+      const ev = listTaskEvents(db, id).find((e) => e.kind === "retried");
+      db.close();
+      expect(ev?.payload.feedback).toBe(ddl);
+    }
+
+    // 2. Bare --feedback followed by a `--` token must error instead of recording "true".
+    {
+      const { home, id } = homeWithTask(true);
+      const io = makeIO();
+      expect(await runCli(["--home", home, "task", "retry", id, "--feedback", ddl], io)).toBe(1);
+      expect(io.err()).toContain("--feedback requires a value");
+    }
+
+    // 3. --feedback-file <path> reads multi-line DDL verbatim without escaping issues.
+    {
+      const { home, id } = homeWithTask(true);
+      const ddlPath = join(home, "migration.sql");
+      writeFileSync(ddlPath, `${ddl}\n`, "utf8");
+      const io = makeIO();
+      expect(await runCli(["--home", home, "task", "retry", id, "--feedback-file", ddlPath], io)).toBe(0);
+      const parsed = JSON.parse(io.out()) as { body: string };
+      expect(parsed.body).toContain(ddl);
+      const db = openDatabase(join(home, "hub.db"));
+      const ev = listTaskEvents(db, id).find((e) => e.kind === "retried");
+      db.close();
+      expect(ev?.payload.feedback).toBe(ddl);
+    }
+
+    // 4. --feedback - reads stdin verbatim.
+    {
+      const { PassThrough } = await import("node:stream");
+      const { home, id } = homeWithTask(true);
+      const stdin = new PassThrough();
+      stdin.end(`${ddl}\n`);
+      const io = makeIO({ stdin });
+      expect(await runCli(["--home", home, "task", "retry", id, "--feedback", "-"], io)).toBe(0);
+      const parsed = JSON.parse(io.out()) as { body: string };
+      expect(parsed.body).toContain(ddl);
+      const db = openDatabase(join(home, "hub.db"));
+      const ev = listTaskEvents(db, id).find((e) => e.kind === "retried");
+      db.close();
+      expect(ev?.payload.feedback).toBe(ddl);
+    }
+
+    // 5. Validation errors: both flags, missing file, empty file, empty stdin.
+    {
+      const { PassThrough } = await import("node:stream");
+      const { home, id } = homeWithTask(true);
+      const emptyFile = join(home, "empty.sql");
+      writeFileSync(emptyFile, "   \n", "utf8");
+
+      const bothIo = makeIO();
+      expect(await runCli(["--home", home, "task", "retry", id, "--feedback", "x", "--feedback-file", emptyFile], bothIo)).toBe(1);
+      expect(bothIo.err()).toContain("at most one of");
+
+      const missingIo = makeIO();
+      expect(await runCli(["--home", home, "task", "retry", id, "--feedback-file", join(home, "missing.sql")], missingIo)).toBe(1);
+      expect(missingIo.err()).toContain("cannot read");
+
+      const emptyFileIo = makeIO();
+      expect(await runCli(["--home", home, "task", "retry", id, "--feedback-file", emptyFile], emptyFileIo)).toBe(1);
+      expect(emptyFileIo.err()).toContain("is empty");
+
+      const emptyStdin = new PassThrough();
+      emptyStdin.end("  \n");
+      const emptyStdinIo = makeIO({ stdin: emptyStdin });
+      expect(await runCli(["--home", home, "task", "retry", id, "--feedback", "-"], emptyStdinIo)).toBe(1);
+      expect(emptyStdinIo.err()).toContain("empty stdin");
+    }
+
+    // 6. Body exceeding MAX_WORKER_TASK_BODY_CHARS succeeds with full persistence and warns on stderr.
+    {
+      const { home, id } = homeWithTask(true);
+      const hugeFile = join(home, "huge.sql");
+      const hugeDdl = `-- huge\n${"X".repeat(MAX_WORKER_TASK_BODY_CHARS + 100)}`;
+      writeFileSync(hugeFile, hugeDdl, "utf8");
+      const io = makeIO();
+      expect(await runCli(["--home", home, "task", "retry", id, "--feedback-file", hugeFile], io)).toBe(0);
+      const parsed = JSON.parse(io.out()) as { body: string };
+      expect(parsed.body).toContain(hugeDdl);
+      expect(io.err()).toContain("warning: task body is");
+      expect(io.err()).toContain(String(MAX_WORKER_TASK_BODY_CHARS));
+    }
   });
 });
 

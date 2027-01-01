@@ -5,6 +5,7 @@ import { join } from "node:path";
 import {
   ensureTaskWorktree,
   getDiffAndCommits,
+  hasGitRemote,
   isInsideDirectory,
   mergeBranchIntoBase,
   pushBranch,
@@ -231,6 +232,33 @@ describe("getDiffAndCommits", () => {
     expect(result.diff).toContain("+hello feature");
     expect(result.dirtyFiles.length).toBe(1);
     expect(result.dirtyFiles[0]).toContain("scratch.txt");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// hasGitRemote
+// ---------------------------------------------------------------------------
+
+describe("hasGitRemote", () => {
+  test("returns true when origin exists (even if its URL is unreachable)", async () => {
+    const { repoPath } = setupRepo();
+    expect(await hasGitRemote(repoPath)).toBe(true);
+    expectOk(gitSync(repoPath, ["remote", "set-url", "origin", "/nonexistent/origin.git"]), "remote set-url");
+    expect(await hasGitRemote(repoPath)).toBe(true);
+  });
+
+  test("returns false when origin is not configured", async () => {
+    const root = makeRoot();
+    expectOk(gitSync(root, ["init", "--initial-branch=main"]), "init");
+    expect(await hasGitRemote(root)).toBe(false);
+    expectOk(gitSync(root, ["remote", "add", "upstream", "/nonexistent/upstream.git"]), "remote add upstream");
+    expect(await hasGitRemote(root, "origin")).toBe(false);
+    expect(await hasGitRemote(root, "upstream")).toBe(true);
+  });
+
+  test("returns true when directory is not a git repo so push surfaces the real error", async () => {
+    const root = makeRoot();
+    expect(await hasGitRemote(root)).toBe(true);
   });
 });
 
