@@ -8,6 +8,7 @@
 import * as nodePath from "node:path";
 import { realpathSync, lstatSync, readlinkSync, statSync } from "node:fs";
 import { homedir } from "node:os";
+import { fileURLToPath } from "node:url";
 import { FORCE_PUSH_ANY_PATTERN, type GuardrailsConfig } from "../config";
 import { redactSecrets, redactSecretsDeep } from "../redact";
 
@@ -68,6 +69,16 @@ export interface PermissionEvalResult {
 
 /** Tool kinds that mutate state or run commands. */
 const WRITE_TOOL_KINDS = new Set(["edit", "delete", "move", "execute"]);
+
+/** File-mutation tool kinds (write/edit/delete/move — excludes shell `execute`). */
+const FILE_WRITE_TOOL_KINDS = new Set(["edit", "delete", "move"]);
+
+/** Tool names that mutate files directly (used when `toolKind` is omitted or `"other"`). */
+const FILE_WRITE_TOOL_NAME_RE =
+  /^(?:write_file|write_to_file|edit_file|replace_file_content|multi_replace_file_content|create_file|update_file|patch_file|apply_patch|delete_file|remove_file|move_file|rename_file|copy_file|write|edit|multiedit|notebook_?edit|str_replace_editor|str_replace_based_edit_tool)$/i;
+
+/** Tool names where `target` / `from` / `to` represent filesystem paths rather than code snippets. */
+const MOVE_TOOL_NAME_RE = /^(?:move_file|rename_file|copy_file|move|rename|copy)$/i;
 
 /** Tool kinds that only inspect state. */
 const READ_TOOL_KINDS = new Set(["read", "search"]);
@@ -193,6 +204,9 @@ const DIR_TARGET_RE = new RegExp(
  * must be resolved against the workspace root (the agent's cwd) to decide.
  */
 export function extractRelativeCommandTargets(input: PermissionEvalInput): string[] {
+  if (!isShellLikeTool(input) && (isFileWriteTool(input) || isReadToolKind(input.toolKind))) {
+    return [];
+  }
   const text = sanitizedCommandTextForTargetScan(input);
   if (text.length === 0) return [];
   const seen = new Set<string>();
@@ -234,18 +248,75 @@ const SAFE_DEVICE_PATHS = new Set(["/dev/null"]);
 
 /** UI label and non-path content/query fields omitted when scanning rawInput for filesystem paths. */
 const SHELL_LABEL_KEYS = new Set(["toolSummary", "summary", "Summary", "description", "Description"]);
-const EXPLICIT_FILE_PATH_KEYS = new Set([
+
+/**
+ * Known file-target path keys on `rawInput` for file-write/edit/delete/move tools.
+ * Code-body keys (`Content`, `Target`, `Replacement`, `Edits`, `old_string`,
+ * `new_string`, `oldText`, `newText`, `patch`, `diff`, `text`, etc.) are
+ * intentionally excluded so code strings inside edited files are never mistaken
+ * for out-of-workspace filesystem targets.
+ */
+const FILE_WRITE_PATH_KEYS = new Set([
   "Path",
   "path",
-  "TargetFile",
+  "paths",
+  "Paths",
   "file_path",
   "filePath",
   "filepath",
+  "FilePath",
+  "file_paths",
+  "filePaths",
   "AbsolutePath",
-  "DirectoryPath",
-  "SearchPath",
-  "TargetDirectory",
+  "absolutePath",
+  "absolute_path",
+  "TargetFile",
+  "targetFile",
   "target_file",
+  "TargetPath",
+  "targetPath",
+  "target_path",
+  "TargetDirectory",
+  "targetDirectory",
+  "target_directory",
+  "DirectoryPath",
+  "directoryPath",
+  "directory_path",
+  "notebook_path",
+  "notebookPath",
+  "NotebookPath",
+  "file",
+  "File",
+  "files",
+  "Files",
+  "filename",
+  "fileName",
+  "file_name",
+  "FileName",
+  "source",
+  "Source",
+  "source_path",
+  "sourcePath",
+  "SourcePath",
+  "destination",
+  "Destination",
+  "destination_path",
+  "destinationPath",
+  "DestinationPath",
+  "old_path",
+  "oldPath",
+  "OldPath",
+  "new_path",
+  "newPath",
+  "NewPath",
+]);
+
+/** Extra path keys only recognized on move/rename/copy tools (never on code-edit tools). */
+const MOVE_EXTRA_PATH_KEYS = new Set(["target", "Target", "src", "dest", "Dest", "from", "to"]);
+
+const EXPLICIT_FILE_PATH_KEYS = new Set([
+  ...FILE_WRITE_PATH_KEYS,
+  "SearchPath",
 ]);
 const NON_PATH_CONTENT_KEYS = new Set([
   "content",
@@ -1021,12 +1092,103 @@ function sanitizeRawInputForPathScan(input: PermissionEvalInput): unknown {
 }
 
 /**
+ * Whether a tool call is a file-write/edit/delete/move tool (NOT a shell/execute tool).
+ * Always returns false for shell-like tools so command strings are never skipped.
+ */
+function isFileWriteTool(input: PermissionEvalInput): boolean {
+  if (isShellLikeTool(input)) return false;
+  if (input.toolKind !== null && input.toolKind !== undefined && FILE_WRITE_TOOL_KINDS.has(input.toolKind)) {
+    return true;
+  }
+  if (isReadToolKind(input.toolKind)) return false;
+  return FILE_WRITE_TOOL_NAME_RE.test(input.toolName ?? "");
+}
+
+function isMoveLikeTool(input: PermissionEvalInput): boolean {
+  return input.toolKind === "move" || MOVE_TOOL_NAME_RE.test(input.toolName ?? "");
+}
+
+function normalizeExplicitFilePath(value: string): string {
+  const trimmed = value.trim();
+  if (trimmed.startsWith("file://")) {
+    try {
+      return fileURLToPath(trimmed);
+    } catch {
+      return trimmed.slice("file://".length);
+    }
+  }
+  return trimmed;
+}
+
+/**
+ * Extracts target file paths ONLY from recognized path keys on a file-write/edit
+ * tool's `rawInput` object, completely skipping code-body fields (`Content`,
+ * `Target`, `Replacement`, `Edits`, etc.).
+ *
+ * Returns:
+ * - `string[]` when `rawInput` is empty/nullish or carries at least one recognized
+ *   non-empty path field (string or string[]);
+ * - `null` when `rawInput` has an unknown shape (no recognized path field, or an
+ *   unexpected non-string value in a path key) so the caller fails closed by
+ *   falling back to scanning `rawInput`.
+ */
+function extractFileWritePaths(input: PermissionEvalInput): string[] | null {
+  const raw = input.rawInput;
+  if (raw === undefined || raw === null) return [];
+  if (typeof raw !== "object" || Array.isArray(raw)) return null;
+
+  const record = raw as Record<string, unknown>;
+  if (Object.keys(record).length === 0) return [];
+
+  const allowMoveKeys = isMoveLikeTool(input);
+  const extracted: string[] = [];
+  let foundRecognizedPath = false;
+
+  for (const [key, value] of Object.entries(record)) {
+    const isPathKey = FILE_WRITE_PATH_KEYS.has(key) || (allowMoveKeys && MOVE_EXTRA_PATH_KEYS.has(key));
+    if (!isPathKey) continue;
+    if (value === undefined || value === null) continue;
+
+    if (typeof value === "string") {
+      const normalized = normalizeExplicitFilePath(value);
+      if (normalized.length > 0) {
+        extracted.push(normalized);
+        foundRecognizedPath = true;
+      }
+      continue;
+    }
+
+    if (Array.isArray(value)) {
+      let arrayHadPath = false;
+      for (const item of value) {
+        if (typeof item !== "string") return null;
+        const normalized = normalizeExplicitFilePath(item);
+        if (normalized.length > 0) {
+          extracted.push(normalized);
+          arrayHadPath = true;
+        }
+      }
+      if (arrayHadPath) foundRecognizedPath = true;
+      continue;
+    }
+
+    return null;
+  }
+
+  return foundRecognizedPath ? extracted : null;
+}
+
+/**
  * Extracts the paths relevant for the policy check:
  * - every entry of `input.paths` (toolCall.locations plus caller-supplied ones),
- * - every absolute or `~`-relative path-like token found in the JSON-serialised
- *   rawInput (shell `$IFS` is normalised to whitespace first so `cat$IFS/etc/x`
- *   cannot hide a path; `/x` inside `src/x`, `../x`, Next.js relative route
- *   segments, or a URL is NOT a path),
+ * - for file-write/edit/delete/move tools (NOT shell/execute tools), ONLY values
+ *   from recognized file-target path keys on `rawInput` — never regex-scanning
+ *   code-body fields — falling back to a full rawInput scan if no recognized
+ *   path field is present (fail-closed),
+ * - for shell and other tools, every absolute or `~`-relative path-like token
+ *   found in the JSON-serialised rawInput (shell `$IFS` is normalised to
+ *   whitespace first so `cat$IFS/etc/x` cannot hide a path; `/x` inside `src/x`,
+ *   `../x`, Next.js relative route segments, or a URL is NOT a path),
  * deduplicated in first-seen order. Circular rawInput values are tolerated and
  * contribute no matches.
  */
@@ -1044,10 +1206,24 @@ export function extractPaths(input: PermissionEvalInput): string[] {
     if (typeof p === "string" && p.length > 0) push(p);
   }
 
+  let scanTarget: unknown;
+  if (isFileWriteTool(input)) {
+    const explicitPaths = extractFileWritePaths(input);
+    if (explicitPaths !== null) {
+      for (const p of explicitPaths) push(p);
+      return out;
+    }
+    // Fail closed: unknown write/edit schema with no recognized path field
+    // falls back to scanning the full unstripped rawInput.
+    scanTarget = input.rawInput;
+  } else {
+    scanTarget = sanitizeRawInputForPathScan(input);
+  }
+
   let serialized = "";
-  if (input.rawInput !== undefined && input.rawInput !== null) {
+  if (scanTarget !== undefined && scanTarget !== null) {
     try {
-      serialized = JSON.stringify(sanitizeRawInputForPathScan(input)) ?? "";
+      serialized = JSON.stringify(scanTarget) ?? "";
     } catch {
       serialized = "";
     }
@@ -1743,7 +1919,7 @@ export function evaluatePermissionRequest(
   //    lies inside an explicit allowedReadPaths / session read_path entry.
   if (root !== null && isBoundaryChecked(input, safeToolName)) {
     for (const p of paths) {
-      const absolute = p.startsWith("~") ? resolveCommandTarget(p, root) : p;
+      const absolute = resolveCommandTarget(p, root);
       if (SAFE_DEVICE_PATHS.has(absolute)) continue;
       if (nodePath.isAbsolute(absolute) && !isPathInsideWorkspace(absolute, root)) {
         if (canUseAllowedReadPaths && isInsideAllowedReadPath(absolute, allowedReadPaths)) {
@@ -1857,7 +2033,7 @@ export function evaluateReadOnlyPermission(
       : null;
   if (root !== null) {
     for (const p of extractPaths(input)) {
-      const absolute = p.startsWith("~") ? resolveCommandTarget(p, root) : p;
+      const absolute = resolveCommandTarget(p, root);
       if (SAFE_DEVICE_PATHS.has(absolute)) continue;
       if (nodePath.isAbsolute(absolute) && !isPathInsideWorkspace(absolute, root)) {
         return { decision: "deny", reason: `Path outside workspace (read_only): ${p}` };

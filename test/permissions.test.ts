@@ -1441,3 +1441,81 @@ describe("git commit message path extraction regressions", () => {
     expect(res.matchedPattern).toBe("forbidden-commit-token");
   });
 });
+
+describe("extractPaths file-write body exclusion regressions", () => {
+  const ctx = { workspaceRoot: WORKSPACE };
+
+  test("does not scan Content/Target/Replacement/Edits on in-workspace write_file and edit_file calls", () => {
+    const inWorkspaceFile = `${WORKSPACE}/src/app/places/page.tsx`;
+
+    const writeInput: PermissionEvalInput = {
+      toolCallId: "w-1",
+      toolName: "write_file",
+      toolKind: "edit",
+      paths: [inWorkspaceFile],
+      rawInput: {
+        Path: inWorkspaceFile,
+        Content: 'import Link from "next/link";\nexport default () => <Link href="/places">Go</Link>; // /users/[id] /account/kennel /etc/passwd',
+      },
+    };
+    expect(extractPaths(writeInput)).toEqual([inWorkspaceFile]);
+    expect(evaluatePermissionRequest(writeInput, baseGuardrails, ctx).decision).toBe("allow");
+
+    const editInput: PermissionEvalInput = {
+      toolCallId: "e-1",
+      toolName: "edit_file",
+      toolKind: "edit",
+      rawInput: {
+        Path: inWorkspaceFile,
+        Edits: [
+          {
+            Target: 'redirect("/places")',
+            Replacement: 'redirect("/account/kennel") // see /users/[id] and /etc/passwd',
+          },
+        ],
+      },
+    };
+    expect(extractPaths(editInput)).toEqual([inWorkspaceFile]);
+    expect(evaluatePermissionRequest(editInput, baseGuardrails, ctx).decision).toBe("allow");
+  });
+
+  test("still asks when a file-write tool targets a path outside workspace", () => {
+    const outsideAbs: PermissionEvalInput = {
+      toolCallId: "w-out-1",
+      toolName: "write_file",
+      toolKind: "edit",
+      rawInput: {
+        Path: "/etc/hosts",
+        Content: "127.0.0.1 localhost",
+      },
+    };
+    expect(extractPaths(outsideAbs)).toEqual(["/etc/hosts"]);
+    expect(evaluatePermissionRequest(outsideAbs, baseGuardrails, ctx).decision).toBe("ask");
+
+    const outsideRel: PermissionEvalInput = {
+      toolCallId: "w-out-2",
+      toolName: "edit_file",
+      toolKind: "edit",
+      rawInput: {
+        file_path: "../outside/file.ts",
+        Target: "a",
+        Replacement: "b",
+      },
+    };
+    expect(extractPaths(outsideRel)).toEqual(["../outside/file.ts"]);
+    expect(evaluatePermissionRequest(outsideRel, baseGuardrails, ctx).decision).toBe("ask");
+  });
+
+  test("falls back fail-closed to full rawInput scan when a file-write tool has no recognized path field", () => {
+    const unknownSchema: PermissionEvalInput = {
+      toolCallId: "w-unk-1",
+      toolName: "write_file",
+      toolKind: "edit",
+      rawInput: {
+        mystery_payload: "touch /etc/passwd",
+      },
+    };
+    expect(extractPaths(unknownSchema)).toContain("/etc/passwd");
+    expect(evaluatePermissionRequest(unknownSchema, baseGuardrails, ctx).decision).toBe("ask");
+  });
+});

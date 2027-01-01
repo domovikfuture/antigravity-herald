@@ -312,8 +312,8 @@ function modelUnknownRetryCount(
   return 0;
 }
 
-/** Default backoff delays when retrying a transient cold-start Unknown model ID error. */
-const DEFAULT_MODEL_APPLY_RETRY_DELAYS_MS: readonly number[] = [1_200, 2_500];
+/** Default backoff delays when retrying a transient cold-start Unknown model ID error (~17.5s total). */
+export const DEFAULT_MODEL_APPLY_RETRY_DELAYS_MS: readonly number[] = [1_500, 3_000, 5_000, 8_000];
 
 /**
  * Whether an error from `session/set_config_option` indicates the agent does
@@ -1004,7 +1004,7 @@ export class AgyAcpRunner implements AgentRunner {
             return { applied: false, configOptions, reason };
           }
           if (attempt < maxRetries && isTransientUnknownModelError(err)) {
-            const delayMs = retryDelays[attempt] ?? 1_200;
+            const delayMs = retryDelays[attempt] ?? 1_500;
             attempt += 1;
             const stillOpen = await this.sleepWhileOpen(delayMs);
             if (!stillOpen) throw err;

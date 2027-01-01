@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.18.1] — 2027-01-01
+
+Stop scanning file-edit code bodies in `extractPaths()` (eliminating false out-of-workspace approval prompts) and increase cold-start `Unknown model ID` retry backoff.
+
+### Fixed
+
+- **File-edit false-positive approval prompts (`src/acp/permissions.ts`, `test/permissions.test.ts`)**: for file-write/edit/delete/move tools (not shell/execute), `extractPaths()` now checks only recognized file-target path keys (`Path`, `path`, `file_path`, `TargetFile`, etc.) instead of regex-scanning code-body fields (`Content`, `Target`, `Replacement`, `Edits`, `old_string`, `new_string`, etc.), while falling back fail-closed to the full scan on unknown schemas.
+- **Cold-start `Unknown model ID` retries (`src/acp/runner.ts`, `test/acp-backend.test.ts`)**: increase `DEFAULT_MODEL_APPLY_RETRY_DELAYS_MS` from `[1200, 2500]` to `[1500, 3000, 5000, 8000]` ms (~17.5s total) while keeping immediate fail-fast behavior on unadvertised model typos.
+
 ## [0.18.0] — 2027-01-01
 
 Add 11-locale Telegram i18n (`telegram.language`), `--feedback-file` without silent truncation, zero-commit false-`done` protection, gated no-`origin` skip-push, and approval card/guardrail fixes.

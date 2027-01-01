@@ -3,7 +3,7 @@ import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { buildSafeAcpEnv } from "../src/acp/env";
-import { AcpError, AgyAcpRunner } from "../src/acp/runner";
+import { AcpError, AgyAcpRunner, DEFAULT_MODEL_APPLY_RETRY_DELAYS_MS } from "../src/acp/runner";
 import { appConfigSchema, DEFAULT_ACP_COMMAND, loadConfig, type GuardrailsConfig } from "../src/config";
 import { runDoctor, type DoctorOptions } from "../src/doctor";
 import { CLI_VERSION } from "../src/version";
@@ -433,12 +433,19 @@ describe("runDoctor custom acp.command", () => {
   });
 
   test("retries transient cold-start Unknown model ID when model is advertised, fails fast on unadvertised typo", async () => {
+    expect([...DEFAULT_MODEL_APPLY_RETRY_DELAYS_MS]).toEqual([1_500, 3_000, 5_000, 8_000]);
+
     const dir = makeTempDir("herald-cold-model-");
     const transientScript = join(dir, "transient-model.ts");
+    const transientAttemptsFile = join(dir, "transient-attempts.txt");
+    const typoAttemptsFile = join(dir, "typo-attempts.txt");
     writeFileSync(
       transientScript,
       `
+import { writeFileSync } from "node:fs";
 import readline from "node:readline";
+const attemptsFile = process.argv[2];
+const failUntil = Number(process.argv[3] ?? "1");
 let modelAttempts = 0;
 function send(msg) { process.stdout.write(JSON.stringify(msg) + "\\n"); }
 const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
@@ -469,7 +476,8 @@ rl.on("line", (line) => {
   if (msg.method === "session/set_config_option") {
     if (msg.params?.configId === "model") {
       modelAttempts += 1;
-      if (modelAttempts === 1 && msg.params?.value === "gemini-helium") {
+      if (attemptsFile) writeFileSync(attemptsFile, String(modelAttempts), "utf8");
+      if (modelAttempts <= failUntil && msg.params?.value === "gemini-helium") {
         send({ jsonrpc: "2.0", id: msg.id, error: { code: -32602, message: "Unknown model ID: gemini-helium" } });
         return;
       }
@@ -488,30 +496,32 @@ rl.on("line", (line) => {
     );
 
     const runner = new AgyAcpRunner({
-      command: [process.execPath, "run", transientScript],
+      command: [process.execPath, "run", transientScript, transientAttemptsFile, "3"],
       guardrails: baseGuardrails,
       cwd: dir,
       model: "gemini-helium-medium",
-      modelApplyRetryDelaysMs: [10, 20],
+      modelApplyRetryDelaysMs: [5, 10, 15, 20],
       env: buildSafeAcpEnv(),
     });
     runners.push(runner);
     const started = await runner.startSession({ cwd: dir });
     expect(started.sessionId).toBe("cold-1");
+    expect(await Bun.file(transientAttemptsFile).text()).toBe("4");
 
     // Unadvertised typo fails immediately without waiting for retry delays
     const typoRunner = new AgyAcpRunner({
-      command: [process.execPath, "run", transientScript],
+      command: [process.execPath, "run", transientScript, typoAttemptsFile, "0"],
       guardrails: baseGuardrails,
       cwd: dir,
       model: "totally-missing-model-low",
-      modelApplyRetryDelaysMs: [5_000],
+      modelApplyRetryDelaysMs: [5_000, 5_000, 5_000, 5_000],
       env: buildSafeAcpEnv(),
     });
     runners.push(typoRunner);
     const t0 = Date.now();
     await expect(typoRunner.startSession({ cwd: dir })).rejects.toThrow(/Unknown model ID/);
     expect(Date.now() - t0).toBeLessThan(2_000);
+    expect(await Bun.file(typoAttemptsFile).text()).toBe("1");
   }, 20_000);
 
   test("retries transient Authentication required on session/new and fails after exhausting retries", async () => {
