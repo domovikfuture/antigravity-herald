@@ -1,16 +1,22 @@
 import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import {
+  consumeUpgradePendingReceipt,
   detectInstallMethod,
+  formatUpgradeStartupNotice,
   parseSha256Sums,
   resolveReleaseAsset,
   runUpgrade,
+  scheduleDeferredServiceRestart,
+  upgradePendingPath,
+  writeUpgradePendingReceipt,
+  type UpgradeCommandOptions,
 } from "../src/upgrade";
 import { runCli, type CliIO } from "../src/cli";
-import { launchAgentPath } from "../src/service/launchd";
+import { launchAgentPath, renderLaunchdPlist, type LaunchctlRunner } from "../src/service/launchd";
 
 function sha256(bytes: Uint8Array): string {
   return createHash("sha256").update(bytes).digest("hex");
@@ -413,6 +419,156 @@ describe("herald upgrade (v0.17.0)", () => {
         ["brew", "upgrade", "domovikfuture/tap/herald"],
         ["herald", "--home", hubHome, "service", "install"],
       ]);
+    } finally {
+      rmSync(osHome, { recursive: true, force: true });
+    }
+  });
+
+  test("Homebrew upgrade passes HOMEBREW_NO_INSTALL_CLEANUP=1 to protect sibling profiles", async () => {
+    const seen: Array<{ cmd: string[]; opts?: UpgradeCommandOptions }> = [];
+    const res = await runUpgrade({
+      currentVersion: "0.19.0",
+      execPath: "/opt/homebrew/bin/herald",
+      realpath: () => "/opt/homebrew/Cellar/herald/0.19.0/bin/herald",
+      noRestart: true,
+      fetch: makeRegistryFetch("0.20.0"),
+      runCommand: (cmd, opts) => {
+        seen.push({ cmd, opts });
+        return { exitCode: 0, stdout: "ok", stderr: "" };
+      },
+    });
+    expect(res.ok).toBe(true);
+    expect(seen).toHaveLength(2);
+    for (const call of seen) {
+      expect(call.opts?.env?.HOMEBREW_NO_INSTALL_CLEANUP).toBe("1");
+    }
+  });
+
+  test("upgrade-pending.json receipt writes atomically with 0600, consumes once, and formats match/mismatch notices", () => {
+    const home = mkdtempSync(path.join(tmpdir(), "herald-receipt-"));
+    try {
+      const receiptFile = writeUpgradePendingReceipt(home, {
+        fromVersion: "v0.19.0",
+        toVersion: "v0.20.0",
+        requestedAt: "2027-01-02T12:00:00.000Z",
+      });
+      expect(receiptFile).toBe(upgradePendingPath(home));
+      expect(existsSync(receiptFile)).toBe(true);
+      expect(statSync(receiptFile).mode & 0o777).toBe(0o600);
+
+      const consumed = consumeUpgradePendingReceipt(home);
+      expect(consumed).toEqual({
+        fromVersion: "0.19.0",
+        toVersion: "0.20.0",
+        requestedAt: "2027-01-02T12:00:00.000Z",
+      });
+      expect(existsSync(receiptFile)).toBe(false);
+      expect(consumeUpgradePendingReceipt(home)).toBeNull();
+
+      expect(formatUpgradeStartupNotice(consumed!, "0.20.0")).toBe(
+        "✅ Herald updated: v0.19.0 -> v0.20.0 (daemon restarted and ready)",
+      );
+      const mismatch = formatUpgradeStartupNotice(consumed!, "0.19.0");
+      expect(mismatch).toContain("⚠️");
+      expect(mismatch).toContain("v0.19.0");
+      expect(mismatch).toContain("expected v0.20.0");
+
+      // Corrupt receipt is cleaned up without throwing.
+      writeFileSync(receiptFile, "{bad json", { mode: 0o600 });
+      expect(consumeUpgradePendingReceipt(home)).toBeNull();
+      expect(existsSync(receiptFile)).toBe(false);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  test("scheduleDeferredServiceRestart uses kickstart -k for unchanged plist, transient reloader for stale Cellar plist, and detached restart on Linux", async () => {
+    const osHome = mkdtempSync(path.join(tmpdir(), "herald-def-restart-"));
+    const hubHome = path.join(osHome, ".herald");
+    mkdirSync(hubHome, { recursive: true });
+    try {
+      const plistPath = launchAgentPath(osHome, "work");
+      mkdirSync(path.dirname(plistPath), { recursive: true });
+      const stablePlist = renderLaunchdPlist({
+        osHomeDir: osHome,
+        hubHomeDir: hubHome,
+        profile: "work",
+        nodeBinDir: null,
+        command: { program: "/opt/homebrew/bin/herald", args: ["daemon", "--home", hubHome] },
+      });
+      writeFileSync(plistPath, stablePlist, { mode: 0o600 });
+
+      const uid = process.getuid?.() ?? -1;
+      const ksCalls: string[][] = [];
+      const ksRunner: LaunchctlRunner = async (args) => {
+        ksCalls.push(args);
+        return { code: 0, stdout: "state = running\n", stderr: "" };
+      };
+      const ksScheduled = scheduleDeferredServiceRestart({
+        homeDir: hubHome,
+        profile: "work",
+        osHomeDir: osHome,
+        method: "homebrew",
+        platform: "darwin",
+        delayMs: 5,
+        runLaunchctl: ksRunner,
+      });
+      const ksOutcome = await ksScheduled.promise;
+      expect(ksOutcome).toEqual({ ok: true, strategy: "launchd-kickstart" });
+      expect(ksCalls).toEqual([
+        ["print", `gui/${uid}/com.herald.work`],
+        ["kickstart", "-k", `gui/${uid}/com.herald.work`],
+      ]);
+
+      // Stale Cellar plist -> launches transient launchd reloader outside com.herald.work.
+      const stalePlist = renderLaunchdPlist({
+        osHomeDir: osHome,
+        hubHomeDir: hubHome,
+        profile: "work",
+        nodeBinDir: null,
+        command: {
+          program: "/opt/homebrew/Cellar/herald/0.19.0/bin/herald",
+          args: ["daemon", "--home", hubHome],
+        },
+      });
+      writeFileSync(plistPath, stalePlist, { mode: 0o600 });
+      const relCalls: string[][] = [];
+      const relTemp = path.join(osHome, "tmp-reloader");
+      const relScheduled = scheduleDeferredServiceRestart({
+        homeDir: hubHome,
+        profile: "work",
+        osHomeDir: osHome,
+        method: "homebrew",
+        platform: "darwin",
+        delayMs: 5,
+        tempDir: relTemp,
+        nonce: "n1",
+        runLaunchctl: async (args) => {
+          relCalls.push(args);
+          return { code: 0, stdout: "", stderr: "" };
+        },
+      });
+      const relOutcome = await relScheduled.promise;
+      expect(relOutcome).toEqual({ ok: true, strategy: "launchd-transient-reloader" });
+      expect(relCalls).toHaveLength(1);
+      expect(relCalls[0]?.[0]).toBe("bootstrap");
+      expect(relCalls[0]?.[2]).toContain("com.herald.work.reloader.n1.plist");
+
+      // Linux -> detached `herald --home <hubHome> service restart`.
+      const spawned: string[][] = [];
+      const linuxScheduled = scheduleDeferredServiceRestart({
+        homeDir: hubHome,
+        profile: "work",
+        osHomeDir: osHome,
+        method: "standalone",
+        execPath: "/usr/local/bin/herald",
+        platform: "linux",
+        delayMs: 5,
+        spawnDetached: (cmd) => spawned.push(cmd),
+      });
+      const linuxOutcome = await linuxScheduled.promise;
+      expect(linuxOutcome).toEqual({ ok: true, strategy: "detached-restart" });
+      expect(spawned).toEqual([["/usr/local/bin/herald", "--home", hubHome, "service", "restart"]]);
     } finally {
       rmSync(osHome, { recursive: true, force: true });
     }

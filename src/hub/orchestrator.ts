@@ -42,6 +42,8 @@ import { buildHubSystemPrompt, type HubWorkflowText } from "./prompt";
 import type { MemoryFiles } from "../memory";
 import { formatInterval, parseInterval, type CronControl } from "../cron/manager";
 import { formatSearchHit, type SearchHit, type SearchKind } from "../search";
+import type { UpdateCheckResult } from "../update-check";
+import type { UpgradeResult } from "../upgrade";
 import {
   DEFAULT_MAX_ATTACHMENT_BYTES,
   type Attachment,
@@ -69,7 +71,15 @@ export type HubCommand =
   | "intake"
   | "sleep"
   | "task"
-  | "wave";
+  | "wave"
+  | "update";
+
+export interface HubUpdateOutcome extends UpgradeResult {
+  alreadyInProgress?: boolean;
+  restartScheduled?: boolean;
+  /** Invoked AFTER the restarting notice is posted and delivered to channels. */
+  triggerRestart?: () => void;
+}
 
 export type HubEvent =
   | { type: "message"; message: StoredMessage; files?: string[] }
@@ -176,6 +186,12 @@ export interface HubDeps {
   setPreventSleep?: (
     mode: PreventSleepMode,
   ) => { ok: true; active: boolean; backend: string } | { ok: false; error: string };
+  /** Optional update check callback for `/update`. */
+  checkUpdate?: () => Promise<UpdateCheckResult | null>;
+  /** Optional safe in-daemon upgrade callback for `/update now`. */
+  runUpdate?: (opts?: { force?: boolean }) => Promise<HubUpdateOutcome>;
+  /** Optional hook awaited after posting the restarting notice and before triggering restart (e.g. flush Telegram queue). */
+  beforeUpdateRestart?: () => Promise<void>;
   /** Optional resolver for `/<skill-name>` slash invocations against the active skill catalog. */
   resolveSlashSkill?: (name: string) => {
     id: string;
@@ -1106,6 +1122,7 @@ export class HubOrchestrator {
     "sleep",
     "task",
     "wave",
+    "update",
   ];
 
   private suggestClosestSlashTarget(name: string): string | null {
@@ -1219,6 +1236,8 @@ export class HubOrchestrator {
         return this.commandIntake(source, cmd);
       case "sleep":
         return this.commandSleep(cmd);
+      case "update":
+        return this.commandUpdate(cmd);
       default: {
         const skillRes = this.resolveSkillCommand(source, cmd);
         if (skillRes !== null) return skillRes;
@@ -1291,6 +1310,87 @@ export class HubOrchestrator {
       `✓ Sleep prevention set to ${mode}${res.active ? ` (Mac/Linux sleep inhibited via ${res.backend})` : " (system can sleep when idle)"}`,
     );
     return { ok: true, command: "sleep" };
+  }
+
+  private async commandUpdate(cmd: string): Promise<HandleResult> {
+    const reply = (text: string, ok: boolean, reason?: HandleResult["reason"]): HandleResult => {
+      const safe = redactSecrets(text, this.secrets);
+      this.postSystemMessage(safe);
+      return reason === undefined
+        ? { ok, command: "update", text: safe }
+        : { ok, command: "update", text: safe, reason };
+    };
+
+    const rest = stripCommandWord(cmd).trim();
+    const sub = rest.toLowerCase();
+
+    if (sub.length === 0 || sub === "check") {
+      if (!this.deps.checkUpdate) {
+        return reply("Update check is unavailable in this session.", false, "invalid");
+      }
+      let check: UpdateCheckResult | null;
+      try {
+        check = await this.deps.checkUpdate();
+      } catch (err) {
+        return reply(`⚠️ Update check failed: ${describeError(err)}`, false, "invalid");
+      }
+      if (check === null) {
+        return reply("⚠️ Could not reach npm registry to check for updates.", false, "invalid");
+      }
+      if (!check.updateAvailable) {
+        return reply(`✅ Herald is up to date (v${check.current})`, true);
+      }
+      return reply(
+        `⬆️ Update available: v${check.current} -> v${check.latest}\nRun /update now to install and restart.`,
+        true,
+      );
+    }
+
+    if (sub === "now" || sub === "install" || sub === "now --force") {
+      if (!this.deps.runUpdate) {
+        return reply("Self-update is unavailable in this session.", false, "invalid");
+      }
+      const force = sub === "now --force";
+      let outcome: HubUpdateOutcome;
+      try {
+        outcome = await this.deps.runUpdate({ force });
+      } catch (err) {
+        return reply(`⚠️ Update failed: ${describeError(err)}`, false, "invalid");
+      }
+      if (outcome.alreadyInProgress) {
+        return reply("⏳ An update is already in progress.", false, "busy");
+      }
+      if (outcome.status === "up-to-date") {
+        return reply(`✅ Herald is up to date (v${outcome.current})`, true);
+      }
+      if (outcome.status === "source-manual") {
+        const hint = outcome.hint ? `\n${outcome.hint}` : "";
+        return reply(`ℹ️ ${outcome.message}${hint}`, true);
+      }
+      if (!outcome.ok) {
+        const hint = outcome.hint ? `\n${outcome.hint}` : "";
+        return reply(`⚠️ Update failed: ${outcome.message}${hint}`, false, "invalid");
+      }
+      if (outcome.status === "upgraded") {
+        const to = outcome.target ?? outcome.latest ?? outcome.current;
+        const result = reply(
+          `⏳ Updating Herald v${outcome.current} -> v${to} — restarting daemon…`,
+          true,
+        );
+        if (this.deps.beforeUpdateRestart) {
+          try {
+            await this.deps.beforeUpdateRestart();
+          } catch {
+            // Best-effort delivery flush before scheduling restart.
+          }
+        }
+        outcome.triggerRestart?.();
+        return result;
+      }
+      return reply(outcome.message, true);
+    }
+
+    return reply("Usage: /update | /update now", false, "invalid");
   }
 
   private dropQueue(): number {

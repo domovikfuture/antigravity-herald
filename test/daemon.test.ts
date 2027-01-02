@@ -22,6 +22,7 @@ import type { createHookDispatcher } from "../src/hooks";
 import type { ReflectionOutcome } from "../src/skills/learn";
 import type { Lesson } from "../src/skills/apply";
 import { CLI_VERSION } from "../src/version";
+import { upgradePendingPath, writeUpgradePendingReceipt } from "../src/upgrade";
 import { openDatabase } from "../src/db";
 import { DEFAULT_CRON_SYSTEM_PROMPT_APPEND } from "../src/cron/scheduler";
 import type { MemoryFiles } from "../src/memory";
@@ -3732,4 +3733,74 @@ describe("single-pass auto-integrator wiring in runDaemon", () => {
       await promise;
     }
   }, 20_000);
+
+  test("startup consumes upgrade-pending.json once and broadcasts confirmation (or version mismatch warning) to Telegram and TUI", async () => {
+    const repo = mkdtempSync(join(tmpdir(), "herald-daemon-upgrade-repo-"));
+    tempDirs.push(repo);
+    const home = makeHome({
+      profile: "receipt-test",
+      wsPort: 47417,
+      projects: [{ slug: "demo", paths: [repo] }],
+      skills: { enabled: false },
+    });
+    writeUpgradePendingReceipt(home, {
+      fromVersion: "0.19.0",
+      toVersion: "0.20.0",
+      requestedAt: "2027-01-02T12:00:00.000Z",
+    });
+
+    const posted: string[] = [];
+    class NoticeOrchestrator extends CapturingOrchestrator {
+      postSystemMessage(text: string): void {
+        posted.push(text);
+      }
+    }
+
+    const log: string[] = [];
+    const runMatch = runDaemon({
+      homeDir: home,
+      deps: {
+        version: "0.20.0",
+        log: (m) => log.push(m),
+        HubOrchestrator: NoticeOrchestrator as unknown as typeof HubOrchestrator,
+        CuratorScheduler: TracingCuratorScheduler as unknown as typeof CuratorScheduler,
+        startWsServer: async () => ({ port: 47417, url: "http://127.0.0.1:47417", close: async () => {} }),
+      },
+    });
+    try {
+      await pollUntil(() => log.some((line) => line.includes("daemon ready")));
+      expect(existsSync(upgradePendingPath(home))).toBe(false);
+      expect(posted).toContain("✅ Herald updated: v0.19.0 -> v0.20.0 (daemon restarted and ready)");
+    } finally {
+      process.emit("SIGTERM", "SIGTERM");
+      await runMatch;
+    }
+
+    // Mismatched running version posts a clear warning and still deletes the receipt.
+    posted.length = 0;
+    log.length = 0;
+    writeUpgradePendingReceipt(home, {
+      fromVersion: "0.19.0",
+      toVersion: "0.21.0",
+      requestedAt: "2027-01-02T12:05:00.000Z",
+    });
+    const runMismatch = runDaemon({
+      homeDir: home,
+      deps: {
+        version: "0.20.0",
+        log: (m) => log.push(m),
+        HubOrchestrator: NoticeOrchestrator as unknown as typeof HubOrchestrator,
+        CuratorScheduler: TracingCuratorScheduler as unknown as typeof CuratorScheduler,
+        startWsServer: async () => ({ port: 47418, url: "http://127.0.0.1:47418", close: async () => {} }),
+      },
+    });
+    try {
+      await pollUntil(() => log.some((line) => line.includes("daemon ready")));
+      expect(existsSync(upgradePendingPath(home))).toBe(false);
+      expect(posted.some((m) => m.includes("⚠️") && m.includes("v0.20.0") && m.includes("v0.21.0"))).toBe(true);
+    } finally {
+      process.emit("SIGTERM", "SIGTERM");
+      await runMismatch;
+    }
+  });
 });

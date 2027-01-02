@@ -4,6 +4,7 @@
 
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
 import * as path from "node:path";
 import type { Database } from "bun:sqlite";
 import {
@@ -21,6 +22,15 @@ import type { CronScheduler } from "./cron/scheduler";
 import { runDoctor, type DoctorResult } from "./doctor";
 import type { HubOrchestrator } from "./hub/orchestrator";
 import type { UpdateCheckResult } from "./update-check";
+import {
+  DEFAULT_DEFERRED_RESTART_DELAY_MS,
+  runUpgrade as defaultRunUpgrade,
+  scheduleDeferredServiceRestart,
+  writeUpgradePendingReceipt,
+  type DeferredRestartOptions,
+  type RunUpgradeOptions,
+  type ScheduledDeferredRestart,
+} from "./upgrade";
 import {
   createProjectMemoryFile,
   isMemoryFileKind,
@@ -55,6 +65,8 @@ import {
   type ConfigApiSnapshot,
   type ConfigPatchInput,
   type CronApiJob,
+  type DaemonUpgradeRequest,
+  type DaemonUpgradeResponse,
   type MemoryFileItem,
   type ModelRole,
   type PermissionRuleMutationInput,
@@ -77,6 +89,16 @@ export interface BuildDaemonWsApiDeps {
   getSleepStatus?: () => { active: boolean };
   testWebhooks?: () => Promise<{ ok: true; sent: Array<"slack" | "discord"> } | { ok: false; error: string }>;
   checkForUpdate?: () => Promise<UpdateCheckResult | null>;
+  /** Shared daemon upgrade handler (when wired from `src/daemon.ts`). */
+  runUpgrade?: (opts?: DaemonUpgradeRequest) => Promise<DaemonUpgradeResponse>;
+  /** Injectable test override for `runUpgrade` engine when `deps.runUpgrade` is not provided. */
+  runUpgradeImpl?: (opts?: RunUpgradeOptions) => ReturnType<typeof defaultRunUpgrade>;
+  /** Injectable test override for deferred service restart scheduling. */
+  scheduleDeferredRestart?: (opts: DeferredRestartOptions) => ScheduledDeferredRestart;
+  /** Optional delay override in ms for deferred restart; default 1500. */
+  upgradeRestartDelayMs?: number;
+  /** Optional OS home override (for launchd plist lookup in tests). */
+  osHomeDir?: string;
 }
 
 function rawGuardrailsContainer(root: Record<string, unknown>, projectSlug?: string): Record<string, unknown> {
@@ -1083,6 +1105,63 @@ export function buildDaemonWsApi(deps: BuildDaemonWsApiDeps): WsApiDeps {
     }
   };
 
+  let upgradeInFlight = false;
+  const runUpgradeApi = async (reqOpts: DaemonUpgradeRequest = {}): Promise<DaemonUpgradeResponse> => {
+    if (deps.runUpgrade !== undefined) {
+      return await deps.runUpgrade(reqOpts);
+    }
+    if (upgradeInFlight) {
+      return {
+        ok: false,
+        status: "error",
+        method: "standalone",
+        current: CLI_VERSION,
+        alreadyInProgress: true,
+        message: "An upgrade is already in progress.",
+      };
+    }
+    upgradeInFlight = true;
+    try {
+      const cfg = deps.getConfig();
+      const runner = deps.runUpgradeImpl ?? defaultRunUpgrade;
+      const res = await runner({
+        currentVersion: CLI_VERSION,
+        targetVersion: reqOpts.targetVersion,
+        homeDir,
+        dryRun: reqOpts.dryRun,
+        checkOnly: reqOpts.checkOnly,
+        force: reqOpts.force,
+        noRestart: true,
+        secrets: deps.getSecretValues(),
+      });
+      if (res.status === "upgraded" && !reqOpts.noRestart) {
+        const toVersion = res.target ?? res.latest ?? res.current;
+        writeUpgradePendingReceipt(homeDir, {
+          fromVersion: res.current,
+          toVersion,
+        });
+        const delayMs = deps.upgradeRestartDelayMs ?? DEFAULT_DEFERRED_RESTART_DELAY_MS;
+        const scheduler = deps.scheduleDeferredRestart ?? scheduleDeferredServiceRestart;
+        scheduler({
+          homeDir,
+          profile: cfg.profile,
+          osHomeDir: deps.osHomeDir ?? process.env.HOME ?? homedir(),
+          method: res.method,
+          delayMs,
+        });
+        return {
+          ...res,
+          restarted: false,
+          restartScheduled: true,
+          restartDelayMs: delayMs,
+        };
+      }
+      return { ...res, restartScheduled: false };
+    } finally {
+      upgradeInFlight = false;
+    }
+  };
+
   return {
     getConfigSnapshot,
     patchConfig,
@@ -1136,6 +1215,7 @@ export function buildDaemonWsApi(deps: BuildDaemonWsApiDeps): WsApiDeps {
     getSecretValues: deps.getSecretValues,
     testWebhooks: deps.testWebhooks,
     checkForUpdate: deps.checkForUpdate,
+    runUpgrade: runUpgradeApi,
     getVoiceStatus: () => getVoiceStatus(deps.getConfig().voice, { homeDir }),
     transcribeVoice: async ({ audioBytes, mimeType, fileName }) => {
       const cfg = deps.getConfig();

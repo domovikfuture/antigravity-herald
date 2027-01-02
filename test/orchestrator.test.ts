@@ -773,7 +773,7 @@ describe("hub orchestrator", () => {
     expect(unknown).toEqual({ ok: false, reason: "unknown_command" });
     // The hint lists every implemented command, so it can never go stale.
     expect(
-      messageEvents(h.events).some((message) => message.content === "Unknown command: frobnicate. Known: /new, /stop, /usage, /tasks, /skills, /loop, /search, /model, /intake, /sleep, /task, /wave"),
+      messageEvents(h.events).some((message) => message.content === "Unknown command: frobnicate. Known: /new, /stop, /usage, /tasks, /skills, /loop, /search, /model, /intake, /sleep, /task, /wave, /update"),
     ).toBe(true);
 
     // Active skills invoked as /<name> resolve via resolveSlashSkill, keep chat clean,
@@ -1123,7 +1123,7 @@ describe("hub orchestrator", () => {
 // ---------------------------------------------------------------------------
 
 describe("hub skills injection", () => {
-  test("CHAT_COMMANDS pins the twelve implemented slash commands", () => {
+  test("CHAT_COMMANDS pins the thirteen implemented slash commands (with /update and NO /upgrade)", () => {
     expect([...HubOrchestrator.CHAT_COMMANDS]).toEqual([
       "new",
       "stop",
@@ -1137,7 +1137,73 @@ describe("hub skills injection", () => {
       "sleep",
       "task",
       "wave",
+      "update",
     ]);
+    expect(HubOrchestrator.CHAT_COMMANDS).not.toContain("upgrade");
+  });
+
+  test("/update checks updates and /update now posts restarting notice, awaits delivery, then triggers restart", async () => {
+    const timeline: string[] = [];
+    let checkResponse: { current: string; latest: string; updateAvailable: boolean; checkedAt: number } | null = {
+      current: "0.20.0",
+      latest: "0.20.0",
+      updateAvailable: false,
+      checkedAt: 1000,
+    };
+
+    const h = makeHarness([], {
+      checkUpdate: async () => checkResponse,
+      beforeUpdateRestart: async () => {
+        timeline.push("flushed_delivery");
+      },
+      runUpdate: async () => {
+        timeline.push("ran_upgrade");
+        return {
+          ok: true,
+          status: "upgraded",
+          method: "homebrew",
+          current: "0.19.0",
+          latest: "0.20.0",
+          target: "0.20.0",
+          restarted: false,
+          restartScheduled: true,
+          message: "Upgraded herald via Homebrew: v0.19.0 -> v0.20.0.",
+          triggerRestart: () => {
+            timeline.push("triggered_restart");
+          },
+        };
+      },
+    });
+
+    // 1. Up to date
+    const up = await h.orch.handleUserMessage("cli", "/update");
+    expect(up.ok).toBe(true);
+    expect(up.command).toBe("update");
+    expect(up.text).toBe("✅ Herald is up to date (v0.20.0)");
+
+    // 2. Update available -> hints /update now
+    checkResponse = { current: "0.19.0", latest: "0.20.0", updateAvailable: true, checkedAt: 1001 };
+    const avail = await h.orch.handleUserMessage("cli", "/update");
+    expect(avail.ok).toBe(true);
+    expect(avail.text).toContain("v0.19.0 -> v0.20.0");
+    expect(avail.text).toContain("/update now");
+
+    // 3. Offline registry
+    checkResponse = null;
+    const offline = await h.orch.handleUserMessage("cli", "/update");
+    expect(offline.ok).toBe(false);
+    expect(offline.text).toContain("Could not reach npm registry");
+
+    // 4. /update now installs, posts notice, awaits beforeUpdateRestart, then calls triggerRestart
+    const nowRes = await h.orch.handleUserMessage("cli", "/update now");
+    expect(nowRes.ok).toBe(true);
+    expect(nowRes.command).toBe("update");
+    expect(nowRes.text).toBe("⏳ Updating Herald v0.19.0 -> v0.20.0 — restarting daemon…");
+    expect(timeline).toEqual(["ran_upgrade", "flushed_delivery", "triggered_restart"]);
+
+    // 5. /upgrade is NOT a registered chat command
+    const unknownUpgrade = await h.orch.handleUserMessage("cli", "/upgrade");
+    expect(unknownUpgrade).toEqual({ ok: false, reason: "unknown_command" });
   });
 
   test("/task, /task_<id>, /wave, and /wave_<id> inspect tasks and waves without a model turn", async () => {

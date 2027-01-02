@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.22.0] — 2027-01-02
+
+Add safe in-chat `/update` with Telegram inline install button, `POST /api/upgrade`, post-restart confirmation receipt, and deadlock-free macOS service reload.
+
+### Added
+
+- **Single `/update` / `/update now` chat command & Telegram inline install button (`src/hub/orchestrator.ts`, `src/channels/{telegram.ts,telegram-i18n.ts,tui.ts,tui-banner.ts}`, `src/cli.ts`, `README.md`, `test/{orchestrator,telegram,tui,cli}.test.ts`)**: add `/update` across Telegram, TUI, and Hub chat to check for newer releases and `/update now` to install and trigger a deferred daemon reload safely; in Telegram, attach an owner-gated inline install button (`upgrade_install`) localized across all 11 locales.
+- **Authenticated `POST /api/upgrade` daemon endpoint (`src/daemon-api.ts`, `src/channels/{ws-api.ts,ws-server.ts}`, `src/daemon.ts`, `test/ws-api.test.ts`)**: run `runUpgrade` with `noRestart: true` while the daemon is still alive, record the upgrade receipt on success, and schedule a deferred service restart (`scheduleDeferredServiceRestart`, 1500 ms default) after the HTTP response and outbound chat notice flush.
+- **Post-restart `upgrade-pending.json` confirmation notice (`src/upgrade.ts`, `src/daemon.ts`, `test/{upgrade,daemon}.test.ts`)**: atomically write `<homeDir>/upgrade-pending.json` (`0600`) before restarting and consume it on daemon startup once channels are ready to broadcast a clear `✅ Herald updated: v<from> -> v<to> (daemon restarted and ready)` confirmation (or version-mismatch warning) to Telegram and TUI.
+
+### Fixed
+
+- **Deadlock-free macOS `launchctl kickstart -k` reload & transient reloader (`src/service/launchd.ts`, `src/upgrade.ts`, `test/{launchd,upgrade}.test.ts`)**: detect unchanged launchd plists (`isLaunchdPlistUnchanged`) and reload via `launchctl kickstart -k` without `bootout` + `bootstrap`, preventing self-restart deadlocks (`Bootstrap failed: 5`) when upgrading from inside a running daemon; when the plist genuinely changes, hand off `bootout` + `bootstrap` to a detached transient launchd reloader job (`launchTransientLaunchdReloader`).
+- **Protect sibling macOS user profiles during Homebrew upgrades (`src/upgrade.ts`, `test/upgrade.test.ts`)**: pass `HOMEBREW_NO_INSTALL_CLEANUP=1` (`HOMEBREW_UPGRADE_ENV`) to Homebrew upgrade commands so upgrading `herald` does not delete the previous Cellar version out from under another macOS profile's running daemon.
+
 ## [0.21.0] — 2027-01-02
 
 Add explicit `--branch` task naming, autonomous `task_done` coordinator wake, and hardened macOS `launchctl` bootstrap retry.

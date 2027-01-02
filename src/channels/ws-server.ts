@@ -52,6 +52,8 @@ export type {
   ConfigApiSnapshot,
   ConfigPatchInput,
   CronApiJob,
+  DaemonUpgradeRequest,
+  DaemonUpgradeResponse,
   LogTailItem,
   MemoryFileItem,
   PermissionRuleMutationInput,

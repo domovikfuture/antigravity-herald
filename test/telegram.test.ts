@@ -422,6 +422,8 @@ interface HarnessOptions {
     filePath: string,
   ) => Promise<{ ok: true; text: string; backend: string } | { ok: false; error: string; hint?: string }>;
   getTaskDiff?: (task: import("../src/kanban/state").TaskRecord) => Promise<TaskDiffSnapshot>;
+  checkUpdate?: import("../src/channels/telegram").TelegramChannelDeps["checkUpdate"];
+  runUpdate?: import("../src/channels/telegram").TelegramChannelDeps["runUpdate"];
 }
 
 let activeDb: Database | null = null;
@@ -474,6 +476,8 @@ function makeHarness(scripts: TurnScript[] = [], options: HarnessOptions = {}): 
     log: options.log ?? (() => {}), // failures are asserted via calls or the recorder
     ...(options.transcribeVoice !== undefined ? { transcribeVoice: options.transcribeVoice } : {}),
     ...(options.getTaskDiff !== undefined ? { getTaskDiff: options.getTaskDiff } : {}),
+    ...(options.checkUpdate !== undefined ? { checkUpdate: options.checkUpdate } : {}),
+    ...(options.runUpdate !== undefined ? { runUpdate: options.runUpdate } : {}),
   });
   return { db, orch, runner, channel, mock, events, wakes };
 }
@@ -3130,6 +3134,112 @@ describe("telegram channel", () => {
     await sleep(40);
     expect(h.mock.sendMessagePayloads().some((t) => t.includes("Task t_nope not found."))).toBe(true);
     expect(h.mock.sendMessagePayloads().some((t) => t.includes("Wave no_wave not found."))).toBe(true);
+    expect(h.runner.prompts).toHaveLength(0);
+  });
+
+  test("/update checks updates, attaches owner-only update_install inline button, rejects strangers, and delivers restart notice before triggering restart", async () => {
+    const timeline: string[] = [];
+    let checkRes: { current: string; latest: string; updateAvailable: boolean; checkedAt: number } | null = {
+      current: "0.20.0",
+      latest: "0.20.0",
+      updateAvailable: false,
+      checkedAt: 1000,
+    };
+    let checkCalls = 0;
+    let runCalls = 0;
+
+    const h = makeHarness([], {
+      chatId: CHAT_ID,
+      checkUpdate: async () => {
+        checkCalls += 1;
+        return checkRes;
+      },
+      runUpdate: async () => {
+        runCalls += 1;
+        timeline.push("run_update");
+        return {
+          ok: true,
+          status: "upgraded",
+          method: "homebrew",
+          current: "0.19.0",
+          latest: "0.20.0",
+          target: "0.20.0",
+          restarted: false,
+          restartScheduled: true,
+          message: "Upgraded herald via Homebrew: v0.19.0 -> v0.20.0.",
+          triggerRestart: () => {
+            timeline.push(`trigger_restart:sent=${h.mock.sent.length}`);
+          },
+        };
+      },
+    });
+
+    // 1. Stranger sending /update, /update now, or clicking update_install -> zero API/update calls
+    const strangerId = 99999;
+    await h.channel.handleIncomingUpdate(textUpdate(strangerId, "/update"));
+    await h.channel.handleIncomingUpdate(textUpdate(strangerId, "/update now"));
+    await h.channel.handleIncomingUpdate(callbackUpdate(strangerId, "update_install", 2001));
+    await sleep(40);
+    expect(checkCalls).toBe(0);
+    expect(runCalls).toBe(0);
+    expect(h.mock.calls).toHaveLength(0);
+
+    // 2. Owner /update when already up-to-date
+    await h.channel.handleIncomingUpdate(textUpdate(OWNER_ID, "/update"));
+    await sleep(40);
+    expect(h.mock.sent.at(-1)!.text).toBe("✅ Herald is up to date (v0.20.0)");
+
+    // 3. Owner /update when update available -> attaches inline button `⬆️ Install v0.20.0` (callback `update_install`)
+    checkRes = { current: "0.19.0", latest: "0.20.0", updateAvailable: true, checkedAt: 1001 };
+    await h.channel.handleIncomingUpdate(textUpdate(OWNER_ID, "/update"));
+    await sleep(40);
+    const availMsg = h.mock.byMethod("sendMessage").at(-1)!;
+    expect(String(availMsg.payload.text)).toContain("v0.19.0 -&gt; v0.20.0");
+    const kb = (
+      availMsg.payload.reply_markup as {
+        inline_keyboard: Array<Array<{ text: string; callback_data: string }>>;
+      }
+    ).inline_keyboard;
+    expect(kb).toEqual([[{ text: "⬆️ Install v0.20.0", callback_data: "update_install" }]]);
+
+    // 4. Owner taps `update_install` -> answers callback, clears keyboard, sends restart notice BEFORE triggerRestart
+    const sentBeforeClick = h.mock.sent.length;
+    await h.channel.handleIncomingUpdate(callbackUpdate(OWNER_ID, "update_install", 2002));
+    await sleep(40);
+    expect(runCalls).toBe(1);
+    expect(
+      h.mock
+        .byMethod("answerCallbackQuery")
+        .some((c) => c.payload.text === TELEGRAM_I18N.en.toastUpdating),
+    ).toBe(true);
+    expect(h.mock.sent.at(-1)!.text).toBe(
+      "⏳ Updating Herald v0.19.0 -&gt; v0.20.0 — restarting daemon…",
+    );
+    // Restart was triggered AFTER the restarting notice was delivered to Telegram.
+    expect(timeline).toEqual(["run_update", `trigger_restart:sent=${sentBeforeClick + 1}`]);
+
+    // 5. Owner sends `/update now` directly -> runs safe flow too
+    timeline.length = 0;
+    const sentBeforeNow = h.mock.sent.length;
+    await h.channel.handleIncomingUpdate(textUpdate(OWNER_ID, "/update now"));
+    await sleep(40);
+    expect(runCalls).toBe(2);
+    expect(h.mock.sent.at(-1)!.text).toBe(
+      "⏳ Updating Herald v0.19.0 -&gt; v0.20.0 — restarting daemon…",
+    );
+    expect(timeline).toEqual(["run_update", `trigger_restart:sent=${sentBeforeNow + 1}`]);
+
+    // 6. Russian locale renders localized button and restarting notice
+    h.channel.updateLanguage("ru");
+    await h.channel.handleIncomingUpdate(textUpdate(OWNER_ID, "/update"));
+    await sleep(40);
+    const ruMsg = h.mock.byMethod("sendMessage").at(-1)!;
+    const ruKb = (
+      ruMsg.payload.reply_markup as {
+        inline_keyboard: Array<Array<{ text: string; callback_data: string }>>;
+      }
+    ).inline_keyboard;
+    expect(ruKb).toEqual([[{ text: "⬆️ Установить v0.20.0", callback_data: "update_install" }]]);
     expect(h.runner.prompts).toHaveLength(0);
   });
 });

@@ -49,7 +49,8 @@ import type { TaskActivityEvent } from "../kanban/worker";
 import { formatTaskMarkdownReport, formatWaveMarkdownReport } from "../kanban/report";
 import type { TaskDiffSnapshot } from "../kanban/worktree";
 import { formatPermissionRuleLabel, formatSmartCommandPreview, type ApprovalScope } from "../acp/permissions";
-import type { HubApprovalPending, HubEvent, HubOrchestrator } from "../hub/orchestrator";
+import type { HubApprovalPending, HubEvent, HubOrchestrator, HubUpdateOutcome } from "../hub/orchestrator";
+import type { UpdateCheckResult } from "../update-check";
 
 // ---------------------------------------------------------------------------
 // Constants & small helpers
@@ -1757,6 +1758,10 @@ export interface TelegramChannelDeps {
   ) => Promise<{ ok: true; text: string; backend: string } | { ok: false; error: string; hint?: string }>;
   /** Optional live worktree diff reader for `[Diff / Files]` when `task.finalDiff` is absent. */
   getTaskDiff?: (task: TaskRecord) => Promise<TaskDiffSnapshot>;
+  /** Optional update check callback for `/update` with inline install button. */
+  checkUpdate?: () => Promise<UpdateCheckResult | null>;
+  /** Optional safe in-daemon upgrade callback for `/update now` and `update_install` button. */
+  runUpdate?: (opts?: { force?: boolean }) => Promise<HubUpdateOutcome>;
 }
 
 interface ActiveTurn {
@@ -1843,6 +1848,7 @@ export class TelegramChannel {
   private running = false;
   private unsubscribe: (() => void) | null = null;
   private queueTail: Promise<unknown> = Promise.resolve();
+  private updateInstallInFlight = false;
 
   constructor(deps: TelegramChannelDeps) {
     this.deps = deps;
@@ -1989,13 +1995,17 @@ export class TelegramChannel {
     return sent === true;
   }
 
-  /**
-   * Sends a blocked task's question to the owner chat and records a
+  /** Sends a blocked task's question to the owner chat and records a
    * `blocked_question` task event mapping the sent message back to the task.
    */
   async sendTaskQuestion(taskId: string, question: string): Promise<boolean> {
     const sent = await this.enqueue(() => this.deliverTaskQuestion(taskId, question));
     return sent === true;
+  }
+
+  /** Waits for all queued outbound Telegram messages/edits to finish delivering. */
+  async flushOutbound(): Promise<void> {
+    await this.queueTail.catch(() => {});
   }
 
   // ----------------------------------------- live task/wave progress cards
@@ -2994,6 +3004,10 @@ export class TelegramChannel {
           await this.handleMobileWaveCommand(chatId, waveDeepLink[1]!);
           return;
         }
+        if (lower === "update" && (this.deps.checkUpdate !== undefined || this.deps.runUpdate !== undefined)) {
+          await this.handleMobileUpdateCommand(chatId, rest);
+          return;
+        }
       }
 
       const normalized = `/${name}${text.slice(commandMatch[0].length)}`;
@@ -3240,6 +3254,171 @@ export class TelegramChannel {
     }
     const card = formatWaveInspectCard(wave, this.secrets, t);
     await this.enqueue(() => this.deliverFormattedCard(card, { chatId }));
+  }
+
+  /** Handles `/update` (check + inline install button) and `/update now` (safe install + deferred restart). */
+  private async handleMobileUpdateCommand(chatId: number, rawArg: string): Promise<void> {
+    const t = this.i18n;
+    const sub = rawArg.trim().toLowerCase();
+
+    if (sub.length === 0 || sub === "check") {
+      if (!this.deps.checkUpdate) {
+        await this.enqueue(() => this.apiSendMessage(chatId, escapeHtml(t.toastUpdateUnavailable)));
+        return;
+      }
+      let check: UpdateCheckResult | null;
+      try {
+        check = await this.deps.checkUpdate();
+      } catch {
+        check = null;
+      }
+      if (check === null) {
+        await this.enqueue(() => this.apiSendMessage(chatId, escapeHtml(t.updateCheckFailed)));
+        return;
+      }
+      if (!check.updateAvailable) {
+        const text = formatTemplate(t.updateUpToDate, { version: check.current });
+        await this.enqueue(() => this.apiSendMessage(chatId, escapeHtml(text)));
+        return;
+      }
+      const text = formatTemplate(t.updateAvailable, {
+        current: check.current,
+        latest: check.latest,
+      });
+      const kb = new InlineKeyboard().text(
+        formatTemplate(t.btnInstallUpdate, { version: check.latest }),
+        "update_install",
+      );
+      await this.enqueue(() => this.apiSendMessage(chatId, escapeHtml(text), { replyMarkup: kb }));
+      return;
+    }
+
+    if (sub === "now" || sub === "install" || sub === "now --force") {
+      await this.executeTelegramUpdateInstall(chatId, { force: sub === "now --force" });
+      return;
+    }
+
+    await this.enqueue(() => this.apiSendMessage(chatId, escapeHtml(t.updateUsage)));
+  }
+
+  /** Installs an update via the safe flow, waits for delivery of the restart notice, then triggers deferred restart. */
+  private async executeTelegramUpdateInstall(
+    chatId: number,
+    opts?: { force?: boolean },
+  ): Promise<void> {
+    const t = this.i18n;
+    if (!this.deps.runUpdate) {
+      await this.enqueue(() => this.apiSendMessage(chatId, escapeHtml(t.toastUpdateUnavailable)));
+      return;
+    }
+    if (this.updateInstallInFlight) {
+      await this.enqueue(() => this.apiSendMessage(chatId, escapeHtml(t.toastUpdateInProgress)));
+      return;
+    }
+    this.updateInstallInFlight = true;
+    try {
+      let outcome: HubUpdateOutcome;
+      try {
+        outcome = await this.deps.runUpdate({ force: opts?.force });
+      } catch (err) {
+        const msg = formatTemplate(t.updateFailed, {
+          error: redactSecrets(describeError(err), this.secrets),
+        });
+        await this.enqueue(() => this.apiSendMessage(chatId, escapeHtml(msg)));
+        return;
+      }
+      if (outcome.alreadyInProgress) {
+        await this.enqueue(() => this.apiSendMessage(chatId, escapeHtml(t.toastUpdateInProgress)));
+        return;
+      }
+      if (outcome.status === "up-to-date") {
+        const text = formatTemplate(t.updateUpToDate, { version: outcome.current });
+        await this.enqueue(() => this.apiSendMessage(chatId, escapeHtml(text)));
+        return;
+      }
+      if (outcome.status === "source-manual") {
+        const msg = outcome.hint ? `${outcome.message}\n${outcome.hint}` : outcome.message;
+        await this.enqueue(() =>
+          this.apiSendMessage(chatId, escapeHtml(redactSecrets(`ℹ️ ${msg}`, this.secrets))),
+        );
+        return;
+      }
+      if (!outcome.ok) {
+        const detail = outcome.hint ? `${outcome.message}\n${outcome.hint}` : outcome.message;
+        const text = formatTemplate(t.updateFailed, {
+          error: redactSecrets(detail, this.secrets),
+        });
+        await this.enqueue(() => this.apiSendMessage(chatId, escapeHtml(text)));
+        return;
+      }
+      if (outcome.status === "upgraded") {
+        const to = outcome.target ?? outcome.latest ?? outcome.current;
+        const notice = formatTemplate(t.updateRestarting, { from: outcome.current, to });
+        await this.enqueue(() =>
+          this.apiSendMessage(chatId, escapeHtml(redactSecrets(notice, this.secrets))),
+        );
+        try {
+          this.deps.orchestrator.postSystemMessage(
+            `⏳ Updating Herald v${outcome.current} -> v${to} — restarting daemon…`,
+            { excludeSource: "telegram" },
+          );
+        } catch {
+          // Best-effort mirror to hub.db/TUI.
+        }
+        outcome.triggerRestart?.();
+        return;
+      }
+      await this.enqueue(() =>
+        this.apiSendMessage(chatId, escapeHtml(redactSecrets(outcome.message, this.secrets))),
+      );
+    } finally {
+      this.updateInstallInFlight = false;
+    }
+  }
+
+  /** Handles the owner-only `update_install` inline button callback. */
+  private async handleUpdateInstallCallback(ctx: Context): Promise<void> {
+    const t = this.i18n;
+    if (!this.deps.runUpdate) {
+      await this.callWithRetry(() => ctx.answerCallbackQuery({ text: t.toastUpdateUnavailable }));
+      return;
+    }
+    if (this.updateInstallInFlight) {
+      await this.callWithRetry(() => ctx.answerCallbackQuery({ text: t.toastUpdateInProgress }));
+      return;
+    }
+    await this.callWithRetry(() => ctx.answerCallbackQuery({ text: t.toastUpdating }));
+    const chatId = ctx.callbackQuery?.message?.chat.id ?? this.resolveChatId();
+    const msgId = ctx.callbackQuery?.message?.message_id;
+    const origText =
+      ctx.callbackQuery?.message && "text" in ctx.callbackQuery.message
+        ? ctx.callbackQuery.message.text
+        : undefined;
+    if (chatId !== null && msgId !== undefined) {
+      await this.enqueue(async () => {
+        if (origText) {
+          await this.apiEditMessageText(
+            chatId,
+            msgId,
+            escapeHtml(`${origText}\n\n${t.updateInstallingSuffix}`),
+            { replyMarkup: { inline_keyboard: [] } },
+          );
+        } else {
+          try {
+            await this.callWithRetry(() =>
+              this.bot.api.editMessageReplyMarkup(chatId, msgId, {
+                reply_markup: { inline_keyboard: [] },
+              }),
+            );
+          } catch {
+            // Best-effort button removal.
+          }
+        }
+      });
+    }
+    if (chatId !== null) {
+      await this.executeTelegramUpdateInstall(chatId);
+    }
   }
 
   /** Resolves redacted diff text, commits, and dirty files from DB snapshot or live worktree. */
@@ -3505,6 +3684,11 @@ export class TelegramChannel {
       if (query === undefined || !this.isAllowed(query.from.id)) return; // silent drop for strangers
       const data = query.data ?? "";
       const t = this.i18n;
+
+      if (data === "update_install") {
+        await this.handleUpdateInstallCallback(ctx);
+        return;
+      }
 
       const taskMatch =
         /^(task_report|task_diff|task_diff_file|task_timeline|task_retry|task_inspect):(t_[A-Za-z0-9_]+)$/.exec(data);

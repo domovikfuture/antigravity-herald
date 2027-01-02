@@ -34,6 +34,7 @@ import { redactSecrets } from "../redact";
 import type { SearchHit, SearchKind } from "../search";
 import type { VoiceStatusInfo } from "../stt";
 import type { UpdateCheckResult } from "../update-check";
+import type { UpgradeResult } from "../upgrade";
 import { errorMessage } from "../util";
 import type { ConfigReloadResult, CronReloadResult } from "./ws-server";
 
@@ -186,6 +187,20 @@ export interface LogTailItem {
   truncated: boolean;
 }
 
+export interface DaemonUpgradeRequest {
+  dryRun?: boolean;
+  checkOnly?: boolean;
+  force?: boolean;
+  noRestart?: boolean;
+  targetVersion?: string;
+}
+
+export interface DaemonUpgradeResponse extends UpgradeResult {
+  restartScheduled?: boolean;
+  restartDelayMs?: number;
+  alreadyInProgress?: boolean;
+}
+
 export interface WsApiDeps {
   getConfigSnapshot?: () => ConfigApiSnapshot;
   patchConfig?: (patch: ConfigPatchInput) => Promise<{ ok: true; config: ConfigApiSnapshot; reload: ConfigReloadResult; liveModelApplied?: boolean } | { ok: false; error: string }>;
@@ -256,6 +271,7 @@ export interface WsApiDeps {
   getSecretValues?: () => string[];
   getVoiceStatus?: () => VoiceStatusInfo;
   checkForUpdate?: () => Promise<UpdateCheckResult | null>;
+  runUpgrade?: (opts?: DaemonUpgradeRequest) => Promise<DaemonUpgradeResponse>;
   transcribeVoice?: (input: {
     audioBytes: Uint8Array;
     mimeType: string;
@@ -1101,6 +1117,44 @@ export async function handleExtendedApiRoute(ctx: ExtendedApiContext): Promise<R
     const update = await api.checkForUpdate();
     if (!update) return json(503, { ok: false, error: "update_check_unavailable" });
     return json(200, { ok: true, update });
+  }
+
+  // ----------------------------------------------------------- /api/upgrade
+  if (pathname === "/api/upgrade") {
+    if (!isAuthorized(req)) return unauthorized();
+    if (req.method !== "POST") return methodNotAllowed();
+    if (!api?.runUpgrade) return unavailable("upgrade");
+    const opts: DaemonUpgradeRequest = {};
+    const rawText = await req.text();
+    if (rawText.trim().length > 0) {
+      if (Buffer.byteLength(rawText, "utf8") > maxBodyBytes) {
+        return json(413, { error: "payload_too_large" });
+      }
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(rawText);
+      } catch {
+        return json(400, { error: "invalid_json" });
+      }
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        return json(400, { error: "invalid_body" });
+      }
+      const body = parsed as Record<string, unknown>;
+      for (const flag of ["dryRun", "checkOnly", "force", "noRestart"] as const) {
+        if (body[flag] !== undefined) {
+          if (typeof body[flag] !== "boolean") return json(400, { error: `invalid_${flag}` });
+          opts[flag] = body[flag];
+        }
+      }
+      if (body.targetVersion !== undefined) {
+        if (typeof body.targetVersion !== "string") return json(400, { error: "invalid_target_version" });
+        const trimmed = body.targetVersion.trim();
+        if (trimmed.length > 0) opts.targetVersion = trimmed;
+      }
+    }
+    const result = await api.runUpgrade(opts);
+    if (result.alreadyInProgress) return json(409, result);
+    return json(result.ok ? 200 : 500, result);
   }
 
   return null;

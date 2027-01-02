@@ -174,6 +174,7 @@ export const TUI_COMMAND_CATALOG: ReadonlyArray<TuiCommandEntry> = [
   { cmd: "/sandbox", description: "Show or toggle OS-level worker sandbox (off|os)" },
   { cmd: "/budget", description: "Show or set daily task budget (0–1000, 0 = unlimited)" },
   { cmd: "/sleep", description: "Prevent Mac/Linux sleep (off | while-busy | always)" },
+  { cmd: "/update", description: "Check for updates (/update now to install & restart)" },
   { cmd: "/approve", description: "Approve pending action", needsArgs: true },
   { cmd: "/a", description: "Approve pending action (alias)", needsArgs: true },
   { cmd: "/deny", description: "Deny pending action", needsArgs: true },
@@ -2593,6 +2594,141 @@ export async function runTuiChat(opts: CliChatOptions): Promise<number> {
     }
   };
 
+  const handleLocalUpdate = async (arg: string): Promise<void> => {
+    const sub = arg.trim().toLowerCase();
+    if (sub.length === 0 || sub === "check") {
+      try {
+        const res = await fetch(`http://${host}:${opts.port}/api/update-check`, {
+          method: "POST",
+          headers: authHeaders,
+        });
+        if (cleanedUp) return;
+        const body = (await res.json()) as {
+          ok?: boolean;
+          error?: string;
+          update?: { current: string; latest: string; updateAvailable: boolean };
+        };
+        if (!res.ok || !body.ok || !body.update) {
+          commitLines(
+            formatNoticeBlock(
+              body.error ?? "Could not reach npm registry to check for updates.",
+              getSize().cols,
+              theme,
+              "error",
+            ),
+          );
+          return;
+        }
+        const { current, latest, updateAvailable } = body.update;
+        liveItemsCommitted = true;
+        if (!updateAvailable) {
+          state.updateAvailable = null;
+          commitLines(
+            formatNoticeBlock(`✅ Herald is up to date (v${current})`, getSize().cols, theme, "system"),
+          );
+        } else {
+          state.updateAvailable = { current, latest };
+          commitLines(
+            formatNoticeBlock(
+              `⬆️ Update available: v${current} -> v${latest} · run /update now to install and restart`,
+              getSize().cols,
+              theme,
+              "system",
+            ),
+          );
+        }
+        scheduleRender();
+      } catch {
+        if (!cleanedUp) {
+          commitLines(
+            formatNoticeBlock("failed to reach daemon to check for updates", getSize().cols, theme, "error"),
+          );
+        }
+      }
+      return;
+    }
+
+    if (sub === "now" || sub === "install" || sub === "now --force") {
+      state.localActivity = "Updating Herald…";
+      state.localActivityStartedAtMs = Date.now();
+      scheduleRender();
+      try {
+        const res = await fetch(`http://${host}:${opts.port}/api/upgrade`, {
+          method: "POST",
+          headers: { ...authHeaders, "content-type": "application/json" },
+          body: JSON.stringify({ force: sub === "now --force" }),
+        });
+        if (cleanedUp) return;
+        const body = (await res.json()) as {
+          ok?: boolean;
+          status?: string;
+          current?: string;
+          latest?: string;
+          target?: string;
+          message?: string;
+          hint?: string;
+          error?: string;
+          alreadyInProgress?: boolean;
+        };
+        liveItemsCommitted = true;
+        if (body.alreadyInProgress) {
+          commitLines(formatNoticeBlock("⏳ An update is already in progress.", getSize().cols, theme, "system"));
+          return;
+        }
+        if (body.status === "up-to-date") {
+          state.updateAvailable = null;
+          commitLines(
+            formatNoticeBlock(
+              `✅ Herald is up to date (v${body.current ?? state.version ?? CLI_VERSION})`,
+              getSize().cols,
+              theme,
+              "system",
+            ),
+          );
+          return;
+        }
+        if (body.status === "source-manual") {
+          const msg = body.hint ? `${body.message}\n${body.hint}` : (body.message ?? "Manual update required.");
+          commitLines(formatNoticeBlock(`ℹ️ ${msg}`, getSize().cols, theme, "system"));
+          return;
+        }
+        if (!res.ok || !body.ok) {
+          const detail = body.message ?? body.error ?? `HTTP ${res.status}`;
+          const msg = body.hint ? `${detail}\n${body.hint}` : detail;
+          commitLines(formatNoticeBlock(`Update failed: ${msg}`, getSize().cols, theme, "error"));
+          return;
+        }
+        if (body.status === "upgraded") {
+          const from = body.current ?? state.version ?? CLI_VERSION;
+          const to = body.target ?? body.latest ?? from;
+          commitLines(
+            formatNoticeBlock(
+              `⏳ Updating Herald v${from} -> v${to} — restarting daemon…`,
+              getSize().cols,
+              theme,
+              "system",
+            ),
+          );
+          return;
+        }
+        commitLines(formatNoticeBlock(body.message ?? "Update completed.", getSize().cols, theme, "system"));
+      } catch {
+        if (!cleanedUp) {
+          commitLines(formatNoticeBlock("failed to reach daemon to run update", getSize().cols, theme, "error"));
+        }
+      } finally {
+        if (!cleanedUp) {
+          state.localActivity = null;
+          state.localActivityStartedAtMs = null;
+          scheduleRender();
+        }
+      }
+      return;
+    }
+
+    commitLines(formatNoticeBlock("Usage: /update | /update now", getSize().cols, theme, "system"));
+  };
+
   const handleQuotaFloorCommand = async (arg: string): Promise<void> => {
     const trimmed = arg.trim();
     if (trimmed.length === 0) {
@@ -2965,6 +3101,10 @@ export async function runTuiChat(opts: CliChatOptions): Promise<number> {
         }
         if (lower === "/sleep" || lower.startsWith("/sleep ")) {
           await handleLocalSleep(parsed.command.trim().slice("/sleep".length));
+          break;
+        }
+        if (lower === "/update" || lower.startsWith("/update ")) {
+          await handleLocalUpdate(parsed.command.trim().slice("/update".length));
           break;
         }
         if (lower === "/tasks") {

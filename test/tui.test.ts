@@ -2855,4 +2855,106 @@ describe("runTuiChat inline scrollback lifecycle", () => {
       db.close();
     }
   });
+
+  test("TUI registers /update (NO /upgrade), hints /update now on available update, and installs via POST /api/upgrade", async () => {
+    expect(TUI_COMMAND_CATALOG.some((e) => e.cmd === "/update")).toBe(true);
+    expect(TUI_COMMAND_CATALOG.some((e) => e.cmd === "/upgrade")).toBe(false);
+
+    const db = openDatabase(":memory:");
+    const cfg = appConfigSchema.parse({ profile: "tui-update", projects: [] });
+    const orch = new HubOrchestrator({
+      db,
+      config: cfg,
+      secrets: [],
+      runnerFactory: () => {
+        throw new Error("unused");
+      },
+      cwd: "/tmp/herald-tui-tests",
+      timeouts: { acpIdleTimeoutMs: 60, approvalTimeoutMs: 5000 },
+    });
+
+    let updateAvailable = false;
+    let upgradeCalls = 0;
+    const token = "tui-update-token";
+    const handle = await startWsServer({
+      port: 0,
+      token,
+      orchestrator: orch,
+      db,
+      meta: {
+        profile: "tui-update",
+        version: "0.19.0",
+        executionMode: "gated",
+        models: { hub: "", worker: "", judge: "" },
+        telegramEnabled: false,
+        projects: [],
+      },
+      api: {
+        checkForUpdate: async () => ({
+          current: "0.19.0",
+          latest: updateAvailable ? "0.20.0" : "0.19.0",
+          updateAvailable,
+          checkedAt: 1000,
+        }),
+        runUpgrade: async () => {
+          upgradeCalls += 1;
+          return {
+            ok: true,
+            status: "upgraded",
+            method: "homebrew",
+            current: "0.19.0",
+            latest: "0.20.0",
+            target: "0.20.0",
+            restarted: false,
+            restartScheduled: true,
+            restartDelayMs: 1500,
+            message: "Upgraded herald via Homebrew: v0.19.0 -> v0.20.0.",
+          };
+        },
+      },
+    });
+
+    const tty = createFakeTty(100, 24);
+    const runPromise = runTuiChat({
+      port: handle.port,
+      token,
+      profile: "tui-update",
+      input: tty.input as unknown as NodeJS.ReadableStream,
+      output: tty.output as unknown as NodeJS.WriteStream,
+      maxReconnectAttempts: 0,
+    });
+
+    try {
+      await pollUntil(() => stripAnsi(tty.getOutput()).includes("● tui-update"), 3000);
+
+      // 1. /update when up-to-date
+      tty.input.write("/update\r");
+      await pollUntil(() => stripAnsi(tty.getOutput()).includes("Herald is up to date (v0.19.0)"), 3000);
+
+      // 2. /update when update available -> hints /update now
+      updateAvailable = true;
+      tty.input.write("/update\r");
+      await pollUntil(
+        () =>
+          stripAnsi(tty.getOutput()).includes("v0.19.0 -> v0.20.0") &&
+          stripAnsi(tty.getOutput()).includes("/update now"),
+        3000,
+      );
+
+      // 3. /update now -> calls POST /api/upgrade and prints restarting notice
+      tty.input.write("/update now\r");
+      await pollUntil(
+        () => stripAnsi(tty.getOutput()).includes("Updating Herald v0.19.0 -> v0.20.0 — restarting daemon…"),
+        3000,
+      );
+      expect(upgradeCalls).toBe(1);
+
+      tty.input.write("/exit\r");
+      expect(await runPromise).toBe(CHAT_EXIT_OK);
+    } finally {
+      await handle.close();
+      await orch.stop();
+      db.close();
+    }
+  });
 });

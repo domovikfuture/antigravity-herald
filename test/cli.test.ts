@@ -2799,7 +2799,10 @@ describe("README CLI reference", () => {
       "sleep",
       "task",
       "wave",
+      "update",
     ]);
+    expect(HubOrchestrator.CHAT_COMMANDS).not.toContain("upgrade");
+    expect(CHAT_SLASH_COMMANDS.has("/upgrade")).toBe(false);
     for (const name of HubOrchestrator.CHAT_COMMANDS) {
       expect(readme).toContain(`/${name}`);
     }

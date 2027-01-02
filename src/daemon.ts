@@ -9,6 +9,7 @@
 
 import { createHash } from "node:crypto";
 import { readFileSync, readdirSync } from "node:fs";
+import { homedir } from "node:os";
 import { join } from "node:path";
 import { Bot } from "grammy";
 import type { Database } from "bun:sqlite";
@@ -28,7 +29,25 @@ import { TelegramChannel } from "./channels/telegram";
 import { DesktopNotifier } from "./channels/desktop-notify";
 import { WebhookNotifier } from "./channels/webhooks";
 import { checkForUpdate, type UpdateCheckResult } from "./update-check";
-import { startWsServer, type ConfigReloadResult, type CronReloadResult, type WsServerHandle } from "./channels/ws-server";
+import {
+  consumeUpgradePendingReceipt,
+  DEFAULT_DEFERRED_RESTART_DELAY_MS,
+  formatUpgradeStartupNotice,
+  runUpgrade as defaultRunUpgrade,
+  scheduleDeferredServiceRestart,
+  writeUpgradePendingReceipt,
+  type DeferredRestartOptions,
+  type RunUpgradeOptions,
+  type ScheduledDeferredRestart,
+} from "./upgrade";
+import {
+  startWsServer,
+  type ConfigReloadResult,
+  type CronReloadResult,
+  type DaemonUpgradeRequest,
+  type DaemonUpgradeResponse,
+  type WsServerHandle,
+} from "./channels/ws-server";
 import { buildDaemonWsApi } from "./daemon-api";
 import {
   CronConfigError,
@@ -92,6 +111,16 @@ export interface DaemonDeps {
   openDatabase: typeof openDatabase;
   /** Lifecycle event hooks (chat-ops spec §6); tests replace it to record `fire` calls. */
   createHookDispatcher: typeof createHookDispatcher;
+  /** Running version override for tests; defaults to `CLI_VERSION`. */
+  version?: string;
+  /** Injectable test override for self-upgrade engine. */
+  runUpgradeImpl?: (opts?: RunUpgradeOptions) => ReturnType<typeof defaultRunUpgrade>;
+  /** Injectable test override for deferred service restart scheduler. */
+  scheduleDeferredRestart?: (opts: DeferredRestartOptions) => ScheduledDeferredRestart;
+  /** Optional delay override in ms for deferred restart; default 1500. */
+  upgradeRestartDelayMs?: number;
+  /** Optional OS home override (for launchd plist lookup in tests). */
+  osHomeDir?: string;
 }
 
 /** Default trailing-edge debounce window for burst `reloadConfig()` side-effects and summary logs. */
@@ -1078,9 +1107,10 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
     secrets: liveSecretValues,
     log,
   });
+  const runningVersion = deps.version ?? CLI_VERSION;
   let cachedUpdate: UpdateCheckResult | null = null;
   if (process.env.HERALD_DISABLE_UPDATE_CHECK !== "1") {
-    void checkForUpdate({ currentVersion: CLI_VERSION, db })
+    void checkForUpdate({ currentVersion: runningVersion, db })
       .then((res) => {
         if (res && res.updateAvailable) {
           cachedUpdate = res;
@@ -1089,6 +1119,83 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
       })
       .catch(() => {});
   }
+
+  const checkDaemonUpdate = async (): Promise<UpdateCheckResult | null> => {
+    const res = await checkForUpdate({ currentVersion: runningVersion, db, force: true });
+    if (res) {
+      cachedUpdate = res.updateAvailable ? res : null;
+    }
+    return res;
+  };
+
+  let upgradeInFlight = false;
+  const performDaemonUpgrade = async (
+    reqOpts: DaemonUpgradeRequest & { deferTrigger?: boolean } = {},
+  ): Promise<DaemonUpgradeResponse & { triggerRestart?: () => void }> => {
+    if (upgradeInFlight) {
+      return {
+        ok: false,
+        status: "error",
+        method: "standalone",
+        current: runningVersion,
+        alreadyInProgress: true,
+        message: "An upgrade is already in progress.",
+      };
+    }
+    upgradeInFlight = true;
+    let keepLockedForRestart = false;
+    try {
+      const runner = deps.runUpgradeImpl ?? defaultRunUpgrade;
+      const res = await runner({
+        currentVersion: runningVersion,
+        targetVersion: reqOpts.targetVersion,
+        homeDir,
+        dryRun: reqOpts.dryRun,
+        checkOnly: reqOpts.checkOnly,
+        force: reqOpts.force,
+        noRestart: true,
+        secrets: liveSecretValues,
+      });
+      if (res.status === "upgraded" && !reqOpts.noRestart) {
+        const toVersion = res.target ?? res.latest ?? res.current;
+        writeUpgradePendingReceipt(homeDir, {
+          fromVersion: res.current,
+          toVersion,
+        });
+        const delayMs = deps.upgradeRestartDelayMs ?? DEFAULT_DEFERRED_RESTART_DELAY_MS;
+        const schedulerFn = deps.scheduleDeferredRestart ?? scheduleDeferredServiceRestart;
+        let triggered = false;
+        const triggerRestart = (): void => {
+          if (triggered) return;
+          triggered = true;
+          schedulerFn({
+            homeDir,
+            profile: liveConfig.profile,
+            osHomeDir: deps.osHomeDir ?? process.env.HOME ?? homedir(),
+            method: res.method,
+            delayMs,
+            log,
+          });
+        };
+        keepLockedForRestart = true;
+        if (!reqOpts.deferTrigger) {
+          triggerRestart();
+        }
+        return {
+          ...res,
+          restarted: false,
+          restartScheduled: true,
+          restartDelayMs: delayMs,
+          ...(reqOpts.deferTrigger ? { triggerRestart } : {}),
+        };
+      }
+      return { ...res, restartScheduled: false };
+    } finally {
+      if (!keepLockedForRestart) {
+        upgradeInFlight = false;
+      }
+    }
+  };
 
   dispatcher.onEvent = (event: DispatcherEvent) => {
     if (event.type === "recovered") {
@@ -1574,6 +1681,11 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
         return { ok: false as const, error: redactSecrets(errorMessage(err), liveSecretValues) };
       }
     },
+    checkUpdate: checkDaemonUpdate,
+    runUpdate: (opts) => performDaemonUpgrade({ ...opts, deferTrigger: true }),
+    beforeUpdateRestart: async () => {
+      await telegram?.flushOutbound?.();
+    },
     // `/loop` (chat-ops spec §5.3): mutateConfig + the live scheduler above.
     cron: createCronControl({ homeDir, db, reload: applyCronJobs }),
     // `/search` (chat-ops spec §8): the FTS5 index over this daemon's database;
@@ -1623,7 +1735,7 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
   // d3. `daemon_started` is the first lifecycle event a hook can see: the
   // wiring above is complete and nothing has run yet (recovery below may
   // raise `task_recovered` / `task_started` / `task_finished`).
-  fire("daemon_started", buildDaemonStartedPayload({ pid: process.pid, version: CLI_VERSION, profile: liveConfig.profile }));
+  fire("daemon_started", buildDaemonStartedPayload({ pid: process.pid, version: runningVersion, profile: liveConfig.profile }));
 
   // h. start the dispatcher first so recovery runs before anything else. A
   // failure here must still release the database (and the dispatcher) so the
@@ -1752,7 +1864,7 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
     // common "daemon already running" situation; surface it clearly.
     const buildMeta = () => ({
       profile: liveConfig.profile,
-      version: CLI_VERSION,
+      version: runningVersion,
       executionMode: liveConfig.execution.mode,
       maxInProgress: liveConfig.runtime.maxInProgress,
       quotaFloorPct: liveConfig.runtime.quotaFloorPct,
@@ -1853,13 +1965,8 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
         reloadCron,
         getSleepStatus: () => sleepInhibitor.getStatus(),
         testWebhooks: () => webhookNotifier.sendTest(liveConfig.profile),
-        checkForUpdate: async () => {
-          const res = await checkForUpdate({ currentVersion: CLI_VERSION, db, force: true });
-          if (res) {
-            cachedUpdate = res.updateAvailable ? res : null;
-          }
-          return res;
-        },
+        checkForUpdate: checkDaemonUpdate,
+        runUpgrade: (opts) => performDaemonUpgrade(opts),
         runnerFactory: (model, name) =>
           new deps.AgyAcpRunner({
             command: liveConfig.acp.command,
@@ -1902,6 +2009,8 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
           inboxDir: join(homeDir, "inbox"),
           wakeDispatcher: () => dispatcher.wake(),
           getTaskDiff,
+          checkUpdate: checkDaemonUpdate,
+          runUpdate: (opts) => performDaemonUpgrade({ ...opts, deferTrigger: true }),
           transcribeVoice: (filePath) =>
             transcribeAudioFile(filePath, {
               voice: liveConfig.voice,
@@ -1978,6 +2087,16 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
     `herald daemon ready: profile=${liveConfig.profile} ws=http://127.0.0.1:${wsPort} ` +
       `telegram=${telegram !== null ? "on" : "off"} cron=${scheduler?.listJobs().length ?? liveConfig.cronJobs.length} jobs recovered=${recovered.length}`,
   );
+
+  // l2. Post-restart update receipt: once WS & Telegram channels are ready,
+  // consume <homeDir>/upgrade-pending.json and broadcast confirmation (or a
+  // version mismatch warning) to Telegram & TUI.
+  const pendingUpgrade = consumeUpgradePendingReceipt(homeDir);
+  if (pendingUpgrade !== null) {
+    const notice = formatUpgradeStartupNotice(pendingUpgrade, runningVersion);
+    log(`upgrade receipt consumed: ${notice}`);
+    postNotice(notice);
+  }
 
   // m. shutdown: idempotent, ordered, bounded (each stop has its own timeout).
   let shutdownStarted = false;

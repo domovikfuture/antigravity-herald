@@ -6,7 +6,7 @@
 // (`herald-darwin-*.zip`, `herald-linux-*.tar.gz`, `SHA256SUMS`), never invokes
 // a shell (`spawnSync` argv-safe), and never mutates a git source checkout.
 
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   chmodSync,
@@ -15,6 +15,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readdirSync,
+  readFileSync,
   realpathSync,
   renameSync,
   rmSync,
@@ -24,14 +25,32 @@ import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { detectStandalone } from "./paths";
 import { redactSecrets } from "./redact";
+import { isStaleCellarPath } from "./service/command";
+import {
+  isLaunchdPlistUnchanged,
+  launchAgentPath,
+  launchctlServiceAction,
+  launchTransientLaunchdReloader,
+  parseLaunchdProgramArguments,
+  type LaunchctlRunner,
+} from "./service/launchd";
 import { checkForUpdate, compareSemver } from "./update-check";
 import { errorMessage } from "./util";
 import { CLI_VERSION } from "./version";
 
 export const HERALD_GITHUB_REPO = "domovikfuture/antigravity-herald";
 export const HERALD_HOMEBREW_FORMULA = "domovikfuture/tap/herald";
+export const UPGRADE_PENDING_FILENAME = "upgrade-pending.json";
+export const DEFAULT_DEFERRED_RESTART_DELAY_MS = 1500;
+export const HOMEBREW_UPGRADE_ENV: Readonly<Record<string, string>> = {
+  HOMEBREW_NO_INSTALL_CLEANUP: "1",
+};
 
 export type InstallMethod = "homebrew" | "standalone" | "source";
+
+export interface UpgradeCommandOptions {
+  env?: Record<string, string>;
+}
 
 export interface UpgradeCommandResult {
   exitCode: number;
@@ -39,13 +58,24 @@ export interface UpgradeCommandResult {
   stderr: string;
 }
 
-export type UpgradeCommandRunner = (cmd: string[]) => UpgradeCommandResult;
+export type UpgradeCommandRunner = (
+  cmd: string[],
+  opts?: UpgradeCommandOptions,
+) => UpgradeCommandResult;
+
+export interface UpgradePendingReceipt {
+  fromVersion: string;
+  toVersion: string;
+  requestedAt: string | number;
+}
 
 export interface RunUpgradeOptions {
   currentVersion?: string;
   targetVersion?: string;
   execPath?: string;
   homeDir?: string;
+  /** Directory where `upgrade-pending.json` is written before restarting the daemon. */
+  receiptHomeDir?: string;
   platform?: string;
   arch?: string;
   dryRun?: boolean;
@@ -74,15 +104,247 @@ export interface UpgradeResult {
   hint?: string;
 }
 
-function defaultRunCommand(cmd: string[]): UpgradeCommandResult {
+function defaultRunCommand(cmd: string[], opts?: UpgradeCommandOptions): UpgradeCommandResult {
   const proc = spawnSync(cmd[0]!, cmd.slice(1), {
     stdio: ["ignore", "pipe", "pipe"],
     encoding: "utf8",
+    ...(opts?.env ? { env: { ...process.env, ...opts.env } } : {}),
   });
   return {
     exitCode: proc.status ?? (proc.error ? 127 : 1),
     stdout: typeof proc.stdout === "string" ? proc.stdout : "",
     stderr: typeof proc.stderr === "string" ? proc.stderr : proc.error?.message ?? "",
+  };
+}
+
+/** Path to the post-restart upgrade receipt (`<homeDir>/upgrade-pending.json`). */
+export function upgradePendingPath(homeDir: string): string {
+  return path.join(homeDir, UPGRADE_PENDING_FILENAME);
+}
+
+/**
+ * Atomically writes `<homeDir>/upgrade-pending.json` (mode `0600`) before
+ * triggering a daemon restart so the newly started daemon can confirm the
+ * upgrade in Telegram and TUI.
+ */
+export function writeUpgradePendingReceipt(
+  homeDir: string,
+  receipt: { fromVersion: string; toVersion: string; requestedAt?: string | number },
+): string {
+  mkdirSync(homeDir, { recursive: true, mode: 0o700 });
+  const targetPath = upgradePendingPath(homeDir);
+  const tmpPath = path.join(
+    homeDir,
+    `.${UPGRADE_PENDING_FILENAME}.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2, 8)}.tmp`,
+  );
+  const payload: UpgradePendingReceipt = {
+    fromVersion: normalizeVersionTag(receipt.fromVersion),
+    toVersion: normalizeVersionTag(receipt.toVersion),
+    requestedAt: receipt.requestedAt ?? new Date().toISOString(),
+  };
+  writeFileSync(tmpPath, `${JSON.stringify(payload, null, 2)}\n`, { mode: 0o600 });
+  chmodSync(tmpPath, 0o600);
+  renameSync(tmpPath, targetPath);
+  return targetPath;
+}
+
+/**
+ * Reads and deletes `<homeDir>/upgrade-pending.json` on daemon startup.
+ * Returns `null` when no valid receipt is present (malformed files are removed
+ * so they never loop across restarts).
+ */
+export function consumeUpgradePendingReceipt(homeDir: string): UpgradePendingReceipt | null {
+  const targetPath = upgradePendingPath(homeDir);
+  if (!existsSync(targetPath)) return null;
+  let parsed: unknown = null;
+  try {
+    parsed = JSON.parse(readFileSync(targetPath, "utf8")) as unknown;
+  } catch {
+    parsed = null;
+  } finally {
+    try {
+      rmSync(targetPath, { force: true });
+    } catch {
+      // Best-effort removal so a corrupt/stale receipt never loops.
+    }
+  }
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+  const rec = parsed as Record<string, unknown>;
+  if (typeof rec.fromVersion !== "string" || typeof rec.toVersion !== "string") return null;
+  const fromVersion = normalizeVersionTag(rec.fromVersion);
+  const toVersion = normalizeVersionTag(rec.toVersion);
+  if (fromVersion.length === 0 || toVersion.length === 0) return null;
+  const requestedAt =
+    typeof rec.requestedAt === "string" || typeof rec.requestedAt === "number"
+      ? rec.requestedAt
+      : "";
+  return { fromVersion, toVersion, requestedAt };
+}
+
+/** Formats the post-restart confirmation (or mismatch warning) posted to Telegram & TUI. */
+export function formatUpgradeStartupNotice(
+  receipt: UpgradePendingReceipt,
+  runningVersion: string = CLI_VERSION,
+): string {
+  const running = normalizeVersionTag(runningVersion);
+  const from = normalizeVersionTag(receipt.fromVersion);
+  const to = normalizeVersionTag(receipt.toVersion);
+  if (running === to) {
+    return `✅ Herald updated: v${from} -> v${to} (daemon restarted and ready)`;
+  }
+  return `⚠️ Herald restarted, but running version is v${running} (expected v${to}, previous v${from}). Run \`herald service install\` to refresh the service binary.`;
+}
+
+export interface DeferredRestartOptions {
+  homeDir: string;
+  profile: string;
+  osHomeDir: string;
+  method: InstallMethod;
+  execPath?: string;
+  platform?: string;
+  delayMs?: number;
+  /** Optional expected launchd plist XML; when omitted, checks whether the on-disk plist already uses a non-Cellar executable. */
+  expectedPlistXml?: string;
+  runLaunchctl?: LaunchctlRunner;
+  spawnDetached?: (cmd: string[]) => void;
+  tempDir?: string;
+  nonce?: string;
+  log?: (message: string) => void;
+}
+
+export interface DeferredRestartOutcome {
+  ok: boolean;
+  strategy: "launchd-kickstart" | "launchd-transient-reloader" | "detached-restart" | "skipped";
+  detail?: string;
+}
+
+export interface ScheduledDeferredRestart {
+  delayMs: number;
+  cancel: () => void;
+  promise: Promise<DeferredRestartOutcome>;
+}
+
+function defaultSpawnDetached(cmd: string[]): void {
+  const child = spawn(cmd[0]!, cmd.slice(1), {
+    detached: true,
+    stdio: "ignore",
+  });
+  child.unref();
+}
+
+/**
+ * Schedules a deadlock-free deferred daemon restart (default 1500ms after the
+ * caller flushes its HTTP/Telegram/TUI response):
+ * - macOS (`darwin`): if the installed launchd plist already exists and is
+ *   up-to-date (matches `expectedPlistXml` when given, or uses a non-Cellar
+ *   stable executable), uses `launchctl kickstart -k` directly (zero bootout/
+ *   bootstrap); if the plist genuinely changed or pins a stale Cellar path,
+ *   launches a one-shot transient launchd job outside `com.herald.<profile>`
+ *   to run `herald --home <homeDir> service install` without deadlocking.
+ * - Linux / other: spawns a detached `herald --home <homeDir> service restart`.
+ */
+export function scheduleDeferredServiceRestart(
+  opts: DeferredRestartOptions,
+): ScheduledDeferredRestart {
+  const delayMs = Math.max(0, Math.floor(opts.delayMs ?? DEFAULT_DEFERRED_RESTART_DELAY_MS));
+  const platform = opts.platform ?? process.platform;
+  const heraldBin = opts.method === "homebrew" ? "herald" : (opts.execPath ?? process.execPath);
+  let cancelled = false;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let resolvePromise: (outcome: DeferredRestartOutcome) => void = () => {};
+  const promise = new Promise<DeferredRestartOutcome>((resolve) => {
+    resolvePromise = resolve;
+  });
+
+  const execute = async (): Promise<DeferredRestartOutcome> => {
+    if (cancelled) return { ok: false, strategy: "skipped", detail: "cancelled" };
+    try {
+      if (platform === "darwin") {
+        const plistPath = launchAgentPath(opts.osHomeDir, opts.profile);
+        if (!existsSync(plistPath)) {
+          return { ok: false, strategy: "skipped", detail: "launchd plist not installed" };
+        }
+        let plistUnchanged = false;
+        if (opts.expectedPlistXml !== undefined) {
+          plistUnchanged = isLaunchdPlistUnchanged(plistPath, opts.expectedPlistXml);
+        } else {
+          try {
+            const raw = readFileSync(plistPath, "utf8");
+            const progArgs = parseLaunchdProgramArguments(raw);
+            plistUnchanged = progArgs.length > 0 && !progArgs.some((arg) => isStaleCellarPath(arg));
+          } catch {
+            plistUnchanged = false;
+          }
+        }
+
+        if (plistUnchanged) {
+          const res = await launchctlServiceAction("restart", {
+            profile: opts.profile,
+            osHomeDir: opts.osHomeDir,
+            ...(opts.runLaunchctl ? { runLaunchctl: opts.runLaunchctl } : {}),
+          });
+          if (res.code === 0) {
+            return { ok: true, strategy: "launchd-kickstart" };
+          }
+          const detail = (res.stderr || res.stdout || `exit ${res.code}`).trim();
+          opts.log?.(`deferred launchd kickstart failed: ${detail}`);
+          return { ok: false, strategy: "launchd-kickstart", detail };
+        }
+
+        const reloader = await launchTransientLaunchdReloader({
+          profile: opts.profile,
+          hubHomeDir: opts.homeDir,
+          heraldBin,
+          action: "install",
+          delayMs: 0,
+          ...(opts.tempDir ? { tempDir: opts.tempDir } : {}),
+          ...(opts.nonce ? { nonce: opts.nonce } : {}),
+          ...(opts.runLaunchctl ? { runLaunchctl: opts.runLaunchctl } : {}),
+        });
+        if (reloader.bootstrap.code === 0) {
+          return { ok: true, strategy: "launchd-transient-reloader" };
+        }
+        const detail = (
+          reloader.bootstrap.stderr ||
+          reloader.bootstrap.stdout ||
+          `exit ${reloader.bootstrap.code}`
+        ).trim();
+        opts.log?.(`deferred transient launchd reloader failed: ${detail}`);
+        return { ok: false, strategy: "launchd-transient-reloader", detail };
+      }
+
+      const spawner = opts.spawnDetached ?? defaultSpawnDetached;
+      spawner(buildServiceCommand(heraldBin, "restart", opts.homeDir));
+      return { ok: true, strategy: "detached-restart" };
+    } catch (err) {
+      const detail = errorMessage(err);
+      opts.log?.(`deferred restart error: ${detail}`);
+      return {
+        ok: false,
+        strategy: platform === "darwin" ? "launchd-kickstart" : "detached-restart",
+        detail,
+      };
+    }
+  };
+
+  timer = setTimeout(() => {
+    timer = null;
+    void execute().then(resolvePromise);
+  }, delayMs);
+  timer.unref?.();
+
+  return {
+    delayMs,
+    cancel: () => {
+      if (cancelled) return;
+      cancelled = true;
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      resolvePromise({ ok: false, strategy: "skipped", detail: "cancelled" });
+    },
+    promise,
   };
 }
 
@@ -322,7 +584,7 @@ export async function runUpgrade(opts: RunUpgradeOptions = {}): Promise<UpgradeR
     }
 
     for (const cmd of plannedCommands.slice(0, 2)) {
-      const res = runCommand(cmd);
+      const res = runCommand(cmd, { env: { ...HOMEBREW_UPGRADE_ENV } });
       if (res.exitCode !== 0) {
         const detail = redact((res.stderr || res.stdout || `exit ${res.exitCode}`).trim()).slice(0, 320);
         const permHint = /permission denied|not writable|eacces|operation not permitted/i.test(detail)
@@ -338,6 +600,16 @@ export async function runUpgrade(opts: RunUpgradeOptions = {}): Promise<UpgradeR
           message: `Command failed: ${cmd.join(" ")} (${detail})`,
           ...(permHint ? { hint: permHint } : {}),
         };
+      }
+    }
+
+    const receiptDir =
+      opts.receiptHomeDir ?? (opts.homeDir && existsSync(opts.homeDir) ? opts.homeDir : undefined);
+    if (shouldRestart && receiptDir) {
+      try {
+        writeUpgradePendingReceipt(receiptDir, { fromVersion: current, toVersion: target });
+      } catch {
+        // Best-effort receipt: never block upgrade completion.
       }
     }
 
@@ -518,6 +790,16 @@ export async function runUpgrade(opts: RunUpgradeOptions = {}): Promise<UpgradeR
       cpSync(newExamples, stagingExamples, { recursive: true });
       rmSync(destExamples, { recursive: true, force: true });
       renameSync(stagingExamples, destExamples);
+    }
+
+    const receiptDir =
+      opts.receiptHomeDir ?? (opts.homeDir && existsSync(opts.homeDir) ? opts.homeDir : undefined);
+    if (shouldRestart && receiptDir) {
+      try {
+        writeUpgradePendingReceipt(receiptDir, { fromVersion: current, toVersion: target });
+      } catch {
+        // Best-effort receipt: never block upgrade completion.
+      }
     }
 
     const reload = reloadServiceAfterUpgrade(

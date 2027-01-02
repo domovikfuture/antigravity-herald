@@ -3,7 +3,7 @@
 // `herald permissions audit` CLI.
 
 import { describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runCli, type CliIO } from "../src/cli";
@@ -22,6 +22,7 @@ import {
 } from "../src/kanban/state";
 import { startWsServer } from "../src/channels/ws-server";
 import { buildDaemonWsApi } from "../src/daemon-api";
+import { upgradePendingPath, type DeferredRestartOptions, type RunUpgradeOptions } from "../src/upgrade";
 
 const TOKEN = "ws-api-test-token-0123456789";
 
@@ -804,6 +805,140 @@ describe("v0.5.0 Control Plane APIs & Audit CLI", () => {
       expect(String(wsFrames[2]?.error ?? "")).toMatch(/default-looking/i);
       expect(wsFrames[3]?.type).toBe("error");
       expect(String(wsFrames[3]?.error ?? "")).toMatch(/must not be empty/i);
+    } finally {
+      await server.close();
+      await orch.stop();
+      db.close();
+      cleanup();
+    }
+  });
+
+  test("POST /api/upgrade enforces auth, runs noRestart upgrade, writes upgrade-pending.json, schedules deferred restart, and blocks concurrent calls", async () => {
+    const { home, cleanup } = makeTempHome();
+    const db = openDatabase(join(home, "hub.db"));
+    const liveConfig: AppConfig = loadConfig(home).config;
+    const orch = new HubOrchestrator({
+      db,
+      config: liveConfig,
+      secrets: [TOKEN],
+      runnerFactory: () => {
+        throw new Error("no ACP in upgrade api test");
+      },
+    });
+
+    const upgradeCalls: RunUpgradeOptions[] = [];
+    const restartCalls: DeferredRestartOptions[] = [];
+    const slowGate: { release: (() => void) | null } = { release: null };
+    let slowMode = false;
+
+    const api = buildDaemonWsApi({
+      homeDir: home,
+      db,
+      orchestrator: orch,
+      getConfig: () => liveConfig,
+      getSecrets: () => ({}),
+      getSecretValues: () => [TOKEN],
+      getScheduler: () => null,
+      reloadConfig: () => ({
+        ok: true,
+        reloaded: [],
+        mcpCount: 0,
+        projectCount: 1,
+        cron: { ok: true, count: 0, added: [], removed: [], updated: [] },
+      }),
+      reloadCron: () => ({ ok: true, count: 0, added: [], removed: [], updated: [] }),
+      osHomeDir: home,
+      runUpgradeImpl: async (opts = {}) => {
+        upgradeCalls.push(opts);
+        if (slowMode) {
+          await new Promise<void>((resolve) => {
+            slowGate.release = resolve;
+          });
+        }
+        return {
+          ok: true,
+          status: "upgraded",
+          method: "homebrew",
+          current: "0.19.0",
+          latest: "0.20.0",
+          target: "0.20.0",
+          restarted: false,
+          message: "Upgraded herald via Homebrew: v0.19.0 -> v0.20.0.",
+        };
+      },
+      scheduleDeferredRestart: (opts) => {
+        restartCalls.push(opts);
+        return {
+          delayMs: opts.delayMs ?? 1500,
+          cancel: () => {},
+          promise: Promise.resolve({ ok: true, strategy: "launchd-kickstart" }),
+        };
+      },
+    });
+
+    const server = await startWsServer({
+      port: 0,
+      token: TOKEN,
+      orchestrator: orch,
+      db,
+      api,
+    });
+    const auth = { authorization: `Bearer ${TOKEN}` };
+
+    try {
+      // Unauthenticated -> 401; wrong method -> 405
+      expect((await fetch(`${server.url}/api/upgrade`, { method: "POST" })).status).toBe(401);
+      expect((await fetch(`${server.url}/api/upgrade`, { headers: auth })).status).toBe(405);
+
+      // Happy path -> runs with noRestart: true, writes 0600 upgrade-pending.json, schedules ~1500ms restart
+      const res = await fetch(`${server.url}/api/upgrade`, {
+        method: "POST",
+        headers: { ...auth, "content-type": "application/json" },
+        body: JSON.stringify({}),
+      });
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as {
+        ok: boolean;
+        status: string;
+        current: string;
+        target: string;
+        restartScheduled: boolean;
+        restartDelayMs: number;
+      };
+      expect(body.ok).toBe(true);
+      expect(body.status).toBe("upgraded");
+      expect(body.restartScheduled).toBe(true);
+      expect(body.restartDelayMs).toBe(1500);
+      expect(upgradeCalls).toHaveLength(1);
+      expect(upgradeCalls[0]?.noRestart).toBe(true);
+
+      const receiptPath = upgradePendingPath(home);
+      expect(existsSync(receiptPath)).toBe(true);
+      expect(statSync(receiptPath).mode & 0o777).toBe(0o600);
+      const receipt = JSON.parse(readFileSync(receiptPath, "utf8")) as {
+        fromVersion: string;
+        toVersion: string;
+        requestedAt: string;
+      };
+      expect(receipt.fromVersion).toBe("0.19.0");
+      expect(receipt.toVersion).toBe("0.20.0");
+      expect(typeof receipt.requestedAt).toBe("string");
+
+      expect(restartCalls).toHaveLength(1);
+      expect(restartCalls[0]?.homeDir).toBe(home);
+      expect(restartCalls[0]?.profile).toBe("studio-test");
+      expect(restartCalls[0]?.delayMs).toBe(1500);
+
+      // Concurrent POST /api/upgrade while one is in flight -> 409
+      slowMode = true;
+      const firstPromise = fetch(`${server.url}/api/upgrade`, { method: "POST", headers: auth });
+      await new Promise((r) => setTimeout(r, 20));
+      const secondRes = await fetch(`${server.url}/api/upgrade`, { method: "POST", headers: auth });
+      expect(secondRes.status).toBe(409);
+      const secondBody = (await secondRes.json()) as { alreadyInProgress?: boolean };
+      expect(secondBody.alreadyInProgress).toBe(true);
+      slowGate.release?.();
+      expect((await firstPromise).status).toBe(200);
     } finally {
       await server.close();
       await orch.stop();

@@ -7,7 +7,8 @@
 //   read here; the daemon loads them itself from HERALD_HOME at runtime.
 // - Plists are written 0600 into the OS user's LaunchAgents dir (0700).
 
-import { chmodSync, existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { buildSafeAcpEnv } from "../acp/env";
 import { redactSecrets } from "../redact";
@@ -275,6 +276,20 @@ export interface InstallLaunchdResult {
   /** Present (whatever its code) when an existing plist was booted out first. */
   bootout: LaunchctlResult | null;
   bootstrap: LaunchctlResult;
+  /** How launchd was reloaded ("kickstart-k" fast path when plist was unchanged and loaded, else "bootstrap"). */
+  method?: "kickstart-k" | "bootstrap";
+  /** True when the on-disk plist already matched the rendered XML byte-for-byte. */
+  plistUnchanged?: boolean;
+}
+
+/** True when `plistPath` already exists on disk and matches `renderedXml` byte-for-byte. */
+export function isLaunchdPlistUnchanged(plistPath: string, renderedXml: string): boolean {
+  if (!existsSync(plistPath)) return false;
+  try {
+    return readFileSync(plistPath, "utf8") === renderedXml;
+  } catch {
+    return false;
+  }
 }
 
 const BOOTOUT_POLL_ATTEMPTS = 20;
@@ -325,8 +340,13 @@ async function bootstrapWithRetry(
 /**
  * Installs the launchd user agent:
  * - mkdir -p `<osHome>/Library/LaunchAgents` (0700),
- * - bootout the old service when a plist already exists (errors ignored) and
- *   poll `launchctl print` until it is unloaded,
+ * - smart fast path: if the plist already exists on disk and its rendered XML
+ *   matches byte-for-byte, tighten permissions to 0600, probe `launchctl print`,
+ *   and if already loaded run `launchctl kickstart -k gui/<uid>/<label>` directly
+ *   (skipping `bootout` + `bootstrap` completely, avoiding launchd self-reload
+ *   deadlocks); if not loaded, bootstrap directly without bootout,
+ * - otherwise bootout the old service when a plist already exists (errors
+ *   ignored) and poll `launchctl print` until it is unloaded,
  * - write the plist (0600),
  * - `launchctl bootstrap gui/<uid> <plistPath>` with backoff retries on
  *   transient `Bootstrap failed: 5: Input/output error`; throws with stderr on
@@ -346,10 +366,52 @@ export async function installLaunchdService(
   const agentsDir = path.join(opts.osHomeDir, "Library", "LaunchAgents");
   mkdirSync(agentsDir, { recursive: true, mode: 0o700 });
   const plistPath = launchAgentPath(opts.osHomeDir, opts.profile);
+  const renderedPlist = renderLaunchdPlist(opts);
+  const target = `gui/${uid}/${label}`;
+
+  if (isLaunchdPlistUnchanged(plistPath, renderedPlist)) {
+    chmodSync(plistPath, 0o600);
+    const probe = await run(["print", target]);
+    if (probe.code === 0) {
+      const kickstart = await run(["kickstart", "-k", target]);
+      if (kickstart.code !== 0) {
+        const detail = kickstart.stderr.trim() || kickstart.stdout.trim() || `exit code ${kickstart.code}`;
+        throw new Error(`launchctl kickstart failed for ${label}: ${detail}`);
+      }
+      return {
+        label,
+        uid,
+        plistPath,
+        bootout: null,
+        bootstrap: kickstart,
+        method: "kickstart-k",
+        plistUnchanged: true,
+      };
+    }
+    const bootstrap = await bootstrapWithRetry(
+      run,
+      uid,
+      plistPath,
+      sleep,
+      opts.bootstrapRetryDelaysMs,
+    );
+    if (bootstrap.code !== 0) {
+      const detail = bootstrap.stderr.trim() || bootstrap.stdout.trim() || `exit code ${bootstrap.code}`;
+      throw new Error(`launchctl bootstrap failed for ${label}: ${detail}`);
+    }
+    return {
+      label,
+      uid,
+      plistPath,
+      bootout: null,
+      bootstrap,
+      method: "bootstrap",
+      plistUnchanged: true,
+    };
+  }
 
   let bootout: LaunchctlResult | null = null;
   if (existsSync(plistPath)) {
-    const target = `gui/${uid}/${label}`;
     bootout = await run(["bootout", target]);
     // launchd returns from bootout asynchronously; wait until `print` stops
     // seeing the old service before bootstrapping the replacement.
@@ -362,7 +424,7 @@ export async function installLaunchdService(
     }
   }
 
-  writeFileSync(plistPath, renderLaunchdPlist(opts), { mode: 0o600 });
+  writeFileSync(plistPath, renderedPlist, { mode: 0o600 });
   // mode only applies at creation: tighten a pre-existing loose plist too.
   chmodSync(plistPath, 0o600);
 
@@ -377,7 +439,156 @@ export async function installLaunchdService(
     const detail = bootstrap.stderr.trim() || bootstrap.stdout.trim() || `exit code ${bootstrap.code}`;
     throw new Error(`launchctl bootstrap failed for ${label}: ${detail}`);
   }
-  return { label, uid, plistPath, bootout, bootstrap };
+  return {
+    label,
+    uid,
+    plistPath,
+    bootout,
+    bootstrap,
+    method: "bootstrap",
+    plistUnchanged: false,
+  };
+}
+
+export interface TransientLaunchdReloaderOptions {
+  profile: string;
+  hubHomeDir: string;
+  /** Path or name of the `herald` binary to invoke in the transient job. */
+  heraldBin: string;
+  /** Service action to execute (`install` falls back to `restart` on failure). */
+  action: "install" | "restart";
+  /** Optional delay in milliseconds before invoking `herald service <action>`; default 0. */
+  delayMs?: number;
+  /** Extra PATH directories prepended to default launchd PATH. */
+  extraEnvPaths?: string[];
+  /** Temp directory for the transient plist; default `os.tmpdir()`. */
+  tempDir?: string;
+  /** Optional unique suffix for the transient label (for deterministic tests). */
+  nonce?: string;
+  runLaunchctl?: LaunchctlRunner;
+}
+
+export interface TransientLaunchdReloaderResult {
+  reloaderLabel: string;
+  reloaderPlistPath: string;
+  uid: number;
+  bootstrap: LaunchctlResult;
+}
+
+const TRANSIENT_RELOADER_SCRIPT = [
+  'delay="$1"; plist="$2"; self="$3"; bin="$4"; home="$5"; action="$6"',
+  'if [ "$delay" != "0" ]; then sleep "$delay"; fi',
+  'if [ "$action" = "install" ]; then',
+  '  "$bin" --home "$home" service install || "$bin" --home "$home" service restart',
+  "else",
+  '  "$bin" --home "$home" service "$action"',
+  "fi",
+  'rm -f "$plist"',
+  '/bin/launchctl bootout "$self" >/dev/null 2>&1 || true',
+].join("\n");
+
+/**
+ * Renders a one-shot (`RunAtLoad=true`, `KeepAlive=false`) launchd plist that
+ * runs `herald --home <hubHomeDir> service <action>` in a separate transient
+ * launchd job outside `com.herald.<profile>` so `bootout` + `bootstrap` never
+ * deadlocks when triggered from inside the running daemon.
+ */
+export function renderTransientLaunchdReloaderPlist(opts: {
+  reloaderLabel: string;
+  reloaderPlistPath: string;
+  uid: number;
+  heraldBin: string;
+  hubHomeDir: string;
+  action: "install" | "restart";
+  delayMs?: number;
+  extraEnvPaths?: string[];
+}): string {
+  const delaySec =
+    typeof opts.delayMs === "number" && Number.isFinite(opts.delayMs) && opts.delayMs > 0
+      ? (opts.delayMs / 1000).toFixed(2).replace(/\.?0+$/, "")
+      : "0";
+  const selfTarget = `gui/${opts.uid}/${opts.reloaderLabel}`;
+  const binDir = path.isAbsolute(opts.heraldBin) ? [path.dirname(opts.heraldBin)] : [];
+  const pathValue = [
+    ...new Set(
+      [...binDir, ...DEFAULT_PATH_SEGMENTS, ...(opts.extraEnvPaths ?? [])].filter((s) => s.length > 0),
+    ),
+  ].join(":");
+  const argv = [
+    "/bin/sh",
+    "-c",
+    TRANSIENT_RELOADER_SCRIPT,
+    "_",
+    delaySec,
+    opts.reloaderPlistPath,
+    selfTarget,
+    opts.heraldBin,
+    opts.hubHomeDir,
+    opts.action,
+  ];
+  return [
+    `<?xml version="1.0" encoding="UTF-8"?>`,
+    `<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">`,
+    `<plist version="1.0">`,
+    `<dict>`,
+    `  <key>Label</key>`,
+    `  <string>${escapeXml(opts.reloaderLabel)}</string>`,
+    `  <key>ProgramArguments</key>`,
+    `  <array>`,
+    ...argv.map((arg) => `    <string>${escapeXml(arg)}</string>`),
+    `  </array>`,
+    `  <key>EnvironmentVariables</key>`,
+    `  <dict>`,
+    `    <key>HERALD_HOME</key>`,
+    `    <string>${escapeXml(opts.hubHomeDir)}</string>`,
+    `    <key>PATH</key>`,
+    `    <string>${escapeXml(pathValue)}</string>`,
+    `  </dict>`,
+    `  <key>RunAtLoad</key>`,
+    `  <true/>`,
+    `  <key>KeepAlive</key>`,
+    `  <false/>`,
+    `</dict>`,
+    `</plist>`,
+    ``,
+  ].join("\n");
+}
+
+/**
+ * Bootstraps a transient one-shot launchd job outside the daemon's own service
+ * group to execute `herald service install|restart` without deadlocking launchd.
+ */
+export async function launchTransientLaunchdReloader(
+  opts: TransientLaunchdReloaderOptions,
+): Promise<TransientLaunchdReloaderResult> {
+  const run = opts.runLaunchctl ?? defaultLaunchctlRunner;
+  const uid = requireUid();
+  const nonce = (opts.nonce ?? `${process.pid}.${Date.now()}`).replace(/[^A-Za-z0-9.-]/g, "-");
+  const reloaderLabel = `${launchdLabel(opts.profile)}.reloader.${nonce}`;
+  const dir = opts.tempDir ?? tmpdir();
+  mkdirSync(dir, { recursive: true });
+  const reloaderPlistPath = path.join(dir, `${reloaderLabel}.plist`);
+  const xml = renderTransientLaunchdReloaderPlist({
+    reloaderLabel,
+    reloaderPlistPath,
+    uid,
+    heraldBin: opts.heraldBin,
+    hubHomeDir: opts.hubHomeDir,
+    action: opts.action,
+    delayMs: opts.delayMs,
+    extraEnvPaths: opts.extraEnvPaths,
+  });
+  writeFileSync(reloaderPlistPath, xml, { mode: 0o600 });
+  chmodSync(reloaderPlistPath, 0o600);
+  const bootstrap = await run(["bootstrap", `gui/${uid}`, reloaderPlistPath]);
+  if (bootstrap.code !== 0) {
+    try {
+      rmSync(reloaderPlistPath, { force: true });
+    } catch {
+      // Best-effort cleanup on bootstrap failure.
+    }
+  }
+  return { reloaderLabel, reloaderPlistPath, uid, bootstrap };
 }
 
 export interface UninstallLaunchdResult {

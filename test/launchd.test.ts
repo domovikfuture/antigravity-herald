@@ -7,12 +7,15 @@ import {
   DEFAULT_BOOTSTRAP_RETRY_DELAYS_MS,
   defaultLaunchctlRunner,
   installLaunchdService,
+  isLaunchdPlistUnchanged,
   isTransientBootstrapError,
   launchAgentPath,
   launchctlServiceAction,
   launchdLabel,
+  launchTransientLaunchdReloader,
   readLaunchdServiceState,
   renderLaunchdPlist,
+  renderTransientLaunchdReloaderPlist,
   uninstallLaunchdService,
   type LaunchctlResult,
   type LaunchctlRunner,
@@ -432,6 +435,113 @@ describe("installLaunchdService", () => {
     }
     expect(thrown).toBeInstanceOf(Error);
     expect((thrown as Error).message).toContain("Bootstrap failed: 9");
+  });
+
+  test("unchanged plist on disk skips bootout/bootstrap and runs kickstart -k directly when loaded", async () => {
+    const osHome = makeTempDir("herald-launchd-unchanged-");
+    const opts = plistOptions({
+      osHomeDir: osHome,
+      hubHomeDir: join(osHome, ".herald"),
+      command: { program: "/opt/homebrew/bin/herald", args: ["daemon", "--home", join(osHome, ".herald")] },
+    });
+    const plistPath = launchAgentPath(osHome, opts.profile);
+    mkdirSync(join(osHome, "Library", "LaunchAgents"), { recursive: true });
+    const rendered = renderLaunchdPlist(opts);
+    writeFileSync(plistPath, rendered, { mode: 0o644 });
+    chmodSync(plistPath, 0o644);
+    expect(isLaunchdPlistUnchanged(plistPath, rendered)).toBe(true);
+
+    const { calls, runner } = recordingRunner([
+      { code: 0, stdout: "state = running\npid = 999\n", stderr: "" }, // print (loaded)
+      { code: 0, stdout: "", stderr: "" }, // kickstart -k
+    ]);
+    const result = await installLaunchdService({ ...opts, runLaunchctl: runner });
+    const uid = process.getuid?.() ?? -1;
+    expect(calls).toEqual([
+      ["print", `gui/${uid}/com.herald.work`],
+      ["kickstart", "-k", `gui/${uid}/com.herald.work`],
+    ]);
+    expect(result.bootout).toBeNull();
+    expect(result.method).toBe("kickstart-k");
+    expect(result.plistUnchanged).toBe(true);
+    expect(statSync(plistPath).mode & 0o777).toBe(0o600);
+  });
+
+  test("unchanged plist on disk bootstraps without bootout when service is not loaded", async () => {
+    const osHome = makeTempDir("herald-launchd-unchanged-unloaded-");
+    const opts = plistOptions({
+      osHomeDir: osHome,
+      hubHomeDir: join(osHome, ".herald"),
+      command: { program: "/opt/homebrew/bin/herald", args: ["daemon", "--home", join(osHome, ".herald")] },
+    });
+    const plistPath = launchAgentPath(osHome, opts.profile);
+    mkdirSync(join(osHome, "Library", "LaunchAgents"), { recursive: true });
+    writeFileSync(plistPath, renderLaunchdPlist(opts), { mode: 0o600 });
+
+    const { calls, runner } = recordingRunner([
+      { code: 113, stdout: "", stderr: "Could not find service" }, // print (not loaded)
+      { code: 0, stdout: "", stderr: "" }, // bootstrap
+    ]);
+    const result = await installLaunchdService({ ...opts, runLaunchctl: runner });
+    const uid = process.getuid?.() ?? -1;
+    expect(calls).toEqual([
+      ["print", `gui/${uid}/com.herald.work`],
+      ["bootstrap", `gui/${uid}`, plistPath],
+    ]);
+    expect(result.bootout).toBeNull();
+    expect(result.method).toBe("bootstrap");
+    expect(result.plistUnchanged).toBe(true);
+  });
+
+  test("transient launchd reloader writes 0600 one-shot plist outside daemon service group and bootstraps it", async () => {
+    const tempDir = makeTempDir("herald-launchd-reloader-");
+    const { calls, runner } = recordingRunner([{ code: 0, stdout: "", stderr: "" }]);
+    const res = await launchTransientLaunchdReloader({
+      profile: "work",
+      hubHomeDir: "/Users/someone/.herald",
+      heraldBin: "/opt/homebrew/bin/herald",
+      action: "install",
+      delayMs: 1500,
+      tempDir,
+      nonce: "test-123",
+      runLaunchctl: runner,
+    });
+
+    const uid = process.getuid?.() ?? -1;
+    expect(res.reloaderLabel).toBe("com.herald.work.reloader.test-123");
+    expect(existsSync(res.reloaderPlistPath)).toBe(true);
+    expect(statSync(res.reloaderPlistPath).mode & 0o777).toBe(0o600);
+    expect(calls).toEqual([["bootstrap", `gui/${uid}`, res.reloaderPlistPath]]);
+
+    const xml = renderTransientLaunchdReloaderPlist({
+      reloaderLabel: res.reloaderLabel,
+      reloaderPlistPath: res.reloaderPlistPath,
+      uid,
+      heraldBin: "/opt/homebrew/bin/herald",
+      hubHomeDir: "/Users/someone/.herald",
+      action: "install",
+      delayMs: 1500,
+    });
+    expect(xml).toContain("<key>RunAtLoad</key>\n  <true/>");
+    expect(xml).toContain("<key>KeepAlive</key>\n  <false/>");
+    expect(xml).toContain("<string>1.5</string>");
+    expect(xml).toContain("<string>/opt/homebrew/bin/herald</string>");
+    expect(xml).toContain("<string>install</string>");
+
+    // Failed bootstrap cleans up the temp plist immediately.
+    const failDir = makeTempDir("herald-launchd-reloader-fail-");
+    const failRec = recordingRunner([{ code: 5, stdout: "", stderr: "failed" }]);
+    const failRes = await launchTransientLaunchdReloader({
+      profile: "work",
+      hubHomeDir: "/Users/someone/.herald",
+      heraldBin: "/opt/homebrew/bin/herald",
+      action: "install",
+      tempDir: failDir,
+      nonce: "fail-1",
+      runLaunchctl: failRec.runner,
+    });
+    expect(failRes.bootstrap.code).toBe(5);
+    expect(existsSync(failRes.reloaderPlistPath)).toBe(false);
   });
 });
 

@@ -5725,6 +5725,8 @@ async function cmdService(
       label: result.label,
       plistPath: result.plistPath,
       launcherApp: launcher?.appPath ?? null,
+      method: result.method,
+      plistUnchanged: result.plistUnchanged,
       bootout: result.bootout,
       bootstrap: result.bootstrap,
     });
@@ -6117,6 +6119,7 @@ export async function runCli(argv: string[], io: CliIO): Promise<number> {
           targetVersion: flags["target-version"]?.at(-1)?.trim() || undefined,
           execPath: io.bunPath,
           homeDir: flags.home !== undefined ? home : undefined,
+          receiptHomeDir: home,
           platform: upgradePlatform,
           dryRun: flags["dry-run"] !== undefined,
           checkOnly: flags.check !== undefined,
