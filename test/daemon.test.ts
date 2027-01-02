@@ -3436,3 +3436,140 @@ describe("autonomous coordinator wake (hub.wakeOn) in runDaemon", () => {
     }
   }, 15_000);
 });
+
+describe("single-pass auto-integrator wiring in runDaemon", () => {
+  test("lazily spawns integrator runner with HERALD_ROLE=integrator on merge conflict and cleans it up", async () => {
+    const repo = mkdtempSync(join(tmpdir(), "herald-daemon-integrator-repo-"));
+    tempDirs.push(repo);
+    const runGitSync = (cwd: string, args: string[]) => {
+      const proc = Bun.spawnSync(["git", ...args], { cwd, stdout: "pipe", stderr: "pipe" });
+      if (proc.exitCode !== 0) {
+        throw new Error(`git ${args.join(" ")} failed: ${proc.stderr.toString()}`);
+      }
+    };
+    runGitSync(repo, ["init", "--initial-branch=main"]);
+    runGitSync(repo, ["config", "user.name", "Hub Tests"]);
+    runGitSync(repo, ["config", "user.email", "hub-test@example.invalid"]);
+    writeFileSync(join(repo, "shared.txt"), "initial\n");
+    runGitSync(repo, ["add", "shared.txt"]);
+    runGitSync(repo, ["commit", "-m", "chore: seed"]);
+
+    const home = makeHome({
+      wsPort: 47416,
+      execution: { mode: "single-pass", maxJudgeRounds: 2, finalizerCommand: "" },
+      projects: [{ slug: "demo", paths: [repo], defaultBranch: "main" }],
+    });
+
+    const createdRunners: Array<{ options: AgyAcpRunnerOptions; closed: boolean }> = [];
+    let dispatcherInst: {
+      deps: { db: ReturnType<typeof openDatabase>; pipeline: (t: TaskRecord, o: { signal: AbortSignal }) => Promise<unknown> };
+      approvals: unknown;
+      recordActivity: (a: unknown) => void;
+    } | null = null;
+
+    class IntegratorSpyDispatcher {
+      approvals = {};
+      onEvent?: (event: unknown) => void;
+      constructor(readonly deps: { db: ReturnType<typeof openDatabase>; pipeline: (t: TaskRecord, o: { signal: AbortSignal }) => Promise<unknown> }) {
+        dispatcherInst = this;
+      }
+      recordActivity(_a: unknown): void {}
+      async start() { return []; }
+      async stop() {}
+      wake(): void {}
+    }
+
+    class IntegratorTestRunner {
+      readonly options: AgyAcpRunnerOptions;
+      private cwd = "";
+      private record: { options: AgyAcpRunnerOptions; closed: boolean };
+      constructor(options: AgyAcpRunnerOptions) {
+        this.options = options;
+        this.record = { options, closed: false };
+        createdRunners.push(this.record);
+      }
+      setWorkspaceRoot(root: string): void {
+        this.cwd = root;
+      }
+      async startSession(opts: StartSessionOptions): Promise<StartSessionResult> {
+        this.cwd = opts.cwd;
+        return {
+          sessionId: `s_${this.options.name ?? "x"}`,
+          agentCapabilities: {},
+          loadSessionSupported: true,
+          systemPromptAppendSupported: true,
+        };
+      }
+      async loadSession(sessionId: string, cwd: string): Promise<StartSessionResult> {
+        this.cwd = cwd;
+        return {
+          sessionId,
+          agentCapabilities: {},
+          loadSessionSupported: true,
+          systemPromptAppendSupported: true,
+        };
+      }
+      async sendPrompt(sessionId: string): Promise<AcpTurnResult> {
+        if (this.options.name === "worker") {
+          writeFileSync(join(this.cwd, "shared.txt"), "worker-change\n");
+          runGitSync(this.cwd, ["add", "shared.txt"]);
+          runGitSync(this.cwd, ["commit", "-m", "feat: worker change"]);
+          writeFileSync(join(repo, "shared.txt"), "main-change\n");
+          runGitSync(repo, ["add", "shared.txt"]);
+          runGitSync(repo, ["commit", "-m", "feat: main change"]);
+          return { sessionId, stopReason: "end_turn", text: "Worker committed change.", cancelled: false };
+        }
+        if (this.options.name === "integrator") {
+          writeFileSync(join(this.cwd, "shared.txt"), "main-change\nworker-change\n");
+          runGitSync(this.cwd, ["add", "shared.txt"]);
+          runGitSync(this.cwd, ["commit", "--no-edit"]);
+          return { sessionId, stopReason: "end_turn", text: "Resolved conflict cleanly.", cancelled: false };
+        }
+        return { sessionId, stopReason: "end_turn", text: "ok", cancelled: false };
+      }
+      async cancel(): Promise<void> {}
+      async closeSession(): Promise<void> {}
+      async close(): Promise<void> {
+        this.record.closed = true;
+      }
+    }
+
+    const log: string[] = [];
+    const promise = runDaemon({
+      homeDir: home,
+      deps: {
+        log: (m) => log.push(m),
+        AgyAcpRunner: IntegratorTestRunner as unknown as typeof AgyAcpRunner,
+        KanbanDispatcher: IntegratorSpyDispatcher as unknown as typeof KanbanDispatcher,
+        HubOrchestrator: CapturingOrchestrator as unknown as typeof HubOrchestrator,
+        CuratorScheduler: TracingCuratorScheduler as unknown as typeof CuratorScheduler,
+        startWsServer: async () => ({ port: 47416, url: "http://127.0.0.1:47416", close: async () => {} }),
+      },
+    });
+
+    try {
+      await pollUntil(() => log.some((line) => line.includes("daemon ready")));
+      const db = dispatcherInst!.deps.db;
+      const task = createTask(db, {
+        title: "Resolve conflict via daemon",
+        body: "Verify integrator role marker.",
+        projectSlug: "demo",
+        workflow: "single-pass",
+      });
+      const outcome = await dispatcherInst!.deps.pipeline(task, { signal: new AbortController().signal });
+      expect((outcome as { kind: string }).kind).toBe("done");
+
+      const integratorEntry = createdRunners.find((r) => r.options.name === "integrator");
+      expect(integratorEntry).toBeDefined();
+      expect(integratorEntry!.options.env?.HERALD_ROLE).toBe("integrator");
+      expect(integratorEntry!.options.env?.HERALD_PROJECT).toBe("demo");
+      expect(integratorEntry!.closed).toBe(true);
+
+      expect(readFileSync(join(repo, "shared.txt"), "utf8")).toBe("main-change\nworker-change\n");
+      expect(existsSync(join(repo, ".worktrees", task.id))).toBe(false);
+    } finally {
+      process.emit("SIGTERM", "SIGTERM");
+      await promise;
+    }
+  }, 20_000);
+});

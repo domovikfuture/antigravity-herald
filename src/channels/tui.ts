@@ -3354,7 +3354,8 @@ export async function runTuiChat(opts: CliChatOptions): Promise<number> {
           act.phase === "worktree" ||
           act.phase === "worker" ||
           act.phase === "judge" ||
-          act.phase === "finalizer"
+          act.phase === "finalizer" ||
+          act.phase === "integrator"
         ) {
           list.push({
             id: act.taskId,

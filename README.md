@@ -156,7 +156,7 @@ git clone https://github.com/domovikfuture/antigravity-herald.git
 cd antigravity-herald
 bun install
 bun link                      # exposes the `herald` binary on your PATH
-herald --version              # prints {"name":"antigravity-herald","version":"0.19.0"} (version from package.json)
+herald --version              # prints {"name":"antigravity-herald","version":"0.20.0"} (version from package.json)
 ```
 
 Alternatively run it without linking: `bun run src/cli.ts <command>`.
@@ -529,7 +529,14 @@ Copy-pasteable workflows for GitHub Issues → Kanban PR bot, zero-cost uptime m
 3. A separate read-only **judge** session (`models.judge`, every permission request auto-denied) reviews `git diff` plus the check results and answers `Verdict: PASS` or `Verdict: CHANGES_REQUESTED` with blocking issues. Blocking issues are sent back to the worker; up to `maxJudgeRounds` rounds are attempted.
 4. On `PASS` the daemon deterministically pushes the branch and, when configured, runs `execution.finalizerCommand`. A non-zero finalizer exit blocks the task with the stderr tail.
 
-**`single-pass`** — for repositories you own. The worker codes, runs the checks, self-reviews and completes the git handoff (e.g. fast-forward merge into `main`) itself, following the project's `workflowFile`. No judge session is spawned, which saves quota. Destructive commands still hit the guardrails and pause for approval.
+**`single-pass`** — for repositories you own. The worker codes, runs the checks, self-reviews, and commits on its isolated task branch (`herald/<task-id>`) in one session — no judge session is spawned, which saves quota. Destructive commands still hit the guardrails and pause for approval.
+
+For git worktree tasks with at least one commit ahead of `defaultBranch`, Herald then runs a built-in **per-repository Merge Queue & Auto-Integrator** automatically at the end of the `single-pass` pipeline (skipped for `general` / non-git tasks, 0-commit tasks, and `gated` mode):
+
+1. **Serialized landing:** concurrent workers (`runtime.maxInProgress > 1`) acquire an async per-repo mutex keyed by canonical repository path so branches land into `defaultBranch` strictly one at a time.
+2. **Main-checkout safety check:** before mutating anything, Herald verifies the main checkout is on `defaultBranch` with a clean working tree (`git status --porcelain` empty). If the main checkout is dirty or on another branch, Herald does not touch it — it emits a `merge_skipped` task event and leaves the committed task branch intact.
+3. **Clean merge & cleanup:** under the lock, Herald runs `git merge --no-ff <task-branch> -m "merge: <task-branch> (<short-title>)"`, captures the redacted diff snapshot, removes the task worktree (`git worktree remove`) and merged branch (`git branch -d`), emits a `branch_merged` event with the merge commit SHA, and includes the merged SHA in the completion summary.
+4. **Automatic conflict recovery:** if `git merge` reports conflicts, Herald immediately runs `git merge --abort` in the main checkout (so `defaultBranch` stays spotless), merges `defaultBranch` into `<task-branch>` inside the isolated task worktree, and launches one short dedicated `integrator` ACP turn (`HERALD_ROLE=integrator`) with the conflicted file list and task context to resolve conflicts, verify checks, and commit. Herald then re-acquires the lock and lands the clean merge; if conflicts remain or resolution fails after 1 round, Herald aborts cleanly, restores the task branch untouched, leaves `defaultBranch` spotless, and marks the task `blocked` with a clear conflict summary. Live `finalizer` / `integrator` activity phases stream to the TUI, Web UI, and Telegram progress cards.
 
 The mode is a profile default; `herald task create --workflow ...` overrides it per task.
 

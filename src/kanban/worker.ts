@@ -70,6 +70,11 @@ import {
 } from "./state";
 import { createOrFindPullRequest, extractPrUrl } from "./pr";
 import {
+  integrateSinglePassBranch,
+  type IntegratorTurnResult,
+  type RepoMergeQueue,
+} from "./integrator";
+import {
   cleanStaleWorktreesBlockingBranch,
   ensureTaskWorktree,
   getCurrentWorktreeBranch,
@@ -81,6 +86,7 @@ import {
   pushBranch as pushBranchDefault,
   runWorktreeSetup,
   type StaleWorktreeBlockConflict,
+  type TaskDiffSnapshot,
   type TaskWorktree,
 } from "./worktree";
 
@@ -167,6 +173,8 @@ export interface DoneNoticeInput {
   isGeneralTask: boolean;
   branchName?: string | null;
   branchPushed?: boolean;
+  mergedSha?: string | null;
+  mergedInto?: string | null;
   prUrl?: string | null;
   workerText: string;
   commits: string[];
@@ -183,7 +191,13 @@ export function formatDoneNotice(opts: DoneNoticeInput): string {
   const parts: string[] = [];
   let header = `Task ${opts.taskId} done (${opts.projectSlug}): ${opts.title.trim()}`;
   if (!opts.isGeneralTask && opts.branchName) {
-    header += ` · branch: ${opts.branchName}${opts.branchPushed ? " (pushed)" : ""}`;
+    if (opts.mergedSha) {
+      const shortSha = opts.mergedSha.slice(0, 7);
+      const target = opts.mergedInto ? `${opts.mergedInto}@${shortSha}` : shortSha;
+      header += ` · merged: ${target}`;
+    } else {
+      header += ` · branch: ${opts.branchName}${opts.branchPushed ? " (pushed)" : ""}`;
+    }
   }
   if (opts.prUrl) {
     header += ` · PR: ${opts.prUrl}`;
@@ -1051,7 +1065,7 @@ export type TaskActivityKind = "stage" | "tool_call" | "text_delta" | "judge_ver
 
 export interface TaskActivityEvent {
   taskId: string;
-  phase: "worktree" | "worker" | "judge" | "finalizer" | "done" | "failed" | "blocked" | "quota_retry";
+  phase: "worktree" | "worker" | "judge" | "finalizer" | "integrator" | "done" | "failed" | "blocked" | "quota_retry";
   kind: TaskActivityKind;
   summary: string;
   toolCallId?: string;
@@ -1137,6 +1151,11 @@ export interface WorkerDeps {
   runFinalizer?: typeof defaultRunFinalizer;
   /** Injectable PR creator (tests use a spy); default: createOrFindPullRequest. */
   createPr?: typeof createOrFindPullRequest;
+  /** Shared per-repo merge queue for serializing single-pass branch landing. */
+  mergeQueue?: RepoMergeQueue;
+  /** Optional dedicated runner (or lazy factory) for conflict-resolution integrator turns. */
+  integratorRunner?: AgentRunner;
+  integratorRunnerFactory?: () => AgentRunner;
   /** Optional AI supervisor used in `auto` mode for grey-zone permission requests. */
   supervisor?: (
     task: TaskRecord,
@@ -1149,7 +1168,7 @@ export interface RunTaskOptions {
   /** External stop (dispatcher.stop() or dispatcher.abortTask()); leaves the task in_progress (or cancelled if cancelTask ran). */
   signal?: AbortSignal;
   onStage?: (
-    stage: "worktree" | "worker" | "judge" | "finalizer" | "done" | "failed" | "blocked" | "quota_retry",
+    stage: "worktree" | "worker" | "judge" | "finalizer" | "integrator" | "done" | "failed" | "blocked" | "quota_retry",
     info?: Record<string, unknown>,
   ) => void;
   /** Optional live activity callback invoked on stage transitions, tool calls, text excerpts, and judge verdicts. */
@@ -1346,7 +1365,7 @@ async function runPipelineInner(deps: WorkerDeps, taskInput: TaskRecord, opts: R
       timestamp: now(),
     });
   };
-  const makeTurnEventHandler = (phase: "worker" | "judge") => {
+  const makeTurnEventHandler = (phase: "worker" | "judge" | "integrator") => {
     let lastDeltaAtMs = 0;
     let pendingDelta = "";
     return (event: AcpTurnEvent): void => {
@@ -1408,12 +1427,15 @@ async function runPipelineInner(deps: WorkerDeps, taskInput: TaskRecord, opts: R
 
   const turnAbort = new AbortController();
   let sessionId: string | null = null;
+  let activeCancelRunner: AgentRunner = deps.runner;
+  let activeCancelSessionId: string | null = null;
   let timedOut = false;
   const timeoutController = new TaskTimeoutController(taskTimeoutMs, () => {
     timedOut = true;
     turnAbort.abort();
-    if (sessionId !== null) {
-      void deps.runner.cancel(sessionId).catch(() => {});
+    const cancelSid = activeCancelSessionId ?? sessionId;
+    if (cancelSid !== null) {
+      void activeCancelRunner.cancel(cancelSid).catch(() => {});
     }
   });
   timeoutController.arm();
@@ -1457,6 +1479,7 @@ async function runPipelineInner(deps: WorkerDeps, taskInput: TaskRecord, opts: R
     }
     const isGeneralTask =
       deps.workspaceKind === "none" || task.projectSlug === GENERAL_PROJECT_SLUG;
+    let resolvedWorkspaceKind: "worktree" | "dir" | "none" = "none";
     let wt: TaskWorktree;
     let baselineDirtyFiles = new Set<string>();
     if (isGeneralTask) {
@@ -1478,6 +1501,7 @@ async function runPipelineInner(deps: WorkerDeps, taskInput: TaskRecord, opts: R
         );
       }
       const kind = resolveWorkspaceKind(task, repoPath);
+      resolvedWorkspaceKind = kind;
       wt = await ensureTaskWorktree({
         taskId: task.id,
         project: { slug: deps.project.slug, paths: deps.project.paths, defaultBranch: deps.project.defaultBranch },
@@ -1645,22 +1669,23 @@ async function runPipelineInner(deps: WorkerDeps, taskInput: TaskRecord, opts: R
         } catch {
           // Audit event failure must not break permission handling.
         }
+        const activityPhase = activeCancelSessionId !== null ? "integrator" : "worker";
         if (verdict.decision === "allow") {
-          emitActivity("worker", "stage", `✓ auto-approved by hub: ${safeTitle} (${safeVerdictReason})`);
+          emitActivity(activityPhase, "stage", `✓ auto-approved by hub: ${safeTitle} (${safeVerdictReason})`);
           return "allow";
         }
         if (verdict.decision === "deny") {
-          emitActivity("worker", "stage", `✕ denied by hub: ${safeTitle} (${safeVerdictReason})`);
+          emitActivity(activityPhase, "stage", `✕ denied by hub: ${safeTitle} (${safeVerdictReason})`);
           return "deny";
         }
-        emitActivity("worker", "stage", `⚠ escalated to human: ${safeTitle} (${safeVerdictReason})`);
+        emitActivity(activityPhase, "stage", `⚠ escalated to human: ${safeTitle} (${safeVerdictReason})`);
         supervisorReason = safeVerdictReason;
         safeReason = `Escalated by hub (${safeVerdictReason})${safeReason ? ` · ${safeReason}` : ""}`;
       }
 
       const pending = deps.approvals.register({
         taskId: task.id,
-        acpSessionId: sessionId,
+        acpSessionId: activeCancelSessionId ?? sessionId,
         toolCallId: request.toolCallId,
         title: redact(request.title),
         kind: request.kind,
@@ -1691,7 +1716,7 @@ async function runPipelineInner(deps: WorkerDeps, taskInput: TaskRecord, opts: R
           approvalTimeoutMs,
         );
         if (decision === "allow" && (scope === "session" || scope === "always") && pending.suggestedRule) {
-          deps.runner.addSessionRule?.(pending.suggestedRule);
+          activeCancelRunner.addSessionRule?.(pending.suggestedRule);
           if (scope === "always" && pending.suggestedRule.sessionOnly !== true) {
             try {
               await deps.onPersistRule?.(pending.suggestedRule, deps.project.slug);
@@ -1994,7 +2019,14 @@ async function runPipelineInner(deps: WorkerDeps, taskInput: TaskRecord, opts: R
       workerText: string,
       extra: string,
       judgeText?: string,
-      extraOpts?: { prUrl?: string | null; branchPushed?: boolean; commits?: string[] },
+      extraOpts?: {
+        prUrl?: string | null;
+        branchPushed?: boolean;
+        mergedSha?: string | null;
+        mergedInto?: string | null;
+        diffSnapshot?: TaskDiffSnapshot | null;
+        commits?: string[];
+      },
     ): Promise<PipelineOutcome> => {
       // `herald task cancel` while this worker was running: the user's
       // transition wins — never resurrect the task as done. A cancel followed
@@ -2005,23 +2037,31 @@ async function runPipelineInner(deps: WorkerDeps, taskInput: TaskRecord, opts: R
         await closeWorkerSession();
         return { kind: "stopped", reason: "task cancelled or re-claimed while running" };
       }
-      await syncActiveWorktreeBranch();
+      const alreadyMerged = typeof extraOpts?.mergedSha === "string" && extraOpts.mergedSha.length > 0;
+      if (!alreadyMerged) {
+        await syncActiveWorktreeBranch();
+      }
       const commits = isGeneralTask
         ? []
         : (extraOpts?.commits ??
-            (await getDiffAndCommits(wt.worktreePath, wt.baseCommit, {
-              preferredBaseRef: `origin/${deps.project.defaultBranch}`,
-            })).commits);
+            (alreadyMerged
+              ? []
+              : (await getDiffAndCommits(wt.worktreePath, wt.baseCommit, {
+                  preferredBaseRef: `origin/${deps.project.defaultBranch}`,
+                })).commits));
       // Save a redacted diff snapshot so the Web UI remains readable after worktree GC.
       if (!isGeneralTask) {
         try {
-          const snap = await getTaskDiffSnapshot(
-            wt.worktreePath,
-            deps.project.defaultBranch,
-            120_000,
-            deps.secrets,
-          );
-          if (snap.available) {
+          const snap =
+            extraOpts?.diffSnapshot !== undefined
+              ? extraOpts.diffSnapshot
+              : await getTaskDiffSnapshot(
+                  wt.worktreePath,
+                  deps.project.defaultBranch,
+                  120_000,
+                  deps.secrets,
+                );
+          if (snap !== null && snap.available) {
             saveTaskDiffSnapshot(db, task.id, { diff: snap.diff, commits: snap.commits }, now());
           }
         } catch {
@@ -2040,6 +2080,7 @@ async function runPipelineInner(deps: WorkerDeps, taskInput: TaskRecord, opts: R
       const shouldCreatePr =
         prUrl === null &&
         !isGeneralTask &&
+        !alreadyMerged &&
         (deps.project.prCommand !== undefined && deps.project.prCommand.trim().length > 0
           ? true
           : extraOpts?.branchPushed === true && (deps.project.prMode ?? "none") !== "none");
@@ -2079,6 +2120,8 @@ async function runPipelineInner(deps: WorkerDeps, taskInput: TaskRecord, opts: R
           isGeneralTask,
           branchName: wt.branchName,
           branchPushed: extraOpts?.branchPushed,
+          mergedSha: extraOpts?.mergedSha ?? null,
+          mergedInto: extraOpts?.mergedInto ?? null,
           prUrl,
           workerText,
           commits,
@@ -2086,7 +2129,12 @@ async function runPipelineInner(deps: WorkerDeps, taskInput: TaskRecord, opts: R
         }),
       );
       opts.onStage?.("done");
-      emitActivity("done", "stage", prUrl ? `Task done · PR: ${prUrl}` : "Task done");
+      const doneActivityText = prUrl
+        ? `Task done · PR: ${prUrl}`
+        : alreadyMerged && extraOpts?.mergedSha
+          ? `Task done · merged ${extraOpts.mergedSha.slice(0, 7)}`
+          : "Task done";
+      emitActivity("done", "stage", doneActivityText);
       await closeWorkerSession();
       // The judge text on the outcome is masked too (it reaches the reflector
       // prompt and the daemon log); the key stays absent without a judge.
@@ -2116,6 +2164,152 @@ async function runPipelineInner(deps: WorkerDeps, taskInput: TaskRecord, opts: R
       if (turn.type !== "ok") return await handleTurnFailure(turn);
       const guard = await checkFalseDoneGuard(turn.text, { checkDirtyFiles: true });
       if ("outcome" in guard) return guard.outcome;
+
+      if (!isGeneralTask && resolvedWorkspaceKind === "worktree" && guard.commits.length > 0) {
+        await closeWorkerSession();
+        const runIntegratorTurn =
+          deps.integratorRunner !== undefined || deps.integratorRunnerFactory !== undefined
+            ? async (input: {
+                prompt: string;
+                conflictedFiles: string[];
+                worktreePath: string;
+              }): Promise<IntegratorTurnResult> => {
+                const createdRunner =
+                  deps.integratorRunnerFactory !== undefined ? deps.integratorRunnerFactory() : null;
+                const runner = createdRunner ?? deps.integratorRunner!;
+                runner.setWorkspaceRoot?.(input.worktreePath);
+                let intSessionId: string | null = null;
+                const attemptStartMs = Date.now();
+                let attemptId: number | null = null;
+                try {
+                  attemptId = recordTaskAttemptStart(db, {
+                    taskId: task.id,
+                    kind: "finalizer",
+                    attempt: 1,
+                    model: activeWorkerModel || null,
+                    startedAt: now(),
+                  });
+                } catch {
+                  // Attempt telemetry must not block integration.
+                }
+                const closeAttempt = (verdict: string, summary?: string): void => {
+                  if (attemptId === null) return;
+                  try {
+                    finishTaskAttempt(db, attemptId, {
+                      finishedAt: now(),
+                      durationMs: Math.max(0, Date.now() - attemptStartMs),
+                      verdict,
+                      summary: summary ? redact(summary).slice(0, 500) : null,
+                    });
+                  } catch {
+                    // Ignore telemetry write error.
+                  }
+                  attemptId = null;
+                };
+                try {
+                  const sessionOpts: StartSessionOptions = {
+                    cwd: input.worktreePath,
+                    ...(projectFactsAppendix === "" ? {} : { systemPromptAppend: projectFactsAppendix }),
+                    ...(deps.mcpServers !== undefined ? { mcpServers: deps.mcpServers } : {}),
+                  };
+                  intSessionId = (await runner.startSession(sessionOpts)).sessionId;
+                  activeCancelRunner = runner;
+                  activeCancelSessionId = intSessionId;
+                  const result = await runner.sendPrompt(intSessionId, input.prompt, {
+                    signal: turnAbort.signal,
+                    onPermissionRequest: handlePermissionRequest,
+                    permissionTimeoutMs: 86_400_000,
+                    onEvent: makeTurnEventHandler("integrator"),
+                  });
+                  if (isTaskCancelled() || opts.signal?.aborted) {
+                    closeAttempt("cancelled");
+                    return { ok: false, cancelled: true, reason: "cancelled" };
+                  }
+                  if (timedOut) {
+                    closeAttempt("timeout");
+                    return { ok: false, reason: "integrator turn timed out" };
+                  }
+                  if (isQuotaTurnText(result.text)) {
+                    closeAttempt("quota");
+                    return { ok: false, reason: "quota exhausted during integrator turn" };
+                  }
+                  if (result.cancelled) {
+                    closeAttempt("cancelled");
+                    return { ok: false, reason: "integrator turn was cancelled" };
+                  }
+                  closeAttempt("ok", singleLineExcerpt(result.text, 240));
+                  return { ok: true, text: result.text };
+                } catch (err) {
+                  if (isTaskCancelled() || opts.signal?.aborted) {
+                    closeAttempt("cancelled");
+                    return { ok: false, cancelled: true, reason: "cancelled" };
+                  }
+                  const msg = describeError(err);
+                  closeAttempt("failed", msg);
+                  return { ok: false, reason: msg };
+                } finally {
+                  activeCancelRunner = deps.runner;
+                  activeCancelSessionId = null;
+                  await closeSessionBestEffort(runner, intSessionId);
+                  if (createdRunner !== null) {
+                    try {
+                      await createdRunner.close();
+                    } catch {
+                      // Best-effort process cleanup.
+                    }
+                  }
+                }
+              }
+            : undefined;
+
+        const integration = await integrateSinglePassBranch({
+          db,
+          task,
+          repoPath: wt.repoPath,
+          worktreePath: wt.worktreePath,
+          branchName: wt.branchName,
+          defaultBranch: deps.project.defaultBranch,
+          baseCommit: wt.baseCommit,
+          secrets: deps.secrets,
+          mergeQueue: deps.mergeQueue,
+          baselineDirtyFiles,
+          runIntegratorTurn,
+          runRepoChecks: deps.runRepoChecks,
+          signal: turnAbort.signal,
+          isCancelled: isTaskCancelled,
+          now,
+          onStage: (stage, info) => opts.onStage?.(stage, info),
+          onActivity: (phase, summary) => emitActivity(phase, "stage", summary),
+          onLog: (msg) => deps.onLog?.(redact(msg)),
+        });
+
+        if (integration.kind === "stopped") {
+          return { kind: "stopped", reason: integration.reason };
+        }
+        if (integration.kind === "blocked") {
+          blockTask(db, task.id, redact(integration.message), sessionId, now());
+          opts.onStage?.("blocked", { reason: integration.reason });
+          emitActivity("blocked", "stage", singleLineExcerpt(integration.message, TOOL_ACTIVITY_MAX_CHARS));
+          return { kind: "blocked", reason: integration.reason };
+        }
+        if (integration.kind === "merged") {
+          const mergeExtra = `\nMerged into ${integration.defaultBranch}: ${integration.mergeCommit}${integration.resolvedConflicts ? " (conflicts resolved by integrator)" : ""}`;
+          return await completeAsDone(turn.text, mergeExtra, undefined, {
+            commits: integration.commits.length > 0 ? integration.commits : guard.commits,
+            mergedSha: integration.mergeCommit,
+            mergedInto: integration.defaultBranch,
+            diffSnapshot: integration.diffSnapshot,
+          });
+        }
+        const skipExtra =
+          integration.reason === "main_dirty" || integration.reason === "main_wrong_branch"
+            ? `\nMerge skipped (${integration.reason}): ${integration.message}`
+            : "";
+        return await completeAsDone(turn.text, skipExtra, undefined, {
+          commits: guard.commits,
+        });
+      }
+
       return await completeAsDone(turn.text, "", undefined, {
         ...(isGeneralTask ? {} : { commits: guard.commits }),
       });

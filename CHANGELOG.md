@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.20.0] — 2027-01-02
+
+Add serialized per-repo Merge Queue and automatic conflict-resolving integrator subagent for single-pass worktree tasks.
+
+### Added
+
+- **Serialized per-repo Merge Queue (`RepoMergeQueue`) (`src/kanban/integrator.ts`, `src/daemon.ts`)**: add an async FIFO mutex keyed by canonical repository path (`canonicalRepoKey`) so concurrent `single-pass` workers (`runtime.maxInProgress > 1`) land branches into `defaultBranch` strictly one at a time.
+- **Automatic `--no-ff` branch landing & worktree cleanup in `single-pass` mode (`src/kanban/integrator.ts`, `src/kanban/worker.ts`, `README.md`)**: for git worktree tasks with at least one commit ahead of `defaultBranch`, verify the main checkout is clean and on `defaultBranch` (emitting `merge_skipped` and leaving the branch intact if dirty or on another branch), land via `git merge --no-ff <task-branch>`, capture the redacted diff snapshot, remove the task worktree (`git worktree remove`) and merged branch (`git branch -d`), emit `branch_merged` with the merge SHA, and include the merged SHA in the completion summary. Skipped for `general` / non-git tasks, 0-commit tasks, and `gated` mode.
+- **Conflict auto-resolution via dedicated `integrator` subagent with `git merge --abort` protection (`src/kanban/integrator.ts`, `src/kanban/worker.ts`, `src/daemon.ts`, `src/skills/roles.ts`, `src/channels/tui.ts`)**: on merge conflict, immediately run `git merge --abort` in the main checkout so `defaultBranch` stays spotless, merge `defaultBranch` into the task branch inside the isolated worktree, and launch one bounded `integrator` ACP turn (`HERALD_ROLE=integrator`) with conflicted files and task context before re-acquiring the lock for final landing. If resolution fails or conflicts remain, abort cleanly, leave `defaultBranch` spotless and the task branch untouched, and mark the task `blocked` with a clear conflict summary. Stream `integrator` activity phases to TUI, Web UI, and Telegram.
+- **Merge queue & auto-integrator integration tests (`test/integrator.test.ts`, `test/daemon.test.ts`, `test/acp-env.test.ts`)**: cover concurrent FIFO queue serialization, clean landing & worktree/branch pruning, dirty/non-default checkout `merge_skipped` safety, conflict auto-resolution, abort/rollback protection on failed resolution, and `HERALD_ROLE=integrator` env markers.
+
 ## [0.19.0] — 2027-01-02
 
 Add smart auto guardrails, rich/live Telegram task & wave cards, task-scoped approvals, autonomous `hub.wakeOn`, multi-repo project groups, `herald retro` & `doctor --network`, and reliability fixes.

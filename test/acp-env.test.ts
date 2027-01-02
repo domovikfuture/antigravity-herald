@@ -243,6 +243,7 @@ describe("role env markers", () => {
     expect(isHubRole({ HERALD_ROLE: "judge" })).toBe(true);
     expect(isHubRole({ HERALD_ROLE: "reflector" })).toBe(true);
     expect(isHubRole({ HERALD_ROLE: "curator" })).toBe(true);
+    expect(isHubRole({ HERALD_ROLE: "integrator" })).toBe(true);
     expect(isHubRole({})).toBe(false);
     expect(isHubRole({ HERALD_ROLE: "   " })).toBe(false);
     expect(isHubRole({ HERALD_ROLE: "bystander" })).toBe(false);

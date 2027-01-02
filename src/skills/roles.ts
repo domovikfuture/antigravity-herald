@@ -1,16 +1,16 @@
 // Role / project env markers (spec §8 "Roles", §6.4). The daemon sets
 // HERALD_ROLE in the child env of every non-hub runner (worker, judge,
-// reflector, curator) and HERALD_PROJECT for workers, so that `herald skill`
-// commands run from inside those sessions know who is asking: read commands
-// work everywhere, mutating commands refuse to run for a hub role, and the
-// `view` telemetry event records `by: "agent"`. The hub chat runner gets
-// neither marker, even when the daemon itself inherited one.
+// reflector, curator, integrator) and HERALD_PROJECT for workers/integrators,
+// so that `herald skill` commands run from inside those sessions know who is
+// asking: read commands work everywhere, mutating commands refuse to run for a
+// hub role, and the `view` telemetry event records `by: "agent"`. The hub chat
+// runner gets neither marker, even when the daemon itself inherited one.
 
 export const ROLE_ENV = "HERALD_ROLE";
 export const PROJECT_ENV = "HERALD_PROJECT";
 
 /** Roles that may never write hub skills (Task 15 enforces the refusal). */
-export const HUB_ROLES = ["worker", "judge", "reflector", "curator"] as const;
+export const HUB_ROLES = ["worker", "judge", "reflector", "curator", "integrator"] as const;
 export type HubRole = (typeof HUB_ROLES)[number];
 
 export interface RoleMarkers {

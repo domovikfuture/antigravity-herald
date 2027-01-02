@@ -42,6 +42,7 @@ import { KanbanDispatcher } from "./kanban/dispatcher";
 import type { DispatcherEvent } from "./kanban/dispatcher";
 import { countTasksStartedSince, failTask, GENERAL_PROJECT_SLUG, getLatestTaskSystemMessage, getWaveSummary, listTaskEvents, listTasks, type StoredMessage, type TaskRecord } from "./kanban/state";
 import { runTaskPipeline, type ApprovalResolvedEvent } from "./kanban/worker";
+import { RepoMergeQueue } from "./kanban/integrator";
 import { getTaskDiffSnapshot, type TaskDiffSnapshot } from "./kanban/worktree";
 import { pruneEligibleWorktrees } from "./kanban/worktree-gc";
 import { transcribeAudioFile } from "./stt";
@@ -729,6 +730,7 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
   };
 
   const activeWorkerRunners = new Map<string, { runner: AgentRunner; projectSlug: string }>();
+  const mergeQueue = new RepoMergeQueue();
   let cachedUsage: ParsedUsageSnapshot | null = null;
   let inFlightUsage: Promise<ParsedUsageSnapshot> | null = null;
   let lastUsageRefreshAttemptAt = 0;
@@ -932,6 +934,28 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
             project,
             workspaceKind: isGeneralTask ? "none" : undefined,
             fallbackModels: cfg.models.workerFallback,
+            mergeQueue,
+            integratorRunnerFactory: isGeneralTask
+              ? undefined
+              : () =>
+                  new deps.AgyAcpRunner({
+                    command: cfg.acp.command,
+                    guardrails: projectGuardrails,
+                    secretValues: secVals,
+                    cwd: taskWorktreePath,
+                    workspaceRoot: taskWorktreePath,
+                    projectPaths: allProjectPaths(cfg),
+                    groupReadPaths: groupScope.allowedReadPaths,
+                    hubHomeDir: homeDir,
+                    sandbox: workerSandbox,
+                    model: workerModel,
+                    name: "integrator",
+                    env: withRoleMarkers(buildSafeAcpEnv(), {
+                      role: "integrator",
+                      project: task.projectSlug,
+                    }),
+                    onWarning: log,
+                  }),
             notify: (text, _taskId, message, options) => postNotice(text, message, options?.excludeSource),
             onActivity: (activity) => dispatcher.recordActivity(activity),
             onLog: log,
