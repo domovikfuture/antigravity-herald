@@ -156,7 +156,7 @@ git clone https://github.com/domovikfuture/antigravity-herald.git
 cd antigravity-herald
 bun install
 bun link                      # exposes the `herald` binary on your PATH
-herald --version              # prints {"name":"antigravity-herald","version":"0.22.0"} (version from package.json)
+herald --version              # prints {"name":"antigravity-herald","version":"0.23.0"} (version from package.json)
 ```
 
 Alternatively run it without linking: `bun run src/cli.ts <command>`.
@@ -462,6 +462,7 @@ Each OS user has exactly one `~/.herald/` and one daemon; `runtime.maxInProgress
 | `runtime.quotaFloorPct` | `0` | Integer `0..95` (`0` = disabled). Pauses dispatching new tasks when remaining Gemini quota drops below this percentage. Configurable via Web UI **Settings & Cron** or TUI `/quota-floor [0–95]`. |
 | `runtime.acpIdleTimeoutSec` | `900` | Hub ACP session is reaped after this idle period. |
 | `runtime.taskTimeoutSec` | `3600` | Hard budget for one task run. |
+| `runtime.workerInactivityTimeoutSec` | `600` | Abort a hung worker, judge, or integrator ACP turn after this many seconds with no inbound ACP activity (paused while `waiting_approval` or awaiting AI supervisor; set `0` to disable for long silent builds). |
 | `runtime.approvalTimeoutSec` | `1800` | Pending permission prompts are denied after this. |
 | `runtime.quotaBackoffSec` | `900` | Backoff after a quota (`429`) error. |
 | `runtime.scriptTimeoutSec` | `300` | Hard timeout for one `cronJobs[].scriptCommand` run: the whole process group is killed and the run is reported as an error. |

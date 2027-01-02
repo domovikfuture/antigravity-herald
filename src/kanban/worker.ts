@@ -966,6 +966,90 @@ class TaskTimeoutController {
 }
 
 // ---------------------------------------------------------------------------
+// Worker inactivity watchdog (resets on ACP activity, paused during approvals)
+// ---------------------------------------------------------------------------
+
+class InactivityWatchdog {
+  private readonly timeoutMs: number;
+  private timer: ReturnType<typeof setTimeout> | null = null;
+  private armedAt: number | null = null;
+  private active = false;
+  private pauseDepth = 0;
+  stalled = false;
+  stalledIdleMs = 0;
+
+  constructor(timeoutMs: number, private readonly onStall: (idleMs: number) => void) {
+    this.timeoutMs = Math.max(0, Math.floor(timeoutMs));
+  }
+
+  get enabled(): boolean {
+    return this.timeoutMs > 0;
+  }
+
+  /** Arms (or re-arms) the watchdog for an active ACP turn. No-op when disabled. */
+  arm(): void {
+    if (!this.enabled) return;
+    this.stalled = false;
+    this.stalledIdleMs = 0;
+    this.active = true;
+    this.pauseDepth = 0;
+    this.schedule();
+  }
+
+  /** Resets the countdown on inbound ACP events or activity progress while active and unpaused. */
+  touch(): void {
+    if (!this.enabled || !this.active || this.stalled || this.pauseDepth > 0) return;
+    this.schedule();
+  }
+
+  /** Pauses the countdown (e.g. while awaiting AI supervisor or human approval). Supports nesting. */
+  pause(): void {
+    if (!this.enabled || !this.active || this.stalled) return;
+    this.pauseDepth += 1;
+    this.clearTimer();
+  }
+
+  /** Resumes and resets the countdown once all pause holds have released. */
+  resume(): void {
+    if (!this.enabled) return;
+    if (this.pauseDepth > 0) {
+      this.pauseDepth -= 1;
+    }
+    if (!this.active || this.stalled || this.pauseDepth > 0) return;
+    this.schedule();
+  }
+
+  /** Stops and clears the timer; always call in finally blocks to avoid timer leaks. */
+  disarm(): void {
+    this.active = false;
+    this.pauseDepth = 0;
+    this.clearTimer();
+  }
+
+  private schedule(): void {
+    this.clearTimer();
+    this.armedAt = Date.now();
+    this.timer = setTimeout(() => {
+      this.timer = null;
+      if (!this.active || this.stalled || this.pauseDepth > 0) return;
+      this.stalled = true;
+      this.active = false;
+      const elapsed = this.armedAt !== null ? Date.now() - this.armedAt : this.timeoutMs;
+      this.stalledIdleMs = Math.max(this.timeoutMs, elapsed);
+      this.onStall(this.stalledIdleMs);
+    }, this.timeoutMs);
+  }
+
+  private clearTimer(): void {
+    if (this.timer !== null) {
+      clearTimeout(this.timer);
+      this.timer = null;
+    }
+    this.armedAt = null;
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Pipeline types
 // ---------------------------------------------------------------------------
 
@@ -1142,7 +1226,7 @@ export interface WorkerDeps {
   /** Unix seconds; default Date.now()/1000. */
   now?: () => number;
   /** Test overrides for config.runtime.*Sec. */
-  timeouts?: { taskTimeoutMs?: number; approvalTimeoutMs?: number };
+  timeouts?: { taskTimeoutMs?: number; approvalTimeoutMs?: number; workerInactivityTimeoutMs?: number };
   /** Deterministic repo checks run before each judge round; default: none. */
   runRepoChecks?: (worktreePath: string) => Promise<Array<{ command: string; exitCode: number; output: string }>>;
   /** Injectable push (tests use a spy); default: real pushBranch. */
@@ -1197,6 +1281,7 @@ type TurnOutcome =
   | { type: "quota" }
   | { type: "auth"; message: string }
   | { type: "timeout" }
+  | { type: "stalled"; idleSec: number; lastTool: string | null }
   | { type: "failed"; message: string };
 
 type TurnFailure = Exclude<TurnOutcome, { type: "ok"; text: string }>;
@@ -1349,55 +1434,6 @@ async function runPipelineInner(deps: WorkerDeps, taskInput: TaskRecord, opts: R
   const db = deps.db;
   const now = () => nowSecOf(deps);
   const redact = (text: string) => redactSecrets(text, deps.secrets);
-  const emitActivity = (
-    phase: TaskActivityEvent["phase"],
-    kind: TaskActivityKind,
-    summary: string,
-    extra?: { toolCallId?: string; toolStatus?: string },
-  ): void => {
-    safeEmitActivity(deps, opts, {
-      taskId: taskInput.id,
-      phase,
-      kind,
-      summary,
-      ...(extra?.toolCallId !== undefined ? { toolCallId: extra.toolCallId } : {}),
-      ...(extra?.toolStatus !== undefined ? { toolStatus: extra.toolStatus } : {}),
-      timestamp: now(),
-    });
-  };
-  const makeTurnEventHandler = (phase: "worker" | "judge" | "integrator") => {
-    let lastDeltaAtMs = 0;
-    let pendingDelta = "";
-    return (event: AcpTurnEvent): void => {
-      if (event.type === "tool_call") {
-        const tc = event.toolCall;
-        const raw = tc.title ?? tc.name ?? tc.toolCallId;
-        const summary = singleLineExcerpt(redact(raw), TOOL_ACTIVITY_MAX_CHARS);
-        if (summary.length === 0) return;
-        emitActivity(phase, "tool_call", summary, {
-          ...(tc.toolCallId ? { toolCallId: tc.toolCallId } : {}),
-          ...(typeof tc.status === "string" && tc.status.length > 0 ? { toolStatus: tc.status } : {}),
-        });
-        return;
-      }
-      if (event.type === "text_reset") {
-        pendingDelta = event.text;
-        return;
-      }
-      if (event.type === "text_delta") {
-        pendingDelta += event.text;
-        const nowMs = Date.now();
-        if (lastDeltaAtMs !== 0 && nowMs - lastDeltaAtMs < TEXT_DELTA_THROTTLE_MS) {
-          return;
-        }
-        const excerpt = singleLineExcerpt(redact(pendingDelta), TEXT_DELTA_ACTIVITY_MAX_CHARS);
-        pendingDelta = "";
-        if (excerpt.length === 0) return;
-        lastDeltaAtMs = nowMs;
-        emitActivity(phase, "text_delta", excerpt);
-      }
-    };
-  };
   const notify = (
     taskId: string,
     text: string,
@@ -1424,14 +1460,42 @@ async function runPipelineInner(deps: WorkerDeps, taskInput: TaskRecord, opts: R
   // ------------------------------------------------------------------ timeout
   const taskTimeoutMs = deps.timeouts?.taskTimeoutMs ?? deps.config.runtime.taskTimeoutSec * 1000;
   const approvalTimeoutMs = deps.timeouts?.approvalTimeoutMs ?? deps.config.runtime.approvalTimeoutSec * 1000;
+  const workerInactivityTimeoutMs =
+    deps.timeouts?.workerInactivityTimeoutMs ?? deps.config.runtime.workerInactivityTimeoutSec * 1000;
 
   const turnAbort = new AbortController();
   let sessionId: string | null = null;
   let activeCancelRunner: AgentRunner = deps.runner;
   let activeCancelSessionId: string | null = null;
   let timedOut = false;
+  let lastTool: string | null = null;
+  let stalledInfo: { idleSec: number; lastTool: string | null } | null = null;
+  const getStalledInfo = (): { idleSec: number; lastTool: string | null } | null => stalledInfo;
+  const recordLastTool = (raw: string | null | undefined): void => {
+    if (typeof raw !== "string" || raw.trim().length === 0) return;
+    const summary = singleLineExcerpt(redact(raw), TOOL_ACTIVITY_MAX_CHARS);
+    if (summary.length > 0) {
+      lastTool = summary;
+    }
+  };
+  const formatStallMessage = (idleSec: number, toolSummary: string | null): string => {
+    const safeTool = toolSummary !== null && toolSummary.length > 0 ? redact(toolSummary) : "none";
+    return redact(`Worker stalled: no ACP activity for ${idleSec}s (last tool: ${safeTool})`);
+  };
+  const inactivityWatchdog = new InactivityWatchdog(workerInactivityTimeoutMs, (idleMs) => {
+    if (stalledInfo !== null || timedOut) return;
+    const idleSec = Math.max(1, Math.round(idleMs / 1000));
+    stalledInfo = { idleSec, lastTool };
+    timeoutController.cancel();
+    turnAbort.abort();
+    const cancelSid = activeCancelSessionId ?? sessionId;
+    if (cancelSid !== null) {
+      void activeCancelRunner.cancel(cancelSid).catch(() => {});
+    }
+  });
   const timeoutController = new TaskTimeoutController(taskTimeoutMs, () => {
     timedOut = true;
+    inactivityWatchdog.disarm();
     turnAbort.abort();
     const cancelSid = activeCancelSessionId ?? sessionId;
     if (cancelSid !== null) {
@@ -1444,17 +1508,76 @@ async function runPipelineInner(deps: WorkerDeps, taskInput: TaskRecord, opts: R
     if (opts.signal.aborted) {
       turnAbort.abort();
       timeoutController.cancel();
+      inactivityWatchdog.disarm();
     } else {
       opts.signal.addEventListener(
         "abort",
         () => {
           turnAbort.abort();
           timeoutController.cancel();
+          inactivityWatchdog.disarm();
         },
         { once: true },
       );
     }
   }
+
+  const emitActivity = (
+    phase: TaskActivityEvent["phase"],
+    kind: TaskActivityKind,
+    summary: string,
+    extra?: { toolCallId?: string; toolStatus?: string },
+  ): void => {
+    inactivityWatchdog.touch();
+    safeEmitActivity(deps, opts, {
+      taskId: taskInput.id,
+      phase,
+      kind,
+      summary,
+      ...(extra?.toolCallId !== undefined ? { toolCallId: extra.toolCallId } : {}),
+      ...(extra?.toolStatus !== undefined ? { toolStatus: extra.toolStatus } : {}),
+      timestamp: now(),
+    });
+  };
+  const makeTurnEventHandler = (phase: "worker" | "judge" | "integrator") => {
+    let lastDeltaAtMs = 0;
+    let pendingDelta = "";
+    return (event: AcpTurnEvent): void => {
+      inactivityWatchdog.touch();
+      if (event.type === "tool_call") {
+        const tc = event.toolCall;
+        const raw = tc.title ?? tc.name ?? tc.toolCallId;
+        recordLastTool(raw);
+        const summary = singleLineExcerpt(redact(raw), TOOL_ACTIVITY_MAX_CHARS);
+        if (summary.length === 0) return;
+        emitActivity(phase, "tool_call", summary, {
+          ...(tc.toolCallId ? { toolCallId: tc.toolCallId } : {}),
+          ...(typeof tc.status === "string" && tc.status.length > 0 ? { toolStatus: tc.status } : {}),
+        });
+        return;
+      }
+      if (event.type === "permission_request") {
+        recordLastTool(event.title || event.toolCallId);
+        return;
+      }
+      if (event.type === "text_reset") {
+        pendingDelta = event.text;
+        return;
+      }
+      if (event.type === "text_delta") {
+        pendingDelta += event.text;
+        const nowMs = Date.now();
+        if (lastDeltaAtMs !== 0 && nowMs - lastDeltaAtMs < TEXT_DELTA_THROTTLE_MS) {
+          return;
+        }
+        const excerpt = singleLineExcerpt(redact(pendingDelta), TEXT_DELTA_ACTIVITY_MAX_CHARS);
+        pendingDelta = "";
+        if (excerpt.length === 0) return;
+        lastDeltaAtMs = nowMs;
+        emitActivity(phase, "text_delta", excerpt);
+      }
+    };
+  };
 
   let workerSessionClosed = false;
   const closeWorkerSession = async (): Promise<void> => {
@@ -1625,114 +1748,120 @@ async function runPipelineInner(deps: WorkerDeps, taskInput: TaskRecord, opts: R
     // --------------------------------------------------- permission handler
     const handlePermissionRequest = async (request: AcpPermissionRequest): Promise<"allow" | "deny"> => {
       if (request.signal.aborted) return "deny";
-      let safeReason = redact(request.reason);
-      let supervisorReason: string | undefined;
+      recordLastTool(request.title || request.toolCallId);
+      inactivityWatchdog.pause();
+      try {
+        let safeReason = redact(request.reason);
+        let supervisorReason: string | undefined;
 
-      if (request.supervisorEligible === true && deps.supervisor !== undefined) {
-        const supervisorAbort = new AbortController();
-        const abortSupervisor = (): void => supervisorAbort.abort();
-        if (turnAbort.signal.aborted || request.signal.aborted) {
-          supervisorAbort.abort();
-        } else {
-          turnAbort.signal.addEventListener("abort", abortSupervisor, { once: true });
-          request.signal.addEventListener("abort", abortSupervisor, { once: true });
+        if (request.supervisorEligible === true && deps.supervisor !== undefined) {
+          const supervisorAbort = new AbortController();
+          const abortSupervisor = (): void => supervisorAbort.abort();
+          if (turnAbort.signal.aborted || request.signal.aborted) {
+            supervisorAbort.abort();
+          } else {
+            turnAbort.signal.addEventListener("abort", abortSupervisor, { once: true });
+            request.signal.addEventListener("abort", abortSupervisor, { once: true });
+          }
+          timeoutController.freeze();
+          let verdict: SupervisorVerdict;
+          try {
+            verdict = await deps.supervisor(task, request, supervisorAbort.signal);
+          } catch (err) {
+            verdict = {
+              decision: "escalate",
+              reason: `Supervisor error (${describeError(err)})`,
+            };
+          } finally {
+            turnAbort.signal.removeEventListener("abort", abortSupervisor);
+            request.signal.removeEventListener("abort", abortSupervisor);
+            timeoutController.resume();
+          }
+          const safeVerdictReason = redact(verdict.reason);
+          const safeTitle = redact(request.title);
+          try {
+            insertTaskEvent(
+              db,
+              task.id,
+              `supervisor_${verdict.decision}`,
+              {
+                toolCallId: request.toolCallId,
+                title: safeTitle,
+                decision: verdict.decision,
+                reason: safeVerdictReason,
+              },
+              now(),
+            );
+          } catch {
+            // Audit event failure must not break permission handling.
+          }
+          const activityPhase = activeCancelSessionId !== null ? "integrator" : "worker";
+          if (verdict.decision === "allow") {
+            emitActivity(activityPhase, "stage", `✓ auto-approved by hub: ${safeTitle} (${safeVerdictReason})`);
+            return "allow";
+          }
+          if (verdict.decision === "deny") {
+            emitActivity(activityPhase, "stage", `✕ denied by hub: ${safeTitle} (${safeVerdictReason})`);
+            return "deny";
+          }
+          emitActivity(activityPhase, "stage", `⚠ escalated to human: ${safeTitle} (${safeVerdictReason})`);
+          supervisorReason = safeVerdictReason;
+          safeReason = `Escalated by hub (${safeVerdictReason})${safeReason ? ` · ${safeReason}` : ""}`;
         }
-        timeoutController.freeze();
-        let verdict: SupervisorVerdict;
+
+        const pending = deps.approvals.register({
+          taskId: task.id,
+          acpSessionId: activeCancelSessionId ?? sessionId,
+          toolCallId: request.toolCallId,
+          title: redact(request.title),
+          kind: request.kind,
+          preview: request.preview,
+          reason: safeReason,
+          ...(supervisorReason !== undefined ? { supervisorReason } : {}),
+          suggestedRule: request.suggestedRule ?? null,
+          signal: request.signal,
+        });
+        // A second concurrent permission request may arrive while the task is
+        // already waiting_approval; that is not an error, just do not transition twice.
         try {
-          verdict = await deps.supervisor(task, request, supervisorAbort.signal);
-        } catch (err) {
-          verdict = {
-            decision: "escalate",
-            reason: `Supervisor error (${describeError(err)})`,
-          };
-        } finally {
-          turnAbort.signal.removeEventListener("abort", abortSupervisor);
-          request.signal.removeEventListener("abort", abortSupervisor);
-          timeoutController.resume();
-        }
-        const safeVerdictReason = redact(verdict.reason);
-        const safeTitle = redact(request.title);
-        try {
-          insertTaskEvent(
-            db,
-            task.id,
-            `supervisor_${verdict.decision}`,
-            {
-              toolCallId: request.toolCallId,
-              title: safeTitle,
-              decision: verdict.decision,
-              reason: safeVerdictReason,
-            },
-            now(),
-          );
+          markWaitingApproval(db, task.id, now());
         } catch {
-          // Audit event failure must not break permission handling.
+          // Already waiting_approval (or no longer active); the decision still flows.
         }
-        const activityPhase = activeCancelSessionId !== null ? "integrator" : "worker";
-        if (verdict.decision === "allow") {
-          emitActivity(activityPhase, "stage", `✓ auto-approved by hub: ${safeTitle} (${safeVerdictReason})`);
-          return "allow";
-        }
-        if (verdict.decision === "deny") {
-          emitActivity(activityPhase, "stage", `✕ denied by hub: ${safeTitle} (${safeVerdictReason})`);
-          return "deny";
-        }
-        emitActivity(activityPhase, "stage", `⚠ escalated to human: ${safeTitle} (${safeVerdictReason})`);
-        supervisorReason = safeVerdictReason;
-        safeReason = `Escalated by hub (${safeVerdictReason})${safeReason ? ` · ${safeReason}` : ""}`;
-      }
-
-      const pending = deps.approvals.register({
-        taskId: task.id,
-        acpSessionId: activeCancelSessionId ?? sessionId,
-        toolCallId: request.toolCallId,
-        title: redact(request.title),
-        kind: request.kind,
-        preview: request.preview,
-        reason: safeReason,
-        ...(supervisorReason !== undefined ? { supervisorReason } : {}),
-        suggestedRule: request.suggestedRule ?? null,
-        signal: request.signal,
-      });
-      // A second concurrent permission request may arrive while the task is
-      // already waiting_approval; that is not an error, just do not transition twice.
-      try {
-        markWaitingApproval(db, task.id, now());
-      } catch {
-        // Already waiting_approval (or no longer active); the decision still flows.
-      }
-      const compactTitle = pending.title.replace(/\s+/g, " ").trim();
-      const shortTitle = compactTitle.length > 140 ? `${compactTitle.slice(0, 140)}…` : compactTitle;
-      notify(
-        task.id,
-        `Approval needed for ${shortTitle} (approve: herald task approve ${pending.approvalId} / deny: herald task deny ${pending.approvalId})`,
-        { excludeSource: "telegram" },
-      );
-      timeoutController.freeze();
-      try {
-        const { decision, scope } = await deps.approvals.waitDecisionWithScope(
-          pending.approvalId,
-          approvalTimeoutMs,
+        const compactTitle = pending.title.replace(/\s+/g, " ").trim();
+        const shortTitle = compactTitle.length > 140 ? `${compactTitle.slice(0, 140)}…` : compactTitle;
+        notify(
+          task.id,
+          `Approval needed for ${shortTitle} (approve: herald task approve ${pending.approvalId} / deny: herald task deny ${pending.approvalId})`,
+          { excludeSource: "telegram" },
         );
-        if (decision === "allow" && (scope === "session" || scope === "always") && pending.suggestedRule) {
-          activeCancelRunner.addSessionRule?.(pending.suggestedRule);
-          if (scope === "always" && pending.suggestedRule.sessionOnly !== true) {
-            try {
-              await deps.onPersistRule?.(pending.suggestedRule, deps.project.slug);
-            } catch {
-              // Persistence failure must not break the already-approved decision.
+        timeoutController.freeze();
+        try {
+          const { decision, scope } = await deps.approvals.waitDecisionWithScope(
+            pending.approvalId,
+            approvalTimeoutMs,
+          );
+          if (decision === "allow" && (scope === "session" || scope === "always") && pending.suggestedRule) {
+            activeCancelRunner.addSessionRule?.(pending.suggestedRule);
+            if (scope === "always" && pending.suggestedRule.sessionOnly !== true) {
+              try {
+                await deps.onPersistRule?.(pending.suggestedRule, deps.project.slug);
+              } catch {
+                // Persistence failure must not break the already-approved decision.
+              }
             }
           }
+          // `herald task cancel` settles the row out-of-process: the waiter is
+          // released as "deny"; do not resume a task that is no longer waiting.
+          if (getTask(db, task.id)?.status === "waiting_approval") {
+            resumeTaskFromApproval(db, task.id, decision, now());
+          }
+          return decision;
+        } finally {
+          timeoutController.resume();
         }
-        // `herald task cancel` settles the row out-of-process: the waiter is
-        // released as "deny"; do not resume a task that is no longer waiting.
-        if (getTask(db, task.id)?.status === "waiting_approval") {
-          resumeTaskFromApproval(db, task.id, decision, now());
-        }
-        return decision;
       } finally {
-        timeoutController.resume();
+        inactivityWatchdog.resume();
       }
     };
 
@@ -1747,6 +1876,9 @@ async function runPipelineInner(deps: WorkerDeps, taskInput: TaskRecord, opts: R
     const mapTurnError = (err: unknown): TurnFailure => {
       if (isTaskCancelled()) return { type: "stopped", reason: "cancelled" };
       if (opts.signal?.aborted) return { type: "stopped", reason: "external stop" };
+      if (stalledInfo !== null) {
+        return { type: "stalled", idleSec: stalledInfo.idleSec, lastTool: stalledInfo.lastTool };
+      }
       if (timedOut) return { type: "timeout" };
       if (isQuotaErrorValue(err)) return { type: "quota" };
       if (isAuthRequiredError(err)) return { type: "auth", message: describeError(err) };
@@ -1794,6 +1926,8 @@ async function runPipelineInner(deps: WorkerDeps, taskInput: TaskRecord, opts: R
       while (true) {
         let result: AcpTurnResult;
         try {
+          lastTool = null;
+          inactivityWatchdog.arm();
           result = await deps.runner.sendPrompt(sessionId!, prompt, workerSendOpts());
         } catch (err) {
           const mapped = mapTurnError(err);
@@ -1812,8 +1946,16 @@ async function runPipelineInner(deps: WorkerDeps, taskInput: TaskRecord, opts: R
               }
             }
           }
-          closeAttempt(mapped.type, mapped.type === "failed" || mapped.type === "auth" ? mapped.message : mapped.type);
+          const attemptSummary =
+            mapped.type === "failed" || mapped.type === "auth"
+              ? mapped.message
+              : mapped.type === "stalled"
+                ? formatStallMessage(mapped.idleSec, mapped.lastTool)
+                : mapped.type;
+          closeAttempt(mapped.type, attemptSummary);
           return mapped;
+        } finally {
+          inactivityWatchdog.disarm();
         }
         const fresh = getTask(db, task.id);
         if (fresh?.status === "cancelled") {
@@ -1827,6 +1969,10 @@ async function runPipelineInner(deps: WorkerDeps, taskInput: TaskRecord, opts: R
         if (opts.signal?.aborted) {
           closeAttempt("stopped", "external stop");
           return { type: "stopped", reason: "external stop" };
+        }
+        if (stalledInfo !== null) {
+          closeAttempt("stalled", formatStallMessage(stalledInfo.idleSec, stalledInfo.lastTool));
+          return { type: "stalled", idleSec: stalledInfo.idleSec, lastTool: stalledInfo.lastTool };
         }
         if (timedOut) {
           closeAttempt("timeout");
@@ -1907,6 +2053,33 @@ async function runPipelineInner(deps: WorkerDeps, taskInput: TaskRecord, opts: R
           emitActivity("failed", "stage", `Timed out after ${timeoutSec} s`);
           await closeWorkerSession();
           return { kind: "failed", reason: "timeout" };
+        }
+        case "stalled": {
+          if (isTaskCancelled()) return { kind: "stopped", reason: "cancelled" };
+          const safeTool =
+            outcome.lastTool !== null && outcome.lastTool.length > 0 ? redact(outcome.lastTool) : null;
+          const message = formatStallMessage(outcome.idleSec, safeTool);
+          try {
+            insertTaskEvent(
+              db,
+              task.id,
+              "worker_stalled",
+              { idleSec: outcome.idleSec, lastTool: safeTool },
+              now(),
+            );
+          } catch {
+            // Audit event failure must not prevent failing the task.
+          }
+          failTask(db, task.id, message, now());
+          notify(task.id, `Task ${task.id} failed: ${message}`);
+          opts.onStage?.("failed", {
+            reason: "worker_stalled",
+            idleSec: outcome.idleSec,
+            lastTool: safeTool,
+          });
+          emitActivity("failed", "stage", singleLineExcerpt(message, TOOL_ACTIVITY_MAX_CHARS));
+          await closeWorkerSession();
+          return { kind: "failed", reason: message };
         }
         case "failed": {
           if (isTaskCancelled()) return { kind: "stopped", reason: "cancelled" };
@@ -2215,6 +2388,8 @@ async function runPipelineInner(deps: WorkerDeps, taskInput: TaskRecord, opts: R
                   intSessionId = (await runner.startSession(sessionOpts)).sessionId;
                   activeCancelRunner = runner;
                   activeCancelSessionId = intSessionId;
+                  lastTool = null;
+                  inactivityWatchdog.arm();
                   const result = await runner.sendPrompt(intSessionId, input.prompt, {
                     signal: turnAbort.signal,
                     onPermissionRequest: handlePermissionRequest,
@@ -2224,6 +2399,11 @@ async function runPipelineInner(deps: WorkerDeps, taskInput: TaskRecord, opts: R
                   if (isTaskCancelled() || opts.signal?.aborted) {
                     closeAttempt("cancelled");
                     return { ok: false, cancelled: true, reason: "cancelled" };
+                  }
+                  if (stalledInfo !== null) {
+                    const msg = formatStallMessage(stalledInfo.idleSec, stalledInfo.lastTool);
+                    closeAttempt("stalled", msg);
+                    return { ok: false, cancelled: true, reason: msg };
                   }
                   if (timedOut) {
                     closeAttempt("timeout");
@@ -2244,10 +2424,16 @@ async function runPipelineInner(deps: WorkerDeps, taskInput: TaskRecord, opts: R
                     closeAttempt("cancelled");
                     return { ok: false, cancelled: true, reason: "cancelled" };
                   }
+                  if (stalledInfo !== null) {
+                    const msg = formatStallMessage(stalledInfo.idleSec, stalledInfo.lastTool);
+                    closeAttempt("stalled", msg);
+                    return { ok: false, cancelled: true, reason: msg };
+                  }
                   const msg = describeError(err);
                   closeAttempt("failed", msg);
                   return { ok: false, reason: msg };
                 } finally {
+                  inactivityWatchdog.disarm();
                   activeCancelRunner = deps.runner;
                   activeCancelSessionId = null;
                   await closeSessionBestEffort(runner, intSessionId);
@@ -2283,6 +2469,14 @@ async function runPipelineInner(deps: WorkerDeps, taskInput: TaskRecord, opts: R
           onLog: (msg) => deps.onLog?.(redact(msg)),
         });
 
+        const stall = getStalledInfo();
+        if (stall !== null) {
+          return await handleTurnFailure({
+            type: "stalled",
+            idleSec: stall.idleSec,
+            lastTool: stall.lastTool,
+          });
+        }
         if (integration.kind === "stopped") {
           return { kind: "stopped", reason: integration.reason };
         }
@@ -2365,6 +2559,10 @@ async function runPipelineInner(deps: WorkerDeps, taskInput: TaskRecord, opts: R
           session = (await judgeRunner.startSession(judgeSessionOpts)).sessionId;
           let judgeResult: AcpTurnResult;
           try {
+            activeCancelRunner = judgeRunner;
+            activeCancelSessionId = session;
+            lastTool = null;
+            inactivityWatchdog.arm();
             judgeResult = await judgeRunner.sendPrompt(session, promptText, {
               signal: turnAbort.signal,
               onPermissionRequest: () => "deny", // judge turns are strictly read-only
@@ -2372,6 +2570,9 @@ async function runPipelineInner(deps: WorkerDeps, taskInput: TaskRecord, opts: R
               onEvent: makeTurnEventHandler("judge"),
             });
           } finally {
+            inactivityWatchdog.disarm();
+            activeCancelRunner = deps.runner;
+            activeCancelSessionId = null;
             await closeSessionBestEffort(judgeRunner, session);
           }
           // Same post-turn mapping as runWorkerTurn: a judge reporting quota
@@ -2379,8 +2580,21 @@ async function runPipelineInner(deps: WorkerDeps, taskInput: TaskRecord, opts: R
           // timeout must not be mistaken for a missing verdict
           // (CHANGES_REQUESTED) and burn a judge round.
           if (isTaskCancelled()) return { ok: false, outcome: await handleTurnFailure({ type: "stopped", reason: "cancelled" }) };
+          if (opts.signal?.aborted) {
+            return { ok: false, outcome: await handleTurnFailure({ type: "stopped", reason: "external stop" }) };
+          }
+          if (stalledInfo !== null) {
+            return {
+              ok: false,
+              outcome: await handleTurnFailure({
+                type: "stalled",
+                idleSec: stalledInfo.idleSec,
+                lastTool: stalledInfo.lastTool,
+              }),
+            };
+          }
           if (timedOut) return { ok: false, outcome: await handleTurnFailure({ type: "timeout" }) };
-          if (opts.signal?.aborted || judgeResult.cancelled) {
+          if (judgeResult.cancelled) {
             return { ok: false, outcome: await handleTurnFailure({ type: "stopped", reason: "external stop" }) };
           }
           if (isQuotaTurnText(judgeResult.text)) return { ok: false, outcome: await handleTurnFailure({ type: "quota" }) };
@@ -2611,6 +2825,7 @@ async function runPipelineInner(deps: WorkerDeps, taskInput: TaskRecord, opts: R
 
     return await completeAsDone(workerText, `\nJudge: PASS${pushNote}`, judgeTextFinal, { branchPushed, commits });
   } finally {
+    inactivityWatchdog.disarm();
     timeoutController.cancel();
   }
 }

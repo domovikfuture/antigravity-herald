@@ -156,6 +156,7 @@ describe("loadConfig", () => {
       preventSleep: "off",
       acpIdleTimeoutSec: 900,
       taskTimeoutSec: 3600,
+      workerInactivityTimeoutSec: 600,
       approvalTimeoutSec: 1800,
       quotaBackoffSec: 900,
       scriptTimeoutSec: 300,
@@ -682,6 +683,31 @@ describe("cron script jobs and scriptTimeoutSec (chat-ops spec §10/§4.1)", () 
     expect(appConfigSchema.parse({}).runtime.scriptTimeoutSec).toBe(300);
     expect(appConfigSchema.parse({ runtime: { scriptTimeoutSec: 42 } }).runtime.scriptTimeoutSec).toBe(42);
     expect(() => appConfigSchema.parse({ runtime: { scriptTimeoutSec: 0 } })).toThrow();
+  });
+
+  test("runtime.workerInactivityTimeoutSec defaults to 600, accepts 0 and positive integers, and rejects invalid values", () => {
+    expect(appConfigSchema.parse({}).runtime.workerInactivityTimeoutSec).toBe(600);
+    expect(appConfigSchema.parse({ runtime: { workerInactivityTimeoutSec: 0 } }).runtime.workerInactivityTimeoutSec).toBe(0);
+    expect(appConfigSchema.parse({ runtime: { workerInactivityTimeoutSec: 120 } }).runtime.workerInactivityTimeoutSec).toBe(120);
+
+    for (const bad of [-1, 1.5, "600"]) {
+      const result = appConfigSchema.safeParse({ runtime: { workerInactivityTimeoutSec: bad } });
+      expect(result.success).toBe(false);
+      if (!result.success) {
+        const paths = result.error.issues.map((issue) => issue.path.map(String).join("."));
+        expect(paths).toContain("runtime.workerInactivityTimeoutSec");
+      }
+    }
+
+    const dir = makeTempHome();
+    writeFileSync(join(dir, "config.json"), JSON.stringify({ runtime: { workerInactivityTimeoutSec: -5 } }));
+    try {
+      loadConfig(dir);
+      throw new Error("should have thrown");
+    } catch (err) {
+      expect(err).toBeInstanceOf(ConfigError);
+      expect((err as ConfigError).message).toContain("runtime.workerInactivityTimeoutSec");
+    }
   });
 
   test("collectJobProblems validates the job-kind rule, deliver pairing and non-empty scriptCommand", () => {

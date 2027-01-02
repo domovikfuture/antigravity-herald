@@ -133,6 +133,8 @@ const runtimeSchema = z
     preventSleep: z.enum(PREVENT_SLEEP_MODES).default("off"),
     acpIdleTimeoutSec: positiveIntSchema.default(900),
     taskTimeoutSec: positiveIntSchema.default(3600),
+    // Abort a hung worker/judge/integrator ACP turn after this many silent seconds (paused during waiting_approval); 0 disables.
+    workerInactivityTimeoutSec: z.number().int().min(0).default(600),
     approvalTimeoutSec: positiveIntSchema.default(1800),
     quotaBackoffSec: positiveIntSchema.default(900),
     // Script-only cron job budget (chat-ops spec §4.1); whole process group killed on expiry.

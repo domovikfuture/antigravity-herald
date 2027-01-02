@@ -326,6 +326,10 @@ describe("AgyAcpRunner sendPrompt", () => {
     expect(result.cancelled).toBe(false);
     expect(result.usage).toEqual({ inputTokens: 10, outputTokens: 5 });
 
+    const thoughtEvents = events.filter((event): event is Extract<AcpTurnEvent, { type: "thought" }> => event.type === "thought");
+    expect(thoughtEvents.length).toBeGreaterThanOrEqual(1);
+    expect(thoughtEvents.every((event) => event.sessionId === session.sessionId)).toBe(true);
+
     const textDeltas = events.filter((event): event is Extract<AcpTurnEvent, { type: "text_delta" }> => event.type === "text_delta");
     expect(textDeltas.map((event) => event.text)).toEqual(["Hello", ", ", "world"]);
     expect(textDeltas.every((event) => event.sessionId === session.sessionId)).toBe(true);

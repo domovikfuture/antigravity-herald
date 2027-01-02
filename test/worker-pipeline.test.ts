@@ -178,7 +178,11 @@ type Step =
   | { kind: "quota" }
   | { kind: "auth" }
   | { kind: "error"; message: string }
-  | { kind: "hang" };
+  | { kind: "hang" }
+  | {
+      kind: "custom";
+      run: (ctx: { sessionId: string; prompt: string; opts?: SendPromptOptions }) => Promise<AcpTurnResult>;
+    };
 
 function startResult(sessionId: string): StartSessionResult {
   return { sessionId, agentCapabilities: {}, loadSessionSupported: true, systemPromptAppendSupported: true };
@@ -260,6 +264,7 @@ class FakeRunner implements AgentRunner {
       if (step.kind === "auth") throw new AcpError("Antigravity authentication required", { code: -32000 });
       if (step.kind === "error") throw new AcpTurnError(step.message);
       if (step.kind === "hang") return hangUntilAborted(opts);
+      if (step.kind === "custom") return step.run({ sessionId, prompt, opts });
     }
     return turnResult(sessionId, "ok");
   }
@@ -299,11 +304,19 @@ interface Harness {
 
 function makeConfig(
   repoPath: string,
-  overrides: { mode?: "gated" | "single-pass"; maxJudgeRounds?: number; finalizerCommand?: string } = {},
+  overrides: {
+    mode?: "gated" | "single-pass";
+    maxJudgeRounds?: number;
+    finalizerCommand?: string;
+    workerInactivityTimeoutSec?: number;
+  } = {},
 ): AppConfig {
   return appConfigSchema.parse({
     profile: "test",
     projects: [{ slug: "sample", name: "Sample", paths: [repoPath], defaultBranch: "main" }],
+    ...(overrides.workerInactivityTimeoutSec !== undefined
+      ? { runtime: { workerInactivityTimeoutSec: overrides.workerInactivityTimeoutSec } }
+      : {}),
     execution: {
       mode: overrides.mode ?? "gated",
       maxJudgeRounds: overrides.maxJudgeRounds ?? 2,
@@ -316,10 +329,12 @@ function makeHarness(opts: {
   mode?: "gated" | "single-pass";
   maxJudgeRounds?: number;
   finalizerCommand?: string;
+  workerInactivityTimeoutSec?: number;
   workerScripts: Step[][];
   judgeScripts?: Step[][];
   taskTimeoutMs?: number;
   approvalTimeoutMs?: number;
+  workerInactivityTimeoutMs?: number;
   now?: () => number;
   /** Empty temp hub home for the skill tiers; a fresh one is created when omitted. */
   skillsHome?: string;
@@ -330,6 +345,7 @@ function makeHarness(opts: {
     mode: opts.mode,
     maxJudgeRounds: opts.maxJudgeRounds,
     finalizerCommand: opts.finalizerCommand,
+    workerInactivityTimeoutSec: opts.workerInactivityTimeoutSec,
   });
   const skillsHome = opts.skillsHome ?? mkdtempSync(join(tmpdir(), "herald-worker-skills-"));
   roots.push(skillsHome);
@@ -360,6 +376,9 @@ function makeHarness(opts: {
     timeouts: {
       taskTimeoutMs: opts.taskTimeoutMs ?? PIPELINE_TASK_TIMEOUT_MS,
       approvalTimeoutMs: opts.approvalTimeoutMs ?? 5000,
+      ...(opts.workerInactivityTimeoutMs !== undefined
+        ? { workerInactivityTimeoutMs: opts.workerInactivityTimeoutMs }
+        : {}),
     },
   };
   return { db, config, repoPath, runner, judge, broker, pushCalls, finalizerCalls, deps, skillsHome };
@@ -1443,6 +1462,353 @@ describe("runTaskPipeline timeouts", () => {
     const outcome = await pending;
     expect(outcome.kind).toBe("stopped");
     expect(getTask(h.db, task.id)?.status).toBe("in_progress");
+  }, TIMING_TEST_TIMEOUT_MS);
+});
+
+// ---------------------------------------------------------------------------
+// Worker inactivity / stall watchdog
+// ---------------------------------------------------------------------------
+
+describe("runTaskPipeline worker inactivity watchdog", () => {
+  test("silent hung worker aborts at inactivity timeout, emits worker_stalled with redacted lastTool, and notifies", async () => {
+    const h = makeHarness({
+      mode: "single-pass",
+      taskTimeoutMs: PIPELINE_TASK_TIMEOUT_MS,
+      workerInactivityTimeoutMs: 120,
+      workerScripts: [
+        [
+          {
+            kind: "custom",
+            run: async ({ sessionId, opts }) => {
+              opts?.onEvent?.({
+                type: "tool_call",
+                sessionId,
+                update: "tool_call",
+                toolCall: {
+                  toolCallId: "tc_1",
+                  name: "run_command",
+                  kind: "execute",
+                  title: `run_command: deploy --token ${SECRET}`,
+                  status: "in_progress",
+                  paths: [],
+                },
+              });
+              return await hangUntilAborted(opts);
+            },
+          },
+        ],
+      ],
+    });
+    const notices: Array<{ text: string; taskId: string }> = [];
+    h.deps.notify = (text, taskId) => notices.push({ text, taskId });
+    const stages: Array<{ stage: string; info?: Record<string, unknown> }> = [];
+    const task = makeTask(h.db, "single-pass");
+
+    const outcome = await runTaskPipeline(h.deps, task, {
+      onStage: (stage, info) => stages.push({ stage, info }),
+    });
+
+    expect(outcome.kind).toBe("failed");
+    expect(outcome.reason).toBe(
+      "Worker stalled: no ACP activity for 1s (last tool: run_command: deploy --token [REDACTED])",
+    );
+    const failed = getTask(h.db, task.id)!;
+    expect(failed.status).toBe("failed");
+    expect(failed.errorText).toBe(
+      "Worker stalled: no ACP activity for 1s (last tool: run_command: deploy --token [REDACTED])",
+    );
+    expect(failed.errorText).not.toContain(SECRET);
+    expect(h.runner.cancelCalls).toHaveLength(1);
+    expect(h.runner.closedSessions).toHaveLength(1);
+
+    const stalledEvent = listTaskEvents(h.db, task.id).find((e) => e.kind === "worker_stalled");
+    expect(stalledEvent).toBeDefined();
+    expect(stalledEvent!.payload).toEqual({
+      idleSec: 1,
+      lastTool: "run_command: deploy --token [REDACTED]",
+    });
+    expect(JSON.stringify(stalledEvent!.payload)).not.toContain(SECRET);
+
+    expect(notices).toHaveLength(1);
+    expect(notices[0]!.taskId).toBe(task.id);
+    expect(notices[0]!.text).toBe(
+      `Task ${task.id} failed: Worker stalled: no ACP activity for 1s (last tool: run_command: deploy --token [REDACTED])`,
+    );
+    expect(stages.some((s) => s.stage === "failed" && s.info?.reason === "worker_stalled")).toBe(true);
+  }, TIMING_TEST_TIMEOUT_MS);
+
+  test("silent hung worker with no prior tool reports last tool: none", async () => {
+    const h = makeHarness({
+      mode: "single-pass",
+      taskTimeoutMs: PIPELINE_TASK_TIMEOUT_MS,
+      workerInactivityTimeoutMs: 120,
+      workerScripts: [[{ kind: "hang" }]],
+    });
+    const task = makeTask(h.db, "single-pass");
+
+    const outcome = await runTaskPipeline(h.deps, task);
+
+    expect(outcome.kind).toBe("failed");
+    expect(outcome.reason).toBe("Worker stalled: no ACP activity for 1s (last tool: none)");
+    const failed = getTask(h.db, task.id)!;
+    expect(failed.status).toBe("failed");
+    expect(failed.errorText).toBe("Worker stalled: no ACP activity for 1s (last tool: none)");
+    const stalledEvent = listTaskEvents(h.db, task.id).find((e) => e.kind === "worker_stalled");
+    expect(stalledEvent?.payload).toEqual({ idleSec: 1, lastTool: null });
+  }, TIMING_TEST_TIMEOUT_MS);
+
+  test("periodic inbound ACP events keep resetting the inactivity timer past the timeout window", async () => {
+    const h = makeHarness({
+      mode: "single-pass",
+      taskTimeoutMs: PIPELINE_TASK_TIMEOUT_MS,
+      workerInactivityTimeoutMs: 160,
+      workerScripts: [
+        [
+          {
+            kind: "custom",
+            run: async ({ sessionId, opts }) => {
+              const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+              const emit = (ev: Parameters<NonNullable<SendPromptOptions["onEvent"]>>[0]) => {
+                if (opts?.signal?.aborted) {
+                  throw new AcpTurnError("Turn cancelled by abort", { cancelled: true });
+                }
+                opts?.onEvent?.(ev);
+              };
+
+              // Total elapsed ~360ms (> 2x the 160ms inactivity window), with an event every ~60ms.
+              await sleep(60);
+              emit({ type: "thought", sessionId });
+              await sleep(60);
+              emit({ type: "text_delta", sessionId, text: "working " });
+              await sleep(60);
+              emit({
+                type: "tool_call",
+                sessionId,
+                update: "tool_call",
+                toolCall: { toolCallId: "tc_1", name: "run_command", kind: "execute", title: "bun test", status: "in_progress", paths: [] },
+              });
+              await sleep(60);
+              emit({
+                type: "tool_call",
+                sessionId,
+                update: "tool_call_update",
+                toolCall: { toolCallId: "tc_1", name: "run_command", kind: "execute", title: "bun test", status: "completed", paths: [] },
+              });
+              await sleep(60);
+              emit({ type: "usage", sessionId, used: 100, size: 1000, source: "usage_update" });
+              await sleep(60);
+              emit({ type: "text_delta", sessionId, text: "done" });
+              return turnResult(sessionId, "completed after steady streaming");
+            },
+          },
+        ],
+      ],
+    });
+    const task = makeTask(h.db, "single-pass");
+
+    const outcome = await runTaskPipeline(h.deps, task);
+
+    expect(outcome.kind).toBe("done");
+    expect(getTask(h.db, task.id)?.status).toBe("done");
+    expect(h.runner.cancelCalls).toHaveLength(0);
+    expect(listTaskEvents(h.db, task.id).some((e) => e.kind === "worker_stalled")).toBe(false);
+  }, TIMING_TEST_TIMEOUT_MS);
+
+  test("waiting_approval pauses the inactivity timer so slow human approval never stalls", async () => {
+    const h = makeHarness({
+      mode: "single-pass",
+      taskTimeoutMs: PIPELINE_TASK_TIMEOUT_MS,
+      approvalTimeoutMs: 5000,
+      workerInactivityTimeoutMs: 140,
+      workerScripts: [
+        [
+          {
+            kind: "permission",
+            title: "run shell",
+            preview: "bun test",
+            text: "finished cleanly after slow human approval",
+          },
+        ],
+      ],
+    });
+    const task = makeTask(h.db, "single-pass");
+
+    const pending = runTaskPipeline(h.deps, task);
+    await pollUntil(() => getTask(h.db, task.id)?.status === "waiting_approval", LOAD_BUDGET_MS);
+
+    // Wait > 2.5x the inactivity timeout while waiting for the human decision.
+    await new Promise((resolve) => setTimeout(resolve, 360));
+    expect(getTask(h.db, task.id)?.status).toBe("waiting_approval");
+    expect(h.runner.cancelCalls).toHaveLength(0);
+
+    const list = h.broker.listPending();
+    expect(list).toHaveLength(1);
+    h.broker.resolve(list[0]!.approvalId, true, "cli");
+
+    const outcome = await pending;
+    expect(outcome.kind).toBe("done");
+    expect(getTask(h.db, task.id)?.status).toBe("done");
+    expect(listTaskEvents(h.db, task.id).some((e) => e.kind === "worker_stalled")).toBe(false);
+  }, TIMING_TEST_TIMEOUT_MS);
+
+  test("inactivity timer resumes after approval resolves and catches a subsequent hang", async () => {
+    const h = makeHarness({
+      mode: "single-pass",
+      taskTimeoutMs: PIPELINE_TASK_TIMEOUT_MS,
+      approvalTimeoutMs: 5000,
+      workerInactivityTimeoutMs: 140,
+      workerScripts: [
+        [
+          {
+            kind: "custom",
+            run: async ({ sessionId, opts }) => {
+              const decision = await opts!.onPermissionRequest!({
+                sessionId,
+                requestId: 1,
+                toolCallId: "tc_perm",
+                kind: "tool",
+                title: "deploy script",
+                preview: "deploy.sh",
+                options: [{ optionId: "allow_once", name: "Allow once", kind: "allow_once" }],
+                reason: "requires approval",
+                signal: new AbortController().signal,
+              });
+              expect(decision).toBe("allow");
+              // Now hang silently after approval was granted.
+              return await hangUntilAborted(opts);
+            },
+          },
+        ],
+      ],
+    });
+    const task = makeTask(h.db, "single-pass");
+
+    const pending = runTaskPipeline(h.deps, task);
+    await pollUntil(() => getTask(h.db, task.id)?.status === "waiting_approval", LOAD_BUDGET_MS);
+
+    // Pause longer than the inactivity window while waiting_approval.
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    expect(getTask(h.db, task.id)?.status).toBe("waiting_approval");
+
+    const list = h.broker.listPending();
+    h.broker.resolve(list[0]!.approvalId, true, "cli");
+
+    const outcome = await pending;
+    expect(outcome.kind).toBe("failed");
+    expect(outcome.reason).toBe("Worker stalled: no ACP activity for 1s (last tool: deploy script)");
+    expect(getTask(h.db, task.id)?.status).toBe("failed");
+    expect(listTaskEvents(h.db, task.id).some((e) => e.kind === "worker_stalled")).toBe(true);
+  }, TIMING_TEST_TIMEOUT_MS);
+
+  test("AI supervisor evaluation pauses the inactivity timer so slow supervisor never triggers a stall", async () => {
+    const h = makeHarness({
+      mode: "single-pass",
+      taskTimeoutMs: PIPELINE_TASK_TIMEOUT_MS,
+      workerInactivityTimeoutMs: 120,
+      workerScripts: [
+        [
+          {
+            kind: "custom",
+            run: async ({ sessionId, opts }) => {
+              const decision = await opts!.onPermissionRequest!({
+                sessionId,
+                requestId: 1,
+                toolCallId: "tc_sup",
+                kind: "tool",
+                title: "check curl",
+                preview: "curl https://example.com",
+                options: [{ optionId: "allow_once", name: "Allow once", kind: "allow_once" }],
+                reason: "grey-zone command",
+                supervisorEligible: true,
+                signal: new AbortController().signal,
+              });
+              expect(decision).toBe("allow");
+              return turnResult(sessionId, "completed after slow supervisor");
+            },
+          },
+        ],
+      ],
+    });
+    h.deps.supervisor = async () => {
+      await new Promise((resolve) => setTimeout(resolve, 280));
+      return { decision: "allow", reason: "safe read-only check" };
+    };
+    const task = makeTask(h.db, "single-pass");
+
+    const outcome = await runTaskPipeline(h.deps, task);
+
+    expect(outcome.kind).toBe("done");
+    expect(getTask(h.db, task.id)?.status).toBe("done");
+    expect(listTaskEvents(h.db, task.id).some((e) => e.kind === "worker_stalled")).toBe(false);
+  }, TIMING_TEST_TIMEOUT_MS);
+
+  test("workerInactivityTimeoutSec = 0 disables the inactivity watchdog", async () => {
+    const h = makeHarness({
+      mode: "single-pass",
+      workerInactivityTimeoutSec: 0,
+      taskTimeoutMs: PIPELINE_TASK_TIMEOUT_MS,
+      workerScripts: [
+        [
+          {
+            kind: "custom",
+            run: async ({ sessionId }) => {
+              await new Promise((resolve) => setTimeout(resolve, 220));
+              return turnResult(sessionId, "finished silent build");
+            },
+          },
+        ],
+      ],
+    });
+    const task = makeTask(h.db, "single-pass");
+
+    const outcome = await runTaskPipeline(h.deps, task);
+
+    expect(outcome.kind).toBe("done");
+    expect(getTask(h.db, task.id)?.status).toBe("done");
+    expect(h.runner.cancelCalls).toHaveLength(0);
+    expect(listTaskEvents(h.db, task.id).some((e) => e.kind === "worker_stalled")).toBe(false);
+  }, TIMING_TEST_TIMEOUT_MS);
+
+  test("stalled judge turn aborts the judge session and fails with worker_stalled", async () => {
+    const h = makeHarness({
+      mode: "gated",
+      taskTimeoutMs: PIPELINE_TASK_TIMEOUT_MS,
+      workerInactivityTimeoutMs: 120,
+      workerScripts: [[{ kind: "text", text: "worker finished cleanly" }]],
+      judgeScripts: [
+        [
+          {
+            kind: "custom",
+            run: async ({ sessionId, opts }) => {
+              opts?.onEvent?.({
+                type: "tool_call",
+                sessionId,
+                update: "tool_call",
+                toolCall: {
+                  toolCallId: "tc_judge",
+                  name: "read_file",
+                  kind: "read",
+                  title: "read_file src/app.ts",
+                  status: "in_progress",
+                  paths: [],
+                },
+              });
+              return await hangUntilAborted(opts);
+            },
+          },
+        ],
+      ],
+    });
+    const task = makeTask(h.db, "gated");
+
+    const outcome = await runTaskPipeline(h.deps, task);
+
+    expect(outcome.kind).toBe("failed");
+    expect(outcome.reason).toBe("Worker stalled: no ACP activity for 1s (last tool: read_file src/app.ts)");
+    expect(h.judge.cancelCalls).toHaveLength(1);
+    expect(h.runner.cancelCalls).toHaveLength(0);
+    const stalledEvent = listTaskEvents(h.db, task.id).find((e) => e.kind === "worker_stalled");
+    expect(stalledEvent?.payload).toEqual({ idleSec: 1, lastTool: "read_file src/app.ts" });
   }, TIMING_TEST_TIMEOUT_MS);
 });
 

@@ -71,6 +71,7 @@ const EXECUTIVE_SUMMARY_MAX_LINES = 3;
 const REPORT_DOCUMENT_THRESHOLD = 3500;
 const DEFAULT_EDIT_THROTTLE_MS = 1500;
 const DEFAULT_PROGRESS_THROTTLE_MS = 30_000;
+const DEFAULT_TYPING_INTERVAL_MS = 4000;
 const DEFAULT_RETRY_429_CAP_MS = 10_000;
 const DEFAULT_RETRY_429_MAX = 3;
 const DEFAULT_RETRY_AFTER_S = 1;
@@ -1728,6 +1729,8 @@ export interface TelegramChannelDeps {
   editThrottleMs?: number;
   /** Throttle for live task/wave progress card edits on activity ticks; default 30_000 ms. */
   progressThrottleMs?: number;
+  /** Interval for periodic Telegram `sendChatAction("typing")` heartbeat during active hub turns; default 4000 ms (0 disables). */
+  typingIntervalMs?: number;
   /** Backoff sleep for 429 retries; injectable in tests. Default setTimeout. */
   sleep?: (ms: number) => Promise<void>;
   /** Upper bound for a 429 retry_after backoff; default 10_000 ms. */
@@ -1830,6 +1833,7 @@ export class TelegramChannel {
   private readonly nowMs: () => number;
   private readonly editThrottleMs: number;
   private readonly progressThrottleMs: number;
+  private readonly typingIntervalMs: number;
   private readonly sleep: (ms: number) => Promise<void>;
   private readonly retry429CapMs: number;
   private readonly retry429Max: number;
@@ -1843,6 +1847,9 @@ export class TelegramChannel {
   private readonly progressCards = new Map<string, ProgressCardTracker>();
 
   private activeTurn: ActiveTurn | null = null;
+  private typingTimer: ReturnType<typeof setInterval> | null = null;
+  private typingInFlight = false;
+  private readonly pendingHubApprovals = new Set<string>();
   private knownChatId: number | null = null;
   private warnedNoChatId = false;
   private running = false;
@@ -1860,6 +1867,12 @@ export class TelegramChannel {
     this.nowMs = deps.nowMs ?? (() => Date.now());
     this.editThrottleMs = deps.editThrottleMs ?? DEFAULT_EDIT_THROTTLE_MS;
     this.progressThrottleMs = Math.max(0, deps.progressThrottleMs ?? DEFAULT_PROGRESS_THROTTLE_MS);
+    this.typingIntervalMs =
+      deps.typingIntervalMs === undefined
+        ? DEFAULT_TYPING_INTERVAL_MS
+        : Number.isFinite(deps.typingIntervalMs) && deps.typingIntervalMs > 0
+          ? deps.typingIntervalMs
+          : 0;
     this.sleep = deps.sleep ?? ((ms: number) => new Promise((resolve) => setTimeout(resolve, ms)));
     this.retry429CapMs = deps.retry429CapMs ?? DEFAULT_RETRY_429_CAP_MS;
     this.retry429Max = deps.retry429Max ?? DEFAULT_RETRY_429_MAX;
@@ -1941,6 +1954,7 @@ export class TelegramChannel {
       });
       void polling.catch((err: unknown) => {
         this.running = false;
+        this.stopTypingHeartbeat();
         if (!started) {
           reject(err instanceof Error ? err : new Error(String(err)));
           return;
@@ -3846,6 +3860,69 @@ export class TelegramChannel {
       if (turn.timer !== null) clearTimeout(turn.timer);
     }
     this.activeTurn = null;
+    this.pendingHubApprovals.clear();
+    this.stopTypingHeartbeat();
+  }
+
+  // ------------------------------------------------------ typing heartbeat
+
+  /** Best-effort single `sendChatAction(chatId, "typing")` call; never throws or delays message delivery. */
+  private sendTypingAction(chatId: number): void {
+    if (!this.running || this.typingIntervalMs <= 0) return;
+    if (typeof this.bot.api?.sendChatAction !== "function") return;
+    if (this.typingInFlight) return;
+    this.typingInFlight = true;
+    try {
+      void Promise.resolve(this.bot.api.sendChatAction(chatId, "typing"))
+        .catch(() => {
+          // Best-effort & silent on network/rate-limit errors.
+        })
+        .finally(() => {
+          this.typingInFlight = false;
+        });
+    } catch {
+      this.typingInFlight = false;
+    }
+  }
+
+  /** Starts (or restarts) the periodic typing heartbeat while a hub turn is active. */
+  private startTypingHeartbeat(): void {
+    this.stopTypingHeartbeat();
+    if (!this.running || this.typingIntervalMs <= 0) return;
+    if (this.activeTurn === null || this.activeTurn.ended) return;
+    if (this.pendingHubApprovals.size > 0) return;
+    if (typeof this.bot.api?.sendChatAction !== "function") return;
+    const chatId = this.resolveChatId();
+    if (chatId === null) return;
+
+    this.sendTypingAction(chatId);
+    const timer = setInterval(() => {
+      if (
+        !this.running ||
+        this.activeTurn === null ||
+        this.activeTurn.ended ||
+        this.pendingHubApprovals.size > 0
+      ) {
+        this.stopTypingHeartbeat();
+        return;
+      }
+      const currentChatId = this.resolveChatId();
+      if (currentChatId === null) {
+        this.stopTypingHeartbeat();
+        return;
+      }
+      this.sendTypingAction(currentChatId);
+    }, this.typingIntervalMs);
+    timer.unref?.();
+    this.typingTimer = timer;
+  }
+
+  /** Immediately clears the active typing interval timer (idempotent). */
+  private stopTypingHeartbeat(): void {
+    if (this.typingTimer !== null) {
+      clearInterval(this.typingTimer);
+      this.typingTimer = null;
+    }
   }
 
   /**
@@ -3901,6 +3978,7 @@ export class TelegramChannel {
             ending: false,
             ended: false,
           };
+          this.startTypingHeartbeat();
           break;
         }
         case "turn_text_delta": {
@@ -3933,6 +4011,8 @@ export class TelegramChannel {
             clearTimeout(turn.timer);
             turn.timer = null;
           }
+          this.stopTypingHeartbeat();
+          this.pendingHubApprovals.clear();
           this.activeTurn = null;
           void this.enqueue(async () => {
             await this.deliverTurnFinal(turn, event);
@@ -3955,6 +4035,8 @@ export class TelegramChannel {
             clearTimeout(turn.timer);
             turn.timer = null;
           }
+          this.stopTypingHeartbeat();
+          this.pendingHubApprovals.clear();
           // The orchestrator posts the system failure message synchronously
           // right after emitting turn_error; deferring via queueMicrotask
           // lets that message land in `trailing` first.
@@ -3965,6 +4047,10 @@ export class TelegramChannel {
           break;
         }
         case "approval_needed": {
+          if (event.approval.taskId === null) {
+            this.pendingHubApprovals.add(event.approval.approvalId);
+            this.stopTypingHeartbeat();
+          }
           void this.sendApprovalPrompt(event.approval);
           if (event.approval.taskId !== null) {
             this.onTaskApprovalChange(event.approval.taskId, "waiting_approval");
@@ -3973,7 +4059,17 @@ export class TelegramChannel {
         }
         case "approval_resolved": {
           this.handleApprovalResolved(event);
-          if (event.taskId !== null) {
+          if (event.taskId === null) {
+            const wasPending = this.pendingHubApprovals.delete(event.approvalId);
+            if (
+              wasPending &&
+              this.pendingHubApprovals.size === 0 &&
+              this.activeTurn !== null &&
+              !this.activeTurn.ended
+            ) {
+              this.startTypingHeartbeat();
+            }
+          } else {
             this.onTaskApprovalChange(event.taskId, "in_progress");
           }
           break;
@@ -3982,9 +4078,15 @@ export class TelegramChannel {
           this.onTaskActivity(event.activity);
           break;
         }
+        case "session_reset":
+        case "stopped": {
+          this.stopTypingHeartbeat();
+          this.pendingHubApprovals.clear();
+          break;
+        }
         default:
-          // stopped / session_reset / session_reaped / usage: their
-          // user-facing text arrives as assistant `message` events.
+          // session_reaped / usage: their user-facing text arrives as
+          // assistant `message` events.
           break;
       }
     } catch (err) {

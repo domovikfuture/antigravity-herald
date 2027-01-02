@@ -1,6 +1,6 @@
 {
   "name": "antigravity-herald",
-  "version": "0.22.0",
+  "version": "0.23.0",
   "description": "Public MIT TypeScript + Bun orchestrator daemon and CLI backed by agy acp --stdio",
   "keywords": [
     "antigravity",

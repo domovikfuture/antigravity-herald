@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.23.0] — 2027-01-02
+
+Add worker inactivity stall watchdog paused during approvals and periodic Telegram typing heartbeat during active hub turns.
+
+### Added
+
+- **Worker inactivity stall watchdog (`runtime.workerInactivityTimeoutSec`) (`src/config.ts`, `src/acp/runner.ts`, `src/kanban/worker.ts`, `README.md`, `test/{acp-runner,config,worker-pipeline}.test.ts`)**: abort a hung worker, judge, or integrator ACP turn after `runtime.workerInactivityTimeoutSec` seconds with no inbound ACP activity (default `600`, set `0` to disable for long silent builds), automatically pausing the watchdog while waiting for human approval (`waiting_approval`) or AI supervisor review.
+- **Periodic Telegram `typing` chat action heartbeat (`src/channels/telegram.ts`, `test/telegram.test.ts`)**: emit a best-effort, non-blocking `sendChatAction("typing")` heartbeat (every `4000` ms by default, configurable via `typingIntervalMs`) during active hub turns, pausing while hub approval prompts are pending and stopping cleanly on turn completion or channel shutdown.
+
 ## [0.22.0] — 2027-01-02
 
 Add safe in-chat `/update` with Telegram inline install button, `POST /api/upgrade`, post-restart confirmation receipt, and deadlock-free macOS service reload.

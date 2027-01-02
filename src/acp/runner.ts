@@ -413,6 +413,7 @@ export type AcpPermissionKind = "tool" | "question";
 export type AcpTurnEvent =
   | { type: "text_delta"; sessionId: string; text: string }
   | { type: "text_reset"; sessionId: string; text: string }
+  | { type: "thought"; sessionId: string }
   | { type: "tool_call"; sessionId: string; toolCall: AcpToolCallInfo; update: "tool_call" | "tool_call_update" }
   | { type: "usage"; sessionId: string; used?: number; size?: number; turnUsage?: unknown; source: "usage_update" | "prompt_response" }
   | {
@@ -1586,6 +1587,7 @@ export class AgyAcpRunner implements AgentRunner {
         // intervening tool call — the previous generation attempt was aborted and retried.
         this.resetTurnText(turn, turn.text.slice(0, turn.currentStepStartIndex), thoughtMessageId);
       }
+      this.emitToTurn(turn, { type: "thought", sessionId });
       return;
     }
 

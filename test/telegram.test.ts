@@ -392,6 +392,7 @@ function callbackUpdate(fromId: number, data: string, promptMessageId: number): 
 
 interface Harness {
   db: Database;
+  bot: Bot;
   orch: HubOrchestrator;
   runner: FakeRunner;
   channel: TelegramChannel;
@@ -405,6 +406,7 @@ interface HarnessOptions {
   allowedUserIds?: number[];
   editThrottleMs?: number;
   progressThrottleMs?: number;
+  typingIntervalMs?: number;
   now?: () => number;
   nowMs?: () => number;
   approvalTimeoutMs?: number;
@@ -463,6 +465,7 @@ function makeHarness(scripts: TurnScript[] = [], options: HarnessOptions = {}): 
     ...(options.chatId !== undefined ? { chatId: options.chatId } : {}),
     editThrottleMs: options.editThrottleMs,
     ...(options.progressThrottleMs !== undefined ? { progressThrottleMs: options.progressThrottleMs } : {}),
+    ...(options.typingIntervalMs !== undefined ? { typingIntervalMs: options.typingIntervalMs } : {}),
     ...(options.now !== undefined ? { now: options.now } : {}),
     ...(options.nowMs !== undefined ? { nowMs: options.nowMs } : {}),
     ...(options.sleep !== undefined ? { sleep: options.sleep } : {}),
@@ -479,7 +482,7 @@ function makeHarness(scripts: TurnScript[] = [], options: HarnessOptions = {}): 
     ...(options.checkUpdate !== undefined ? { checkUpdate: options.checkUpdate } : {}),
     ...(options.runUpdate !== undefined ? { runUpdate: options.runUpdate } : {}),
   });
-  return { db, orch, runner, channel, mock, events, wakes };
+  return { db, bot, orch, runner, channel, mock, events, wakes };
 }
 
 afterEach(async () => {
@@ -3241,5 +3244,413 @@ describe("telegram channel", () => {
     ).inline_keyboard;
     expect(ruKb).toEqual([[{ text: "⬆️ Установить v0.20.0", callback_data: "update_install" }]]);
     expect(h.runner.prompts).toHaveLength(0);
+  });
+
+  // ----------------------------------------- Periodic typing heartbeat
+
+  test("typing heartbeat fires immediately on turn_started, repeats during long turn, and stops cleanly on turn_completed", async () => {
+    let releaseTurn: () => void = () => {};
+    const turnGate = new Promise<void>((resolve) => {
+      releaseTurn = resolve;
+    });
+    const h = makeHarness(
+      [
+        {
+          text: "done thinking",
+          beforeComplete: async () => {
+            await turnGate;
+          },
+        },
+      ],
+      { chatId: CHAT_ID, typingIntervalMs: 30 },
+    );
+
+    await h.channel.start();
+    try {
+      await h.channel.handleIncomingUpdate(textUpdate(OWNER_ID, "think slowly"));
+      await pollUntil(() => h.mock.byMethod("sendChatAction").length >= 1);
+      expect(h.mock.byMethod("sendChatAction")[0]!.payload).toEqual({
+        chat_id: CHAT_ID,
+        action: "typing",
+      });
+
+      // Repeats on interval while the turn remains active.
+      await pollUntil(() => h.mock.byMethod("sendChatAction").length >= 3);
+
+      releaseTurn();
+      await h.orch.idle();
+      await h.channel.flushOutbound();
+      expect(h.mock.sendMessagePayloads().some((t) => t.includes("done thinking"))).toBe(true);
+
+      const countAfterComplete = h.mock.byMethod("sendChatAction").length;
+      await sleep(110);
+      expect(h.mock.byMethod("sendChatAction").length).toBe(countAfterComplete);
+    } finally {
+      releaseTurn();
+      await h.channel.stop();
+      await h.orch.stop();
+    }
+  });
+
+  test("typing heartbeat stops cleanly on turn_error, session_reset, and channel.stop()", async () => {
+    // 1. turn_error
+    let releaseErrTurn: () => void = () => {};
+    const errGate = new Promise<void>((resolve) => {
+      releaseErrTurn = resolve;
+    });
+    const hErr = makeHarness(
+      [
+        {
+          beforeComplete: async () => {
+            await errGate;
+          },
+          throw: new Error("upstream failed"),
+        },
+      ],
+      { chatId: CHAT_ID, typingIntervalMs: 30 },
+    );
+    await hErr.channel.start();
+    try {
+      await hErr.orch.handleUserMessage("cli", "trigger error");
+      await pollUntil(() => hErr.mock.byMethod("sendChatAction").length >= 2);
+      releaseErrTurn();
+      await hErr.orch.idle();
+      await hErr.channel.flushOutbound();
+      await sleep(20);
+      const countAfterErr = hErr.mock.byMethod("sendChatAction").length;
+      await sleep(110);
+      expect(hErr.mock.byMethod("sendChatAction").length).toBe(countAfterErr);
+      expect(hErr.mock.sendMessagePayloads().some((t) => t.includes("upstream failed"))).toBe(true);
+    } finally {
+      releaseErrTurn();
+      await hErr.channel.stop();
+      await hErr.orch.stop();
+    }
+
+    // 2. session_reset (/new while a turn is still pending)
+    let releaseResetTurn: () => void = () => {};
+    const resetGate = new Promise<void>((resolve) => {
+      releaseResetTurn = resolve;
+    });
+    const hReset = makeHarness(
+      [
+        {
+          text: "cancelled after reset",
+          beforeComplete: async () => {
+            await resetGate;
+          },
+        },
+      ],
+      { chatId: CHAT_ID, typingIntervalMs: 30 },
+    );
+    await hReset.channel.start();
+    try {
+      await hReset.orch.handleUserMessage("cli", "long turn before reset");
+      await pollUntil(() => hReset.mock.byMethod("sendChatAction").length >= 2);
+      await hReset.orch.handleUserMessage("cli", "/new");
+      await pollUntil(() => hReset.events.some((e) => e.type === "session_reset"));
+      const countAfterReset = hReset.mock.byMethod("sendChatAction").length;
+      await sleep(110);
+      expect(hReset.mock.byMethod("sendChatAction").length).toBe(countAfterReset);
+    } finally {
+      releaseResetTurn();
+      await hReset.channel.stop();
+      await hReset.orch.stop();
+    }
+
+    // 3. channel.stop() mid-turn
+    let releaseStopTurn: () => void = () => {};
+    const stopGate = new Promise<void>((resolve) => {
+      releaseStopTurn = resolve;
+    });
+    const hStop = makeHarness(
+      [
+        {
+          text: "never delivered",
+          beforeComplete: async () => {
+            await stopGate;
+          },
+        },
+      ],
+      { chatId: CHAT_ID, typingIntervalMs: 30 },
+    );
+    await hStop.channel.start();
+    try {
+      await hStop.orch.handleUserMessage("cli", "turn interrupted by stop");
+      await pollUntil(() => hStop.mock.byMethod("sendChatAction").length >= 2);
+      await hStop.channel.stop();
+      const countAfterStop = hStop.mock.byMethod("sendChatAction").length;
+      await sleep(110);
+      expect(hStop.mock.byMethod("sendChatAction").length).toBe(countAfterStop);
+    } finally {
+      releaseStopTurn();
+      await hStop.channel.stop();
+      await hStop.orch.stop();
+    }
+  });
+
+  test("typing heartbeat pauses during hub approval (taskId === null), resumes when resolved, and ignores task approvals", async () => {
+    const { KanbanDispatcher } = await import("../src/kanban/dispatcher");
+    let releasePostApproval: () => void = () => {};
+    const postApprovalGate = new Promise<void>((resolve) => {
+      releasePostApproval = resolve;
+    });
+
+    const db = openDatabase(":memory:");
+    activeDb = db;
+    const config = makeConfig();
+    const dispatcher = new KanbanDispatcher({
+      db,
+      config,
+      secrets: [SECRET],
+      pipeline: async () => {},
+    });
+    const runner = new FakeRunner([
+      {
+        permission: { title: "Run shell", preview: "echo hello" },
+        text: "approved and finished",
+        beforeComplete: async () => {
+          await postApprovalGate;
+        },
+      },
+    ]);
+    const events: HubEvent[] = [];
+    const orch = new HubOrchestrator({
+      db,
+      config,
+      secrets: [SECRET],
+      runnerFactory: () => runner,
+      cwd: HUB_CWD,
+      dispatcher,
+      timeouts: { acpIdleTimeoutMs: 60_000, approvalTimeoutMs: 60_000 },
+    });
+    orch.subscribe((ev) => events.push(ev));
+    const bot = new Bot(TOKEN, { botInfo: { ...BOT_INFO } });
+    const mock = new TelegramMock();
+    mock.install(bot);
+    const channel = new TelegramChannel({
+      bot,
+      orchestrator: orch,
+      db,
+      secrets: [SECRET],
+      allowedUserIds: [OWNER_ID],
+      chatId: CHAT_ID,
+      typingIntervalMs: 30,
+      log: () => {},
+    });
+
+    await channel.start();
+    try {
+      await orch.handleUserMessage("cli", "run command with approval");
+      await pollUntil(() => mock.byMethod("sendMessage").some((c) => c.payload.reply_markup !== undefined));
+      expect(mock.byMethod("sendChatAction").length).toBeGreaterThanOrEqual(1);
+
+      // While waiting for hub approval (taskId === null), typing must stay paused.
+      const countWhileWaiting = mock.byMethod("sendChatAction").length;
+      await sleep(110);
+      expect(mock.byMethod("sendChatAction").length).toBe(countWhileWaiting);
+
+      // Resolve the hub approval -> typing resumes immediately and ticks again.
+      const approval = events.find((e) => e.type === "approval_needed") as {
+        approval: { approvalId: string };
+      };
+      const prompt = mock.sent.find((m) => m.text.includes("🔐 Approval required"))!;
+      await channel.handleIncomingUpdate(
+        callbackUpdate(OWNER_ID, `approve:${approval.approval.approvalId}`, prompt.messageId),
+      );
+      await pollUntil(() => mock.byMethod("sendChatAction").length >= countWhileWaiting + 2);
+
+      // A background Kanban task approval (taskId !== null) must NOT pause active hub turn typing.
+      const task = createTask(db, { title: "Bg task", projectSlug: "demo", workflow: "gated", body: "" });
+      const taskApproval = dispatcher.approvals.register({
+        taskId: task.id,
+        title: "git push",
+        kind: "tool",
+        preview: "git push origin feat",
+      });
+      const countAtTaskApproval = mock.byMethod("sendChatAction").length;
+      await pollUntil(() => mock.byMethod("sendChatAction").length >= countAtTaskApproval + 2);
+      expect(orch.resolveApproval(taskApproval.approvalId, true, "cli", "once")).toMatchObject({ ok: true });
+
+      releasePostApproval();
+      await orch.idle();
+      await channel.flushOutbound();
+      expect(mock.sendMessagePayloads().some((t) => t.includes("approved and finished"))).toBe(true);
+
+      const countAfterFinish = mock.byMethod("sendChatAction").length;
+      await sleep(110);
+      expect(mock.byMethod("sendChatAction").length).toBe(countAfterFinish);
+    } finally {
+      releasePostApproval();
+      await channel.stop();
+      await orch.stop();
+    }
+  });
+
+  test("typing heartbeat is disabled when typingIntervalMs is 0, bot is not running, or chatId is unknown", async () => {
+    // 1. typingIntervalMs: 0
+    const hDisabled = makeHarness(
+      [{ text: "no typing", beforeComplete: async () => await sleep(80) }],
+      { chatId: CHAT_ID, typingIntervalMs: 0 },
+    );
+    await hDisabled.channel.start();
+    try {
+      await hDisabled.orch.handleUserMessage("cli", "hello");
+      await hDisabled.orch.idle();
+      await hDisabled.channel.flushOutbound();
+      expect(hDisabled.mock.byMethod("sendChatAction")).toHaveLength(0);
+    } finally {
+      await hDisabled.channel.stop();
+      await hDisabled.orch.stop();
+    }
+
+    // 2. bot not started (running === false)
+    const hStopped = makeHarness(
+      [{ text: "not started", beforeComplete: async () => await sleep(80) }],
+      { chatId: CHAT_ID, typingIntervalMs: 25 },
+    );
+    try {
+      await hStopped.orch.handleUserMessage("cli", "hello");
+      await hStopped.orch.idle();
+      await hStopped.channel.flushOutbound();
+      expect(hStopped.mock.byMethod("sendChatAction")).toHaveLength(0);
+    } finally {
+      await hStopped.channel.stop();
+      await hStopped.orch.stop();
+    }
+
+    // 3. unknown chatId
+    const hNoChat = makeHarness(
+      [{ text: "no chat", beforeComplete: async () => await sleep(80) }],
+      { typingIntervalMs: 25 },
+    );
+    await hNoChat.channel.start();
+    try {
+      await hNoChat.orch.handleUserMessage("cli", "hello");
+      await hNoChat.orch.idle();
+      await hNoChat.channel.flushOutbound();
+      expect(hNoChat.mock.byMethod("sendChatAction")).toHaveLength(0);
+    } finally {
+      await hNoChat.channel.stop();
+      await hNoChat.orch.stop();
+    }
+  });
+
+  test("sendChatAction failures (429, network rejection, sync throw) are swallowed silently without affecting turn delivery", async () => {
+    const logs: string[] = [];
+    const sleepCalls: number[] = [];
+    const h = makeHarness(
+      [
+        {
+          text: "reply after rate limit",
+          beforeComplete: async () => {
+            await sleep(90);
+          },
+        },
+        {
+          text: "reply after network reject",
+          beforeComplete: async () => {
+            await sleep(50);
+          },
+        },
+        {
+          text: "reply after sync throw",
+          beforeComplete: async () => {
+            await sleep(50);
+          },
+        },
+      ],
+      {
+        chatId: CHAT_ID,
+        typingIntervalMs: 25,
+        log: (m) => logs.push(m),
+        sleep: async (ms) => {
+          sleepCalls.push(ms);
+        },
+      },
+    );
+
+    h.mock.scriptNext("sendChatAction", [
+      { ok: false, error_code: 429, description: "Too Many Requests", parameters: { retry_after: 30 } },
+      { ok: false, error_code: 500, description: "Internal Server Error" },
+      null,
+    ]);
+
+    await h.channel.start();
+    try {
+      // Turn 1: Telegram 429 + 500 errors on sendChatAction are swallowed without retry sleep or logs.
+      await h.orch.handleUserMessage("cli", "turn 1");
+      await h.orch.idle();
+      await h.channel.flushOutbound();
+      expect(h.mock.byMethod("sendChatAction").length).toBeGreaterThanOrEqual(2);
+      expect(h.mock.sendMessagePayloads().some((t) => t.includes("reply after rate limit"))).toBe(true);
+      expect(sleepCalls).toEqual([]);
+      expect(logs).toEqual([]);
+
+      // Turn 2: direct rejected promise (network error).
+      let rejectCalls = 0;
+      (h.bot.api as unknown as { sendChatAction: (...args: unknown[]) => Promise<unknown> }).sendChatAction =
+        () => {
+          rejectCalls += 1;
+          return Promise.reject(new Error("ECONNRESET"));
+        };
+      await h.orch.handleUserMessage("cli", "turn 2");
+      await h.orch.idle();
+      await h.channel.flushOutbound();
+      expect(rejectCalls).toBeGreaterThanOrEqual(1);
+      expect(h.mock.sendMessagePayloads().some((t) => t.includes("reply after network reject"))).toBe(true);
+      expect(logs).toEqual([]);
+
+      // Turn 3: synchronous throw.
+      let syncThrowCalls = 0;
+      (h.bot.api as unknown as { sendChatAction: (...args: unknown[]) => Promise<unknown> }).sendChatAction =
+        () => {
+          syncThrowCalls += 1;
+          throw new Error("sync failure");
+        };
+      await h.orch.handleUserMessage("cli", "turn 3");
+      await h.orch.idle();
+      await h.channel.flushOutbound();
+      expect(syncThrowCalls).toBeGreaterThanOrEqual(1);
+      expect(h.mock.sendMessagePayloads().some((t) => t.includes("reply after sync throw"))).toBe(true);
+      expect(logs).toEqual([]);
+    } finally {
+      await h.channel.stop();
+      await h.orch.stop();
+    }
+  });
+
+  test("backwards compatibility: mock bot omitting sendChatAction handles turns cleanly without errors", async () => {
+    const logs: string[] = [];
+    const h = makeHarness(
+      [
+        {
+          text: "works without sendChatAction",
+          beforeComplete: async () => {
+            await sleep(60);
+          },
+        },
+      ],
+      { chatId: CHAT_ID, typingIntervalMs: 25, log: (m) => logs.push(m) },
+    );
+
+    Object.defineProperty(h.bot.api, "sendChatAction", {
+      value: undefined,
+      configurable: true,
+      writable: true,
+    });
+
+    await h.channel.start();
+    try {
+      await h.orch.handleUserMessage("cli", "hello without sendChatAction");
+      await h.orch.idle();
+      await h.channel.flushOutbound();
+      expect(h.mock.byMethod("sendChatAction")).toHaveLength(0);
+      expect(h.mock.sendMessagePayloads().some((t) => t.includes("works without sendChatAction"))).toBe(true);
+      expect(logs).toEqual([]);
+    } finally {
+      await h.channel.stop();
+      await h.orch.stop();
+    }
   });
 });
