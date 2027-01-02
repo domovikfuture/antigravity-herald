@@ -9,7 +9,14 @@ import * as nodePath from "node:path";
 import { realpathSync, lstatSync, readlinkSync, statSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
-import { FORCE_PUSH_ANY_PATTERN, type GuardrailsConfig, type ProjectConfig } from "../config";
+import {
+  DESTRUCTIVE_RM_RF_PATTERN,
+  DESTRUCTIVE_RM_TARGET,
+  FORCE_PUSH_ANY_PATTERN,
+  RM_ARGS_GAP,
+  type GuardrailsConfig,
+  type ProjectConfig,
+} from "../config";
 import { redactSecrets, redactSecretsDeep } from "../redact";
 
 // ---------------------------------------------------------------------------
@@ -259,8 +266,36 @@ const TILDE_PATH_RE = /(?<![\p{L}\p{N}_.~/])(~(?:[\p{L}\p{N}_.\-@+]+)?(?:\/[\p{L
 /** Virtual device sinks that are safe as shell redirection targets during workspace boundary checks. */
 const SAFE_DEVICE_PATHS = new Set(["/dev/null"]);
 
-/** UI label and non-path content/query fields omitted when scanning rawInput for filesystem paths. */
-const SHELL_LABEL_KEYS = new Set(["toolSummary", "summary", "Summary", "description", "Description"]);
+/** Non-executable descriptive metadata keys omitted on shell tool rawInput when a concrete command field is present. */
+const SHELL_LABEL_KEYS = new Set([
+  "toolSummary",
+  "summary",
+  "Summary",
+  "description",
+  "Description",
+  "explanation",
+  "Explanation",
+]);
+
+/** Shell command keys checked when deciding whether rawInput carries a concrete executable command. */
+const COMMAND_FIELD_KEYS = ["command", "CommandLine", "cmd", "script"] as const;
+
+/** True when a rawInput record carries a non-empty string or string-array command field. */
+function hasConcreteCommandField(record: Record<string, unknown>): boolean {
+  for (const key of COMMAND_FIELD_KEYS) {
+    const value = record[key];
+    if (typeof value === "string" && value.trim().length > 0) return true;
+    if (
+      Array.isArray(value) &&
+      value.length > 0 &&
+      value.every((item) => typeof item === "string") &&
+      value.some((item) => item.trim().length > 0)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
 
 /**
  * Known file-target path keys on `rawInput` for file-write/edit/delete/move tools.
@@ -1502,9 +1537,10 @@ function sanitizeCommandArgvForPathScan(argv: ReadonlyArray<string>): string[] {
 }
 
 /**
- * Strips non-path UI labels (for shell tools) or source-code/content/query
- * fields (for non-shell tools) before scanning `rawInput` for paths. Pattern
- * matching uses `sanitizeForPatternMatch()` instead so UI labels remain visible.
+ * Strips non-path descriptive metadata keys (for shell tools carrying a concrete
+ * command field) or source-code/content/query fields (for non-shell tools)
+ * before scanning `rawInput` for paths. Fail-closed: if a shell tool has no
+ * concrete command field, all keys remain intact.
  */
 function sanitizeRawInputForPathScan(input: PermissionEvalInput): unknown {
   const raw = input.rawInput;
@@ -1522,9 +1558,10 @@ function sanitizeRawInputForPathScan(input: PermissionEvalInput): unknown {
   }
   const record = raw as Record<string, unknown>;
   if (isShellLikeTool(input)) {
+    const hasConcreteCmd = hasConcreteCommandField(record);
     const out: Record<string, unknown> = {};
     for (const [key, value] of Object.entries(record)) {
-      if (SHELL_LABEL_KEYS.has(key)) continue;
+      if (hasConcreteCmd && SHELL_LABEL_KEYS.has(key)) continue;
       if (key === "command" || key === "CommandLine" || key === "cmd" || key === "script") {
         if (typeof value === "string") {
           out[key] = sanitizeCommandStringForPathScan(value);
@@ -1741,18 +1778,6 @@ export function normalizeForPatterns(haystack: string): string {
 }
 
 const GIT_PUSH_CMD_PREFIX = "git\\s+(?:-[^\\s]+(?:\\s+[^\\s-]+)?\\s+)*push\\b";
-const RM_TOKEN_END = "(?=$|[\\s;&|)'\"}\\]])";
-const DESTRUCTIVE_RM_TARGET = [
-  `/(?:\\*|\\.(?=/|$|[\\s;&|)'"}\\]]))?${RM_TOKEN_END}`,
-  `~(?:/[^\\s;&|)'"}\\]]*)?`,
-  `\\$(?:HOME|\\{HOME\\})(?:/[^\\s;&|)'"}\\]]*)?`,
-  `\\.\\.(?:/|$|[\\s;&|)'"}\\]])`,
-  `/(?:Users|home)(?:/(?:[^/\\s;&|)'"}\\]]+/?(?:\\*)?|\\*)?)?${RM_TOKEN_END}`,
-  `/(?:System|etc|usr|bin|sbin|lib|boot|Library|Applications|private/etc)(?:/|$|[\\s;&|)'"}\\]])`,
-  `/(?:private/)?var(?!(?:/folders/|/tmp/)[^\\s;&|)'"}\\]*])(?:/|$|[\\s;&|)'"}\\]])`,
-  `/(?:private/)?tmp/?(?:\\*)?${RM_TOKEN_END}`,
-].join("|");
-const RM_ARGS_GAP = "(?:[^;&|\\n]*\\s)?";
 
 /**
  * Hard floor of destructive/external patterns for `auto` mode. Matches ALWAYS
@@ -1767,7 +1792,7 @@ export const AUTO_REQUIRE_HUMAN_PATTERNS: readonly string[] = [
   "\\bterraform\\s+destroy\\b",
   "(?:^|[\\s;&|])sudo\\s+",
   "\\bchmod\\s+-R\\s+777\\b",
-  `\\brm\\s+-(?!-)[a-zA-Z]*r[a-zA-Z]*f[a-zA-Z]*\\s+${RM_ARGS_GAP}(?:${DESTRUCTIVE_RM_TARGET})`,
+  DESTRUCTIVE_RM_RF_PATTERN,
   `\\brm\\s+-(?!-)[a-zA-Z]*f[a-zA-Z]*r[a-zA-Z]*\\s+${RM_ARGS_GAP}(?:${DESTRUCTIVE_RM_TARGET})`,
   `\\brm\\s+${RM_ARGS_GAP}(?:-r|--recursive)\\b[^;&|\\n]*\\s(?:-f|--force)\\b\\s+${RM_ARGS_GAP}(?:${DESTRUCTIVE_RM_TARGET})`,
   `\\brm\\s+${RM_ARGS_GAP}(?:-f|--force)\\b[^;&|\\n]*\\s(?:-r|--recursive)\\b\\s+${RM_ARGS_GAP}(?:${DESTRUCTIVE_RM_TARGET})`,
@@ -1775,9 +1800,13 @@ export const AUTO_REQUIRE_HUMAN_PATTERNS: readonly string[] = [
 
 /**
  * Blanks quoted prose flag values and safe literal heredocs of local metadata
- * commands (`herald task <subcmd>`, `git commit -m`/`-F -`) before building
- * the pattern-matching haystack, while keeping all other commands, shell
- * chains, substitutions, and non-command fields untouched.
+ * commands (`herald task <subcmd>`, `git commit -m`/`-F -`) and strips
+ * non-executable descriptive metadata keys (`toolSummary`, `description`,
+ * `explanation`, `summary`, and capitalized variants) from shell tool objects
+ * that carry a concrete command field before building the pattern-matching
+ * haystack. Fail-closed: shell payloads without a concrete command field keep
+ * their full `rawInput`, and all other commands, shell chains, substitutions,
+ * and non-metadata fields stay intact.
  */
 function sanitizeForPatternMatch(input: PermissionEvalInput): {
   title: string | null;
@@ -1818,6 +1847,7 @@ function sanitizeForPatternMatch(input: PermissionEvalInput): {
   let rawCmd: string | null = null;
   let strippedCmd: string | null = null;
   let nextRawInput: unknown = raw;
+  const strippedMetadataValues = new Set<string>();
 
   if (typeof raw === "string") {
     rawCmd = raw;
@@ -1831,9 +1861,10 @@ function sanitizeForPatternMatch(input: PermissionEvalInput): {
     nextRawInput = stripped;
   } else if (raw !== null && typeof raw === "object" && !Array.isArray(raw)) {
     const record = raw as Record<string, unknown>;
+    const hasConcreteCmd = hasConcreteCommandField(record);
     let changed = false;
     const out: Record<string, unknown> = { ...record };
-    for (const key of ["command", "CommandLine", "cmd", "script"]) {
+    for (const key of COMMAND_FIELD_KEYS) {
       const value = record[key];
       if (typeof value === "string") {
         const stripped = stripSafeMetadataProse(value);
@@ -1858,13 +1889,28 @@ function sanitizeForPatternMatch(input: PermissionEvalInput): {
         }
       }
     }
+    if (hasConcreteCmd) {
+      for (const metaKey of SHELL_LABEL_KEYS) {
+        if (Object.prototype.hasOwnProperty.call(out, metaKey)) {
+          const metaVal = out[metaKey];
+          if (typeof metaVal === "string" && metaVal.trim().length > 0) {
+            strippedMetadataValues.add(metaVal.trim());
+          }
+          delete out[metaKey];
+          changed = true;
+        }
+      }
+    }
     if (changed) nextRawInput = out;
   }
 
-  const nextTitle =
+  let nextTitle =
     rawTitle !== null && rawCmd !== null && strippedCmd !== null && strippedCmd !== rawCmd
       ? rawTitle.replaceAll(rawCmd, strippedCmd)
       : rawTitle;
+  if (nextTitle !== null && strippedMetadataValues.has(nextTitle.trim())) {
+    nextTitle = null;
+  }
   const nextCmd = hasCommandField(nextRawInput) ? commandText({ ...input, rawInput: nextRawInput }) : null;
 
   return { title: nextTitle, cmd: nextCmd, rawInput: nextRawInput };

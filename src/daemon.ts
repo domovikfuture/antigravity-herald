@@ -70,12 +70,15 @@ import { renderProfileSkillsIndex } from "./skills/render";
 import { activeSkills, loadSkillCatalog } from "./skills/store";
 import { recordUsage } from "./skills/usage";
 import { loadMemoryFiles } from "./memory";
+import { createRunnerAutoConsolidator, type MemoryAutoConsolidator } from "./memory/consolidate";
 import { loadFactDocuments, searchHub } from "./search";
+import { analyzeRetro, formatRetroChatSummary } from "./retro";
+import { formatDoctorChatSummary, runDoctor, type DoctorResult } from "./doctor";
 import { renderUserMemoryAppendix } from "./hub/prompt";
 import { withRoleMarkers, withoutRoleMarkers } from "./skills/roles";
 import { describeReflection, reflectOnTask, type ReflectionInput, type ReflectionOutcome } from "./skills/learn";
 import { CuratorScheduler } from "./skills/curator";
-import { SleepInhibitor } from "./service/sleep-inhibitor";
+import { SleepInhibitor, type BatteryStatus } from "./service/sleep-inhibitor";
 import { createHookDispatcher, type HookDispatcher, type HookEventName } from "./hooks";
 import { errorMessage } from "./util";
 import { CLI_VERSION } from "./version";
@@ -121,6 +124,10 @@ export interface DaemonDeps {
   upgradeRestartDelayMs?: number;
   /** Optional OS home override (for launchd plist lookup in tests). */
   osHomeDir?: string;
+  /** Optional injectable battery status probe for SleepInhibitor (tests). */
+  readBatteryStatus?: () => BatteryStatus | null;
+  /** Optional battery poll interval override in ms for SleepInhibitor (tests). */
+  batteryPollIntervalMs?: number;
 }
 
 /** Default trailing-edge debounce window for burst `reloadConfig()` side-effects and summary logs. */
@@ -368,6 +375,10 @@ export interface ReflectionHookArgs {
   getSecrets?: () => string[];
   /** One fresh read-only reflector runner per reflection (AgyAcpRunner with HERALD_ROLE=reflector). */
   runnerFactory: () => AgentRunner;
+  /** Optional read-only curator runner factory for automatic memory consolidation when a fact file hits its limit. */
+  consolidateRunnerFactory?: () => AgentRunner;
+  /** Optional shared auto-consolidator override (primarily for deterministic tests). */
+  autoConsolidator?: MemoryAutoConsolidator;
   /** Telegram / broadcast hook for the per-task notice; persisted message is passed when available; exceptions are swallowed. */
   notify?: (text: string, message?: StoredMessage) => void;
   /**
@@ -411,6 +422,11 @@ function outcomeKindOf(outcome: unknown): { kind: string; judgeText: string | nu
 export function createReflectionHook(args: ReflectionHookArgs): ReflectionHook {
   const running = new Set<Promise<void>>();
   const controllers = new Set<AbortController>();
+  const autoConsolidator =
+    args.autoConsolidator ??
+    (args.consolidateRunnerFactory !== undefined
+      ? createRunnerAutoConsolidator({ runnerFactory: args.consolidateRunnerFactory })
+      : undefined);
   const log = (message: string): void => {
     try {
       args.log?.(message);
@@ -470,6 +486,8 @@ export function createReflectionHook(args: ReflectionHookArgs): ReflectionHook {
             runner,
             signal: controller.signal,
             notify: args.notify,
+            autoConsolidator,
+            log,
           },
           input,
         )
@@ -686,7 +704,26 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
 
   // b. database
   const db = deps.openDatabase(join(homeDir, "hub.db"));
-  const sleepInhibitor = new SleepInhibitor({ mode: liveConfig.runtime.preventSleep, log });
+  let channelsReady = false;
+  let pendingLowBatteryNotice: string | null = null;
+  let postNoticeRef: ((text: string) => void) | null = null;
+  const emitLowBatteryNotice = (battery: BatteryStatus): void => {
+    const notice = `🔋 Battery at ${battery.percent}% — paused preventSleep so the Mac can sleep safely`;
+    log(notice);
+    if (channelsReady && postNoticeRef !== null) {
+      postNoticeRef(notice);
+    } else {
+      pendingLowBatteryNotice = notice;
+    }
+  };
+  const sleepInhibitor = new SleepInhibitor({
+    mode: liveConfig.runtime.preventSleep,
+    lowBatterySleepPct: liveConfig.runtime.lowBatterySleepPct,
+    onLowBatteryPause: emitLowBatteryNotice,
+    ...(deps.readBatteryStatus !== undefined ? { readBatteryStatus: deps.readBatteryStatus } : {}),
+    ...(deps.batteryPollIntervalMs !== undefined ? { batteryPollIntervalMs: deps.batteryPollIntervalMs } : {}),
+    log,
+  });
   const syncActiveTasksSleep = (): void => {
     try {
       sleepInhibitor.setActiveTasks(listTasks(db, { status: "in_progress" }).length);
@@ -739,6 +776,7 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
     publishMessage?: (message: StoredMessage, excludeSource?: HubSource) => void;
     enqueueSystemTurn?: (prompt: string, options?: { reason?: string }) => { ok: boolean; queued?: number; reason?: string };
     hasPendingSystemTurn?: boolean;
+    getAvailableModels?: () => string[];
     updateConfig?: (nextConfig: AppConfig, nextMcpServers?: ReturnType<typeof resolveMcpServersForRole>) => void;
     updateSecrets?: (secrets: string[]) => void;
   } | null = null;
@@ -755,6 +793,32 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
       }
     } catch (err) {
       log(`failed to persist permission rule: ${errorMessage(err)}`);
+    }
+  };
+
+  let cachedChatDoctor: { at: number; result: DoctorResult } | null = null;
+  let inFlightChatDoctor: Promise<DoctorResult> | null = null;
+  const CHAT_DOCTOR_CACHE_MS = 15_000;
+  const runChatDoctor = async (opts?: { force?: boolean }): Promise<string> => {
+    if (!opts?.force && cachedChatDoctor !== null && Date.now() - cachedChatDoctor.at < CHAT_DOCTOR_CACHE_MS) {
+      return formatDoctorChatSummary(cachedChatDoctor.result);
+    }
+    if (inFlightChatDoctor !== null) {
+      return formatDoctorChatSummary(await inFlightChatDoctor);
+    }
+    const run = runDoctor({
+      homeDir,
+      env: process.env,
+      lightweight: true,
+      cachedAvailableModels: orchestratorRef?.getAvailableModels?.() ?? [],
+    });
+    inFlightChatDoctor = run;
+    try {
+      const result = await run;
+      cachedChatDoctor = { at: Date.now(), result };
+      return formatDoctorChatSummary(result);
+    } finally {
+      if (inFlightChatDoctor === run) inFlightChatDoctor = null;
     }
   };
 
@@ -1046,6 +1110,7 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
       void telegram?.sendNotice(text);
     }
   };
+  postNoticeRef = (text) => postNotice(text);
 
   // g2. reflector hook (spec §7.4, Task 16): every finished / failed /
   // blocked task (per skills.reflectOn) gets one fire-and-forget reflection
@@ -1069,6 +1134,18 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
         model: liveConfig.models.reflector || undefined,
         name: "reflector",
         env: withRoleMarkers(buildSafeAcpEnv(), { role: "reflector", project: null }),
+        onWarning: log,
+      }),
+    consolidateRunnerFactory: () =>
+      new deps.AgyAcpRunner({
+        command: liveConfig.acp.command,
+        guardrails: liveConfig.guardrails,
+        permissionPolicy: "deny_all",
+        secretValues: liveSecretValues,
+        cwd: homeDir,
+        model: liveConfig.models.curator || undefined,
+        name: "curator",
+        env: withRoleMarkers(buildSafeAcpEnv(), { role: "curator", project: null }),
         onWarning: log,
       }),
     notify: (text, message) => postNotice(text, message),
@@ -1549,6 +1626,7 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
     liveSecretValues = nextSecretValues;
     liveHubMcpServers = nextHubMcpServers;
     liveMcpCount = nextMcpCount;
+    cachedChatDoctor = null;
     appliedConfigFingerprint = nextConfigFingerprint;
     lastAppliedCronCount = cronResult.count;
     orchestratorRef?.updateSecrets?.(liveSecretValues);
@@ -1582,6 +1660,7 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
     scheduler?.updateSecrets?.(liveSecretValues);
     scheduler?.updateConfig?.(liveConfig);
     sleepInhibitor.setMode(liveConfig.runtime.preventSleep);
+    sleepInhibitor.setLowBatterySleepPct(liveConfig.runtime.lowBatterySleepPct);
     scheduleReloadSideEffects();
     return {
       ok: true,
@@ -1635,6 +1714,50 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
     loadMemoryFiles: () => loadMemoryFiles(homeDir, liveConfig),
     log,
     onHumanInput: () => coordinatorWake.onHumanInput(),
+    supervisor: (req, ctx, signal) => {
+      const curCfg = liveConfig;
+      const curGuardrails = curCfg.guardrails;
+      const supervisorModel =
+        curGuardrails.supervisor.model ||
+        curCfg.models.reflector ||
+        curCfg.models.curator ||
+        curCfg.models.hub ||
+        curCfg.models.judge ||
+        undefined;
+      const safeTurn = redactSecrets(ctx.turnText, liveSecretValues).trim();
+      const compactTitle = safeTurn.replace(/\s+/g, " ");
+      const taskTitle =
+        compactTitle.length === 0
+          ? "Hub chat turn"
+          : compactTitle.length > 160
+            ? `${compactTitle.slice(0, 159)}…`
+            : compactTitle;
+      const taskBody =
+        safeTurn.length === 0
+          ? "Hub chat turn"
+          : safeTurn.length > 2000
+            ? `${safeTurn.slice(0, 1999)}…`
+            : safeTurn;
+      return supervisorPool.evaluate({
+        model: supervisorModel,
+        timeoutMs: curGuardrails.supervisor.timeoutSec * 1000,
+        signal,
+        request: {
+          taskId: "hub",
+          taskTitle,
+          taskBody,
+          projectSlug: "hub",
+          sessionId: req.sessionId || ctx.sessionId,
+          toolTitle: req.title,
+          toolKind: req.kind,
+          reason: req.reason,
+          preview: req.preview,
+        },
+      });
+    },
+    onSessionReset: (sessionId) => {
+      supervisorPool.clearSession(sessionId);
+    },
     onPersistRule: (rule) => persistGuardrailRule(rule),
     setHubModel: (modelId: string) => {
       try {
@@ -1686,6 +1809,15 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
     beforeUpdateRestart: async () => {
       await telegram?.flushOutbound?.();
     },
+    runRetro: (days) =>
+      formatRetroChatSummary(
+        analyzeRetro({
+          homeDir,
+          days,
+          secretValues: liveSecretValues,
+        }),
+      ),
+    runDoctor: runChatDoctor,
     // `/loop` (chat-ops spec §5.3): mutateConfig + the live scheduler above.
     cron: createCronControl({ homeDir, db, reload: applyCronJobs }),
     // `/search` (chat-ops spec §8): the FTS5 index over this daemon's database;
@@ -1749,6 +1881,8 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
     shuttingDown = true;
     coordinatorWake.stop();
     clearReloadSideEffectsTimer();
+    unsubscribeSleep();
+    sleepInhibitor.stop();
     hooks.abort();
     try {
       await dispatcher.stop();
@@ -2095,6 +2229,12 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
   if (pendingUpgrade !== null) {
     const notice = formatUpgradeStartupNotice(pendingUpgrade, runningVersion);
     log(`upgrade receipt consumed: ${notice}`);
+    postNotice(notice);
+  }
+  channelsReady = true;
+  if (pendingLowBatteryNotice !== null) {
+    const notice = pendingLowBatteryNotice;
+    pendingLowBatteryNotice = null;
     postNotice(notice);
   }
 

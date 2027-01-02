@@ -491,6 +491,7 @@ export async function startWsServer(opts: WsServerOptions): Promise<WsServerHand
       skills,
       counts,
       activeTasks,
+      hubSession: orchestrator.getSessionStats?.() ?? null,
       pendingApprovals: listPendingApprovals(db).map((row) => {
         const meta = orchestrator.getPendingApprovalMeta?.(row.id);
         return meta ? { ...row, ...meta } : row;

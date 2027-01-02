@@ -234,6 +234,39 @@ function tableExists(db: Database, name: string): boolean {
   );
 }
 
+/**
+ * Shell wrappers, builtins, and privilege escalators that must never be
+ * suggested as broad `herald permissions allow-cmd "^<bin>\b"` allowlists
+ * (allowing `^export\b`, `^env\b`, `^bash\b`, `^sudo\b`, etc. would effectively
+ * bypass shell guardrails for arbitrary chained commands).
+ */
+const UNSAFE_SHELL_PREFIXES = new Set([
+  "export",
+  "set",
+  "unset",
+  "cd",
+  "env",
+  "sh",
+  "bash",
+  "zsh",
+  "dash",
+  "fish",
+  "ksh",
+  "csh",
+  "tcsh",
+  "sudo",
+  "su",
+  "doas",
+  "exec",
+  "eval",
+  "source",
+  "command",
+  "nohup",
+  "xargs",
+  "time",
+  "timeout",
+]);
+
 function inferShellPrefix(pattern: string): string | null {
   // Strip optional leading "Run command:" / "Bash:" / "Terminal:" / "$ " labels.
   const cleaned = pattern
@@ -243,6 +276,7 @@ function inferShellPrefix(pattern: string): string | null {
   const tokens = cleaned.split(/\s+/);
   const bin = tokens[0];
   if (!bin || !/^[a-zA-Z0-9._-]+$/.test(bin)) return null;
+  if (UNSAFE_SHELL_PREFIXES.has(bin.toLowerCase())) return null;
   const sub = tokens[1];
   const twoTokenBins = new Set(["git", "bun", "npm", "pnpm", "yarn", "docker", "kubectl", "gh", "cargo", "go", "uv", "pip", "brew"]);
   if (twoTokenBins.has(bin) && sub && /^[a-zA-Z0-9._-]+$/.test(sub) && !sub.startsWith("-")) {
@@ -697,14 +731,14 @@ export function analyzeRetro(opts: RetroOptions): RetroReport {
     const scope = top.projects.length === 1 ? ` --project ${top.projects[0]}` : "";
     addSuggestion(
       "supervisor",
-      `AI Supervisor repeatedly escalated (${top.count}x): "${top.reason}" — inspect \`herald permissions audit\` and add targeted allow-path/allow-cmd rules${scope ? ` (${scope.trim()})` : ""}.`,
+      `AI Supervisor repeatedly escalated (${top.count}x): "${top.reason}" — inspect \`herald permissions list${scope}\` and add targeted allow-path/allow-cmd rules.`,
     );
   }
 
   if (timeoutApprovals > 0) {
     addSuggestion(
       "approvals",
-      `${timeoutApprovals} approval(s) timed out waiting for a human — verify Telegram alerts or tune \`guardrails.approvalTimeoutSec\` / \`guardrails.mode\`.`,
+      `${timeoutApprovals} approval(s) timed out waiting for a human — verify Telegram alerts or tune \`runtime.approvalTimeoutSec\` / \`guardrails.mode\`.`,
     );
   }
 
@@ -895,4 +929,71 @@ export function formatRetroReport(report: RetroReport): string {
   }
 
   return `${lines.join("\n")}\n`;
+}
+
+/** Concise, secret-free retrospective formatted for Telegram / TUI chat. */
+export function formatRetroChatSummary(report: RetroReport): string {
+  const lines: string[] = [];
+  const sourceParts: string[] = [report.sources.dbPresent ? "hub.db" : "no hub.db"];
+  if (report.sources.logFiles.length > 0) {
+    sourceParts.push(report.sources.logFiles.join(", "));
+  }
+  lines.push(`📊 Herald retro (last ${report.days}d) [${sourceParts.join(" + ")}]`);
+
+  const t = report.tasks;
+  const activePart =
+    t.inProgress > 0 || t.ready > 0 ? `, in_progress=${t.inProgress}, ready=${t.ready}` : "";
+  lines.push(
+    `Tasks: total=${t.total} (done=${t.done}, failed=${t.failed}, blocked=${t.blocked}, cancelled=${t.cancelled}${activePart})`,
+  );
+  if (t.durationSampleCount > 0) {
+    const longestPart =
+      t.longestTask !== null
+        ? `, longest=${formatRetroDuration(t.longestDurationSec)} (${t.longestTask.id} ${t.longestTask.projectSlug})`
+        : "";
+    lines.push(
+      `Duration: avg=${formatRetroDuration(t.avgDurationSec)}, median=${formatRetroDuration(t.medianDurationSec)}${longestPart}`,
+    );
+  }
+
+  const a = report.approvals;
+  const waitPart =
+    a.waitTime.sampleCount > 0
+      ? ` · wait total=${formatRetroDuration(a.waitTime.totalSec)}, median=${formatRetroDuration(a.waitTime.medianSec)}, max=${formatRetroDuration(a.waitTime.maxSec)}`
+      : "";
+  lines.push(
+    `Approvals: total=${a.total} (tg=${a.byChannel.telegram}, cli=${a.byChannel.cli}, timeout=${a.byChannel.timeout}, cancelled=${a.byChannel.cancelled})${waitPart}`,
+  );
+  if (a.topPatterns.length > 0) {
+    lines.push(
+      `Top escalations: ${a.topPatterns
+        .slice(0, 3)
+        .map((p) => `${p.count}x "${p.pattern}"`)
+        .join("; ")}`,
+    );
+  }
+  if (a.topSupervisorReasons.length > 0) {
+    lines.push(
+      `Top supervisor reasons: ${a.topSupervisorReasons
+        .slice(0, 2)
+        .map((r) => `${r.count}x "${r.reason}"`)
+        .join("; ")}`,
+    );
+  }
+
+  const h = report.health;
+  lines.push(
+    `Health: quota=${h.quotaErrors}, geo=${h.geoBlockErrors}, auth=${h.authErrors}, restarts=${h.daemonRestarts}, recovered=${h.recoveredTasks}, webhook_err=${h.webhookErrors}`,
+  );
+
+  if (report.suggestions.length === 0) {
+    lines.push("Suggestions: no recurring operational friction detected.");
+  } else {
+    lines.push("Suggestions:");
+    for (const s of report.suggestions.slice(0, 5)) {
+      lines.push(`- [${s.category}] ${s.message}`);
+    }
+  }
+
+  return lines.join("\n");
 }

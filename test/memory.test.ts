@@ -143,6 +143,7 @@ describe("limits and paths", () => {
       memoryMaxChars: 2500,
       projectMaxChars: 1500,
       consolidateTimeoutSec: 120,
+      autoConsolidate: true,
     });
   });
 

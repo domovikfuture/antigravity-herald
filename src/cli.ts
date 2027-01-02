@@ -127,8 +127,10 @@ import { detectStandalone, examplesDir } from "./paths";
 import { buildCronSchedulerForConfig, runDaemon } from "./daemon";
 import {
   findMacosTccProtectedPaths,
+  fixSkillsPermissions,
   formatDoctorReport,
   locateOnPath,
+  migrateLegacyBroadRmRfGuardrails,
   migrateLegacyForcePushGuardrails,
   runDoctor,
   type DoctorOptions,
@@ -467,9 +469,9 @@ export function helpText(): string {
     "      .env/daemon.token permissions, Telegram getMe, hub.db integrity, configured models,",
     "      MCP servers, voice input, and the launchd service (the systemd user unit on Linux);",
     "      prints actionable fixes. --fix creates missing directories, tightens private file",
-    "      permissions, migrates legacy force-push denyPatterns, and repairs stale macOS",
-    "      launchd plists / TCC launcher wrapping. --network adds proxy env/local listener",
-    "      conflict checks and GitHub SSH / `gh auth status` diagnostics. Exit 1 when any check fails.",
+    "      and skills/ permissions, migrates legacy force-push and broad rm -rf patterns, and",
+    "      repairs stale macOS launchd plists / TCC launcher wrapping. --network adds proxy env /",
+    "      local listener conflict checks and GitHub SSH / `gh auth status` diagnostics. Exit 1 when any check fails.",
     "  voice [status|setup|language] [--yes] [--language <auto|code>] [--prompt <text>] [--clear-prompt]",
     "      Check local STT/recorder status, install dependencies (`mlx-whisper` + `ffmpeg`),",
     "      or configure recognition language (`auto` for multilingual EN+RU or an ISO code like `en`/`ru`)",
@@ -2534,12 +2536,19 @@ async function cmdDoctor(io: CliIO, flags: Record<string, string[]>, home: strin
   const fix = flags.fix !== undefined;
   const actions: string[] = [];
   if (fix) {
+    const fixedSkills = fixSkillsPermissions(home);
     ensureUserDirs(home);
     actions.push("Ensured workspace directories and permissions.");
+    if (fixedSkills > 0) {
+      actions.push(`Tightened permissions on ${fixedSkills} skills/ path(s) (0700 dirs, 0600 files).`);
+    }
 
     const configPath = path.join(home, "config.json");
     if (migrateLegacyForcePushGuardrails(configPath)) {
       actions.push("Migrated legacy force-push denyPattern to require human approval (main/master force-push remains denied).");
+    }
+    if (migrateLegacyBroadRmRfGuardrails(configPath)) {
+      actions.push("Migrated legacy broad rm -rf / requireApprovalPattern to destructive root, home, and system targets.");
     }
 
     const platform = io.platform ?? process.platform;

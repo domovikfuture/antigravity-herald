@@ -36,7 +36,7 @@ import {
 import { listProposals, proposalsDir } from "../src/skills/apply";
 import { PROJECT_MEMORY_TEMPLATE, projectMemoryPath } from "../src/memory";
 import { readFileBackup, readLedger } from "../src/skills/ledger";
-import { rollbackMemoryFile } from "../src/memory/consolidate";
+import { createMemoryAutoConsolidator, rollbackMemoryFile } from "../src/memory/consolidate";
 
 const tempDirs: string[] = [];
 afterAll(() => {
@@ -1204,5 +1204,126 @@ describe("reflectOnTask — project facts", () => {
     expect(String(events[0]!.payload.detail)).not.toContain("mkdir");
     expect(describeReflection(outcome)).not.toContain("mkdir");
     expect(existsSync(projectFileOf(h))).toBe(false);
+  });
+
+  test("autoConsolidate: true consolidates a full project memory file, retries once, persists the fact, and logs a concise notice", async () => {
+    const runner = new FakeRunner([factAnswer("New durable fact.")]);
+    const h = makeHarness(runner, { config: { memory: { projectMaxChars: 95, autoConsolidate: true } } });
+    writeProjectFile(
+      h,
+      "<!-- demo -->\n- Verbose existing project fact number one filling budget.\n- Existing fact number two.\n",
+    );
+    let consolidateCalls = 0;
+    const autoConsolidator = createMemoryAutoConsolidator({
+      cooldownMs: 60_000,
+      nowMs: () => 3_000_000,
+      runSession: async () => {
+        consolidateCalls += 1;
+        return "<<<MEMORY\n- Compacted existing facts.\nMEMORY>>>\n";
+      },
+    });
+    const outcome = await reflectOnTask(h.deps(runner, { autoConsolidator }), h.input());
+    expect(consolidateCalls).toBe(1);
+    expect(outcome.fact?.kind).toBe("learned");
+    if (outcome.fact?.kind === "learned") {
+      expect(outcome.fact.autoConsolidated?.trigger).toBe("overflow");
+      expect(outcome.fact.autoConsolidated!.after).toBeLessThan(outcome.fact.autoConsolidated!.before);
+    }
+    const finalText = readFileSync(projectFileOf(h), "utf8");
+    expect(finalText).toContain("- Compacted existing facts.");
+    expect(finalText).toContain("- New durable fact.");
+    const events = eventsOf(h, "fact_learned");
+    expect(events).toHaveLength(1);
+    expect(events[0]!.payload.autoConsolidated).toBeDefined();
+    const chat = chatOf(h);
+    expect(chat).toHaveLength(1);
+    expect(chat[0]!.content).toContain("Project fact learned (demo): «New durable fact.» (auto-consolidated:");
+    expect(describeReflection(outcome)).toContain("auto-consolidated:");
+    const ledger = readLedger(h.home).entries;
+    expect(ledger.map((e) => `${e.action}:${e.actor}`)).toEqual(["memory_consolidate:curator", "learn:agent"]);
+  });
+
+  test("autoConsolidate: cooldown prevents loops on rapid reflections and falls back cleanly to not saved", async () => {
+    const h = makeHarness(new FakeRunner([]), { config: { memory: { projectMaxChars: 80, autoConsolidate: true } } });
+    writeProjectFile(
+      h,
+      "<!-- demo -->\n- Verbose existing project fact filling almost the entire budget right now.\n",
+    );
+    let clockMs = 1_700_000_000_000;
+    let consolidateCalls = 0;
+    const autoConsolidator = createMemoryAutoConsolidator({
+      cooldownMs: 300_000,
+      nowMs: () => clockMs,
+      runSession: async () => {
+        consolidateCalls += 1;
+        // Shrinks slightly, still not enough for the incoming fact.
+        return "<<<MEMORY\n- Verbose existing project fact still filling almost the entire budget.\nMEMORY>>>\n";
+      },
+    });
+    const logs: string[] = [];
+
+    const r1 = new FakeRunner([factAnswer("Fact that still overflows.")]);
+    const o1 = await reflectOnTask(h.deps(r1, { autoConsolidator, log: (m) => logs.push(m) }), h.input());
+    expect(consolidateCalls).toBe(1);
+    expect(o1.fact).toEqual({ kind: "skipped", slug: "demo", reason: "full", fact: "Fact that still overflows." });
+
+    // Second reflection 5 seconds later: inside cooldown -> no second consolidation attempt.
+    clockMs += 5_000;
+    const r2 = new FakeRunner([factAnswer("Second overflowing fact.")]);
+    const o2 = await reflectOnTask(h.deps(r2, { autoConsolidator, log: (m) => logs.push(m) }), h.input());
+    expect(consolidateCalls).toBe(1);
+    expect(o2.fact).toEqual({ kind: "skipped", slug: "demo", reason: "full", fact: "Second overflowing fact." });
+    expect(logs.some((line) => line.includes("cooldown"))).toBe(true);
+    const chat = chatOf(h);
+    expect(chat).toHaveLength(2);
+    expect(chat[1]!.content).toBe(
+      "Project fact not saved (demo): adding it would exceed the limit of projects/demo/memory.md — herald memory consolidate --project demo",
+    );
+  });
+
+  test("autoConsolidate: false preserves legacy skip behavior even when autoConsolidator is provided", async () => {
+    const runner = new FakeRunner([factAnswer("New durable fact.")]);
+    const h = makeHarness(runner, { config: { memory: { projectMaxChars: 95, autoConsolidate: false } } });
+    const original = "<!-- demo -->\n- Verbose existing project fact number one filling budget.\n- Existing fact number two.\n";
+    writeProjectFile(h, original);
+    let consolidateCalls = 0;
+    const autoConsolidator = createMemoryAutoConsolidator({
+      runSession: async () => {
+        consolidateCalls += 1;
+        return "<<<MEMORY\n- Compact.\nMEMORY>>>\n";
+      },
+    });
+    const outcome = await reflectOnTask(h.deps(runner, { autoConsolidator }), h.input());
+    expect(consolidateCalls).toBe(0);
+    expect(outcome.fact).toEqual({ kind: "skipped", slug: "demo", reason: "full", fact: "New durable fact." });
+    expect(readFileSync(projectFileOf(h), "utf8")).toBe(original);
+    expect(chatOf(h)[0]!.content).toBe(
+      "Project fact not saved (demo): adding it would exceed the limit of projects/demo/memory.md — herald memory consolidate --project demo",
+    );
+  });
+
+  test("autoConsolidate: proactive consolidation runs once when a saved fact pushes usage to >=90%", async () => {
+    const runner = new FakeRunner([factAnswer("Use bun test.")]);
+    // Existing entry = 72 chars; "+ \n- Use bun test." = 88/95 = 92.6% >= 90%.
+    const h = makeHarness(runner, { config: { memory: { projectMaxChars: 95, autoConsolidate: true } } });
+    writeProjectFile(h, "<!-- demo -->\n- Existing project fact that leaves just enough space for one tiny line.\n");
+    let consolidateCalls = 0;
+    const autoConsolidator = createMemoryAutoConsolidator({
+      cooldownMs: 60_000,
+      nowMs: () => 3_000_000,
+      runSession: async () => {
+        consolidateCalls += 1;
+        return "<<<MEMORY\n- Compacted base fact.\n- Use bun test.\nMEMORY>>>\n";
+      },
+    });
+    const outcome = await reflectOnTask(h.deps(runner, { autoConsolidator }), h.input());
+    expect(consolidateCalls).toBe(1);
+    expect(outcome.fact?.kind).toBe("learned");
+    if (outcome.fact?.kind === "learned") {
+      expect(outcome.fact.autoConsolidated?.trigger).toBe("near_limit");
+    }
+    const finalText = readFileSync(projectFileOf(h), "utf8");
+    expect(finalText).toContain("- Use bun test.");
+    expect(finalText).toContain("- Compacted base fact.");
   });
 });

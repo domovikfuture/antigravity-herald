@@ -7,12 +7,28 @@
 // file rewritten atomically. The model never writes the file; a rollback
 // (`skill rollback memory/<kind>`) restores from the backup.
 
-import { readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, unlinkSync } from "node:fs";
 import * as path from "node:path";
 import type { AcpTurnResult, AgentRunner, StartSessionOptions, StartSessionResult } from "../acp/runner";
-import { memoryContributionChars, memoryEntryLines, stripHtmlComments, writeMemoryFileAtomic } from "../memory";
+import type { AppConfig } from "../config";
+import {
+  MEMORY_TEMPLATES,
+  PROJECT_MEMORY_TEMPLATE,
+  appendMemoryFact,
+  createProjectMemoryFile,
+  isDuplicateMemoryFact,
+  isMemoryNearlyFull,
+  memoryContributionChars,
+  memoryEntryLines,
+  memoryFilePath,
+  memoryLimit,
+  projectMemoryFileLabel,
+  projectMemoryPath,
+  stripHtmlComments,
+  writeMemoryFileAtomic,
+  type MemoryFileKind,
+} from "../memory";
 import { redactSecrets } from "../redact";
-import { raceAbort } from "../skills/learn";
 import {
   appendLedger,
   hashSkillMd,
@@ -21,9 +37,10 @@ import {
   readLedger,
   removeFileBackup,
   writeFileBackup,
+  type LedgerActor,
   type LedgerEntry,
 } from "../skills/ledger";
-import { errorMessage } from "../util";
+import { errorMessage, raceAbort } from "../util";
 
 /** The model must wrap its proposed entry list in these two markers; everything outside them is ignored prose. */
 export const CONSOLIDATE_START = "<<<MEMORY";
@@ -223,6 +240,8 @@ export interface ConsolidateInput {
   nowMs?: number;
   /** Secret values the result must not contain (.env + daemon.token); default []. */
   secrets?: readonly string[];
+  /** Ledger actor recorded on write; default "user" (auto-consolidation passes "curator"). */
+  actor?: LedgerActor;
 }
 
 export interface ConsolidateSuccess {
@@ -317,7 +336,7 @@ export async function consolidateMemory(input: ConsolidateInput): Promise<Consol
     appendLedger(input.homeDir, {
       id: ledgerId,
       ts: Math.floor(nowMs / 1000),
-      actor: "user",
+      actor: input.actor ?? "user",
       action: "memory_consolidate",
       skillId,
       backup,
@@ -370,7 +389,7 @@ export async function consolidateMemory(input: ConsolidateInput): Promise<Consol
  */
 export async function runConsolidateSession(
   runner: Pick<AgentRunner, "startSession" | "sendPrompt" | "closeSession">,
-  opts: { cwd: string; model?: string; prompt: string; timeoutMs: number },
+  opts: { cwd: string; model?: string; prompt: string; timeoutMs: number; signal?: AbortSignal },
 ): Promise<string> {
   const controller = new AbortController();
   let timedOut = false;
@@ -380,6 +399,12 @@ export async function runConsolidateSession(
     timedOut = true;
     controller.abort();
   }, timeoutMs);
+  const external = opts.signal;
+  const onExternalAbort = (): void => controller.abort();
+  if (external !== undefined) {
+    if (external.aborted) onExternalAbort();
+    else external.addEventListener("abort", onExternalAbort, { once: true });
+  }
   try {
     const startOpts: StartSessionOptions = { cwd: opts.cwd, systemPromptAppend: CONSOLIDATE_SYSTEM_PROMPT_APPEND };
     if (opts.model !== undefined) startOpts.model = opts.model;
@@ -400,6 +425,7 @@ export async function runConsolidateSession(
     throw err;
   } finally {
     clearTimeout(timer);
+    external?.removeEventListener("abort", onExternalAbort);
   }
 }
 
@@ -492,4 +518,521 @@ export function rollbackMemoryFile(
     summary: `rolled back ${skillId} to ${backupPath}`,
   });
   return { skillId, backup: backupPath, ledgerId, target: record.target };
+}
+
+// ---------------------------------------------------------------------------
+// Automatic consolidation (memory.autoConsolidate)
+// ---------------------------------------------------------------------------
+
+/** Default per-file cooldown between automatic consolidation attempts (5 minutes). */
+export const DEFAULT_AUTO_CONSOLIDATE_COOLDOWN_MS = 5 * 60 * 1000;
+
+export interface AutoConsolidateTarget {
+  homeDir: string;
+  /** Absolute path of the target fact file. */
+  path: string;
+  /** Display name: "user.md", "memory.md", or "projects/<slug>/memory.md". */
+  kindLabel: string;
+  /** Character limit for the file (`memory.projectMaxChars` / `memoryMaxChars` / `userMaxChars`). */
+  limit: number;
+  /** Secret values for validation redaction; default []. */
+  secrets?: readonly string[];
+  /** Timeout for the consolidation session in ms. */
+  timeoutMs: number;
+  /** Optional model id (typically `config.models.curator || undefined`). */
+  model?: string;
+  /** Optional abort signal (e.g. daemon teardown). */
+  signal?: AbortSignal;
+}
+
+export type AutoConsolidateResult =
+  | { status: "consolidated"; outcome: ConsolidateSuccess; joinedInFlight: boolean }
+  | { status: "skipped"; reason: "cooldown" | "empty" | "aborted" }
+  | { status: "failed"; outcome: ConsolidateFailure };
+
+export interface MemoryAutoConsolidatorOptions {
+  /** Runs one read-only consolidation session and returns the raw model output. */
+  runSession: (args: {
+    prompt: string;
+    cwd: string;
+    model?: string;
+    timeoutMs: number;
+    signal?: AbortSignal;
+  }) => Promise<string>;
+  /** Per-file cooldown in ms after a consolidation attempt; default 5 minutes. */
+  cooldownMs?: number;
+  /** Clock in ms; default `Date.now`. */
+  nowMs?: () => number;
+}
+
+export interface MemoryAutoConsolidator {
+  /**
+   * Runs at most one consolidation pass for `target.path` with per-file
+   * in-flight deduplication and cooldown. Never throws.
+   */
+  consolidate(target: AutoConsolidateTarget): Promise<AutoConsolidateResult>;
+  /**
+   * If a consolidation is currently in flight for `filePath`, waits for it to
+   * settle (respecting `signal`) and returns its result; otherwise returns null.
+   */
+  waitForIdle(filePath: string, signal?: AbortSignal): Promise<AutoConsolidateResult | null>;
+  /** True when a consolidation pass is currently running for `filePath`. */
+  isInFlight(filePath: string): boolean;
+  /** Clears per-file cooldown state (intended for tests). */
+  reset(): void;
+}
+
+/**
+ * Coordinates automatic memory consolidation across concurrent and rapid
+ * reflections:
+ * - Per-file in-flight lock ensures at most one consolidation session runs at a
+ *   time for a given target file; concurrent callers join the active pass.
+ * - Per-file cooldown prevents rapid consecutive reflections from looping on
+ *   consolidation when a file stays near/at its budget or when the curator
+ *   session fails.
+ */
+export function createMemoryAutoConsolidator(options: MemoryAutoConsolidatorOptions): MemoryAutoConsolidator {
+  const cooldownMs = Math.max(0, options.cooldownMs ?? DEFAULT_AUTO_CONSOLIDATE_COOLDOWN_MS);
+  const nowMs = options.nowMs ?? Date.now;
+  const inFlight = new Map<string, Promise<AutoConsolidateResult>>();
+  const lastAttemptAtMs = new Map<string, number>();
+
+  const waitForPromise = async (
+    promise: Promise<AutoConsolidateResult>,
+    signal?: AbortSignal,
+  ): Promise<AutoConsolidateResult> => {
+    if (signal === undefined) return await promise;
+    try {
+      return await raceAbort(promise, signal, "consolidation aborted");
+    } catch {
+      return { status: "skipped", reason: "aborted" };
+    }
+  };
+
+  return {
+    async consolidate(target: AutoConsolidateTarget): Promise<AutoConsolidateResult> {
+      const key = path.resolve(target.path);
+      if (target.signal?.aborted) return { status: "skipped", reason: "aborted" };
+      const existing = inFlight.get(key);
+      if (existing !== undefined) {
+        const res = await waitForPromise(existing, target.signal);
+        return res.status === "consolidated" ? { ...res, joinedInFlight: true } : res;
+      }
+      const now = nowMs();
+      const last = lastAttemptAtMs.get(key);
+      if (last !== undefined && now - last < cooldownMs) {
+        return { status: "skipped", reason: "cooldown" };
+      }
+      const runPromise = (async (): Promise<AutoConsolidateResult> => {
+        try {
+          const outcome = await consolidateMemory({
+            homeDir: target.homeDir,
+            path: target.path,
+            kindLabel: target.kindLabel,
+            limit: target.limit,
+            secrets: target.secrets,
+            nowMs: now,
+            actor: "curator",
+            runSession: (prompt) =>
+              options.runSession({
+                prompt,
+                cwd: target.homeDir,
+                model: target.model,
+                timeoutMs: target.timeoutMs,
+                signal: target.signal,
+              }),
+          });
+          if (!outcome.ok && outcome.step === "empty") {
+            return { status: "skipped", reason: "empty" };
+          }
+          if (target.signal?.aborted && !outcome.ok) {
+            return { status: "skipped", reason: "aborted" };
+          }
+          lastAttemptAtMs.set(key, nowMs());
+          if (outcome.ok) {
+            return { status: "consolidated", outcome, joinedInFlight: false };
+          }
+          return { status: "failed", outcome };
+        } catch (err) {
+          if (target.signal?.aborted) {
+            return { status: "skipped", reason: "aborted" };
+          }
+          lastAttemptAtMs.set(key, nowMs());
+          return {
+            status: "failed",
+            outcome: { ok: false, step: "session", error: `consolidate: session failed: ${errorMessage(err)}` },
+          };
+        }
+      })();
+      inFlight.set(key, runPromise);
+      try {
+        return await runPromise;
+      } finally {
+        if (inFlight.get(key) === runPromise) {
+          inFlight.delete(key);
+        }
+      }
+    },
+    async waitForIdle(filePath: string, signal?: AbortSignal): Promise<AutoConsolidateResult | null> {
+      const existing = inFlight.get(path.resolve(filePath));
+      if (existing === undefined) return null;
+      return await waitForPromise(existing, signal);
+    },
+    isInFlight(filePath: string): boolean {
+      return inFlight.has(path.resolve(filePath));
+    },
+    reset(): void {
+      lastAttemptAtMs.clear();
+    },
+  };
+}
+
+/**
+ * Convenience wrapper over `createMemoryAutoConsolidator` backed by a fresh
+ * read-only curator `AgentRunner` per session (always closed in `finally`).
+ */
+export function createRunnerAutoConsolidator(args: {
+  runnerFactory: () => AgentRunner;
+  cooldownMs?: number;
+  nowMs?: () => number;
+}): MemoryAutoConsolidator {
+  return createMemoryAutoConsolidator({
+    cooldownMs: args.cooldownMs,
+    nowMs: args.nowMs,
+    runSession: async ({ prompt, cwd, model, timeoutMs, signal }) => {
+      const runner = args.runnerFactory();
+      try {
+        return await runConsolidateSession(runner, { cwd, model, prompt, timeoutMs, signal });
+      } finally {
+        try {
+          await runner.close();
+        } catch {
+          // Best-effort process cleanup.
+        }
+      }
+    },
+  });
+}
+
+export type MemoryFactTarget = "memory" | "user" | { project: string };
+
+export type SaveMemoryFactSkipReason = "unreadable" | "duplicate" | "full" | "error";
+
+export interface AutoConsolidateSummary {
+  trigger: "overflow" | "near_limit";
+  before: number;
+  after: number;
+  limit: number;
+  entriesBefore: number;
+  entriesAfter: number;
+  ledgerId?: string;
+}
+
+export type SaveMemoryFactResult =
+  | { kind: "saved"; entry: string; fact: string; autoConsolidated?: AutoConsolidateSummary }
+  | { kind: "skipped"; reason: SaveMemoryFactSkipReason; fact: string; detail?: string };
+
+export interface SaveMemoryFactArgs {
+  homeDir: string;
+  config: AppConfig;
+  target: MemoryFactTarget;
+  /** Already redacted and trimmed fact text (without leading `- `). */
+  fact: string;
+  taskId?: string;
+  secrets?: readonly string[];
+  /** Unix seconds; default `Math.floor(Date.now() / 1000)`. */
+  now?: () => number;
+  /** Shared auto-consolidator (when omitted, auto-consolidation is skipped). */
+  autoConsolidator?: MemoryAutoConsolidator;
+  /** External abort signal (e.g. daemon teardown). */
+  signal?: AbortSignal;
+  log?: (message: string) => void;
+}
+
+function resolveMemoryFactTarget(
+  homeDir: string,
+  config: AppConfig,
+  target: MemoryFactTarget,
+): {
+  filePath: string;
+  label: string;
+  fileLabel: string | undefined;
+  appendKind: MemoryFileKind;
+  limit: number;
+  template: string;
+  skillId: string;
+  projectSlug: string | null;
+} {
+  if (typeof target === "string") {
+    const label = target === "user" ? "user.md" : "memory.md";
+    return {
+      filePath: memoryFilePath(homeDir, target),
+      label,
+      fileLabel: undefined,
+      appendKind: target,
+      limit: memoryLimit(config, target),
+      template: MEMORY_TEMPLATES[target],
+      skillId: memorySkillIdFromLabel(label),
+      projectSlug: null,
+    };
+  }
+  const label = projectMemoryFileLabel(target.project);
+  return {
+    filePath: projectMemoryPath(homeDir, target.project),
+    label,
+    fileLabel: label,
+    appendKind: "memory",
+    limit: config.memory.projectMaxChars,
+    template: PROJECT_MEMORY_TEMPLATE,
+    skillId: memorySkillIdFromLabel(label),
+    projectSlug: target.project,
+  };
+}
+
+/**
+ * Persists one learned fact into `memory.md`, `user.md`, or
+ * `projects/<slug>/memory.md` with backup → atomic write → `learn` ledger
+ * entry. When `config.memory.autoConsolidate === true` and `autoConsolidator`
+ * is provided:
+ * - If adding the fact would exceed the file's char budget, runs at most ONE
+ *   consolidation pass (respecting per-file in-flight lock + cooldown) and
+ *   retries saving the fact once.
+ * - If the write succeeds and leaves usage at >= 90% of the limit, runs at
+ *   most ONE proactive consolidation pass to reclaim headroom (without failing
+ *   the already-saved fact).
+ * Never throws.
+ */
+export async function saveMemoryFactWithAutoConsolidate(args: SaveMemoryFactArgs): Promise<SaveMemoryFactResult> {
+  const { homeDir, config, fact, taskId, secrets, autoConsolidator, signal, log } = args;
+  const now = args.now ?? (() => Math.floor(Date.now() / 1000));
+  const meta = resolveMemoryFactTarget(homeDir, config, args.target);
+
+  try {
+    // Serialize behind any in-flight consolidation on the same file so we never
+    // read stale pre-consolidation text or have our write overwritten when the
+    // consolidation finishes.
+    let awaitedInFlight: AutoConsolidateResult | null = null;
+    if (autoConsolidator?.isInFlight(meta.filePath)) {
+      awaitedInFlight = await autoConsolidator.waitForIdle(meta.filePath, signal);
+      if (signal?.aborted) {
+        return { kind: "skipped", reason: "error", fact, detail: "aborted" };
+      }
+    }
+
+    const readTarget = (): { ok: true; existed: boolean; raw: string } | { ok: false } => {
+      try {
+        const existed = existsSync(meta.filePath);
+        const raw = existed ? readFileSync(meta.filePath, "utf8") : meta.template;
+        return { ok: true, existed, raw };
+      } catch {
+        return { ok: false };
+      }
+    };
+
+    const initial = readTarget();
+    if (!initial.ok) return { kind: "skipped", reason: "unreadable", fact };
+    let { existed, raw } = initial;
+
+    if (isDuplicateMemoryFact(fact, raw)) {
+      return { kind: "skipped", reason: "duplicate", fact };
+    }
+
+    let appended = appendMemoryFact(raw, fact, meta.appendKind, meta.limit, meta.fileLabel);
+    let autoConsolidated: AutoConsolidateSummary | undefined;
+    let consolidatedInThisCall = false;
+
+    if (appended.error !== undefined || appended.raw === undefined) {
+      const message = appended.error ?? "the fact was not saved";
+      if (message.startsWith("already saved")) return { kind: "skipped", reason: "duplicate", fact };
+      if (!message.includes("exceed its limit")) {
+        return { kind: "skipped", reason: "error", fact, detail: message };
+      }
+
+      if (
+        !config.memory.autoConsolidate ||
+        autoConsolidator === undefined ||
+        signal?.aborted ||
+        !existed ||
+        memoryEntryLines(raw).length === 0
+      ) {
+        return { kind: "skipped", reason: "full", fact };
+      }
+
+      const consolidated = await autoConsolidator.consolidate({
+        homeDir,
+        path: meta.filePath,
+        kindLabel: meta.label,
+        limit: meta.limit,
+        secrets,
+        timeoutMs: config.memory.consolidateTimeoutSec * 1000,
+        model: config.models.curator || undefined,
+        signal,
+      });
+      if (consolidated.status !== "consolidated") {
+        if (consolidated.status === "failed") {
+          log?.(`auto-consolidate ${meta.label} failed: ${consolidated.outcome.error}`);
+        } else if (consolidated.reason === "cooldown") {
+          log?.(`auto-consolidate ${meta.label} skipped (cooldown active)`);
+        }
+        return { kind: "skipped", reason: "full", fact };
+      }
+
+      consolidatedInThisCall = true;
+      autoConsolidated = {
+        trigger: "overflow",
+        before: consolidated.outcome.before,
+        after: consolidated.outcome.after,
+        limit: meta.limit,
+        entriesBefore: consolidated.outcome.entriesBefore,
+        entriesAfter: consolidated.outcome.entriesAfter,
+        ...(consolidated.outcome.ledgerId === undefined ? {} : { ledgerId: consolidated.outcome.ledgerId }),
+      };
+
+      const refreshed = readTarget();
+      if (!refreshed.ok) return { kind: "skipped", reason: "unreadable", fact };
+      existed = refreshed.existed;
+      raw = refreshed.raw;
+
+      if (isDuplicateMemoryFact(fact, raw)) {
+        return { kind: "skipped", reason: "duplicate", fact };
+      }
+
+      appended = appendMemoryFact(raw, fact, meta.appendKind, meta.limit, meta.fileLabel);
+      if (appended.error !== undefined || appended.raw === undefined) {
+        const retryMessage = appended.error ?? "the fact was not saved";
+        if (retryMessage.startsWith("already saved")) return { kind: "skipped", reason: "duplicate", fact };
+        if (retryMessage.includes("exceed its limit")) {
+          log?.(
+            `auto-consolidate ${meta.label} freed space (${consolidated.outcome.before} → ${consolidated.outcome.after}/${meta.limit} chars), but fact still exceeds limit`,
+          );
+          return { kind: "skipped", reason: "full", fact };
+        }
+        return { kind: "skipped", reason: "error", fact, detail: retryMessage };
+      }
+    }
+
+    const ledgerId = newLedgerId(now() * 1000);
+    let backup: string;
+    try {
+      backup = writeFileBackup(homeDir, meta.skillId, ledgerId, {
+        version: 1,
+        kind: "learn",
+        skillId: meta.skillId,
+        target: meta.filePath,
+        label: meta.label,
+        content: raw,
+      });
+    } catch (err) {
+      return { kind: "skipped", reason: "error", fact, detail: `backup failed: ${errorMessage(err)}; nothing was written` };
+    }
+    try {
+      if (!existed) {
+        if (meta.projectSlug !== null) createProjectMemoryFile(homeDir, meta.projectSlug);
+        else mkdirSync(path.dirname(meta.filePath), { recursive: true });
+      }
+      writeMemoryFileAtomic(meta.filePath, appended.raw);
+    } catch (err) {
+      if (!existed) {
+        try {
+          unlinkSync(meta.filePath);
+        } catch {
+          // Best effort: the just-created template file stays behind.
+        }
+      }
+      try {
+        removeFileBackup(homeDir, backup);
+      } catch {
+        // Best effort: the orphan stays in `.backups`.
+      }
+      return { kind: "skipped", reason: "error", fact, detail: `write failed: ${errorMessage(err)}; nothing was written` };
+    }
+    try {
+      appendLedger(homeDir, {
+        id: ledgerId,
+        ts: now(),
+        actor: "agent",
+        action: "learn",
+        skillId: meta.skillId,
+        backup,
+        beforeHash: hashSkillMd(raw),
+        afterHash: hashSkillMd(appended.raw),
+        ...(taskId === undefined ? {} : { taskId }),
+        summary: fact,
+      });
+    } catch (err) {
+      let restored = false;
+      try {
+        if (existed) writeMemoryFileAtomic(meta.filePath, raw);
+        else unlinkSync(meta.filePath);
+        restored = true;
+      } catch {
+        // Best effort; the backup keeps the previous text.
+      }
+      if (restored) {
+        try {
+          removeFileBackup(homeDir, backup);
+        } catch {
+          // Best effort: the orphan stays in `.backups`.
+        }
+      }
+      return {
+        kind: "skipped",
+        reason: "error",
+        fact,
+        detail: restored
+          ? `ledger append failed: ${errorMessage(err)}; nothing was written`
+          : `ledger append failed: ${errorMessage(err)}; the fact IS in ${meta.label}, its previous text is in ${backup} — run herald skill rollback ${meta.skillId} --entry ${ledgerId} is NOT possible (no ledger entry); restore by hand from ${backup}`,
+      };
+    }
+
+    // Proactive consolidation: if this write succeeded without a prior
+    // consolidation pass and pushed usage to >= 90% of the limit, run at most
+    // ONE consolidation pass to keep headroom for future reflections. Any
+    // failure here never invalidates the already-persisted fact.
+    if (
+      !consolidatedInThisCall &&
+      awaitedInFlight?.status !== "consolidated" &&
+      config.memory.autoConsolidate &&
+      autoConsolidator !== undefined &&
+      !signal?.aborted
+    ) {
+      const afterChars = memoryContributionChars(appended.raw);
+      if (isMemoryNearlyFull(afterChars, meta.limit)) {
+        const proactive = await autoConsolidator.consolidate({
+          homeDir,
+          path: meta.filePath,
+          kindLabel: meta.label,
+          limit: meta.limit,
+          secrets,
+          timeoutMs: config.memory.consolidateTimeoutSec * 1000,
+          model: config.models.curator || undefined,
+          signal,
+        });
+        if (proactive.status === "consolidated") {
+          autoConsolidated = {
+            trigger: "near_limit",
+            before: proactive.outcome.before,
+            after: proactive.outcome.after,
+            limit: meta.limit,
+            entriesBefore: proactive.outcome.entriesBefore,
+            entriesAfter: proactive.outcome.entriesAfter,
+            ...(proactive.outcome.ledgerId === undefined ? {} : { ledgerId: proactive.outcome.ledgerId }),
+          };
+        } else if (proactive.status === "failed") {
+          log?.(`auto-consolidate ${meta.label} (near limit) failed: ${proactive.outcome.error}`);
+        }
+      }
+    }
+
+    return autoConsolidated === undefined
+      ? { kind: "saved", entry: ledgerId, fact }
+      : { kind: "saved", entry: ledgerId, fact, autoConsolidated };
+  } catch (err) {
+    return {
+      kind: "skipped",
+      reason: "error",
+      fact,
+      detail: errorMessage(err).slice(0, 300),
+    };
+  }
 }

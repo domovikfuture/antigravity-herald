@@ -20,7 +20,7 @@ import {
   resolveApprovalRecord,
   startTask,
 } from "../src/kanban/state";
-import { analyzeRetro, formatRetroDuration, formatRetroReport } from "../src/retro";
+import { analyzeRetro, formatRetroChatSummary, formatRetroDuration, formatRetroReport } from "../src/retro";
 
 const tempDirs: string[] = [];
 const FIXED_NOW = 1_800_000_000; // 2027-01-15T08:00:00Z
@@ -346,23 +346,76 @@ describe("analyzeRetro", () => {
     const suggestionText = report.suggestions.map((s) => s.message).join("\n");
     expect(suggestionText).toContain('herald permissions allow-cmd "^bun test\\b" --project backend');
     expect(suggestionText).toContain("AI Supervisor repeatedly escalated (2x)");
+    expect(suggestionText).toContain("herald permissions list --project backend");
+    expect(suggestionText).not.toContain("permissions audit");
     expect(suggestionText).toContain("timed out waiting for a human");
+    expect(suggestionText).toContain("runtime.approvalTimeoutSec");
+    expect(suggestionText).not.toContain("guardrails.approvalTimeoutSec");
     expect(suggestionText).toContain("herald doctor --network");
     expect(suggestionText).toContain("herald usage");
     expect(suggestionText).toContain("agy login");
     expect(suggestionText).toContain("herald logs --lines 200");
     expect(suggestionText).toContain("herald webhooks test");
 
-    // Zero secret leakage in JSON and human text
+    // Zero secret leakage in JSON, text, and concise chat summary
     const serialized = JSON.stringify(report);
     const formatted = formatRetroReport(report);
+    const chatSummary = formatRetroChatSummary(report);
     expect(serialized).not.toContain(FAKE_SECRET);
     expect(serialized).not.toContain(FAKE_TOKEN);
     expect(formatted).not.toContain(FAKE_SECRET);
     expect(formatted).not.toContain(FAKE_TOKEN);
+    expect(chatSummary).not.toContain(FAKE_SECRET);
+    expect(chatSummary).not.toContain(FAKE_TOKEN);
     expect(formatted).toContain("Herald retro (last 7d) [hub.db + daemon.log, daemon.err.log]");
     expect(formatted).toContain("telegram=2  cli=1  timeout=1  cancelled=1");
     expect(formatted).toContain("human wait: total=8m  median=1m 15s  max=5m (4 resolved)");
     expect(formatted).toContain("webhook_errors=4  webhook_bursts=2");
+    expect(chatSummary).toContain("Herald retro (last 7d)");
+    expect(chatSummary).toContain("Tasks: total=5 (done=2, failed=1, blocked=1, cancelled=1)");
+    expect(chatSummary).toContain("Approvals: total=5 (tg=2, cli=1, timeout=1, cancelled=1)");
+    expect(chatSummary).toContain("runtime.approvalTimeoutSec");
+    expect(chatSummary).not.toContain("guardrails.approvalTimeoutSec");
+    expect(chatSummary).not.toContain("permissions audit");
+  });
+
+  test("never suggests allow-cmd for shell wrappers or unsafe prefixes (export, set, cd, env, sh, bash, zsh, sudo)", () => {
+    const unsafeCommands = [
+      "export NODE_ENV=test && bun test",
+      "Run command: set -euo pipefail && make",
+      "cd /tmp && rm -rf build",
+      "env FOO=bar bun test",
+      "sh -c 'echo hi'",
+      "bash -lc 'git status'",
+      "zsh -c 'ls'",
+      "sudo launchctl kickstart -k gui/501/com.herald.default",
+    ];
+
+    for (const cmd of unsafeCommands) {
+      const home = makeHome();
+      const db = openDatabase(join(home, "hub.db"));
+      try {
+        const task = createTask(
+          db,
+          { title: "Test unsafe prefix", projectSlug: "ops", workflow: "single-pass" },
+          FIXED_NOW - 1000,
+        );
+        createApprovalRecord(db, { id: "ap_u1", taskId: task.id, preview: cmd }, FIXED_NOW - 900);
+        resolveApprovalRecord(db, "ap_u1", "approved", "telegram", FIXED_NOW - 850);
+        createApprovalRecord(db, { id: "ap_u2", taskId: task.id, preview: cmd }, FIXED_NOW - 800);
+        resolveApprovalRecord(db, "ap_u2", "approved", "telegram", FIXED_NOW - 750);
+      } finally {
+        db.close();
+      }
+
+      const report = analyzeRetro({ homeDir: home, days: 7, now: () => FIXED_NOW });
+      const approvalSuggestions = report.suggestions
+        .filter((s) => s.category === "approvals")
+        .map((s) => s.message);
+      expect(approvalSuggestions.length).toBe(1);
+      expect(approvalSuggestions[0]).not.toContain("permissions allow-cmd");
+      expect(approvalSuggestions[0]).not.toContain("^export");
+      expect(approvalSuggestions[0]).toContain("herald permissions list --project ops");
+    }
   });
 });

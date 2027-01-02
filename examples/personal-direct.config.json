@@ -24,7 +24,7 @@
       "git\\s+push.*\\b(main|master)\\b",
       "git\\s+(?:-[^\\s]+(?:\\s+[^\\s-]+)?\\s+)*push\\b.*(?:--force(?:-with-lease|-if-includes)?|\\s-[a-zA-Z]*f[a-zA-Z]*\\b|\\s\\+[A-Za-z0-9_./:-]+)",
       "DROP\\s+(TABLE|DATABASE)",
-      "rm\\s+-rf\\s+/"
+      "\\brm\\s+-(?!-)[a-zA-Z]*r[a-zA-Z]*f[a-zA-Z]*\\s+(?:[^;&|\\n]*\\s)?(?:/(?:\\*|\\.(?=/|$|[\\s;&|)'\"}\\]]))?(?=$|[\\s;&|)'\"}\\]])|~(?:/[^\\s;&|)'\"}\\]]*)?|\\$(?:HOME|\\{HOME\\})(?:/[^\\s;&|)'\"}\\]]*)?|\\.\\.(?:/|$|[\\s;&|)'\"}\\]])|/(?:Users|home)(?:/(?:[^/\\s;&|)'\"}\\]]+/?(?:\\*)?|\\*)?)?(?=$|[\\s;&|)'\"}\\]])|/(?:System|etc|usr|bin|sbin|lib|boot|Library|Applications|private/etc)(?:/|$|[\\s;&|)'\"}\\]])|/(?:private/)?var(?!(?:/folders/|/tmp/)[^\\s;&|)'\"}\\]*])(?:/|$|[\\s;&|)'\"}\\]])|/(?:private/)?tmp/?(?:\\*)?(?=$|[\\s;&|)'\"}\\]]))"
     ],
     "denyPatterns": [
       "--no-verify",

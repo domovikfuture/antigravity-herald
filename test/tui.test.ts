@@ -2957,4 +2957,80 @@ describe("runTuiChat inline scrollback lifecycle", () => {
       db.close();
     }
   });
+
+  test("TUI registers /retro and /doctor in TUI_COMMAND_CATALOG and renders hub replies without starting a model turn", async () => {
+    expect(TUI_COMMAND_CATALOG.some((e) => e.cmd === "/retro")).toBe(true);
+    expect(TUI_COMMAND_CATALOG.some((e) => e.cmd === "/doctor")).toBe(true);
+    expect(matchSlashCommands("/re")).toEqual(["/retro"]);
+    expect(matchSlashCommands("/do")).toEqual(["/doctor"]);
+
+    const db = openDatabase(":memory:");
+    const cfg = appConfigSchema.parse({ profile: "tui-retro-doctor", projects: [] });
+    let runnerCalls = 0;
+    const secret = "tui_retro_doctor_secret_7788";
+    const orch = new HubOrchestrator({
+      db,
+      config: cfg,
+      secrets: [secret],
+      runnerFactory: () => {
+        runnerCalls += 1;
+        throw new Error("should never spawn runner");
+      },
+      cwd: "/tmp/herald-tui-tests",
+      runRetro: (days) => `📊 Herald retro (last ${days}d) · secret=${secret}`,
+      runDoctor: async () => `✅ Herald doctor — all checks healthy (secret=${secret})`,
+      timeouts: { acpIdleTimeoutMs: 60, approvalTimeoutMs: 5000 },
+    });
+
+    const token = "tui-retro-doctor-token";
+    const handle = await startWsServer({
+      port: 0,
+      token,
+      orchestrator: orch,
+      db,
+      meta: {
+        profile: "tui-retro-doctor",
+        version: "0.23.0",
+        executionMode: "single-pass",
+        models: { hub: "", worker: "", judge: "" },
+        telegramEnabled: false,
+        projects: [],
+      },
+    });
+
+    const tty = createFakeTty(100, 24);
+    const runPromise = runTuiChat({
+      port: handle.port,
+      token,
+      profile: "tui-retro-doctor",
+      input: tty.input as unknown as NodeJS.ReadableStream,
+      output: tty.output as unknown as NodeJS.WriteStream,
+      maxReconnectAttempts: 0,
+    });
+
+    try {
+      await pollUntil(() => stripAnsi(tty.getOutput()).includes("● tui-retro-doctor"), 3000);
+
+      tty.input.write("/retro 14\r");
+      await pollUntil(() => stripAnsi(tty.getOutput()).includes("Herald retro (last 14d)"), 3000);
+
+      tty.input.write("/retro 99\r");
+      await pollUntil(() => stripAnsi(tty.getOutput()).includes("Usage: /retro [days]"), 3000);
+
+      tty.input.write("/doctor\r");
+      await pollUntil(() => stripAnsi(tty.getOutput()).includes("Herald doctor — all checks healthy"), 3000);
+
+      const rendered = stripAnsi(tty.getOutput());
+      expect(rendered).toContain("[REDACTED]");
+      expect(rendered).not.toContain(secret);
+      expect(runnerCalls).toBe(0);
+
+      tty.input.write("/exit\r");
+      expect(await runPromise).toBe(CHAT_EXIT_OK);
+    } finally {
+      await handle.close();
+      await orch.stop();
+      db.close();
+    }
+  });
 });

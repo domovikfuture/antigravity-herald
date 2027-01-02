@@ -2701,6 +2701,7 @@ describe("README CLI reference", () => {
       "`consolidated <file>: <before> → <after> chars (<limit>), entries <n1> → <n2>, backup <ledger-id>`",
       "`would consolidate <file>: …`",
       "`memory.consolidateTimeoutSec`",
+      "`memory.autoConsolidate`",
       "**When the file is full.**",
       "`herald skill rollback memory/<kind> --entry <ledger-id>`",
       "When memory add refuses because the file is at its limit",
@@ -2790,6 +2791,7 @@ describe("README CLI reference", () => {
       "new",
       "stop",
       "usage",
+      "status",
       "tasks",
       "skills",
       "loop",
@@ -2800,6 +2802,8 @@ describe("README CLI reference", () => {
       "task",
       "wave",
       "update",
+      "retro",
+      "doctor",
     ]);
     expect(HubOrchestrator.CHAT_COMMANDS).not.toContain("upgrade");
     expect(CHAT_SLASH_COMMANDS.has("/upgrade")).toBe(false);

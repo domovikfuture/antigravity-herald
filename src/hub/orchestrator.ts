@@ -24,6 +24,11 @@ import { ApprovalBroker, type ApprovalPending, type ApprovalResolveResult, type 
 import type { DispatcherEvent } from "../kanban/dispatcher";
 import type { ApprovalScope, PermissionRuleSpec } from "../acp/permissions";
 import {
+  SupervisorApprovalCache,
+  type SupervisorRequestInput,
+  type SupervisorVerdict,
+} from "../acp/supervisor";
+import {
   extractAvailableModelIds,
   isAuthRequiredError,
   isGeoBlockTurnText,
@@ -63,6 +68,7 @@ export type HubCommand =
   | "new"
   | "stop"
   | "usage"
+  | "status"
   | "tasks"
   | "skills"
   | "loop"
@@ -72,7 +78,17 @@ export type HubCommand =
   | "sleep"
   | "task"
   | "wave"
-  | "update";
+  | "update"
+  | "retro"
+  | "doctor";
+
+export interface HubSessionStats {
+  sessionId: string | null;
+  messageCount: number;
+  startedAt: number | null;
+  ageSec: number | null;
+  recommendReset: boolean;
+}
 
 export interface HubUpdateOutcome extends UpgradeResult {
   alreadyInProgress?: boolean;
@@ -182,7 +198,13 @@ export interface HubDeps {
   /** Optional persistence hook for `/model <id>` (called after live ACP switch succeeds). */
   setHubModel?: (modelId: string) => Promise<{ ok: boolean; error?: string }> | { ok: boolean; error?: string };
   /** Optional system sleep inhibitor callbacks for `/sleep`. */
-  getSleepStatus?: () => { mode: PreventSleepMode; active: boolean; backend: string };
+  getSleepStatus?: () => {
+    mode: PreventSleepMode;
+    active: boolean;
+    backend: string;
+    pausedForLowBattery?: boolean;
+    batteryPercent?: number;
+  };
   setPreventSleep?: (
     mode: PreventSleepMode,
   ) => { ok: true; active: boolean; backend: string } | { ok: false; error: string };
@@ -192,6 +214,10 @@ export interface HubDeps {
   runUpdate?: (opts?: { force?: boolean }) => Promise<HubUpdateOutcome>;
   /** Optional hook awaited after posting the restarting notice and before triggering restart (e.g. flush Telegram queue). */
   beforeUpdateRestart?: () => Promise<void>;
+  /** Optional retrospective runner for `/retro [days]` (default 7, validated 1..90). */
+  runRetro?: (days: number) => Promise<string> | string;
+  /** Optional lightweight non-blocking doctor summary runner for `/doctor`. */
+  runDoctor?: (opts?: { force?: boolean }) => Promise<string> | string;
   /** Optional resolver for `/<skill-name>` slash invocations against the active skill catalog. */
   resolveSlashSkill?: (name: string) => {
     id: string;
@@ -206,6 +232,14 @@ export interface HubDeps {
   onSkillUsed?: (skillId: string) => void;
   /** Optional callback fired on real human chat input (messages and /new) to reset autonomous wake caps. */
   onHumanInput?: () => void;
+  /** Optional AI supervisor used in `auto` mode for grey-zone hub permission requests. */
+  supervisor?: (
+    request: AcpPermissionRequest,
+    context: { turnText: string; sessionId: string },
+    signal: AbortSignal,
+  ) => Promise<SupervisorVerdict>;
+  /** Optional hook notified when the hub session is reset (`/new`) so external caches can clear it. */
+  onSessionReset?: (sessionId: string) => void;
   /** Default: spawns `agy usage` with a sanitized environment. */
   runUsage?: () => Promise<string>;
   /** Unix seconds; default Date.now()/1000. */
@@ -227,6 +261,8 @@ export interface HandleResult {
 interface QueuedTurn {
   source: HubTurnSource;
   content: string;
+  /** Persisted user message id for this turn, when written by handleUserMessage/skill/intake. */
+  messageId?: number;
   /** Optional expanded prompt sent to the ACP agent while `content` stays clean in chat history. */
   promptOverride?: string;
   /** Files saved on disk that travel with the message (spec §3.6). */
@@ -246,6 +282,42 @@ interface ListenerEntry {
 // ---------------------------------------------------------------------------
 
 const SESSION_STATE_KEY = "active_acp_session_id";
+const SESSION_STARTED_AT_KEY = "active_acp_session_started_at";
+const SESSION_START_MSG_ID_KEY = "active_acp_session_start_msg_id";
+
+/** Message count threshold above which `/status` suggests `/new`. */
+export const HUB_SESSION_WARN_MESSAGES = 200;
+/** Session age threshold (24h in seconds) above which `/status` suggests `/new`. */
+export const HUB_SESSION_WARN_AGE_SEC = 24 * 3600;
+/** Gentle `/new` hint appended when hub session size or age exceeds thresholds. */
+export const HUB_SESSION_RESET_HINT = "consider /new to keep session load fast";
+
+/** Formats a hub session age in seconds compactly (e.g. `45s`, `12m`, `3h 15m`, `1d 2h`). */
+export function formatSessionAge(ageSec: number): string {
+  const sec = Math.max(0, Math.floor(ageSec));
+  if (sec < 60) return `${sec}s`;
+  const totalMinutes = Math.floor(sec / 60);
+  if (totalMinutes < 60) return `${totalMinutes}m`;
+  const totalHours = Math.floor(totalMinutes / 60);
+  const remMinutes = totalMinutes % 60;
+  if (totalHours < 24) {
+    return remMinutes > 0 ? `${totalHours}h ${remMinutes}m` : `${totalHours}h`;
+  }
+  const days = Math.floor(totalHours / 24);
+  const remHours = totalHours % 24;
+  return remHours > 0 ? `${days}d ${remHours}h` : `${days}d`;
+}
+
+/** Formats the compact `Session: ...` line displayed in `/status`. */
+export function formatHubSessionLine(stats: HubSessionStats): string {
+  if (stats.sessionId === null && stats.messageCount === 0) {
+    return "Session: 0 msgs · not started";
+  }
+  const msgLabel = `${stats.messageCount} ${stats.messageCount === 1 ? "msg" : "msgs"}`;
+  const ageLabel = stats.ageSec !== null ? formatSessionAge(stats.ageSec) : "0s";
+  const base = `Session: ${msgLabel} · ${ageLabel}`;
+  return stats.recommendReset ? `${base} — ${HUB_SESSION_RESET_HINT}` : base;
+}
 
 /** The runner-level permission timeout; the orchestrator manages approval timeouts itself. */
 const PERMISSION_TIMEOUT_MS = 86_400_000;
@@ -394,6 +466,8 @@ export class HubOrchestrator {
 
   /** Own broker: hub approvals are stored with task_id NULL. */
   private readonly approvals: ApprovalBroker;
+  /** Per-session cache for safe AI supervisor `allow` verdicts in `auto` mode. */
+  private readonly supervisorCache = new SupervisorApprovalCache();
 
   private runner: AgentRunner | null = null;
   /** ACP session id of the in-memory warm handle (null after reap/reset). */
@@ -406,12 +480,14 @@ export class HubOrchestrator {
    */
   private sessionSupportsImages = false;
   private currentController: AbortController | null = null;
+  private currentTurnText = "";
   private currentTurnSystemTriggered = false;
   private reapTimer: ReturnType<typeof setTimeout> | null = null;
   private turnCounter = 0;
   private pumping = false;
   private stopped = false;
   private inFlightUsage: Promise<HandleResult> | null = null;
+  private inFlightDoctor: Promise<HandleResult> | null = null;
 
   constructor(private readonly deps: HubDeps) {
     this.db = deps.db;
@@ -521,6 +597,7 @@ export class HubOrchestrator {
       this.deps.timeouts?.acpIdleTimeoutMs ?? nextConfig.runtime.acpIdleTimeoutSec * 1000;
     this.approvalTimeoutMs =
       this.deps.timeouts?.approvalTimeoutMs ?? nextConfig.runtime.approvalTimeoutSec * 1000;
+    this.supervisorCache.clear();
     this.runner?.updateGuardrails?.(nextConfig.guardrails);
     this.runner?.updateProjectPaths?.(nextConfig.projects.flatMap((project) => project.paths));
   }
@@ -574,7 +651,7 @@ export class HubOrchestrator {
     } else {
       this.emit({ type: "message", message });
     }
-    this.queue.push({ source, content: safe, attachments: list });
+    this.queue.push({ source, content: safe, messageId: message.id, attachments: list });
     const queued = this.queue.length;
     this.kickPump();
     return { ok: true, messageId: message.id, queued };
@@ -695,13 +772,112 @@ export class HubOrchestrator {
     }
   }
 
-  /** The hub turn's onPermissionRequest: register, announce, await a decision. */
+  private effectiveSupervisorModel(): string | undefined {
+    return (
+      this.config.guardrails.supervisor.model ||
+      this.config.models.reflector ||
+      this.config.models.curator ||
+      this.config.models.hub ||
+      this.config.models.judge ||
+      undefined
+    );
+  }
+
+  private buildSupervisorCacheRequest(
+    sessionId: string,
+    request: AcpPermissionRequest,
+  ): SupervisorRequestInput {
+    return {
+      taskId: "hub",
+      taskTitle: "hub",
+      taskBody: "",
+      projectSlug: "hub",
+      sessionId,
+      toolTitle: request.title,
+      toolKind: request.kind,
+      reason: request.reason,
+      preview: request.preview,
+    };
+  }
+
+  /**
+   * The hub turn's onPermissionRequest: in `auto` mode, consult the read-only
+   * AI supervisor first for eligible grey-zone requests (with abort propagation
+   * and per-session `allow` cache); otherwise register, announce, and await a
+   * human decision.
+   */
   private async handlePermissionRequest(
     sessionId: string,
     request: AcpPermissionRequest,
     onTimeout?: (pending: ApprovalPending) => void,
   ): Promise<"allow" | "deny"> {
-    if (request.signal.aborted) return "deny";
+    const turnSignal = this.currentController?.signal;
+    if (request.signal.aborted || turnSignal?.aborted) return "deny";
+
+    let safeReason = redactSecrets(request.reason, this.secrets);
+    let supervisorReason: string | undefined;
+
+    if (request.supervisorEligible === true && this.deps.supervisor !== undefined) {
+      const cacheSessionId = request.sessionId || sessionId;
+      const supervisorModel = this.effectiveSupervisorModel();
+      const cacheRequest = this.buildSupervisorCacheRequest(cacheSessionId, request);
+      const cached = this.supervisorCache.get(cacheSessionId, cacheRequest, supervisorModel);
+      if (cached !== null) {
+        this.deps.log?.(
+          redactSecrets(`hub supervisor cached allow: ${request.title} (${cached.reason})`, this.secrets),
+        );
+        return "allow";
+      }
+
+      const supervisorAbort = new AbortController();
+      const abortSupervisor = (): void => supervisorAbort.abort();
+      if (request.signal.aborted || turnSignal?.aborted) {
+        supervisorAbort.abort();
+      } else {
+        request.signal.addEventListener("abort", abortSupervisor, { once: true });
+        turnSignal?.addEventListener("abort", abortSupervisor, { once: true });
+      }
+
+      let verdict: SupervisorVerdict;
+      try {
+        verdict = await this.deps.supervisor(
+          request,
+          { turnText: this.currentTurnText, sessionId: cacheSessionId },
+          supervisorAbort.signal,
+        );
+      } catch (err) {
+        verdict = {
+          decision: "escalate",
+          reason: `Supervisor error (${describeError(err)})`,
+        };
+      } finally {
+        request.signal.removeEventListener("abort", abortSupervisor);
+        turnSignal?.removeEventListener("abort", abortSupervisor);
+      }
+
+      if (request.signal.aborted || turnSignal?.aborted) return "deny";
+
+      const safeVerdictReason = redactSecrets(verdict.reason, this.secrets);
+      const safeTitle = redactSecrets(request.title, this.secrets);
+      if (verdict.decision === "allow") {
+        this.supervisorCache.set(
+          cacheSessionId,
+          cacheRequest,
+          { decision: "allow", reason: safeVerdictReason },
+          supervisorModel,
+        );
+        this.deps.log?.(`hub supervisor allow: ${safeTitle} (${safeVerdictReason})`);
+        return "allow";
+      }
+      if (verdict.decision === "deny") {
+        this.deps.log?.(`hub supervisor deny: ${safeTitle} (${safeVerdictReason})`);
+        return "deny";
+      }
+      this.deps.log?.(`hub supervisor escalate: ${safeTitle} (${safeVerdictReason})`);
+      supervisorReason = safeVerdictReason;
+      safeReason = `Escalated by hub (${safeVerdictReason})${safeReason ? ` · ${safeReason}` : ""}`;
+    }
+
     const pending = this.approvals.register({
       taskId: null,
       acpSessionId: sessionId,
@@ -709,7 +885,8 @@ export class HubOrchestrator {
       title: request.title,
       kind: request.kind,
       preview: redactSecrets(request.preview, this.secrets),
-      reason: redactSecrets(request.reason, this.secrets),
+      reason: safeReason,
+      ...(supervisorReason !== undefined ? { supervisorReason } : {}),
       suggestedRule: request.suggestedRule ?? null,
       signal: request.signal,
     });
@@ -722,6 +899,47 @@ export class HubOrchestrator {
 
   get activeSessionId(): string | null {
     return getHubState(this.db, SESSION_STATE_KEY);
+  }
+
+  /** Returns message count and age telemetry for the current hub session. */
+  getSessionStats(): HubSessionStats {
+    const sessionId = getHubState(this.db, SESSION_STATE_KEY);
+    const rawStartMsgId = getHubState(this.db, SESSION_START_MSG_ID_KEY);
+    const parsedStartMsgId = rawStartMsgId !== null ? Number.parseInt(rawStartMsgId, 10) : 0;
+    const startMsgId = Number.isFinite(parsedStartMsgId) && parsedStartMsgId > 0 ? parsedStartMsgId : 0;
+
+    const row = this.db
+      .query<{ count: number; first_at: number | null }, [number]>(
+        "SELECT COUNT(*) AS count, MIN(created_at) AS first_at FROM messages WHERE task_id IS NULL AND role IN ('user', 'assistant') AND id > ?",
+      )
+      .get(startMsgId);
+    const messageCount = row?.count ?? 0;
+
+    const rawStartedAt = getHubState(this.db, SESSION_STARTED_AT_KEY);
+    const parsedStartedAt = rawStartedAt !== null ? Number.parseInt(rawStartedAt, 10) : Number.NaN;
+    let startedAt: number | null =
+      Number.isFinite(parsedStartedAt) && parsedStartedAt > 0 ? parsedStartedAt : null;
+    if (startedAt === null && (sessionId !== null || messageCount > 0)) {
+      startedAt = typeof row?.first_at === "number" && row.first_at > 0 ? row.first_at : null;
+    }
+
+    const ageSec = startedAt !== null ? Math.max(0, Math.floor(this.now() - startedAt)) : null;
+    const recommendReset =
+      messageCount > HUB_SESSION_WARN_MESSAGES ||
+      (ageSec !== null && ageSec > HUB_SESSION_WARN_AGE_SEC);
+
+    return {
+      sessionId,
+      messageCount,
+      startedAt,
+      ageSec,
+      recommendReset,
+    };
+  }
+
+  private latestMessageId(): number {
+    const row = this.db.query<{ max_id: number | null }, []>("SELECT MAX(id) AS max_id FROM messages").get();
+    return typeof row?.max_id === "number" && row.max_id > 0 ? row.max_id : 0;
   }
 
   get queueLength(): number {
@@ -783,17 +1001,19 @@ export class HubOrchestrator {
     this.emit({ type: "turn_started", turnId, source: item.source });
     const controller = new AbortController();
     this.currentController = controller;
+    this.currentTurnText = item.content;
     this.currentTurnSystemTriggered = item.systemTriggered === true;
     const deltas: string[] = [];
 
     let runner: AgentRunner;
     let sessionId: string;
     try {
-      const session = await this.ensureSession();
+      const session = await this.ensureSession(item.messageId);
       runner = session.runner;
       sessionId = session.sessionId;
     } catch (err) {
       this.currentController = null;
+      this.currentTurnText = "";
       this.currentTurnSystemTriggered = false;
       this.handleTurnError(turnId, err);
       return;
@@ -845,6 +1065,7 @@ export class HubOrchestrator {
       }
     } finally {
       this.currentController = null;
+      this.currentTurnText = "";
       this.currentTurnSystemTriggered = false;
     }
   }
@@ -984,7 +1205,7 @@ export class HubOrchestrator {
    * - persisted id (after reap/restart) -> loadSession on a fresh runner;
    * - nothing -> startSession and persist the id.
    */
-  private async ensureSession(): Promise<{ runner: AgentRunner; sessionId: string }> {
+  private async ensureSession(triggerMessageId?: number): Promise<{ runner: AgentRunner; sessionId: string }> {
     let runner = this.runner;
     if (runner === null) {
       runner = this.deps.runnerFactory();
@@ -1009,6 +1230,10 @@ export class HubOrchestrator {
         const loaded = await runner.loadSession(saved, this.cwd, { systemPromptAppend, ...mcpOpt });
         this.sessionSupportsImages = loaded.agentCapabilities.promptCapabilities?.image === true;
         this.cacheAvailableModels(loaded.models);
+        if (getHubState(this.db, SESSION_STARTED_AT_KEY) === null) {
+          const stats = this.getSessionStats();
+          setHubState(this.db, SESSION_STARTED_AT_KEY, String(stats.startedAt ?? this.now()));
+        }
         this.currentSessionId = saved;
         return { runner, sessionId: saved };
       } catch {
@@ -1024,6 +1249,13 @@ export class HubOrchestrator {
     this.sessionSupportsImages = started.agentCapabilities.promptCapabilities?.image === true;
     this.cacheAvailableModels(started.models);
     setHubState(this.db, SESSION_STATE_KEY, redactSecrets(started.sessionId, this.secrets));
+    setHubState(this.db, SESSION_STARTED_AT_KEY, String(this.now()));
+    if (saved !== null) {
+      // Replaced an unloadable stale session: count messages starting from this turn.
+      const baseline =
+        triggerMessageId !== undefined ? Math.max(0, triggerMessageId - 1) : this.latestMessageId();
+      setHubState(this.db, SESSION_START_MSG_ID_KEY, String(baseline));
+    }
     this.currentSessionId = started.sessionId;
     return { runner, sessionId: started.sessionId };
   }
@@ -1113,6 +1345,7 @@ export class HubOrchestrator {
     "new",
     "stop",
     "usage",
+    "status",
     "tasks",
     "skills",
     "loop",
@@ -1123,6 +1356,8 @@ export class HubOrchestrator {
     "task",
     "wave",
     "update",
+    "retro",
+    "doctor",
   ];
 
   private suggestClosestSlashTarget(name: string): string | null {
@@ -1194,7 +1429,7 @@ export class HubOrchestrator {
     } else {
       this.emit({ type: "message", message });
     }
-    this.queue.push({ source, content: safeDisplay, promptOverride: safePrompt, attachments: list });
+    this.queue.push({ source, content: safeDisplay, messageId: message.id, promptOverride: safePrompt, attachments: list });
     const queued = this.queue.length;
     this.kickPump();
     return { ok: true, messageId: message.id, queued };
@@ -1218,6 +1453,8 @@ export class HubOrchestrator {
         return this.commandStop();
       case "usage":
         return this.commandUsage();
+      case "status":
+        return this.commandStatus();
       case "tasks":
         return this.commandTasks();
       case "task":
@@ -1238,6 +1475,10 @@ export class HubOrchestrator {
         return this.commandSleep(cmd);
       case "update":
         return this.commandUpdate(cmd);
+      case "retro":
+        return this.commandRetro(cmd);
+      case "doctor":
+        return this.commandDoctor(cmd);
       default: {
         const skillRes = this.resolveSkillCommand(source, cmd);
         if (skillRes !== null) return skillRes;
@@ -1271,7 +1512,7 @@ export class HubOrchestrator {
       this.now(),
     );
     this.emit({ type: "message", message });
-    this.queue.push({ source, content: safeDisplay, promptOverride, attachments: [] });
+    this.queue.push({ source, content: safeDisplay, messageId: message.id, promptOverride, attachments: [] });
     const queued = this.queue.length;
     this.kickPump();
     return { ok: true, messageId: message.id, queued };
@@ -1285,8 +1526,13 @@ export class HubOrchestrator {
         active: false,
         backend: "none",
       };
+      const stateText = status.pausedForLowBattery
+        ? ` (paused: low battery${status.batteryPercent !== undefined ? ` ${status.batteryPercent}%` : ""})`
+        : status.active
+          ? ` (active via ${status.backend})`
+          : " (idle)";
       this.postSystemMessage(
-        `Sleep prevention: ${status.mode}${status.active ? ` (active via ${status.backend})` : " (idle)"} · usage: /sleep off|while-busy|always`,
+        `Sleep prevention: ${status.mode}${stateText} · usage: /sleep off|while-busy|always`,
       );
       return { ok: true, command: "sleep" };
     }
@@ -1393,6 +1639,80 @@ export class HubOrchestrator {
     return reply("Usage: /update | /update now", false, "invalid");
   }
 
+  private async commandRetro(cmd: string): Promise<HandleResult> {
+    const reply = (text: string, ok: boolean, reason?: HandleResult["reason"]): HandleResult => {
+      const safe = redactSecrets(text, this.secrets);
+      this.postSystemMessage(safe);
+      return reason === undefined
+        ? { ok, command: "retro", text: safe }
+        : { ok, command: "retro", text: safe, reason };
+    };
+
+    const rest = stripCommandWord(cmd).trim();
+    let days = 7;
+    if (rest.length > 0) {
+      if (!/^\d+$/.test(rest)) {
+        return reply("Usage: /retro [days] (integer 1–90, default 7)", false, "invalid");
+      }
+      const parsed = Number.parseInt(rest, 10);
+      if (!Number.isInteger(parsed) || parsed < 1 || parsed > 90) {
+        return reply("Usage: /retro [days] (integer 1–90, default 7)", false, "invalid");
+      }
+      days = parsed;
+    }
+
+    if (!this.deps.runRetro) {
+      return reply("/retro is unavailable in this session.", false, "invalid");
+    }
+
+    try {
+      const text = await this.deps.runRetro(days);
+      return reply(text, true);
+    } catch (err) {
+      return reply(`⚠️ Retro failed: ${describeError(err)}`, false, "invalid");
+    }
+  }
+
+  private async commandDoctor(cmd: string): Promise<HandleResult> {
+    const reply = (text: string, ok: boolean, reason?: HandleResult["reason"]): HandleResult => {
+      const safe = redactSecrets(text, this.secrets);
+      this.postSystemMessage(safe);
+      return reason === undefined
+        ? { ok, command: "doctor", text: safe }
+        : { ok, command: "doctor", text: safe, reason };
+    };
+
+    const rest = stripCommandWord(cmd).trim().toLowerCase();
+    if (rest.length > 0 && rest !== "refresh" && rest !== "--refresh") {
+      return reply("Usage: /doctor [refresh]", false, "invalid");
+    }
+    const force = rest === "refresh" || rest === "--refresh";
+
+    if (!this.deps.runDoctor) {
+      return reply("/doctor is unavailable in this session.", false, "invalid");
+    }
+
+    if (this.inFlightDoctor !== null) {
+      return this.inFlightDoctor;
+    }
+    const run = (async (): Promise<HandleResult> => {
+      try {
+        const text = await this.deps.runDoctor!({ force });
+        return reply(text, true);
+      } catch (err) {
+        return reply(`⚠️ Doctor check failed: ${describeError(err)}`, false, "invalid");
+      }
+    })();
+    this.inFlightDoctor = run;
+    try {
+      return await run;
+    } finally {
+      if (this.inFlightDoctor === run) {
+        this.inFlightDoctor = null;
+      }
+    }
+  }
+
   private dropQueue(): number {
     const dropped = this.queue.length;
     this.queue.length = 0;
@@ -1439,7 +1759,17 @@ export class HubOrchestrator {
     this.runner = null;
     this.currentSessionId = null;
     this.sessionSupportsImages = false;
+    this.supervisorCache.clear();
+    if (sessionId !== null) {
+      try {
+        this.deps.onSessionReset?.(sessionId);
+      } catch {
+        // Best-effort cache cleanup.
+      }
+    }
     setHubState(this.db, SESSION_STATE_KEY, null);
+    setHubState(this.db, SESSION_STARTED_AT_KEY, null);
+    setHubState(this.db, SESSION_START_MSG_ID_KEY, String(this.latestMessageId()));
     this.postSystemMessage("Hub session reset");
     this.emit({ type: "session_reset" });
     return { ok: true, command: "new", droppedQueued };
@@ -1480,6 +1810,39 @@ export class HubOrchestrator {
         this.inFlightUsage = null;
       }
     }
+  }
+
+  private commandStatus(): HandleResult {
+    const tasks = listTasks(this.db);
+    let active = 0;
+    let ready = 0;
+    let waiting = 0;
+    let blocked = 0;
+    let failed = 0;
+    for (const task of tasks) {
+      if (task.status === "in_progress") active += 1;
+      else if (task.status === "ready") ready += 1;
+      else if (task.status === "waiting_approval") waiting += 1;
+      else if (task.status === "blocked") blocked += 1;
+      else if (task.status === "failed") failed += 1;
+    }
+    const fmtModel = (value: string): string => (value.trim().length > 0 ? value : "(default)");
+    const boardParts = [`${active} active`, `${ready} ready`];
+    if (waiting > 0) boardParts.push(`${waiting} approval`);
+    if (blocked > 0) boardParts.push(`${blocked} blocked`);
+    if (failed > 0) boardParts.push(`${failed} failed`);
+    const sessionLine = formatHubSessionLine(this.getSessionStats());
+    const text = redactSecrets(
+      [
+        `Profile: ${this.config.profile} (${this.config.execution.mode} · guardrails: ${this.config.guardrails.mode})`,
+        `Models: hub=${fmtModel(this.config.models.hub)} · worker=${fmtModel(this.config.models.worker)}`,
+        `Board: ${boardParts.join(" · ")}`,
+        sessionLine,
+      ].join("\n"),
+      this.secrets,
+    );
+    this.postSystemMessage(text);
+    return { ok: true, command: "status", text };
   }
 
   private commandTasks(): HandleResult {
@@ -1810,6 +2173,7 @@ export class HubOrchestrator {
     this.runner = null;
     this.currentSessionId = null;
     this.sessionSupportsImages = false;
+    this.supervisorCache.clear();
     if (runner !== null) {
       try {
         await runner.close();

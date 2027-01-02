@@ -3,7 +3,7 @@
 // handshake path against the mock ACP server.
 
 import { afterAll, describe, expect, test } from "bun:test";
-import { appendFileSync, chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -16,11 +16,14 @@ import {
   describeLaunchdState,
   describeSystemdState,
   extractAvailableModelIds,
+  fixSkillsPermissions,
+  formatDoctorChatSummary,
   formatDoctorReport,
   inspectProxyEnv,
   isGeoBlockErrorText,
   isMacosTccErrorText,
   locateOnPath,
+  migrateLegacyBroadRmRfGuardrails,
   runDoctor,
   sanitizeProxyUrl,
   satisfiesMinVersion,
@@ -28,7 +31,13 @@ import {
   type GitHubProbeResult,
   type LocalProxyListener,
 } from "../src/doctor";
-import { appConfigSchema } from "../src/config";
+import {
+  appConfigSchema,
+  DESTRUCTIVE_RM_RF_PATTERN,
+  LEGACY_BROAD_RM_RF_PATTERN,
+  LEGACY_FORCE_PUSH_DENY_PATTERN,
+} from "../src/config";
+import { runCli, type CliIO } from "../src/cli";
 import type { LaunchdServiceState } from "../src/service/launchd";
 import type { SystemdServiceState } from "../src/service/systemd";
 import { ensureUserDirs } from "../src/config";
@@ -1944,6 +1953,314 @@ describe("doctor --network and proxy/geo-block/TCC hints", () => {
       ]);
     } finally {
       server.stop(true);
+    }
+  });
+});
+
+describe("lightweight chat /doctor mode & formatDoctorChatSummary", () => {
+  test("lightweight mode skips live ACP handshake and Telegram HTTP getMe while validating local state and cached models", async () => {
+    const home = makeHome(
+      { models: { hub: "gemini-4-hydrogen-low" } },
+      `TELEGRAM_BOT_TOKEN=${TOKEN}\n`,
+    );
+    const db = openDatabase(join(home, "hub.db"));
+    db.run("INSERT OR REPLACE INTO hub_state(key, value) VALUES('telegram_chat_id', '12345')");
+    db.close();
+
+    const opts = baseOptions(home, {
+      lightweight: true,
+      cachedAvailableModels: ["gemini-4-hydrogen-low", "gemini-4-hydrogen-medium"],
+    });
+    // Explicitly omit runAcpHandshake and telegramGetMe so any live spawn/fetch would fail or hang.
+    delete opts.runAcpHandshake;
+    delete opts.telegramGetMe;
+
+    const result = await runDoctor(opts);
+    expect(result.ok).toBe(true);
+    const acpCheck = byId(result, "agy-acp");
+    expect(acpCheck.status).toBe("skip");
+    expect(acpCheck.summary).toContain("lightweight");
+
+    const tgCheck = byId(result, "telegram");
+    expect(tgCheck.status).toBe("ok");
+    expect(tgCheck.summary).toContain("chat bound");
+    expect(tgCheck.summary).toContain("lightweight");
+
+    const modelsCheck = byId(result, "models");
+    expect(modelsCheck.status).toBe("ok");
+
+    const summary = formatDoctorChatSummary(result);
+    expect(summary).toContain("Herald doctor");
+    expect(summary).toContain("Tip: run `herald doctor` in a terminal");
+    expect(summary).not.toContain(TOKEN);
+    expect(summary).not.toContain(DAEMON_TOKEN);
+  });
+
+  test("formatDoctorChatSummary surfaces failures and warnings with fix hints concisely", () => {
+    const summary = formatDoctorChatSummary({
+      ok: false,
+      checks: [
+        { id: "bun", label: "Bun runtime", status: "ok", summary: "Bun 1.4.0" },
+        {
+          id: "projects",
+          label: "projects",
+          status: "warn",
+          summary: "1 path missing",
+          fix: "Fix paths in config.json",
+        },
+        {
+          id: "env-perms",
+          label: "private files",
+          status: "fail",
+          summary: "secrets are readable by other users",
+          fix: "chmod 600 ~/.herald/.env",
+        },
+        { id: "agy-acp", label: "agy acp handshake", status: "skip", summary: "skipped in lightweight chat check" },
+      ],
+    });
+    expect(summary).toContain("❌ Herald doctor — 1 failed, 1 warning(s) (1 ok, 1 skipped)");
+    expect(summary).toContain("❌ private files: secrets are readable by other users");
+    expect(summary).toContain("fix: chmod 600 ~/.herald/.env");
+    expect(summary).toContain("⚠️ projects: 1 path missing");
+    expect(summary).toContain("✓ OK (1): bun");
+    expect(summary).toContain("· Skipped (1): agy-acp");
+  });
+});
+
+describe("doctor --fix: legacy rm -rf / migration & skills/ permissions", () => {
+  test("migrateLegacyBroadRmRfGuardrails replaces rm\\s+-rf\\s+/ at profile and project levels, deduplicates, and is idempotent", () => {
+    const home = makeHome({
+      guardrails: {
+        mode: "auto",
+        requireApprovalPatterns: [
+          "git\\s+push.*\\b(main|master)\\b",
+          LEGACY_BROAD_RM_RF_PATTERN,
+          "custom\\s+rule",
+        ],
+      },
+      projects: [
+        {
+          slug: "demo",
+          paths: [tmpdir()],
+          guardrails: {
+            requireApprovalPatterns: [LEGACY_BROAD_RM_RF_PATTERN, DESTRUCTIVE_RM_RF_PATTERN],
+          },
+        },
+      ],
+    });
+    const cfgPath = join(home, "config.json");
+
+    expect(migrateLegacyBroadRmRfGuardrails(cfgPath)).toBe(true);
+    const updated = JSON.parse(readFileSync(cfgPath, "utf8")) as {
+      guardrails: { requireApprovalPatterns: string[] };
+      projects: Array<{ guardrails: { requireApprovalPatterns: string[] } }>;
+    };
+    expect(updated.guardrails.requireApprovalPatterns).toEqual([
+      "git\\s+push.*\\b(main|master)\\b",
+      DESTRUCTIVE_RM_RF_PATTERN,
+      "custom\\s+rule",
+    ]);
+    expect(updated.projects[0]?.guardrails.requireApprovalPatterns).toEqual([DESTRUCTIVE_RM_RF_PATTERN]);
+
+    // Idempotent on second call.
+    expect(migrateLegacyBroadRmRfGuardrails(cfgPath)).toBe(false);
+  });
+
+  test("runDoctor warns on legacy broad rm -rf / pattern (alone and combined with legacy force-push)", async () => {
+    const rmOnlyHome = makeHome({
+      guardrails: {
+        mode: "auto",
+        requireApprovalPatterns: ["git\\s+push.*\\b(main|master)\\b", LEGACY_BROAD_RM_RF_PATTERN],
+      },
+    });
+    const rmCheck = byId(await runDoctor(baseOptions(rmOnlyHome)), "guardrails");
+    expect(rmCheck.status).toBe("warn");
+    expect(rmCheck.summary).toContain("rm\\s+-rf\\s+/");
+    expect(rmCheck.fix).toContain("herald doctor --fix");
+
+    const bothHome = makeHome({
+      guardrails: {
+        mode: "auto",
+        denyPatterns: ["--no-verify", LEGACY_FORCE_PUSH_DENY_PATTERN],
+        requireApprovalPatterns: ["git\\s+push.*\\b(main|master)\\b", LEGACY_BROAD_RM_RF_PATTERN],
+      },
+    });
+    const bothCheck = byId(await runDoctor(baseOptions(bothHome)), "guardrails");
+    expect(bothCheck.status).toBe("warn");
+    expect(bothCheck.summary).toContain("force-push");
+    expect(bothCheck.summary).toContain("rm\\s+-rf\\s+/");
+    expect(bothCheck.fix).toContain("herald doctor --fix");
+  });
+
+  test("fixSkillsPermissions tightens profile and project skills trees to 0700/0600 and skips symlinks", () => {
+    const home = makeHome();
+    const skillDir = join(home, "skills", "my-skill");
+    const refsDir = join(skillDir, "references");
+    mkdirSync(refsDir, { recursive: true });
+    writeFileSync(
+      join(skillDir, "SKILL.md"),
+      "---\nname: my-skill\ndescription: Use when testing permissions.\n---\n\nBody.\n",
+    );
+    writeFileSync(join(refsDir, "guide.md"), "# Guide\n");
+
+    const projSkillDir = join(home, "projects", "demo", "skills", "proj-skill");
+    mkdirSync(projSkillDir, { recursive: true });
+    writeFileSync(
+      join(projSkillDir, "SKILL.md"),
+      "---\nname: proj-skill\ndescription: Use when testing project skill permissions.\n---\n\nBody.\n",
+    );
+
+    // External target pointed to by a symlink must NOT be chmodded.
+    const outsideDir = mkdtempSync(join(tmpdir(), "herald-outside-sym-"));
+    tempDirs.push(outsideDir);
+    const outsideFile = join(outsideDir, "keep-mode.txt");
+    writeFileSync(outsideFile, "untouched");
+    chmodSync(outsideFile, 0o644);
+    symlinkSync(outsideFile, join(skillDir, "ext-link.txt"));
+
+    chmodSync(join(home, "skills"), 0o755);
+    chmodSync(skillDir, 0o755);
+    chmodSync(refsDir, 0o755);
+    chmodSync(join(skillDir, "SKILL.md"), 0o644);
+    chmodSync(join(refsDir, "guide.md"), 0o644);
+    chmodSync(join(home, "projects", "demo", "skills"), 0o755);
+    chmodSync(projSkillDir, 0o755);
+    chmodSync(join(projSkillDir, "SKILL.md"), 0o644);
+
+    const fixedCount = fixSkillsPermissions(home);
+    expect(fixedCount).toBe(8);
+    expect(statSync(join(home, "skills")).mode & 0o777).toBe(0o700);
+    expect(statSync(skillDir).mode & 0o777).toBe(0o700);
+    expect(statSync(refsDir).mode & 0o777).toBe(0o700);
+    expect(statSync(join(skillDir, "SKILL.md")).mode & 0o777).toBe(0o600);
+    expect(statSync(join(refsDir, "guide.md")).mode & 0o777).toBe(0o600);
+    expect(statSync(join(home, "projects", "demo", "skills")).mode & 0o777).toBe(0o700);
+    expect(statSync(projSkillDir).mode & 0o777).toBe(0o700);
+    expect(statSync(join(projSkillDir, "SKILL.md")).mode & 0o777).toBe(0o600);
+    // External symlink target was never touched.
+    expect(statSync(outsideFile).mode & 0o777).toBe(0o644);
+
+    // Second pass is a no-op.
+    expect(fixSkillsPermissions(home)).toBe(0);
+  });
+
+  test("herald doctor --fix clears both legacy rm -rf / and skills/ permission warnings end-to-end", async () => {
+    const home = makeHome({
+      guardrails: {
+        mode: "auto",
+        requireApprovalPatterns: [
+          "git\\s+push.*\\b(main|master)\\b",
+          LEGACY_BROAD_RM_RF_PATTERN,
+        ],
+      },
+    });
+    const skillDir = join(home, "skills", "clean-skill");
+    mkdirSync(skillDir, { recursive: true });
+    writeFileSync(
+      join(skillDir, "SKILL.md"),
+      "---\nname: clean-skill\ndescription: Use when testing doctor --fix.\n---\n\nSteps.\n",
+    );
+    chmodSync(join(home, "skills"), 0o755);
+    chmodSync(skillDir, 0o755);
+    chmodSync(join(skillDir, "SKILL.md"), 0o644);
+
+    // Before --fix: guardrails warns and skills fails/warns.
+    const before = await runDoctor(baseOptions(home));
+    expect(byId(before, "guardrails").status).toBe("warn");
+    expect(byId(before, "skills").status).toBe("fail");
+
+    // Run `herald doctor --fix --json` through CLI.
+    let stdout = "";
+    let stderr = "";
+    const io: CliIO = {
+      stdout: { write: (s: string) => { stdout += s; return true; } } as unknown as NodeJS.WriteStream,
+      stderr: { write: (s: string) => { stderr += s; return true; } } as unknown as NodeJS.WriteStream,
+      stdin: {} as unknown as NodeJS.ReadableStream,
+      env: { HOME: home, PATH: "/fake/bin" },
+      cwd: home,
+      platform: "darwin",
+      doctorDeps: baseOptions(home),
+    };
+    const exitCode = await runCli(["--home", home, "doctor", "--fix", "--json"], io);
+    expect(exitCode).toBe(0);
+    expect(stderr).toBe("");
+    const payload = JSON.parse(stdout) as {
+      ok: boolean;
+      fixed: boolean;
+      actions: string[];
+      checks: Array<{ id: string; status: string }>;
+    };
+    expect(payload.ok).toBe(true);
+    expect(payload.fixed).toBe(true);
+    expect(payload.actions.some((a) => a.includes("skills/"))).toBe(true);
+    expect(payload.actions.some((a) => a.includes("rm -rf /"))).toBe(true);
+    expect(payload.checks.find((c) => c.id === "guardrails")?.status).toBe("ok");
+    expect(payload.checks.find((c) => c.id === "skills")?.status).toBe("ok");
+
+    // Verify permissions on disk and migrated config.json.
+    expect(statSync(join(home, "skills")).mode & 0o777).toBe(0o700);
+    expect(statSync(skillDir).mode & 0o777).toBe(0o700);
+    expect(statSync(join(skillDir, "SKILL.md")).mode & 0o777).toBe(0o600);
+    const updatedCfg = JSON.parse(readFileSync(join(home, "config.json"), "utf8")) as {
+      guardrails: { requireApprovalPatterns: string[] };
+    };
+    expect(updatedCfg.guardrails.requireApprovalPatterns).not.toContain(LEGACY_BROAD_RM_RF_PATTERN);
+    expect(updatedCfg.guardrails.requireApprovalPatterns).toContain(DESTRUCTIVE_RM_RF_PATTERN);
+  });
+});
+
+describe("doctor battery / preventSleep warning", () => {
+  test('emits a non-blocking warning when preventSleep is "always" on battery power', async () => {
+    const home = makeHome({ runtime: { preventSleep: "always", lowBatterySleepPct: 15 } });
+    const result = await runDoctor(
+      baseOptions(home, {
+        readBatteryStatus: () => ({ onBattery: true, percent: 48 }),
+      }),
+    );
+    expect(result.ok).toBe(true);
+    const check = byId(result, "sleep-battery");
+    expect(check.status).toBe("warn");
+    expect(check.summary).toContain('preventSleep is "always"');
+    expect(check.summary).toContain("48%");
+    expect(check.fix).toContain("while-busy");
+    expect(check.fix).toContain("AC");
+  });
+
+  test('does not warn when preventSleep is "always" on AC power or desktop (null battery)', async () => {
+    const home = makeHome({ runtime: { preventSleep: "always" } });
+
+    const onAc = await runDoctor(
+      baseOptions(home, {
+        readBatteryStatus: () => ({ onBattery: false, percent: 90 }),
+      }),
+    );
+    expect(onAc.checks.some((c) => c.id === "sleep-battery")).toBe(false);
+    expect(onAc.ok).toBe(true);
+
+    const desktop = await runDoctor(
+      baseOptions(home, {
+        readBatteryStatus: () => null,
+      }),
+    );
+    expect(desktop.checks.some((c) => c.id === "sleep-battery")).toBe(false);
+    expect(desktop.ok).toBe(true);
+  });
+
+  test('does not warn when preventSleep is "while-busy" or "off" even on battery', async () => {
+    for (const mode of ["while-busy", "off"] as const) {
+      const home = makeHome({ runtime: { preventSleep: mode } });
+      let probed = false;
+      const result = await runDoctor(
+        baseOptions(home, {
+          readBatteryStatus: () => {
+            probed = true;
+            return { onBattery: true, percent: 30 };
+          },
+        }),
+      );
+      expect(probed).toBe(false);
+      expect(result.checks.some((c) => c.id === "sleep-battery")).toBe(false);
+      expect(result.ok).toBe(true);
     }
   });
 });

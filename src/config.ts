@@ -131,6 +131,8 @@ const runtimeSchema = z
     maxTasksPerDay: z.number().int().min(0).max(1000).default(0),
     quotaFloorPct: z.number().int().min(0).max(95).default(0),
     preventSleep: z.enum(PREVENT_SLEEP_MODES).default("off"),
+    // Pause preventSleep when running on battery at or below this percentage (0 disables).
+    lowBatterySleepPct: z.number().int().min(0).max(50).default(15),
     acpIdleTimeoutSec: positiveIntSchema.default(900),
     taskTimeoutSec: positiveIntSchema.default(3600),
     // Abort a hung worker/judge/integrator ACP turn after this many silent seconds (paused during waiting_approval); 0 disables.
@@ -168,6 +170,7 @@ const supervisorSchema = z
   .prefault({});
 
 export const LEGACY_FORCE_PUSH_DENY_PATTERN = "git\\s+push\\s+.*--force";
+export const LEGACY_BROAD_RM_RF_PATTERN = "rm\\s+-rf\\s+/";
 const GIT_PUSH_PREFIX = "git\\s+(?:-[^\\s]+(?:\\s+[^\\s-]+)?\\s+)*push\\b";
 const FORCE_PUSH_INDICATOR = "(?:--force(?:-with-lease|-if-includes)?|\\s-[a-zA-Z]*f[a-zA-Z]*\\b|\\s\\+[A-Za-z0-9_./:-]+)";
 export const FORCE_PUSH_ANY_PATTERN = `${GIT_PUSH_PREFIX}.*${FORCE_PUSH_INDICATOR}`;
@@ -176,11 +179,25 @@ export const FORCE_PUSH_DEFAULT_BRANCH_DENY_PATTERNS: readonly string[] = [
   `${GIT_PUSH_PREFIX}.*\\b(?:main|master)\\b.*${FORCE_PUSH_INDICATOR}`,
   `${GIT_PUSH_PREFIX}.*\\s\\+(?:[^\\s]*:)?(?:main|master)\\b`,
 ];
+const RM_TOKEN_END = "(?=$|[\\s;&|)'\"}\\]])";
+export const RM_ARGS_GAP = "(?:[^;&|\\n]*\\s)?";
+export const DESTRUCTIVE_RM_TARGET = [
+  `/(?:\\*|\\.(?=/|$|[\\s;&|)'"}\\]]))?${RM_TOKEN_END}`,
+  `~(?:/[^\\s;&|)'"}\\]]*)?`,
+  `\\$(?:HOME|\\{HOME\\})(?:/[^\\s;&|)'"}\\]]*)?`,
+  `\\.\\.(?:/|$|[\\s;&|)'"}\\]])`,
+  `/(?:Users|home)(?:/(?:[^/\\s;&|)'"}\\]]+/?(?:\\*)?|\\*)?)?${RM_TOKEN_END}`,
+  `/(?:System|etc|usr|bin|sbin|lib|boot|Library|Applications|private/etc)(?:/|$|[\\s;&|)'"}\\]])`,
+  `/(?:private/)?var(?!(?:/folders/|/tmp/)[^\\s;&|)'"}\\]*])(?:/|$|[\\s;&|)'"}\\]])`,
+  `/(?:private/)?tmp/?(?:\\*)?${RM_TOKEN_END}`,
+].join("|");
+export const DESTRUCTIVE_RM_RF_PATTERN = `\\brm\\s+-(?!-)[a-zA-Z]*r[a-zA-Z]*f[a-zA-Z]*\\s+${RM_ARGS_GAP}(?:${DESTRUCTIVE_RM_TARGET})`;
 export const DEFAULT_REQUIRE_APPROVAL_PATTERNS: readonly string[] = [
   "git\\s+push.*\\b(main|master)\\b",
   FORCE_PUSH_ANY_PATTERN,
   "prisma\\s+migrate\\s+reset",
   "DROP\\s+(TABLE|DATABASE)",
+  DESTRUCTIVE_RM_RF_PATTERN,
 ];
 
 const guardrailsSchema = z
@@ -392,8 +409,9 @@ const hooksSchema = z
 // Persona, memory and project facts files (chat-ops spec §7; memory-facts spec
 // §4): per-file char limits for the comment-stripped text injected into the hub
 // and cron prompts — the three hub-home files plus one limit for each
-// project's facts file projects/<slug>/memory.md — and the bound of the
-// `memory consolidate` session.
+// project's facts file projects/<slug>/memory.md — the bound of the
+// `memory consolidate` session, and whether reflection auto-consolidates full
+// or near-limit fact files.
 const memorySchema = z
   .object({
     soulMaxChars: positiveIntSchema.default(1500),
@@ -401,6 +419,7 @@ const memorySchema = z
     memoryMaxChars: positiveIntSchema.default(2500),
     projectMaxChars: positiveIntSchema.default(1500),
     consolidateTimeoutSec: positiveIntSchema.default(120),
+    autoConsolidate: z.boolean().default(true),
   })
   .prefault({});
 

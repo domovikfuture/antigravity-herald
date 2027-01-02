@@ -9,7 +9,7 @@ import { existsSync, readFileSync, rmSync } from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { buildRecorderArgs, detectTuiRecorder } from "../stt";
-import { isHubChatCommand, type HandleResult, type HubEvent } from "../hub/orchestrator";
+import { formatHubSessionLine, isHubChatCommand, type HandleResult, type HubEvent, type HubSessionStats } from "../hub/orchestrator";
 import { parsePreventSleepArg } from "../service/sleep-inhibitor";
 import type { ApprovalRecord, TaskRecord, TaskStatus } from "../kanban/state";
 import { formatPermissionRuleLabel, formatSmartCommandPreview, type ApprovalScope, type PermissionRuleSpec } from "../acp/permissions";
@@ -122,6 +122,7 @@ export interface TuiState {
   mcpCount?: number;
   projects?: Array<{ slug: string; name: string; defaultBranch: string }>;
   activeTasks?: TuiActiveTask[];
+  hubSession?: HubSessionStats | null;
   connected: boolean;
   reconnecting: boolean;
   reconnectDelayMs: number | null;
@@ -175,6 +176,8 @@ export const TUI_COMMAND_CATALOG: ReadonlyArray<TuiCommandEntry> = [
   { cmd: "/budget", description: "Show or set daily task budget (0–1000, 0 = unlimited)" },
   { cmd: "/sleep", description: "Prevent Mac/Linux sleep (off | while-busy | always)" },
   { cmd: "/update", description: "Check for updates (/update now to install & restart)" },
+  { cmd: "/retro", description: "Show operational retrospective (/retro [days])" },
+  { cmd: "/doctor", description: "Run lightweight environment & daemon health checks" },
   { cmd: "/approve", description: "Approve pending action", needsArgs: true },
   { cmd: "/a", description: "Approve pending action (alias)", needsArgs: true },
   { cmd: "/deny", description: "Deny pending action", needsArgs: true },
@@ -1110,6 +1113,7 @@ interface StatusResponse {
   mcpCount?: unknown;
   counts?: unknown;
   activeTasks?: unknown;
+  hubSession?: unknown;
   pendingApprovals?: unknown;
 }
 
@@ -1918,6 +1922,20 @@ export async function runTuiChat(opts: CliChatOptions): Promise<number> {
       }
       if (body.counts !== null && typeof body.counts === "object") {
         state.counts = body.counts as Partial<Record<TaskStatus, number>>;
+      }
+      if (body.hubSession !== null && typeof body.hubSession === "object") {
+        const hs = body.hubSession as Record<string, unknown>;
+        if (typeof hs.messageCount === "number" && typeof hs.recommendReset === "boolean") {
+          state.hubSession = {
+            sessionId: typeof hs.sessionId === "string" ? hs.sessionId : null,
+            messageCount: hs.messageCount,
+            startedAt: typeof hs.startedAt === "number" ? hs.startedAt : null,
+            ageSec: typeof hs.ageSec === "number" ? hs.ageSec : null,
+            recommendReset: hs.recommendReset,
+          };
+        }
+      } else if (body.hubSession === null) {
+        state.hubSession = null;
       }
       if (versionAtStart === approvalVersion && Array.isArray(body.pendingApprovals)) {
         const incoming = (body.pendingApprovals as TuiApprovalRecord[]).filter(
@@ -2923,6 +2941,11 @@ export async function runTuiChat(opts: CliChatOptions): Promise<number> {
     if (cleanedUp) return;
     liveItemsCommitted = true;
     commitBanner();
+    if (state.hubSession) {
+      commitLines(
+        formatNoticeBlock(formatHubSessionLine(state.hubSession), getSize().cols, theme, "system"),
+      );
+    }
     if ((state.quotaFloorPct ?? 0) > 0) {
       commitLines(
         formatNoticeBlock(

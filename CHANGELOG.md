@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.24.0] — 2027-01-02
+
+Add hub AI-Supervisor in auto mode with `/status` session hints, `/retro` & `/doctor` chat commands, `memory.autoConsolidate`, battery-safe sleep floor, and permissions/retro/doctor fixes.
+
+### Added
+
+- **Hub AI-Supervisor in `auto` mode & `/status` session size/age hint (`src/hub/orchestrator.ts`, `src/daemon.ts`, `src/channels/{tui.ts,ws-server.ts}`, `README.md`, `test/{orchestrator,daemon,ws-server,cli}.test.ts`)**: wire the read-only AI Supervisor (with per-session `SupervisorApprovalCache`) into `HubOrchestrator` when `guardrails.mode = "auto"` so safe out-of-workspace reads and developer commands auto-approve without blocking the user, and add `/status` reporting live hub session message count, age, and a `/new` reset hint when sessions grow large or stale.
+- **In-chat `/retro` & `/doctor` slash commands (`src/hub/orchestrator.ts`, `src/retro.ts`, `src/doctor.ts`, `src/daemon.ts`, `src/channels/{tui.ts,tui-banner.ts}`, `README.md`, `test/{orchestrator,retro,doctor,daemon,telegram,tui,cli}.test.ts`)**: run recent task/approval retrospectives (`/retro [days]`) and lightweight non-blocking health checks (`/doctor`, skipping live ACP handshakes and Telegram HTTP `getMe` probes) directly from Telegram, TUI, and Hub chat with concise, secret-free summaries (`formatRetroChatSummary`, `formatDoctorChatSummary`).
+- **Automatic memory consolidation (`memory.autoConsolidate`) (`src/memory/consolidate.ts`, `src/skills/learn.ts`, `src/config.ts`, `src/daemon.ts`, `src/util.ts`, `README.md`, `test/{memory-consolidate,skills-learn,config,daemon,memory,cli}.test.ts`)**: automatically run the read-only curator to compact full or near-limit fact files with per-file locking, cooldown, and reflection retry so background reflection never silently drops new facts at file limits (enabled by default; set `memory.autoConsolidate: false` to disable).
+- **Battery-aware sleep prevention floor (`runtime.lowBatterySleepPct`) & doctor warning (`src/service/sleep-inhibitor.ts`, `src/config.ts`, `src/daemon.ts`, `src/doctor.ts`, `src/hub/orchestrator.ts`, `README.md`, `test/{sleep-inhibitor,config,daemon,doctor}.test.ts`)**: pause `runtime.preventSleep` when running on battery at or below `runtime.lowBatterySleepPct` (default `15%`, range `0–50`, `0` disables) so laptops do not drain overnight, and add a `sleep-battery` warning in `herald doctor` when `preventSleep` is `"always"` on battery power.
+
+### Fixed
+
+- **Exclude shell descriptive metadata from pattern & path scans (`src/acp/permissions.ts`, `test/permissions-smart-auto.test.ts`)**: strip non-executable descriptive keys (`toolSummary`, `summary`, `description`, `explanation`) on shell tools when a concrete command field (`command`/`CommandLine`/`cmd`/`script`) is present—while staying fail-closed when no concrete command field exists—eliminating false guardrail hits on prose labels.
+- **Tighten default `rm -rf` guardrail, `doctor --fix` migration & `skills/` chmod (`src/config.ts`, `src/acp/permissions.ts`, `src/doctor.ts`, `src/cli.ts`, `examples/**/*.config.json`, `README.md`, `test/{config,doctor,examples,permissions-smart-auto}.test.ts`)**: replace the overly broad legacy `rm -rf /` approval pattern with `DESTRUCTIVE_RM_RF_PATTERN` so benign `/tmp/...` and scratch cleanup is no longer hard-gated, add `migrateLegacyBroadRmRfGuardrails` in `herald doctor --fix`, and tighten overly permissive `skills/` directory/file modes (`0700`/`0600`, skipping symlinks) in `fixSkillsPermissions`.
+- **Three `herald retro` suggestion bugs (`src/retro.ts`, `test/retro.test.ts`)**: block unsafe shell wrappers/builtins/escalators (`export`, `env`, `bash`, `sh`, `sudo`, `eval`, etc.) from ever being suggested as `herald permissions allow-cmd` prefixes, point supervisor escalation suggestions to `herald permissions list` instead of `audit`, and reference `runtime.approvalTimeoutSec` instead of the nonexistent `guardrails.approvalTimeoutSec`.
+
 ## [0.23.0] — 2027-01-02
 
 Add worker inactivity stall watchdog paused during approvals and periodic Telegram typing heartbeat during active hub turns.

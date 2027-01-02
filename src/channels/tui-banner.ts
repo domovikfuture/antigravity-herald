@@ -516,6 +516,8 @@ export function renderHelpCard(
         ["/parallel [N]", "Set max parallel Kanban tasks (1–5, or interactive picker)"],
         ["/quota-floor [N]", "Pause dispatcher when Gemini quota < N% (0–95)"],
         ["/status", "Refresh live daemon & board summary"],
+        ["/retro [days]", "Show operational retrospective (1–90 days, default 7)"],
+        ["/doctor", "Run lightweight health checks (config, DB, guardrails, service)"],
         ["/update [now]", "Check for updates or install & restart daemon"],
         ["/ui", "Open the local Web UI in your browser"],
       ],

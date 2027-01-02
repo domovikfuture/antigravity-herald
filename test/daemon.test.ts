@@ -1161,6 +1161,53 @@ describe("reflector hook (Task 16)", () => {
     await pollUntil(() => reflector.prompts[0]!.opts!.signal!.aborted && reflector.closedSessions.length === 1 && reflector.closed === 1);
     expect(seq).toContain("dispatcher.stop");
   }, 15_000);
+
+  test("reflection auto-consolidates a full project facts file through the curator runner and saves the fact", async () => {
+    seq.length = 0;
+    ScriptedRunner.scripts = {
+      reflector: [JSON.stringify({ candidates: [], facts: ["Run bun test before merge."], reason: "fact" })],
+      curator: ["<<<MEMORY\n- Compacted existing project conventions.\nMEMORY>>>\n"],
+    };
+    ScriptedRunner.instances = [];
+    const home = makeHome({ wsPort: 47394, memory: { projectMaxChars: 95, autoConsolidate: true } });
+    const projMemPath = join(home, "projects", "demo", "memory.md");
+    mkdirSync(join(home, "projects", "demo"), { recursive: true });
+    writeFileSync(
+      projMemPath,
+      "<!-- demo -->\n- Verbose existing project convention number one filling the budget.\n- Another existing line.\n",
+      { encoding: "utf8", mode: 0o600 },
+    );
+    const log: string[] = [];
+    const promise = runDaemon({
+      homeDir: home,
+      deps: {
+        log: (message) => log.push(message),
+        AgyAcpRunner: ScriptedRunner as unknown as typeof AgyAcpRunner,
+        KanbanDispatcher: ReflectingDispatcher as unknown as typeof KanbanDispatcher,
+        HubOrchestrator: CapturingOrchestrator as unknown as typeof HubOrchestrator,
+        startWsServer: async () => ({ port: 47394, url: "http://127.0.0.1:47394", close: async () => { seq.push("ws.close"); } }),
+      },
+    });
+    try {
+      await pollUntil(() => log.some((line) => line.includes("daemon ready")));
+      const dispatcher = ReflectingDispatcher.last!;
+      const task = dispatcher.finish({ kind: "done", judgeText: "Verdict: PASS" });
+      const db = dispatcher.deps.db as Parameters<typeof createTask>[0];
+      await pollUntil(() => listTaskEvents(db, task.id).some((e) => e.kind === "fact_learned"));
+      const curator = ScriptedRunner.instances.find((r) => r.options.name === "curator");
+      expect(curator).toBeDefined();
+      expect(curator!.options.env?.HERALD_ROLE).toBe("curator");
+      expect(curator!.options.permissionPolicy).toBe("deny_all");
+      expect(curator!.closed).toBe(1);
+      const savedText = readFileSync(projMemPath, "utf8");
+      expect(savedText).toContain("- Compacted existing project conventions.");
+      expect(savedText).toContain("- Run bun test before merge.");
+      expect(log.some((line) => line.includes("auto-consolidated:"))).toBe(true);
+    } finally {
+      process.emit("SIGTERM", "SIGTERM");
+      await promise;
+    }
+  }, 15_000);
 });
 
 // ---------------------------------------------------------------------------
@@ -3801,6 +3848,201 @@ describe("single-pass auto-integrator wiring in runDaemon", () => {
     } finally {
       process.emit("SIGTERM", "SIGTERM");
       await runMismatch;
+    }
+  });
+
+  test("wires WarmSupervisorPool into HubOrchestrator with hub context, redaction, truncation, and session reset cleanup", async () => {
+    const repo = mkdtempSync(join(tmpdir(), "herald-daemon-hub-sup-"));
+    tempDirs.push(repo);
+    const home = makeHome({
+      profile: "hub-sup-test",
+      wsPort: 47419,
+      projects: [{ slug: "demo", paths: [repo] }],
+      skills: { enabled: false },
+      guardrails: {
+        mode: "auto",
+        supervisor: { model: "gemini-4-flash", timeoutSec: 17 },
+      },
+    });
+    const secretVal = "super-secret-hub-sup-token-42";
+    writeFileSync(join(home, ".env"), `CUSTOM_API_KEY=${secretVal}\n`, { mode: 0o600 });
+
+    const evalCalls: Array<Parameters<WarmSupervisorPool["evaluate"]>[0]> = [];
+    const clearedSessions: string[] = [];
+    class HubSpySupervisorPool extends WarmSupervisorPool {
+      override evaluate(
+        input: Parameters<WarmSupervisorPool["evaluate"]>[0],
+      ): ReturnType<WarmSupervisorPool["evaluate"]> {
+        evalCalls.push(input);
+        return Promise.resolve({ decision: "allow", reason: "Safe read-only command" });
+      }
+      override clearSession(sessionId: string): void {
+        clearedSessions.push(sessionId);
+        super.clearSession(sessionId);
+      }
+    }
+
+    capturedOrchestratorDeps = null;
+    const log: string[] = [];
+    const promise = runDaemon({
+      homeDir: home,
+      deps: {
+        log: (m) => log.push(m),
+        KanbanDispatcher: FakeDispatcher as unknown as typeof KanbanDispatcher,
+        HubOrchestrator: CapturingOrchestrator as unknown as typeof HubOrchestrator,
+        WarmSupervisorPool: HubSpySupervisorPool as unknown as typeof WarmSupervisorPool,
+        CuratorScheduler: TracingCuratorScheduler as unknown as typeof CuratorScheduler,
+        startWsServer: async () => ({ port: 47419, url: "http://127.0.0.1:47419", close: async () => {} }),
+      },
+    });
+
+    try {
+      await pollUntil(() => log.some((line) => line.includes("daemon ready")));
+      expect(capturedOrchestratorDeps).not.toBeNull();
+      const supervisorFn = capturedOrchestratorDeps!.supervisor as
+        | ((
+            req: {
+              sessionId: string;
+              title: string;
+              kind: "tool" | "question";
+              reason: string;
+              preview: string;
+            },
+            ctx: { turnText: string; sessionId: string },
+            signal: AbortSignal,
+          ) => Promise<{ decision: string; reason: string }>)
+        | undefined;
+      const onSessionReset = capturedOrchestratorDeps!.onSessionReset as ((sid: string) => void) | undefined;
+      expect(typeof supervisorFn).toBe("function");
+      expect(typeof onSessionReset).toBe("function");
+
+      const controller = new AbortController();
+      const hugeTurn = `Inspect service logs with ${secretVal}\n${"A".repeat(2500)}`;
+      const verdict = await supervisorFn!(
+        {
+          sessionId: "hub-sess-99",
+          title: "run_shell_command",
+          kind: "tool",
+          reason: "External network request (curl) requires supervisor review",
+          preview: "curl -s https://status.example.com",
+        },
+        { turnText: hugeTurn, sessionId: "hub-sess-99" },
+        controller.signal,
+      );
+      expect(verdict).toEqual({ decision: "allow", reason: "Safe read-only command" });
+      expect(evalCalls).toHaveLength(1);
+      const call = evalCalls[0]!;
+      expect(call.model).toBe("gemini-4-flash");
+      expect(call.timeoutMs).toBe(17_000);
+      expect(call.signal).toBe(controller.signal);
+      expect(call.request.taskId).toBe("hub");
+      expect(call.request.projectSlug).toBe("hub");
+      expect(call.request.sessionId).toBe("hub-sess-99");
+      expect(call.request.toolTitle).toBe("run_shell_command");
+      expect(call.request.toolKind).toBe("tool");
+      expect(call.request.reason).toBe("External network request (curl) requires supervisor review");
+      expect(call.request.preview).toBe("curl -s https://status.example.com");
+      expect(call.request.taskTitle).toContain("[REDACTED]");
+      expect(call.request.taskTitle).not.toContain(secretVal);
+      expect(call.request.taskTitle.length).toBeLessThanOrEqual(160);
+      expect(call.request.taskBody).toContain("[REDACTED]");
+      expect(call.request.taskBody).not.toContain(secretVal);
+      expect(call.request.taskBody.length).toBeLessThanOrEqual(2000);
+
+      onSessionReset!("hub-sess-99");
+      expect(clearedSessions).toEqual(["hub-sess-99"]);
+    } finally {
+      process.emit("SIGTERM", "SIGTERM");
+      await promise;
+    }
+  });
+
+  test("battery-aware SleepInhibitor posts a single warning notice when battery hits lowBatterySleepPct", async () => {
+    const repo = mkdtempSync(join(tmpdir(), "herald-daemon-batt-repo-"));
+    tempDirs.push(repo);
+    const home = makeHome({
+      profile: "battery-test",
+      wsPort: 47420,
+      projects: [{ slug: "demo", paths: [repo] }],
+      runtime: { preventSleep: "always", lowBatterySleepPct: 15 },
+      skills: { enabled: false },
+    });
+
+    const posted: string[] = [];
+    class NoticeOrchestrator extends CapturingOrchestrator {
+      postSystemMessage(text: string): void {
+        posted.push(text);
+      }
+    }
+
+    let battery: { onBattery: boolean; percent: number } = { onBattery: true, percent: 50 };
+    const log: string[] = [];
+    const run = runDaemon({
+      homeDir: home,
+      deps: {
+        log: (m) => log.push(m),
+        HubOrchestrator: NoticeOrchestrator as unknown as typeof HubOrchestrator,
+        CuratorScheduler: TracingCuratorScheduler as unknown as typeof CuratorScheduler,
+        startWsServer: async () => ({ port: 47420, url: "http://127.0.0.1:47420", close: async () => {} }),
+        readBatteryStatus: () => battery,
+        batteryPollIntervalMs: 15,
+      },
+    });
+    try {
+      await pollUntil(() => log.some((line) => line.includes("daemon ready")));
+      expect(posted).toEqual([]);
+
+      // Drop battery to floor -> single notice posted
+      battery = { onBattery: true, percent: 14 };
+      await pollUntil(() => posted.some((m) => m.includes("Battery at 14%")));
+      await Bun.sleep(45);
+      const batteryNotices = posted.filter((m) => m.includes("paused preventSleep"));
+      expect(batteryNotices).toEqual([
+        "🔋 Battery at 14% — paused preventSleep so the Mac can sleep safely",
+      ]);
+    } finally {
+      process.emit("SIGTERM", "SIGTERM");
+      await run;
+    }
+  });
+
+  test("runDaemon wires runRetro and lightweight runDoctor into HubOrchestrator with secret redaction", async () => {
+    const home = makeHome({ wsPort: 47421 });
+    const secretVal = "daemon_retro_doctor_secret_9988";
+    writeFileSync(join(home, ".env"), `API_KEY=${secretVal}\n`, { mode: 0o600 });
+    const captured: { deps?: ConstructorParameters<typeof HubOrchestrator>[0] } = {};
+    class CaptureRetroDoctorOrch extends FakeOrchestrator {
+      constructor(deps: ConstructorParameters<typeof HubOrchestrator>[0]) {
+        super(deps);
+        captured.deps = deps;
+      }
+    }
+    const log: string[] = [];
+    const run = runDaemon({
+      homeDir: home,
+      deps: {
+        log: (m) => log.push(m),
+        HubOrchestrator: CaptureRetroDoctorOrch as unknown as typeof HubOrchestrator,
+        CuratorScheduler: TracingCuratorScheduler as unknown as typeof CuratorScheduler,
+        startWsServer: async () => ({ port: 47421, url: "http://127.0.0.1:47421", close: async () => {} }),
+      },
+    });
+    try {
+      await pollUntil(() => log.some((line) => line.includes("daemon ready")));
+      expect(captured.deps?.runRetro).toBeDefined();
+      expect(captured.deps?.runDoctor).toBeDefined();
+
+      const retroText = await captured.deps!.runRetro!(7);
+      expect(retroText).toContain("Herald retro (last 7d)");
+      expect(retroText).not.toContain(secretVal);
+
+      const doctorText = await captured.deps!.runDoctor!();
+      expect(doctorText).toContain("Herald doctor");
+      expect(doctorText).toContain("Skipped");
+      expect(doctorText).not.toContain(secretVal);
+    } finally {
+      process.emit("SIGTERM", "SIGTERM");
+      await run;
     }
   });
 });

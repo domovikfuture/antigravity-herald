@@ -6,6 +6,9 @@ import { join } from "node:path";
 import {
   appConfigSchema,
   ConfigError,
+  DEFAULT_REQUIRE_APPROVAL_PATTERNS,
+  DESTRUCTIVE_RM_RF_PATTERN,
+  LEGACY_BROAD_RM_RF_PATTERN,
   defaultHomeDir,
   ensureSecureFile,
   ensureUserDirs,
@@ -138,6 +141,22 @@ describe("loadConfig", () => {
     }
   });
 
+  test("runtime.lowBatterySleepPct defaults to 15, accepts 0..50 integers, and rejects out-of-range or non-integer values", () => {
+    expect(appConfigSchema.parse({}).runtime.lowBatterySleepPct).toBe(15);
+    expect(appConfigSchema.parse({ runtime: { lowBatterySleepPct: 0 } }).runtime.lowBatterySleepPct).toBe(0);
+    expect(appConfigSchema.parse({ runtime: { lowBatterySleepPct: 25 } }).runtime.lowBatterySleepPct).toBe(25);
+    expect(appConfigSchema.parse({ runtime: { lowBatterySleepPct: 50 } }).runtime.lowBatterySleepPct).toBe(50);
+
+    for (const bad of [-1, 51, 15.5, "15", null]) {
+      const res = appConfigSchema.safeParse({ runtime: { lowBatterySleepPct: bad } });
+      expect(res.success).toBe(false);
+      if (!res.success) {
+        const issuePaths = res.error.issues.map((issue) => issue.path.map(String).join(".")).join(";");
+        expect(issuePaths).toContain("runtime.lowBatterySleepPct");
+      }
+    }
+  });
+
   test("applies spec defaults for models, execution, guardrails, projects, cronJobs", () => {
     const dir = makeTempHome();
     writeFileSync(join(dir, "config.json"), JSON.stringify({ profile: "work" }));
@@ -154,6 +173,7 @@ describe("loadConfig", () => {
       maxTasksPerDay: 0,
       quotaFloorPct: 0,
       preventSleep: "off",
+      lowBatterySleepPct: 15,
       acpIdleTimeoutSec: 900,
       taskTimeoutSec: 3600,
       workerInactivityTimeoutSec: 600,
@@ -166,6 +186,9 @@ describe("loadConfig", () => {
     expect(config.guardrails.autoAllowReadInsideWorkspace).toBe(true);
     expect(config.guardrails.autoAllowSafeTools).toEqual(["read_file", "grep_search", "find_by_name"]);
     expect(config.guardrails.requireApprovalPatterns).toContain("git\\s+push.*\\b(main|master)\\b");
+    expect(config.guardrails.requireApprovalPatterns).toContain(DESTRUCTIVE_RM_RF_PATTERN);
+    expect(config.guardrails.requireApprovalPatterns).not.toContain(LEGACY_BROAD_RM_RF_PATTERN);
+    expect(DEFAULT_REQUIRE_APPROVAL_PATTERNS).toContain(DESTRUCTIVE_RM_RF_PATTERN);
     expect(config.guardrails.denyPatterns).toContain("--no-verify");
     expect(config.projects).toEqual([]);
     expect(config.cronJobs).toEqual([]);
@@ -500,6 +523,7 @@ describe("memory config", () => {
       memoryMaxChars: 2500,
       projectMaxChars: 1500,
       consolidateTimeoutSec: 120,
+      autoConsolidate: true,
     });
   });
 
@@ -510,6 +534,7 @@ describe("memory config", () => {
       memoryMaxChars: 2500,
       projectMaxChars: 1500,
       consolidateTimeoutSec: 120,
+      autoConsolidate: true,
     });
     expect(
       appConfigSchema.parse({ memory: { soulMaxChars: 1, userMaxChars: 2, memoryMaxChars: 3, projectMaxChars: 700 } })
@@ -520,7 +545,24 @@ describe("memory config", () => {
       memoryMaxChars: 3,
       projectMaxChars: 700,
       consolidateTimeoutSec: 120,
+      autoConsolidate: true,
     });
+  });
+
+  test("memory.autoConsolidate defaults to true, accepts booleans, and rejects non-booleans", () => {
+    expect(appConfigSchema.parse({}).memory.autoConsolidate).toBe(true);
+    expect(appConfigSchema.parse({ memory: { autoConsolidate: false } }).memory.autoConsolidate).toBe(false);
+    expect(appConfigSchema.parse({ memory: { autoConsolidate: true } }).memory.autoConsolidate).toBe(true);
+    for (const value of ["true", "false", 1, 0, null]) {
+      const result = appConfigSchema.safeParse({ memory: { autoConsolidate: value } });
+      expect(result.success).toBe(false);
+      if (!result.success) {
+        expect(result.error.issues.map((issue) => issue.path.map(String).join("."))).toContain("memory.autoConsolidate");
+      }
+    }
+    const dir = makeTempHome();
+    writeFileSync(join(dir, "config.json"), JSON.stringify({ memory: { projectMaxChars: 1200 } }));
+    expect(loadConfig(dir).config.memory.autoConsolidate).toBe(true);
   });
 
   // Task 30: the consolidation session bound (memory-facts spec §4).

@@ -411,6 +411,8 @@ interface HarnessOptions {
   nowMs?: () => number;
   approvalTimeoutMs?: number;
   runUsage?: () => Promise<string>;
+  runRetro?: (days: number) => Promise<string> | string;
+  runDoctor?: (opts?: { force?: boolean }) => Promise<string> | string;
   withBotInfo?: boolean;
   /** Injectable 429 backoff sleep (records delays instead of waiting). */
   sleep?: (ms: number) => Promise<void>;
@@ -447,6 +449,8 @@ function makeHarness(scripts: TurnScript[] = [], options: HarnessOptions = {}): 
     cwd: HUB_CWD,
     timeouts: { acpIdleTimeoutMs: 60_000, approvalTimeoutMs: options.approvalTimeoutMs ?? 2_000 },
     ...(options.runUsage !== undefined ? { runUsage: options.runUsage } : {}),
+    ...(options.runRetro !== undefined ? { runRetro: options.runRetro } : {}),
+    ...(options.runDoctor !== undefined ? { runDoctor: options.runDoctor } : {}),
   };
   const orch = new HubOrchestrator(orchDeps);
   orch.subscribe((event) => events.push(event));
@@ -3652,5 +3656,57 @@ describe("telegram channel", () => {
       await h.channel.stop();
       await h.orch.stop();
     }
+  });
+
+  test("/retro [days] and /doctor reply directly in Telegram (even in quiet verbosity), redact secrets, reject strangers, and start zero model turns", async () => {
+    const retroDays: number[] = [];
+    let doctorCalls = 0;
+    const h = makeHarness([], {
+      chatId: CHAT_ID,
+      verbosity: "quiet",
+      runRetro: (days) => {
+        retroDays.push(days);
+        return `📊 Herald retro (last ${days}d)\nTasks: total=2 (done=2) · secret=${SECRET}`;
+      },
+      runDoctor: async () => {
+        doctorCalls += 1;
+        return `✅ Herald doctor — all checks healthy (secret=${SECRET})`;
+      },
+    });
+
+    // Stranger is silently ignored -> zero calls
+    const strangerId = 88888;
+    await h.channel.handleIncomingUpdate(textUpdate(strangerId, "/retro"));
+    await h.channel.handleIncomingUpdate(textUpdate(strangerId, "/doctor"));
+    await sleep(40);
+    expect(retroDays).toEqual([]);
+    expect(doctorCalls).toBe(0);
+    expect(h.mock.calls).toHaveLength(0);
+
+    // Owner /retro (default 7d)
+    await h.channel.handleIncomingUpdate(textUpdate(OWNER_ID, "/retro"));
+    await pollUntil(() => h.mock.sendMessagePayloads().some((t) => t.includes("Herald retro (last 7d)")));
+
+    // Owner /retro@herald_test_bot 14
+    await h.channel.handleIncomingUpdate(textUpdate(OWNER_ID, "/retro@herald_test_bot 14"));
+    await pollUntil(() => h.mock.sendMessagePayloads().some((t) => t.includes("Herald retro (last 14d)")));
+
+    // Owner /retro 0 -> validation error
+    await h.channel.handleIncomingUpdate(textUpdate(OWNER_ID, "/retro 0"));
+    await pollUntil(() => h.mock.sendMessagePayloads().some((t) => t.includes("Usage: /retro [days]")));
+
+    // Owner /doctor@herald_test_bot
+    await h.channel.handleIncomingUpdate(textUpdate(OWNER_ID, "/doctor@herald_test_bot"));
+    await pollUntil(() => h.mock.sendMessagePayloads().some((t) => t.includes("Herald doctor — all checks healthy")));
+
+    expect(retroDays).toEqual([7, 14]);
+    expect(doctorCalls).toBe(1);
+    expect(h.runner.prompts).toHaveLength(0);
+
+    // Zero secret leakage across all Telegram payloads
+    const allText = h.mock.sendMessagePayloads().join("\n");
+    expect(allText).toContain("[REDACTED]");
+    expect(allText).not.toContain(SECRET);
+    expect(allText).not.toContain(TOKEN);
   });
 });

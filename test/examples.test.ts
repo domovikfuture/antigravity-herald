@@ -14,7 +14,12 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { appConfigSchema, loadConfig } from "../src/config";
+import {
+  appConfigSchema,
+  LEGACY_BROAD_RM_RF_PATTERN,
+  LEGACY_FORCE_PUSH_DENY_PATTERN,
+  loadConfig,
+} from "../src/config";
 import { loadSkillCatalog } from "../src/skills/store";
 
 const repoRoot = join(import.meta.dir, "..");
@@ -68,6 +73,8 @@ describe("examples/*.config.json", () => {
       expect(loaded.config.projects.length).toBeGreaterThanOrEqual(1);
       expect(loaded.config.projects.length).toBe(parsed.projects.length);
       expect(loaded.config.execution.mode).toBe(parsed.execution.mode);
+      expect(loaded.config.guardrails.requireApprovalPatterns).not.toContain(LEGACY_BROAD_RM_RF_PATTERN);
+      expect(loaded.config.guardrails.denyPatterns).not.toContain(LEGACY_FORCE_PUSH_DENY_PATTERN);
       for (const project of loaded.config.projects) {
         expect(project.paths.length).toBeGreaterThan(0);
         if (project.workflowFile !== null && project.workflowFile !== undefined) {
@@ -129,6 +136,8 @@ describe("examples/acp-backends", () => {
       writeFileSync(join(home, "config.json"), JSON.stringify(raw));
       const loaded = loadConfig(home);
       expect(loaded.config.acp?.command).toEqual(parsed.acp?.command);
+      expect(loaded.config.guardrails.requireApprovalPatterns).not.toContain(LEGACY_BROAD_RM_RF_PATTERN);
+      expect(loaded.config.guardrails.denyPatterns).not.toContain(LEGACY_FORCE_PUSH_DENY_PATTERN);
 
       const strings = collectStrings(raw);
       const absolutePaths = strings.filter((value) => /^\/(Users|home)\//.test(value));

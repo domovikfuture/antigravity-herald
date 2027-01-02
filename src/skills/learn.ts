@@ -13,7 +13,7 @@
 // task events, one system chat message, the notice and the skills themselves.
 // `reflectOnTask` never rejects.
 
-import { existsSync, readFileSync, unlinkSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import type { Database } from "bun:sqlite";
 import { z } from "zod";
 import type { AppConfig } from "../config";
@@ -31,18 +31,20 @@ import {
 } from "./apply";
 import { renderSkillsIndex } from "./render";
 import { loadSkillCatalog, type SkillCatalog } from "./store";
-import { appendLedger, hashSkillMd, newLedgerId, removeFileBackup, writeFileBackup } from "./ledger";
 import {
   PROJECT_MEMORY_TEMPLATE,
-  appendMemoryFact,
-  createProjectMemoryFile,
   isDuplicateMemoryFact,
   loadProjectMemory,
-  projectMemoryFileLabel,
   projectMemoryPath,
-  writeMemoryFileAtomic,
 } from "../memory";
-import { errorMessage } from "../util";
+import {
+  saveMemoryFactWithAutoConsolidate,
+  type AutoConsolidateSummary,
+  type MemoryAutoConsolidator,
+} from "../memory/consolidate";
+import { errorMessage, raceAbort } from "../util";
+
+export { raceAbort };
 
 // ---------------------------------------------------------------------------
 // Types
@@ -91,6 +93,13 @@ export interface ReflectionDeps {
   signal?: AbortSignal;
   /** Test override for skills.reflectorTimeoutSec * 1000. */
   timeoutMs?: number;
+  /**
+   * Shared auto-consolidator used when `config.memory.autoConsolidate === true`
+   * and saving a learned fact hits the file's char budget (or leaves usage at >= 90%).
+   */
+  autoConsolidator?: MemoryAutoConsolidator;
+  /** Optional logger for concise auto-consolidation notices. */
+  log?: (message: string) => void;
 }
 
 export type ReflectionResult =
@@ -103,7 +112,7 @@ export type FactSkipReason = "unreadable" | "duplicate" | "full" | "invalid" | "
 
 /** What became of the one project fact the reflector returned for a task with a project. */
 export type FactOutcome =
-  | { kind: "learned"; slug: string; fact: string; entry: string; note?: string }
+  | { kind: "learned"; slug: string; fact: string; entry: string; autoConsolidated?: AutoConsolidateSummary; note?: string }
   | { kind: "proposed"; slug: string; fact: string; note?: string }
   | { kind: "skipped"; slug: string; reason: FactSkipReason; fact?: string; detail?: string };
 
@@ -505,29 +514,6 @@ export function describeReflection(outcome: ReflectionOutcome): string {
   return outcome.fact === undefined ? line : `${line}\n${factLogLine(outcome.fact)}`;
 }
 
-/**
- * Rejects `promise` as soon as `signal` aborts, so a runner that ignores the
- * signal cannot hang the session. An abort rejects with `new Error(message)`.
- * Shared by the reflector and the curator (one implementation, no copy).
- */
-export function raceAbort<T>(promise: Promise<T>, signal: AbortSignal, message = "reflection aborted"): Promise<T> {
-  if (signal.aborted) return Promise.reject(new Error(message));
-  return new Promise<T>((resolve, reject) => {
-    const onAbort = (): void => reject(new Error(message));
-    signal.addEventListener("abort", onAbort, { once: true });
-    promise.then(
-      (value) => {
-        signal.removeEventListener("abort", onAbort);
-        resolve(value);
-      },
-      (err: unknown) => {
-        signal.removeEventListener("abort", onAbort);
-        reject(err);
-      },
-    );
-  });
-}
-
 function noticeApplied(taskId: string, applied: readonly AppliedLesson[], rejected: readonly RejectedLesson[]): string {
   const parts = applied.map((lesson) =>
     lesson.op === "create"
@@ -550,7 +536,11 @@ function noticeProposed(proposalId: string, lessons: readonly Lesson[]): string 
  */
 function factNoticeLine(fact: FactOutcome): string | undefined {
   if (fact.kind === "learned") {
-    return `Project fact learned (${fact.slug}): «${fact.fact}» — undo: herald skill rollback memory/project/${fact.slug} --entry ${fact.entry}`;
+    const consolidatedNote =
+      fact.autoConsolidated === undefined
+        ? ""
+        : ` (auto-consolidated: ${fact.autoConsolidated.before} → ${fact.autoConsolidated.after}/${fact.autoConsolidated.limit} chars)`;
+    return `Project fact learned (${fact.slug}): «${fact.fact}»${consolidatedNote} — undo: herald skill rollback memory/project/${fact.slug} --entry ${fact.entry}`;
   }
   if (fact.kind === "proposed") {
     return `Project fact proposed (${fact.slug}): «${fact.fact}» — herald memory add "${fact.fact}" --project ${fact.slug}`;
@@ -581,7 +571,13 @@ function factLogLine(fact: FactOutcome): string {
 
 /** Task-event payload for a fact outcome: fact_learned / fact_proposed / fact_skipped (memory-facts-2 spec §4.1). */
 function factEventPayload(fact: FactOutcome): Record<string, unknown> {
-  if (fact.kind === "learned") return { entry: fact.entry, fact: fact.fact };
+  if (fact.kind === "learned") {
+    return {
+      entry: fact.entry,
+      fact: fact.fact,
+      ...(fact.autoConsolidated === undefined ? {} : { autoConsolidated: fact.autoConsolidated }),
+    };
+  }
   if (fact.kind === "proposed") return { fact: fact.fact };
   return {
     reason: fact.reason,
@@ -626,10 +622,22 @@ function redactPayload(payload: Record<string, unknown>, red: (text: string) => 
  * entry; every failure puts the previous state back before returning a
  * `skipped` outcome. `propose` never writes. NEVER throws.
  */
-function applyProjectFact(
-  ctx: { homeDir: string; config: AppConfig; slug: string; mode: "propose" | "auto"; taskId: string; red: (text: string) => string; now: () => number },
+async function applyProjectFact(
+  ctx: {
+    homeDir: string;
+    config: AppConfig;
+    slug: string;
+    mode: "propose" | "auto";
+    taskId: string;
+    secrets: readonly string[];
+    red: (text: string) => string;
+    now: () => number;
+    autoConsolidator?: MemoryAutoConsolidator;
+    signal?: AbortSignal;
+    log?: (message: string) => void;
+  },
   answer: string,
-): FactOutcome | undefined {
+): Promise<FactOutcome | undefined> {
   let fact: string | undefined;
   try {
     const report = parseFactAnswer(answer);
@@ -647,104 +655,50 @@ function applyProjectFact(
     const slug = ctx.slug;
     const status = loadProjectMemory(ctx.homeDir, slug, ctx.config);
     if (status.unreadable) return { kind: "skipped", slug, reason: "unreadable", fact };
-    // Raw text exactly like `memory add --project <slug>`: the commented
-    // template when the file does not exist yet; an unreadable file is never
-    // replaced (its content would be lost).
-    const path = projectMemoryPath(ctx.homeDir, slug);
-    let existed: boolean;
-    let raw: string;
-    try {
-      existed = existsSync(path);
-      raw = existed ? readFileSync(path, "utf8") : PROJECT_MEMORY_TEMPLATE;
-    } catch {
-      return { kind: "skipped", slug, reason: "unreadable", fact };
-    }
-    // Dedupe (both modes): containment either way after lower-casing,
-    // whitespace collapsing, entry-bullet stripping (an entry line "- x" and
-    // the fact "x" are the same truth) and trailing-dot stripping; entries
-    // that normalise to "" (comment-only, blank, bare dash) never match.
-    if (isDuplicateMemoryFact(fact, raw)) {
-      return { kind: "skipped", slug, reason: "duplicate", fact };
-    }
     if (ctx.mode === "propose") {
+      // Raw text for duplicate check: the commented template when missing.
+      const filePath = projectMemoryPath(ctx.homeDir, slug);
+      let raw: string;
+      try {
+        raw = existsSync(filePath) ? readFileSync(filePath, "utf8") : PROJECT_MEMORY_TEMPLATE;
+      } catch {
+        return { kind: "skipped", slug, reason: "unreadable", fact };
+      }
+      if (isDuplicateMemoryFact(fact, raw)) {
+        return { kind: "skipped", slug, reason: "duplicate", fact };
+      }
       return note === undefined ? { kind: "proposed", slug, fact } : { kind: "proposed", slug, fact, note };
     }
-    const skillId = `memory/project/${slug}`;
-    const label = projectMemoryFileLabel(slug);
-    const appended = appendMemoryFact(raw, fact, "memory", ctx.config.memory.projectMaxChars, label);
-    if (appended.error !== undefined || appended.raw === undefined) {
-      const message = appended.error ?? "the fact was not saved";
-      if (message.startsWith("already saved")) return { kind: "skipped", slug, reason: "duplicate", fact };
-      if (message.includes("exceed its limit")) return { kind: "skipped", slug, reason: "full", fact };
-      return { kind: "skipped", slug, reason: "error", fact, detail: message };
-    }
-    const ledgerId = newLedgerId(ctx.now() * 1000);
-    let backup: string;
-    try {
-      backup = writeFileBackup(ctx.homeDir, skillId, ledgerId, { version: 1, kind: "learn", skillId, target: path, label, content: raw });
-    } catch (err) {
-      return { kind: "skipped", slug, reason: "error", fact, detail: `backup failed: ${errorMessage(err)}; nothing was written` };
-    }
-    try {
-      if (!existed) createProjectMemoryFile(ctx.homeDir, slug);
-      writeMemoryFileAtomic(path, appended.raw);
-    } catch (err) {
-      if (!existed) {
-        try {
-          unlinkSync(path);
-        } catch {
-          // Best effort: the just-created template file stays behind.
-        }
-      }
-      try {
-        removeFileBackup(ctx.homeDir, backup);
-      } catch {
-        // Best effort: the orphan stays in `.backups`.
-      }
-      return { kind: "skipped", slug, reason: "error", fact, detail: `write failed: ${errorMessage(err)}; nothing was written` };
-    }
-    try {
-      appendLedger(ctx.homeDir, {
-        id: ledgerId,
-        ts: ctx.now(),
-        actor: "agent",
-        action: "learn",
-        skillId,
-        backup,
-        beforeHash: hashSkillMd(raw),
-        afterHash: hashSkillMd(appended.raw),
-        taskId: ctx.taskId,
-        summary: fact,
-      });
-    } catch (err) {
-      // The ledger append failed, so the write has no trail: put the previous
-      // state back; only drop the backup when that restore succeeded.
-      let restored = false;
-      try {
-        if (existed) writeMemoryFileAtomic(path, raw);
-        else unlinkSync(path);
-        restored = true;
-      } catch {
-        // Best effort; the backup keeps the previous text.
-      }
-      if (restored) {
-        try {
-          removeFileBackup(ctx.homeDir, backup);
-        } catch {
-          // Best effort: the orphan stays in `.backups`.
-        }
-      }
+
+    const saved = await saveMemoryFactWithAutoConsolidate({
+      homeDir: ctx.homeDir,
+      config: ctx.config,
+      target: { project: slug },
+      fact,
+      taskId: ctx.taskId,
+      secrets: ctx.secrets,
+      now: ctx.now,
+      autoConsolidator: ctx.autoConsolidator,
+      signal: ctx.signal,
+      log: ctx.log,
+    });
+    if (saved.kind === "saved") {
       return {
-        kind: "skipped",
+        kind: "learned",
         slug,
-        reason: "error",
         fact,
-        detail: restored
-          ? `ledger append failed: ${errorMessage(err)}; nothing was written`
-          : `ledger append failed: ${errorMessage(err)}; the fact IS in ${label}, its previous text is in ${backup} — run herald skill rollback ${skillId} --entry ${ledgerId} is NOT possible (no ledger entry); restore by hand from ${backup}`,
+        entry: saved.entry,
+        ...(saved.autoConsolidated === undefined ? {} : { autoConsolidated: saved.autoConsolidated }),
+        ...(note === undefined ? {} : { note }),
       };
     }
-    return note === undefined ? { kind: "learned", slug, fact, entry: ledgerId } : { kind: "learned", slug, fact, entry: ledgerId, note };
+    return {
+      kind: "skipped",
+      slug,
+      reason: saved.reason,
+      fact,
+      ...(saved.detail === undefined ? {} : { detail: saved.detail }),
+    };
   } catch (err) {
     return {
       kind: "skipped",
@@ -838,21 +792,29 @@ export async function reflectOnTask(deps: ReflectionDeps, input: ReflectionInput
   let factSource: string | null = null;
 
   /** Ends the reflection once turn 1 is parsed: runs the fact stage, joins its chat line onto the lesson notice, records its event. */
-  const settle = (result: ReflectionResult, notice?: string): ReflectionOutcome => {
+  const settle = async (result: ReflectionResult, notice?: string): Promise<ReflectionOutcome> => {
     let fact: FactOutcome | undefined;
     if (factSource !== null && !aborted() && projectSlug !== null) {
-      fact = applyProjectFact(
+      clearTimeout(timer);
+      fact = await applyProjectFact(
         {
           homeDir: deps.homeDir,
           config,
           slug: projectSlug,
           mode: skills.autoLearn === "propose" ? "propose" : "auto",
           taskId: input.taskId,
+          secrets,
           red,
           now,
+          autoConsolidator: deps.autoConsolidator,
+          signal: external,
+          log: deps.log,
         },
         factSource,
       );
+      if (external?.aborted && fact?.kind === "skipped" && fact.reason === "error" && fact.detail === "aborted") {
+        fact = undefined;
+      }
       // An error detail carries fs messages (paths): redact it like `failed`
       // does, so the event, the log line and the outcome never keep a secret.
       if (fact?.kind === "skipped" && fact.detail !== undefined) fact = { ...fact, detail: red(fact.detail).slice(0, MAX_DETAIL_CHARS) };
@@ -927,7 +889,7 @@ export async function reflectOnTask(deps: ReflectionDeps, input: ReflectionInput
       throw err;
     }
     factSource = firstText;
-    if (candidates.length === 0) return settle(skipped("nothing_to_learn"));
+    if (candidates.length === 0) return await settle(skipped("nothing_to_learn"));
 
     // Turn 2: write (the hub injects the current text of every existing candidate skill).
     const texts = candidates.map((candidate) =>
@@ -939,18 +901,18 @@ export async function reflectOnTask(deps: ReflectionDeps, input: ReflectionInput
       if (turn.cancelled) throw new Error("reflector turn cancelled");
       secondText = turn.text;
     } catch (err) {
-      return settle(failure(err));
+      return await settle(failure(err));
     }
-    if (aborted()) return settle(failure(null));
-    if (isQuotaTurnText(secondText)) return settle(skipped("model_unavailable", "quota"));
+    if (aborted()) return await settle(failure(null));
+    if (isQuotaTurnText(secondText)) return await settle(skipped("model_unavailable", "quota"));
     let lessons: Lesson[];
     try {
       lessons = parseLessons(secondText, max);
     } catch (err) {
-      if (err instanceof ReflectionParseError) return settle(skipped("parse_failed", err.message.slice(0, MAX_DETAIL_CHARS)));
+      if (err instanceof ReflectionParseError) return await settle(skipped("parse_failed", err.message.slice(0, MAX_DETAIL_CHARS)));
       throw err;
     }
-    if (lessons.length === 0) return settle(skipped("nothing_to_learn"));
+    if (lessons.length === 0) return await settle(skipped("nothing_to_learn"));
 
     // Project lessons belong to the task's project (the model cannot pick another);
     // without one they are dropped (reason no_project); projectSlug was computed early.
@@ -981,7 +943,7 @@ export async function reflectOnTask(deps: ReflectionDeps, input: ReflectionInput
             }),
       });
     }
-    if (usable.length === 0) return settle(skipped(droppedNoProject > 0 ? "no_project" : "nothing_to_learn"));
+    if (usable.length === 0) return await settle(skipped(droppedNoProject > 0 ? "no_project" : "nothing_to_learn"));
 
     if (skills.autoLearn === "propose") {
       const proposal = saveProposal(deps.homeDir, { lessons: usable, taskId: input.taskId, actor: "agent" });
@@ -989,12 +951,12 @@ export async function reflectOnTask(deps: ReflectionDeps, input: ReflectionInput
         proposalId: proposal.id,
         lessons: usable.map((lesson) => ({ op: lesson.op, scope: lesson.scope ?? "profile", name: lesson.name })),
       });
-      return settle({ kind: "proposed", proposalId: proposal.id, lessons: usable }, noticeProposed(proposal.id, usable));
+      return await settle({ kind: "proposed", proposalId: proposal.id, lessons: usable }, noticeProposed(proposal.id, usable));
     }
 
     const report = applyLessons(deps.homeDir, config, usable, { actor: "agent", taskId: input.taskId, secrets });
     if (report.applied.length === 0) {
-      return settle(
+      return await settle(
         failed(
           `all ${report.rejected.length} lesson(s) rejected: ${report.rejected.map((lesson) => `${lesson.name}: ${lesson.reason}`).join("; ")}`,
         ),
@@ -1004,7 +966,7 @@ export async function reflectOnTask(deps: ReflectionDeps, input: ReflectionInput
       lessons: report.applied.map((lesson) => ({ op: lesson.op, skillId: lesson.skillId, summary: lesson.summary })),
       rejected: report.rejected.map((lesson) => ({ name: lesson.name, reason: lesson.reason })),
     });
-    return settle({ kind: "applied", applied: report.applied, rejected: report.rejected }, noticeApplied(input.taskId, report.applied, report.rejected));
+    return await settle({ kind: "applied", applied: report.applied, rejected: report.rejected }, noticeApplied(input.taskId, report.applied, report.rejected));
   } catch (err) {
     if (external?.aborted) return { kind: "failed", reason: "aborted" };
     return failed(errorMessage(err));

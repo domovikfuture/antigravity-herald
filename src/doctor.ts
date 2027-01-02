@@ -9,7 +9,7 @@
 // - `ok` is false only for `fail` checks; `warn` (installed-but-stopped,
 //   missing project paths, unreachable Telegram) still exits 0 with hints.
 
-import { chmodSync, existsSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import * as net from "node:net";
 import * as path from "node:path";
 import { Database } from "bun:sqlite";
@@ -18,8 +18,10 @@ import {
   ConfigError,
   DEFAULT_ACP_COMMAND,
   DEFAULT_REQUIRE_APPROVAL_PATTERNS,
+  DESTRUCTIVE_RM_RF_PATTERN,
   FORCE_PUSH_ANY_PATTERN,
   FORCE_PUSH_DEFAULT_BRANCH_DENY_PATTERNS,
+  LEGACY_BROAD_RM_RF_PATTERN,
   LEGACY_FORCE_PUSH_DENY_PATTERN,
   loadConfig,
   loadSecrets,
@@ -42,6 +44,7 @@ import {
 } from "./service/launchd";
 import { isMacosLauncherPath, macosLauncherAppPath } from "./service/macos-launcher";
 import { createRedactingSystemctlRunner, readSystemdServiceState, type SystemdServiceState } from "./service/systemd";
+import { readBatteryStatus, type BatteryStatus } from "./service/sleep-inhibitor";
 import { redactSecrets, secretValuesOf } from "./redact";
 import { errorMessage } from "./util";
 import { HOOK_DIR_NAME, HOOK_EVENT_NAMES, inspectHookFiles, type HookFileProblem } from "./hooks";
@@ -171,6 +174,16 @@ export interface DoctorOptions {
   probeLocalProxyPorts?: (targets: LocalProxyProbeTarget[]) => Promise<LocalProxyListener[]>;
   /** Injectable non-destructive GitHub SSH + `gh auth status` probe for `herald doctor --network`. */
   probeGitHub?: (opts: { env: Record<string, string | undefined>; secretValues: string[] }) => Promise<GitHubProbeResult>;
+  /**
+   * Lightweight non-blocking mode for in-chat `/doctor`: skips spawning a live
+   * `agy acp --stdio` handshake and skips external Telegram HTTP `getMe` probes
+   * (checks token presence & bound chat locally instead).
+   */
+  lightweight?: boolean;
+  /** Optional cached ACP available model IDs used in lightweight mode to validate configured models. */
+  cachedAvailableModels?: readonly string[];
+  /** Injectable battery status probe (default: `readBatteryStatus({ platform })`). */
+  readBatteryStatus?: () => BatteryStatus | null;
 }
 
 // ---------------------------------------------------------------------------
@@ -1349,6 +1362,36 @@ async function checkTelegram(
       token: null,
     };
   }
+  if (opts.lightweight === true && opts.telegramGetMe === undefined) {
+    let bound = false;
+    const dbPath = path.join(opts.homeDir, "hub.db");
+    if (existsSync(dbPath)) {
+      try {
+        const probeDb = new Database(dbPath, { readonly: true });
+        try {
+          const row = probeDb
+            .query<{ value: string }, [string]>("SELECT value FROM hub_state WHERE key = ?")
+            .get("telegram_chat_id");
+          bound = Boolean(row?.value && row.value.trim().length > 0);
+        } finally {
+          probeDb.close();
+        }
+      } catch {
+        // Best-effort check only; do not fail Telegram doctor check on DB read issues.
+      }
+    }
+    return {
+      check: {
+        id: "telegram",
+        label: "Telegram bot",
+        status: "ok",
+        summary: bound
+          ? "token configured and chat bound (live getMe skipped in lightweight check)"
+          : "token configured; awaiting /start in Telegram to bind chat (live getMe skipped in lightweight check)",
+      },
+      token,
+    };
+  }
   const getMe = opts.telegramGetMe ?? defaultTelegramGetMe(opts.fetch);
   let result: TelegramGetMeResult;
   try {
@@ -1592,18 +1635,171 @@ export function migrateLegacyForcePushGuardrails(configPath: string): boolean {
   return true;
 }
 
+function replaceLegacyBroadRmRf(patterns: unknown): { changed: boolean; next: string[] } {
+  if (!Array.isArray(patterns) || !patterns.includes(LEGACY_BROAD_RM_RF_PATTERN)) {
+    return { changed: false, next: [] };
+  }
+  const next: string[] = [];
+  for (const entry of patterns) {
+    if (typeof entry !== "string") continue;
+    const value = entry === LEGACY_BROAD_RM_RF_PATTERN ? DESTRUCTIVE_RM_RF_PATTERN : entry;
+    if (!next.includes(value)) next.push(value);
+  }
+  return { changed: true, next };
+}
+
+/**
+ * Migrates the legacy broad `rm\\s+-rf\\s+/` entry in
+ * `guardrails.requireApprovalPatterns` (and any per-project
+ * `projects[].guardrails.requireApprovalPatterns`) to the tightened
+ * `DESTRUCTIVE_RM_RF_PATTERN` so benign `/tmp/...` and `scratch/` cleanup is
+ * no longer hard-blocked without calling the supervisor.
+ * Returns true when `config.json` was modified.
+ */
+export function migrateLegacyBroadRmRfGuardrails(configPath: string): boolean {
+  if (!existsSync(configPath)) return false;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileSync(configPath, "utf8"));
+  } catch {
+    return false;
+  }
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return false;
+  const root = parsed as Record<string, unknown>;
+  let changed = false;
+
+  const guardrails = root.guardrails;
+  if (guardrails !== null && typeof guardrails === "object" && !Array.isArray(guardrails)) {
+    const g = guardrails as Record<string, unknown>;
+    const res = replaceLegacyBroadRmRf(g.requireApprovalPatterns);
+    if (res.changed) {
+      g.requireApprovalPatterns = res.next;
+      changed = true;
+    }
+  }
+
+  if (Array.isArray(root.projects)) {
+    for (const proj of root.projects) {
+      if (proj === null || typeof proj !== "object" || Array.isArray(proj)) continue;
+      const pg = (proj as Record<string, unknown>).guardrails;
+      if (pg === null || typeof pg !== "object" || Array.isArray(pg)) continue;
+      const pgRecord = pg as Record<string, unknown>;
+      const res = replaceLegacyBroadRmRf(pgRecord.requireApprovalPatterns);
+      if (res.changed) {
+        pgRecord.requireApprovalPatterns = res.next;
+        changed = true;
+      }
+    }
+  }
+
+  if (!changed) return false;
+
+  const tmpPath = `${configPath}.tmp.${process.pid}.${Date.now()}`;
+  try {
+    writeFileSync(tmpPath, `${JSON.stringify(root, null, 2)}\n`, { mode: 0o600 });
+    chmodSync(tmpPath, 0o600);
+    renameSync(tmpPath, configPath);
+  } catch (err) {
+    rmSync(tmpPath, { force: true });
+    throw err;
+  }
+  return true;
+}
+
+/**
+ * Tightens permissive group/other permission bits on `<homeDir>/skills/` and
+ * any `<homeDir>/projects/<slug>/skills/` trees (directories -> 0700, regular
+ * files -> 0600; symlinks are skipped so targets outside `skills/` are never
+ * modified). Returns the number of paths tightened.
+ */
+export function fixSkillsPermissions(homeDir: string): number {
+  const roots: string[] = [path.join(homeDir, "skills")];
+  const projectsDir = path.join(homeDir, "projects");
+  try {
+    const entries = readdirSync(projectsDir, { withFileTypes: true });
+    for (const entry of entries) {
+      if (entry.name.startsWith(".") || entry.isSymbolicLink() || !entry.isDirectory()) continue;
+      roots.push(path.join(projectsDir, entry.name, "skills"));
+    }
+  } catch {
+    // No projects/ directory yet.
+  }
+
+  let fixed = 0;
+  const visit = (target: string): void => {
+    let st: ReturnType<typeof lstatSync>;
+    try {
+      st = lstatSync(target);
+    } catch {
+      return;
+    }
+    if (st.isSymbolicLink()) return;
+    if (st.isDirectory()) {
+      if ((st.mode & 0o077) !== 0) {
+        chmodSync(target, 0o700);
+        fixed += 1;
+      }
+      let children: string[];
+      try {
+        children = readdirSync(target);
+      } catch {
+        return;
+      }
+      for (const name of children) {
+        visit(path.join(target, name));
+      }
+    } else if (st.isFile()) {
+      if ((st.mode & 0o077) !== 0) {
+        chmodSync(target, 0o600);
+        fixed += 1;
+      }
+    }
+  };
+
+  for (const root of roots) {
+    visit(root);
+  }
+  return fixed;
+}
+
 function checkGuardrails(opts: DoctorOptions, config: ReturnType<typeof loadConfig> | null): DoctorCheck {
   if (config === null) {
     return { id: "guardrails", label: "guardrails", status: "skip", summary: "skipped: config.json invalid" };
   }
   const { mode, sandbox, denyPatterns, requireApprovalPatterns } = config.config.guardrails;
-  if (denyPatterns.includes(LEGACY_FORCE_PUSH_DENY_PATTERN)) {
+  const hasLegacyForcePush = denyPatterns.includes(LEGACY_FORCE_PUSH_DENY_PATTERN);
+  const hasLegacyBroadRmRf =
+    requireApprovalPatterns.includes(LEGACY_BROAD_RM_RF_PATTERN) ||
+    config.config.projects.some(
+      (project) => project.guardrails?.requireApprovalPatterns?.includes(LEGACY_BROAD_RM_RF_PATTERN) === true,
+    );
+  if (hasLegacyForcePush && hasLegacyBroadRmRf) {
+    return {
+      id: "guardrails",
+      label: "guardrails",
+      status: "warn",
+      summary:
+        "legacy force-push denyPattern and broad `rm\\s+-rf\\s+/` requireApprovalPattern block feature-branch pushes and benign /tmp or scratch cleanup",
+      fix: "Run `herald doctor --fix` to migrate legacy force-push and rm -rf guardrail patterns.",
+    };
+  }
+  if (hasLegacyForcePush) {
     return {
       id: "guardrails",
       label: "guardrails",
       status: "warn",
       summary: "legacy denyPattern hard-blocks feature-branch git push --force/--force-with-lease even after approval",
       fix: "Run `herald doctor --fix` to migrate force-push to human approval (keeping main/master force-push denied).",
+    };
+  }
+  if (hasLegacyBroadRmRf) {
+    return {
+      id: "guardrails",
+      label: "guardrails",
+      status: "warn",
+      summary:
+        "legacy requireApprovalPattern `rm\\s+-rf\\s+/` blocks benign /tmp and scratch cleanup without calling the supervisor",
+      fix: "Run `herald doctor --fix` to tighten the rm -rf pattern to destructive root, home, and system targets.",
     };
   }
   const defaultBranchDenied = FORCE_PUSH_DEFAULT_BRANCH_DENY_PATTERNS.every((p) => denyPatterns.includes(p));
@@ -2345,6 +2541,38 @@ export async function checkNetworkGitHub(
   };
 }
 
+export function checkPreventSleepBattery(
+  opts: DoctorOptions,
+  config: AppConfig | null,
+): DoctorCheck | null {
+  if (config === null || config.runtime.preventSleep !== "always") {
+    return null;
+  }
+  const platform = (opts.platform ?? process.platform) as NodeJS.Platform;
+  const probe = opts.readBatteryStatus ?? (() => readBatteryStatus({ platform }));
+  let battery: BatteryStatus | null = null;
+  try {
+    battery = probe();
+  } catch {
+    battery = null;
+  }
+  if (battery === null || !battery.onBattery) {
+    return null;
+  }
+  const floorNote =
+    config.runtime.lowBatterySleepPct > 0
+      ? `runtime.lowBatterySleepPct is ${config.runtime.lowBatterySleepPct}% (auto-pause floor)`
+      : "runtime.lowBatterySleepPct is 0 (battery-floor auto-pause disabled)";
+  return {
+    id: "sleep-battery",
+    label: "sleep prevention",
+    status: "warn",
+    summary: `runtime.preventSleep is "always" while running on battery (${battery.percent}%)`,
+    detail: floorNote,
+    fix: 'Set `runtime.preventSleep` to `"while-busy"` (e.g. `/sleep while-busy`) or plug in AC power so the laptop does not drain overnight.',
+  };
+}
+
 /** Runs every check in order; never throws (a throwing check becomes a fail). */
 export async function runDoctor(opts: DoctorOptions): Promise<DoctorResult> {
   // Secrets come from .env + daemon.token independently of config.json, so
@@ -2394,6 +2622,17 @@ export async function runDoctor(opts: DoctorOptions): Promise<DoctorResult> {
     : `ACP handshake (${effectiveAcpCommand[0] ?? "acp"})`;
   add(
     await guarded("agy-acp", acpLabel, async () => {
+      if (opts.lightweight === true && opts.runAcpHandshake === undefined) {
+        if (opts.cachedAvailableModels !== undefined && opts.cachedAvailableModels.length > 0) {
+          acpModels = [...opts.cachedAvailableModels];
+        }
+        return {
+          id: "agy-acp",
+          label: acpLabel,
+          status: "skip",
+          summary: "skipped in lightweight chat check (run `herald doctor` in terminal for live ACP handshake)",
+        };
+      }
       const acpCheck = await checkAcpHandshake(opts, secretValues, agy.status === "ok", acpCommand);
       acpMcpCapabilities = acpCheck.mcpCapabilities;
       acpModels = acpCheck.models;
@@ -2435,6 +2674,12 @@ export async function runDoctor(opts: DoctorOptions): Promise<DoctorResult> {
   add(
     await guarded("models", "configured models", () => checkModels(config?.config ?? null, acpModels)),
   );
+  if (config !== null && config.config.runtime.preventSleep === "always") {
+    const sleepBattery = checkPreventSleepBattery(opts, config.config);
+    if (sleepBattery !== null) {
+      add(sleepBattery);
+    }
+  }
 
   if (opts.network === true) {
     add(
@@ -2471,4 +2716,43 @@ export function formatDoctorReport(result: DoctorResult): string {
   const count = (status: CheckStatus): number => result.checks.filter((check) => check.status === status).length;
   lines.push("", `${result.checks.length} check(s): ${count("ok")} ok, ${count("warn")} warning(s), ${count("fail")} failed, ${count("skip")} skipped`);
   return `${lines.join("\n")}\n`;
+}
+
+/** Concise, secret-free doctor summary formatted for Telegram / TUI chat. */
+export function formatDoctorChatSummary(result: DoctorResult): string {
+  const fails = result.checks.filter((check) => check.status === "fail");
+  const warns = result.checks.filter((check) => check.status === "warn");
+  const oks = result.checks.filter((check) => check.status === "ok");
+  const skips = result.checks.filter((check) => check.status === "skip");
+
+  const header =
+    fails.length > 0
+      ? `❌ Herald doctor — ${fails.length} failed, ${warns.length} warning(s) (${oks.length} ok, ${skips.length} skipped)`
+      : warns.length > 0
+        ? `⚠️ Herald doctor — ${warns.length} warning(s) (${oks.length} ok, ${skips.length} skipped)`
+        : `✅ Herald doctor — all checks healthy (${oks.length} ok, ${skips.length} skipped)`;
+
+  const lines: string[] = [header];
+  for (const check of fails) {
+    lines.push(`❌ ${check.label}: ${check.summary}`);
+    if (check.fix) lines.push(`   fix: ${check.fix}`);
+  }
+  for (const check of warns) {
+    lines.push(`⚠️ ${check.label}: ${check.summary}`);
+    if (check.fix) lines.push(`   fix: ${check.fix}`);
+  }
+  if (oks.length > 0) {
+    lines.push(`✓ OK (${oks.length}): ${oks.map((check) => check.id).join(", ")}`);
+  }
+  if (skips.length > 0) {
+    lines.push(`· Skipped (${skips.length}): ${skips.map((check) => check.id).join(", ")}`);
+  }
+  const lightweightSkipped = skips.some(
+    (check) => check.id === "agy-acp" && check.summary.includes("lightweight"),
+  );
+  if (lightweightSkipped) {
+    lines.push("Tip: run `herald doctor` in a terminal for a live ACP handshake & Telegram probe.");
+  }
+
+  return lines.join("\n");
 }

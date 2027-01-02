@@ -497,8 +497,22 @@ describe("ws-server POST /api/reload and dynamic getMeta", () => {
       });
       expect(statusRes.status).toBe(200);
       const statusBody = (await statusRes.json()) as {
+        hubSession?: {
+          sessionId: string | null;
+          messageCount: number;
+          startedAt: number | null;
+          ageSec: number | null;
+          recommendReset: boolean;
+        } | null;
         pendingApprovals: Array<{ id: string; supervisorReason?: string; suggestedRule?: { sessionOnly?: boolean } }>;
       };
+      expect(statusBody.hubSession).toEqual({
+        sessionId: null,
+        messageCount: 0,
+        startedAt: null,
+        ageSec: null,
+        recommendReset: false,
+      });
       const entry = statusBody.pendingApprovals.find((a) => a.id === pending.approvalId);
       expect(entry?.supervisorReason).toBe("Connects to prod host via SSH");
       expect(entry?.suggestedRule?.sessionOnly).toBe(true);

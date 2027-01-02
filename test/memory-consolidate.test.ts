@@ -19,6 +19,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AgentRunner, AcpTurnResult, SendPromptOptions, StartSessionOptions, StartSessionResult } from "../src/acp/runner";
+import { appConfigSchema } from "../src/config";
 import { appendMemoryFact, memoryContributionChars, memoryEntryLines } from "../src/memory";
 import {
   CONSOLIDATE_END,
@@ -27,10 +28,12 @@ import {
   buildConsolidatePrompt,
   consolidateMemory,
   consolidatePurpose,
+  createMemoryAutoConsolidator,
   isMemorySkillId,
   memorySkillIdFromLabel,
   rollbackMemoryFile,
   runConsolidateSession,
+  saveMemoryFactWithAutoConsolidate,
   validateConsolidatedMemory,
 } from "../src/memory/consolidate";
 import { appendLedger, hashSkillMd, readFileBackup, readLedger, writeFileBackup } from "../src/skills/ledger";
@@ -771,5 +774,311 @@ describe("rollbackMemoryFile", () => {
     expect(result.target).toBe(path);
     expect(readFileSync(path, "utf8")).toBe(original);
     expect(readLedger(home).entries[1]!.skillId).toBe("memory/project/web");
+  });
+});
+
+describe("memory.autoConsolidate — auto-consolidator & saveMemoryFactWithAutoConsolidate", () => {
+  test("runConsolidateSession aborts promptly on external signal and still closes the session", async () => {
+    const closed: string[] = [];
+    const runner: Pick<AgentRunner, "startSession" | "sendPrompt" | "closeSession"> = {
+      startSession: async () => ({ sessionId: "s-abort" }) as unknown as StartSessionResult,
+      sendPrompt: async () => new Promise<AcpTurnResult>(() => {}),
+      closeSession: async (sid) => {
+        closed.push(sid);
+      },
+    };
+    const ac = new AbortController();
+    setTimeout(() => ac.abort(), 15);
+    await expect(
+      runConsolidateSession(runner, { cwd: "/tmp", prompt: "p", timeoutMs: 10_000, signal: ac.signal }),
+    ).rejects.toThrow("consolidation aborted");
+    expect(closed).toEqual(["s-abort"]);
+  });
+
+  test("auto-consolidates on overflow and retries saving the fact once for projects/<slug>/memory.md and memory.md", async () => {
+    const home = makeTempHome();
+    const projPath = join(home, "projects", "demo", "memory.md");
+    mkdirSync(join(home, "projects", "demo"), { recursive: true });
+    const initialProj =
+      "<!-- demo facts -->\n- Always run bun test before committing any change to the repository.\n- Always run bun x tsc --noEmit before committing any change to the repository.\n";
+    writeFileSync(projPath, initialProj, { encoding: "utf8", mode: 0o600 });
+
+    const memPath = join(home, "memory.md");
+    const initialMem =
+      "<!-- hub memory -->\n- Staging environment listens on port 47311 with hot reload enabled.\n- Production environment listens on port 47310 behind local loopback.\n";
+    writeFileSync(memPath, initialMem, { encoding: "utf8", mode: 0o600 });
+
+    const config = appConfigSchema.parse({
+      memory: { projectMaxChars: 160, memoryMaxChars: 155, autoConsolidate: true },
+    });
+
+    let calls = 0;
+    const consolidator = createMemoryAutoConsolidator({
+      cooldownMs: 60_000,
+      nowMs: () => 1_700_000_000_000,
+      runSession: async ({ prompt }) => {
+        calls += 1;
+        if (prompt.includes("projects/demo/memory.md")) {
+          return "<<<MEMORY\n- Run bun test and tsc --noEmit before commit.\nMEMORY>>>\n";
+        }
+        return "<<<MEMORY\n- Ports: prod 47310, staging 47311.\nMEMORY>>>\n";
+      },
+    });
+
+    const projRes = await saveMemoryFactWithAutoConsolidate({
+      homeDir: home,
+      config,
+      target: { project: "demo" },
+      fact: "Use temp git fixtures in tests.",
+      taskId: "t_1",
+      now: () => 1_700_000_000,
+      autoConsolidator: consolidator,
+    });
+    expect(projRes.kind).toBe("saved");
+    if (projRes.kind === "saved") {
+      expect(projRes.autoConsolidated?.trigger).toBe("overflow");
+      expect(projRes.autoConsolidated!.after).toBeLessThan(projRes.autoConsolidated!.before);
+    }
+    expect(readFileSync(projPath, "utf8")).toContain("- Use temp git fixtures in tests.");
+    expect(readFileSync(projPath, "utf8")).toContain("- Run bun test and tsc --noEmit before commit.");
+
+    const memRes = await saveMemoryFactWithAutoConsolidate({
+      homeDir: home,
+      config,
+      target: "memory",
+      fact: "Node >= 24 is on PATH.",
+      now: () => 1_700_000_001,
+      autoConsolidator: consolidator,
+    });
+    expect(memRes.kind).toBe("saved");
+    if (memRes.kind === "saved") {
+      expect(memRes.autoConsolidated?.trigger).toBe("overflow");
+    }
+    expect(readFileSync(memPath, "utf8")).toContain("- Node >= 24 is on PATH.");
+    expect(calls).toBe(2);
+
+    const ledger = readLedger(home).entries;
+    expect(ledger.filter((e) => e.action === "memory_consolidate").map((e) => e.actor)).toEqual(["curator", "curator"]);
+    expect(ledger.filter((e) => e.action === "learn").map((e) => e.skillId)).toEqual([
+      "memory/project/demo",
+      "memory/memory",
+    ]);
+  });
+
+  test("proactive consolidation runs once when usage reaches >=90% after a successful write", async () => {
+    const home = makeTempHome();
+    const userPath = join(home, "user.md");
+    // 84 chars initially; adding "- Prefers bun." (+15 chars) -> 99/105 = 94.2% >= 90%.
+    writeFileSync(
+      userPath,
+      "- Prefers concise technical replies with exact file paths.\n- Uses macOS arm64 daily.\n",
+      { encoding: "utf8", mode: 0o600 },
+    );
+    const config = appConfigSchema.parse({ memory: { userMaxChars: 105, autoConsolidate: true } });
+    let calls = 0;
+    const consolidator = createMemoryAutoConsolidator({
+      cooldownMs: 60_000,
+      nowMs: () => 1_700_000_000_000,
+      runSession: async () => {
+        calls += 1;
+        return "<<<MEMORY\n- Concise replies with paths; macOS arm64.\n- Prefers bun.\nMEMORY>>>\n";
+      },
+    });
+    const res = await saveMemoryFactWithAutoConsolidate({
+      homeDir: home,
+      config,
+      target: "user",
+      fact: "Prefers bun.",
+      now: () => 1_700_000_000,
+      autoConsolidator: consolidator,
+    });
+    expect(calls).toBe(1);
+    expect(res.kind).toBe("saved");
+    if (res.kind === "saved") {
+      expect(res.autoConsolidated?.trigger).toBe("near_limit");
+      expect(res.autoConsolidated!.after).toBeLessThan(res.autoConsolidated!.before);
+    }
+    const finalText = readFileSync(userPath, "utf8");
+    expect(finalText).toContain("- Prefers bun.");
+    expect(memoryContributionChars(finalText)).toBeLessThan(80);
+  });
+
+  test("cooldown prevents infinite consolidation loops on rapid consecutive saves, then allows again after expiry", async () => {
+    const home = makeTempHome();
+    const memPath = join(home, "memory.md");
+    writeFileSync(
+      memPath,
+      "- First long fact taking up almost all of the available character budget here.\n",
+      { encoding: "utf8", mode: 0o600 },
+    );
+    const config = appConfigSchema.parse({ memory: { memoryMaxChars: 90, autoConsolidate: true } });
+    let clockMs = 1_700_000_000_000;
+    let calls = 0;
+    const consolidator = createMemoryAutoConsolidator({
+      cooldownMs: 60_000,
+      nowMs: () => clockMs,
+      runSession: async () => {
+        calls += 1;
+        if (calls === 1) {
+          // Frees a small amount, but not enough for a huge fact.
+          return "<<<MEMORY\n- First long fact still taking up almost all of the available budget.\nMEMORY>>>\n";
+        }
+        return "<<<MEMORY\n- Short fact.\nMEMORY>>>\n";
+      },
+    });
+
+    // Attempt 1: runs consolidation once, still doesn't fit -> falls back cleanly to full.
+    const r1 = await saveMemoryFactWithAutoConsolidate({
+      homeDir: home,
+      config,
+      target: "memory",
+      fact: "A second fact that is way too long to fit yet.",
+      now: () => Math.floor(clockMs / 1000),
+      autoConsolidator: consolidator,
+    });
+    expect(r1).toEqual({ kind: "skipped", reason: "full", fact: "A second fact that is way too long to fit yet." });
+    expect(calls).toBe(1);
+
+    // Attempt 2 (10 s later, still inside 60 s cooldown): does NOT run consolidation again.
+    clockMs += 10_000;
+    const r2 = await saveMemoryFactWithAutoConsolidate({
+      homeDir: home,
+      config,
+      target: "memory",
+      fact: "Another fact during cooldown window.",
+      now: () => Math.floor(clockMs / 1000),
+      autoConsolidator: consolidator,
+    });
+    expect(r2).toEqual({ kind: "skipped", reason: "full", fact: "Another fact during cooldown window." });
+    expect(calls).toBe(1);
+
+    // Attempt 3 (after cooldown expires): consolidates again and persists the fact!
+    clockMs += 60_000;
+    const r3 = await saveMemoryFactWithAutoConsolidate({
+      homeDir: home,
+      config,
+      target: "memory",
+      fact: "Another fact after cooldown expires.",
+      now: () => Math.floor(clockMs / 1000),
+      autoConsolidator: consolidator,
+    });
+    expect(calls).toBe(2);
+    expect(r3.kind).toBe("saved");
+    expect(readFileSync(memPath, "utf8")).toContain("- Another fact after cooldown expires.");
+  });
+
+  test("per-file in-flight lock deduplicates concurrent consolidations and avoids lost writes", async () => {
+    const home = makeTempHome();
+    const projPath = join(home, "projects", "demo", "memory.md");
+    mkdirSync(join(home, "projects", "demo"), { recursive: true });
+    writeFileSync(
+      projPath,
+      "- Verbose entry number one filling up the project memory file budget completely.\n- Verbose entry number two also filling up the project memory file budget.\n",
+      { encoding: "utf8", mode: 0o600 },
+    );
+    const config = appConfigSchema.parse({ memory: { projectMaxChars: 165, autoConsolidate: true } });
+
+    let sessionCalls = 0;
+    let releaseSession!: (output: string) => void;
+    let markStarted!: () => void;
+    const startedPromise = new Promise<void>((resolve) => {
+      markStarted = resolve;
+    });
+
+    const consolidator = createMemoryAutoConsolidator({
+      cooldownMs: 60_000,
+      nowMs: () => 1_700_000_000_000,
+      runSession: async () => {
+        sessionCalls += 1;
+        markStarted();
+        return await new Promise<string>((resolve) => {
+          releaseSession = resolve;
+        });
+      },
+    });
+
+    const p1 = saveMemoryFactWithAutoConsolidate({
+      homeDir: home,
+      config,
+      target: { project: "demo" },
+      fact: "Fact A from reflection 1.",
+      taskId: "t_1",
+      now: () => 1_700_000_000,
+      autoConsolidator: consolidator,
+    });
+    await startedPromise;
+    expect(consolidator.isInFlight(projPath)).toBe(true);
+
+    // Concurrent second save while consolidation is in flight waits for the active pass.
+    const p2 = saveMemoryFactWithAutoConsolidate({
+      homeDir: home,
+      config,
+      target: { project: "demo" },
+      fact: "Fact B from reflection 2.",
+      taskId: "t_2",
+      now: () => 1_700_000_001,
+      autoConsolidator: consolidator,
+    });
+
+    releaseSession("<<<MEMORY\n- Compacted base entries.\nMEMORY>>>\n");
+    const [r1, r2] = await Promise.all([p1, p2]);
+    expect(sessionCalls).toBe(1);
+    expect(consolidator.isInFlight(projPath)).toBe(false);
+    expect(r1.kind).toBe("saved");
+    expect(r2.kind).toBe("saved");
+    const finalRaw = readFileSync(projPath, "utf8");
+    expect(finalRaw).toContain("- Compacted base entries.");
+    expect(finalRaw).toContain("- Fact A from reflection 1.");
+    expect(finalRaw).toContain("- Fact B from reflection 2.");
+  });
+
+  test("autoConsolidate: false preserves legacy skip behavior without starting a session", async () => {
+    const home = makeTempHome();
+    const memPath = join(home, "memory.md");
+    const original = "- Existing fact taking up almost all available space here.\n";
+    writeFileSync(memPath, original, { encoding: "utf8", mode: 0o600 });
+    const config = appConfigSchema.parse({ memory: { memoryMaxChars: 65, autoConsolidate: false } });
+    let calls = 0;
+    const consolidator = createMemoryAutoConsolidator({
+      runSession: async () => {
+        calls += 1;
+        return "<<<MEMORY\n- Short.\nMEMORY>>>\n";
+      },
+    });
+    const res = await saveMemoryFactWithAutoConsolidate({
+      homeDir: home,
+      config,
+      target: "memory",
+      fact: "New fact that exceeds limit.",
+      autoConsolidator: consolidator,
+    });
+    expect(calls).toBe(0);
+    expect(res).toEqual({ kind: "skipped", reason: "full", fact: "New fact that exceeds limit." });
+    expect(readFileSync(memPath, "utf8")).toBe(original);
+  });
+
+  test("consolidation failure falls back cleanly to full without throwing", async () => {
+    const home = makeTempHome();
+    const memPath = join(home, "memory.md");
+    const original = "- Existing fact taking up almost all available space here.\n";
+    writeFileSync(memPath, original, { encoding: "utf8", mode: 0o600 });
+    const config = appConfigSchema.parse({ memory: { memoryMaxChars: 65, autoConsolidate: true } });
+    const logs: string[] = [];
+    const consolidator = createMemoryAutoConsolidator({
+      runSession: async () => {
+        throw new Error("curator offline");
+      },
+    });
+    const res = await saveMemoryFactWithAutoConsolidate({
+      homeDir: home,
+      config,
+      target: "memory",
+      fact: "New fact that exceeds limit.",
+      autoConsolidator: consolidator,
+      log: (msg) => logs.push(msg),
+    });
+    expect(res).toEqual({ kind: "skipped", reason: "full", fact: "New fact that exceeds limit." });
+    expect(readFileSync(memPath, "utf8")).toBe(original);
+    expect(logs.some((line) => line.includes("auto-consolidate memory.md failed") && line.includes("curator offline"))).toBe(true);
   });
 });
