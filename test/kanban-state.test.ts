@@ -577,6 +577,49 @@ describe("createTask validation", () => {
     db.close();
   });
 
+  test("persists explicit branchName, includes it in created event, preserves it across retryTask, and rejects invalid/default branches", () => {
+    const db = openDatabase(":memory:");
+    const explicit = createTask(
+      db,
+      {
+        title: "Ticket fix",
+        projectSlug: "proj",
+        workflow: "gated",
+        branchName: "  PROJ-123_fix/auth-forms-method-post  ",
+      },
+      100,
+    );
+    expect(explicit.branchName).toBe("PROJ-123_fix/auth-forms-method-post");
+    expect(getTask(db, explicit.id)?.branchName).toBe("PROJ-123_fix/auth-forms-method-post");
+    const createdEv = listTaskEvents(db, explicit.id).find((e) => e.kind === "created");
+    expect(createdEv?.payload).toEqual({
+      status: "ready",
+      dependsOn: [],
+      complexity: "normal",
+      branchName: "PROJ-123_fix/auth-forms-method-post",
+    });
+
+    // retryTask preserves the explicitly configured branchName.
+    failTask(db, explicit.id, "flaky check", 110);
+    const retried = retryTask(db, explicit.id, "cli", 120, "re-run tests");
+    expect(retried.status).toBe("ready");
+    expect(retried.branchName).toBe("PROJ-123_fix/auth-forms-method-post");
+
+    // Omitting branchName leaves it null and omits it from the created payload.
+    const implicit = createTask(db, { title: "Default branch", projectSlug: "proj", workflow: "gated" }, 130);
+    expect(implicit.branchName).toBeNull();
+    const implicitEv = listTaskEvents(db, implicit.id).find((e) => e.kind === "created");
+    expect(implicitEv?.payload).toEqual({ status: "ready", dependsOn: [], complexity: "normal" });
+
+    // Reject empty/blank and default-looking branch names.
+    for (const bad of ["", "   ", "main", "master", "MAIN", "origin/main", "refs/heads/master"]) {
+      expect(() =>
+        createTask(db, { title: "Bad branch", projectSlug: "proj", workflow: "gated", branchName: bad }, 140),
+      ).toThrow();
+    }
+    db.close();
+  });
+
   test("dedupes dependsOn and starts todo tasks with dependencies", () => {
     const db = openDatabase(":memory:");
     const parent = makeTask(db, "Parent", 100);
@@ -676,7 +719,13 @@ describe("task waves (v0.7.0)", () => {
         db,
         "wave-1",
         [
-          { key: "api", title: "Build API", projectSlug: "p", workflow: "single-pass" },
+          {
+            key: "api",
+            title: "Build API",
+            projectSlug: "p",
+            workflow: "single-pass",
+            branchName: "PROJ-123_fix/auth-forms-method-post",
+          },
           { key: "ui", title: "Build UI", projectSlug: "p", workflow: "single-pass", dependsOn: ["api"] },
         ],
         200,
@@ -685,8 +734,19 @@ describe("task waves (v0.7.0)", () => {
       const api = created.find((t) => t.title === "Build API")!;
       const ui = created.find((t) => t.title === "Build UI")!;
       expect(api.status).toBe("ready");
+      expect(api.branchName).toBe("PROJ-123_fix/auth-forms-method-post");
       expect(ui.status).toBe("todo");
+      expect(ui.branchName).toBeNull();
       expect(ui.dependsOn).toEqual([api.id]);
+
+      // Rejecting a wave with an invalid/default branchName must be atomic (no rows added).
+      expect(() =>
+        createWaveTasks(db, "bad-branch-wave", [
+          { key: "ok", title: "Valid", projectSlug: "p", workflow: "single-pass", branchName: "feat/custom-branch" },
+          { key: "bad", title: "Bad", projectSlug: "p", workflow: "single-pass", branchName: "origin/main" },
+        ]),
+      ).toThrow(/default-looking/i);
+      expect(listTasks(db, { waveId: "bad-branch-wave" })).toHaveLength(0);
 
       const s1 = getWaveSummary(db, "wave-1");
       expect(s1.total).toBe(2);

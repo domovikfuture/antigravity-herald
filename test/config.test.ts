@@ -972,23 +972,25 @@ describe("mcpServers config", () => {
 // ---------------------------------------------------------------------------
 
 describe("hub.wakeOn config", () => {
-  test("defaults to ['task_failed', 'wave_finished'] when hub is omitted", () => {
-    expect(HUB_WAKE_EVENTS).toEqual(["task_failed", "task_blocked", "wave_finished"]);
-    expect(DEFAULT_HUB_WAKE_ON).toEqual(["task_failed", "wave_finished"]);
+  test("defaults to ['task_done', 'task_failed', 'wave_finished'] when hub is omitted", () => {
+    expect(HUB_WAKE_EVENTS).toEqual(["task_done", "task_failed", "task_blocked", "wave_finished"]);
+    expect(DEFAULT_HUB_WAKE_ON).toEqual(["task_done", "task_failed", "wave_finished"]);
     const parsed = appConfigSchema.parse({});
-    expect(parsed.hub.wakeOn).toEqual(["task_failed", "wave_finished"]);
+    expect(parsed.hub.wakeOn).toEqual(["task_done", "task_failed", "wave_finished"]);
   });
 
   test("accepts empty array (disable) and any subset of valid wake events", () => {
     expect(appConfigSchema.parse({ hub: { wakeOn: [] } }).hub.wakeOn).toEqual([]);
     expect(
-      appConfigSchema.parse({ hub: { wakeOn: ["task_failed", "task_blocked", "wave_finished"] } }).hub.wakeOn,
-    ).toEqual(["task_failed", "task_blocked", "wave_finished"]);
+      appConfigSchema.parse({ hub: { wakeOn: ["task_done", "task_failed", "task_blocked", "wave_finished"] } }).hub
+        .wakeOn,
+    ).toEqual(["task_done", "task_failed", "task_blocked", "wave_finished"]);
+    expect(appConfigSchema.parse({ hub: { wakeOn: ["task_done"] } }).hub.wakeOn).toEqual(["task_done"]);
     expect(appConfigSchema.parse({ hub: { wakeOn: ["task_blocked"] } }).hub.wakeOn).toEqual(["task_blocked"]);
   });
 
   test("rejects unknown wakeOn event names with a clear issue path", () => {
-    const res = appConfigSchema.safeParse({ hub: { wakeOn: ["task_done"] } });
+    const res = appConfigSchema.safeParse({ hub: { wakeOn: ["task_cancelled"] } });
     expect(res.success).toBe(false);
     if (!res.success) {
       const paths = res.error.issues.map((issue) => issue.path.map(String).join("."));
@@ -1003,7 +1005,7 @@ describe("hub.wakeOn config", () => {
       JSON.stringify({ projects: [{ slug: "demo", paths: [dir] }] }),
     );
     const loaded = loadConfig(dir);
-    expect(loaded.config.hub.wakeOn).toEqual(["task_failed", "wave_finished"]);
+    expect(loaded.config.hub.wakeOn).toEqual(["task_done", "task_failed", "wave_finished"]);
   });
 });
 

@@ -3421,6 +3421,13 @@ describe("autonomous coordinator wake (hub.wakeOn) in runDaemon", () => {
     try {
       await pollUntil(() => log.some((line) => line.includes("daemon ready")));
       const db = dispatcherInstance!.db;
+      const tDone = createTask(db, { title: "Disabled done", body: "", projectSlug: "demo", workflow: "single-pass" });
+      completeTask(db, tDone.id, "finished cleanly");
+      dispatcherInstance!.onEvent?.({
+        type: "task_finished",
+        task: getTask(db, tDone.id)!,
+        outcome: { kind: "done", summary: "finished cleanly" },
+      });
       const tFail = createTask(db, { title: "Disabled fail", body: "", projectSlug: "demo", workflow: "single-pass", waveId: "w_off" });
       failTask(db, tFail.id, "boom");
       dispatcherInstance!.onEvent?.({
@@ -3433,6 +3440,159 @@ describe("autonomous coordinator wake (hub.wakeOn) in runDaemon", () => {
     } finally {
       process.emit("SIGTERM", "SIGTERM");
       await promise;
+    }
+  }, 15_000);
+
+  test("wakes on standalone task_done by default, ignores wave-member task_done until wave_finished, and honors omitting task_done", async () => {
+    const home = makeHome({
+      wsPort: 47417,
+      // Omit `hub` so DEFAULT_HUB_WAKE_ON (includes "task_done" and "wave_finished") is used.
+    });
+
+    const systemTurns: Array<{ prompt: string; reason?: string }> = [];
+    let dispatcherInstance: { onEvent?: (event: unknown) => void; db: ReturnType<typeof openDatabase> } | null = null;
+
+    class WakeSpyDispatcher {
+      approvals = {};
+      onEvent?: (event: unknown) => void;
+      db: ReturnType<typeof openDatabase>;
+      constructor(deps: { db: ReturnType<typeof openDatabase> }) {
+        this.db = deps.db;
+        dispatcherInstance = this;
+      }
+      async start() { return []; }
+      async stop() {}
+      wake(): void {}
+    }
+
+    class WakeSpyOrchestrator {
+      approvalBroker = { onResolved: undefined as unknown };
+      hasPendingSystemTurn = false;
+      enqueueSystemTurn(prompt: string, opts?: { reason?: string }) {
+        systemTurns.push({ prompt, reason: opts?.reason });
+        return { ok: true, queued: systemTurns.length };
+      }
+      postSystemMessage() {}
+      publishMessage() {}
+      subscribe(): () => void { return () => {}; }
+      async stop() {}
+    }
+
+    const log: string[] = [];
+    const promise = runDaemon({
+      homeDir: home,
+      deps: {
+        log: (m) => log.push(m),
+        KanbanDispatcher: WakeSpyDispatcher as unknown as typeof KanbanDispatcher,
+        HubOrchestrator: WakeSpyOrchestrator as unknown as typeof HubOrchestrator,
+        coordinatorWake: { coalesceMs: 20, cooldownMs: 0, maxConsecutiveWakes: 3 },
+        startWsServer: async () => ({ port: 47417, url: "http://127.0.0.1:47417", close: async () => {} }),
+      },
+    });
+
+    try {
+      await pollUntil(() => log.some((line) => line.includes("daemon ready")));
+      const db = dispatcherInstance!.db;
+
+      // a) Standalone `done` task (waveId === null) triggers wakeOn:task_done.
+      const tSolo = createTask(db, {
+        title: "Ship task_done wake",
+        body: "",
+        projectSlug: "demo",
+        workflow: "single-pass",
+        branchName: "feat/wake-done",
+      });
+      completeTask(db, tSolo.id, "Merged cleanly onto main");
+      dispatcherInstance!.onEvent?.({
+        type: "task_finished",
+        task: getTask(db, tSolo.id)!,
+        outcome: { kind: "done", summary: "Merged cleanly onto main" },
+      });
+
+      await pollUntil(() => systemTurns.length === 1);
+      expect(systemTurns[0]!.reason).toBe("wakeOn:task_done");
+      expect(systemTurns[0]!.prompt).toContain(`Task done: ${tSolo.id}`);
+      expect(systemTurns[0]!.prompt).toContain("demo, branch feat/wake-done");
+      expect(systemTurns[0]!.prompt).toContain("Merged cleanly onto main");
+
+      // b) Wave-member `done` task (waveId: "w_1") does NOT fire task_done mid-wave;
+      //    only wave_finished fires once the entire wave completes.
+      const tWave1 = createTask(db, { title: "Wave step 1", body: "", projectSlug: "demo", workflow: "single-pass", waveId: "w_1" });
+      const tWave2 = createTask(db, { title: "Wave step 2", body: "", projectSlug: "demo", workflow: "single-pass", waveId: "w_1" });
+      completeTask(db, tWave1.id, "step 1 done");
+      dispatcherInstance!.onEvent?.({
+        type: "task_finished",
+        task: getTask(db, tWave1.id)!,
+        outcome: { kind: "done", summary: "step 1 done" },
+      });
+
+      await new Promise((r) => setTimeout(r, 60));
+      expect(systemTurns).toHaveLength(1);
+
+      completeTask(db, tWave2.id, "step 2 done");
+      dispatcherInstance!.onEvent?.({
+        type: "task_finished",
+        task: getTask(db, tWave2.id)!,
+        outcome: { kind: "done", summary: "step 2 done" },
+      });
+
+      await pollUntil(() => systemTurns.length === 2);
+      expect(systemTurns[1]!.reason).toBe("wakeOn:wave_finished");
+      expect(systemTurns[1]!.prompt).toContain("Wave finished: w_1 (2 done, 0 failed, 0 cancelled, total 2)");
+      expect(systemTurns[1]!.prompt).not.toContain(`Task done: ${tWave2.id}`);
+    } finally {
+      process.emit("SIGTERM", "SIGTERM");
+      await promise;
+    }
+
+    // c) Omitting "task_done" from hub.wakeOn suppresses standalone task_done wakes.
+    const homeWithoutDone = makeHome({
+      wsPort: 47418,
+      hub: { wakeOn: ["task_failed", "wave_finished"] },
+    });
+    const suppressedTurns: Array<{ prompt: string; reason?: string }> = [];
+    dispatcherInstance = null;
+
+    class WakeSpyOrchestrator2 {
+      approvalBroker = { onResolved: undefined as unknown };
+      hasPendingSystemTurn = false;
+      enqueueSystemTurn(prompt: string, opts?: { reason?: string }) {
+        suppressedTurns.push({ prompt, reason: opts?.reason });
+        return { ok: true, queued: suppressedTurns.length };
+      }
+      postSystemMessage() {}
+      publishMessage() {}
+      subscribe(): () => void { return () => {}; }
+      async stop() {}
+    }
+
+    const log2: string[] = [];
+    const promise2 = runDaemon({
+      homeDir: homeWithoutDone,
+      deps: {
+        log: (m) => log2.push(m),
+        KanbanDispatcher: WakeSpyDispatcher as unknown as typeof KanbanDispatcher,
+        HubOrchestrator: WakeSpyOrchestrator2 as unknown as typeof HubOrchestrator,
+        coordinatorWake: { coalesceMs: 15, cooldownMs: 0 },
+        startWsServer: async () => ({ port: 47418, url: "http://127.0.0.1:47418", close: async () => {} }),
+      },
+    });
+
+    try {
+      await pollUntil(() => log2.some((line) => line.includes("daemon ready")));
+      const db2 = dispatcherInstance!.db;
+      const tSkipped = createTask(db2, { title: "Omitted task_done", body: "", projectSlug: "demo", workflow: "single-pass" });
+      completeTask(db2, tSkipped.id, "done quietly");
+      dispatcherInstance!.onEvent?.({
+        type: "task_finished",
+        task: getTask(db2, tSkipped.id)!,
+        outcome: { kind: "done", summary: "done quietly" },
+      });
+      await new Promise((r) => setTimeout(r, 60));
+      expect(suppressedTurns).toEqual([]);
+    } finally {
+      process.emit("SIGTERM", "SIGTERM");
+      await promise2;
     }
   }, 15_000);
 });

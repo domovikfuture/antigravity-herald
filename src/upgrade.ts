@@ -45,6 +45,7 @@ export interface RunUpgradeOptions {
   currentVersion?: string;
   targetVersion?: string;
   execPath?: string;
+  homeDir?: string;
   platform?: string;
   arch?: string;
   dryRun?: boolean;
@@ -153,12 +154,30 @@ function sha256Bytes(bytes: Uint8Array): string {
   return createHash("sha256").update(bytes).digest("hex").toLowerCase();
 }
 
-function buildHomebrewCommands(includeRestart: boolean): string[][] {
+function buildServiceCommand(
+  bin: string,
+  action: "install" | "restart",
+  homeDir?: string,
+): string[] {
+  const trimmedHome = homeDir?.trim();
+  return trimmedHome && trimmedHome.length > 0
+    ? [bin, "--home", trimmedHome, "service", action]
+    : [bin, "service", action];
+}
+
+function buildHomebrewCommands(
+  includeReload: boolean,
+  serviceInstalled: boolean | undefined,
+  homeDir?: string,
+): string[][] {
   const cmds: string[][] = [
     ["brew", "update"],
     ["brew", "upgrade", HERALD_HOMEBREW_FORMULA],
   ];
-  if (includeRestart) cmds.push(["herald", "service", "restart"]);
+  if (includeReload) {
+    const action = serviceInstalled === true ? "install" : "restart";
+    cmds.push(buildServiceCommand("herald", action, homeDir));
+  }
   return cmds;
 }
 
@@ -166,16 +185,63 @@ function buildStandaloneHint(archiveName: string, target: string): string {
   return `Standalone archive: https://github.com/${HERALD_GITHUB_REPO}/releases/download/v${target}/${archiveName}`;
 }
 
-function maybeRestartService(
+interface ServiceReloadResult {
+  restarted: boolean;
+  hint?: string;
+}
+
+function reloadServiceAfterUpgrade(
   runCommand: UpgradeCommandRunner,
   execPath: string,
   method: InstallMethod,
   shouldRestart: boolean,
-): boolean {
-  if (!shouldRestart) return false;
+  serviceInstalled: boolean | undefined,
+  homeDir: string | undefined,
+  redact: (s: string) => string,
+): ServiceReloadResult {
+  if (!shouldRestart) return { restarted: false };
   const bin = method === "homebrew" ? "herald" : execPath;
-  const res = runCommand([bin, "service", "restart"]);
-  return res.exitCode === 0;
+
+  if (method === "homebrew" && serviceInstalled === true) {
+    // Re-run `service install` so the launcher/plist points to the updated
+    // binary/launcher, and fall back to `service restart` if install fails so
+    // the daemon is not left unloaded/stopped.
+    const installRes = runCommand(buildServiceCommand(bin, "install", homeDir));
+    if (installRes.exitCode === 0) {
+      return { restarted: true };
+    }
+    const installDetail = redact(
+      (installRes.stderr || installRes.stdout || `exit ${installRes.exitCode}`).trim(),
+    ).slice(0, 240);
+
+    const restartRes = runCommand(buildServiceCommand(bin, "restart", homeDir));
+    if (restartRes.exitCode === 0) {
+      return {
+        restarted: true,
+        hint: `\`herald service install\` failed (${installDetail}); fell back to \`herald service restart\`. Run \`herald service install\` later if the launcher or plist needs refreshing.`,
+      };
+    }
+    const restartDetail = redact(
+      (restartRes.stderr || restartRes.stdout || `exit ${restartRes.exitCode}`).trim(),
+    ).slice(0, 240);
+    return {
+      restarted: false,
+      hint: `Service reload failed: \`herald service install\` (${installDetail}) and fallback \`herald service restart\` (${restartDetail}). Run \`herald service install && herald service status\` to bring the daemon back up.`,
+    };
+  }
+
+  const res = runCommand(buildServiceCommand(bin, "restart", homeDir));
+  if (res.exitCode === 0) {
+    return { restarted: true };
+  }
+  if (serviceInstalled === true) {
+    const detail = redact((res.stderr || res.stdout || `exit ${res.exitCode}`).trim()).slice(0, 240);
+    return {
+      restarted: false,
+      hint: `Service restart failed (${detail}). Run \`herald service restart && herald service status\` to ensure the daemon is running.`,
+    };
+  }
+  return { restarted: false };
 }
 
 /** Checks for updates and upgrades the current Herald installation safely. */
@@ -241,7 +307,7 @@ export async function runUpgrade(opts: RunUpgradeOptions = {}): Promise<UpgradeR
   const shouldRestart = !opts.noRestart && opts.serviceInstalled !== false;
 
   if (method === "homebrew") {
-    const plannedCommands = buildHomebrewCommands(shouldRestart);
+    const plannedCommands = buildHomebrewCommands(shouldRestart, opts.serviceInstalled, opts.homeDir);
     if (opts.dryRun || opts.checkOnly) {
       return {
         ok: true,
@@ -275,7 +341,20 @@ export async function runUpgrade(opts: RunUpgradeOptions = {}): Promise<UpgradeR
       }
     }
 
-    const restarted = maybeRestartService(runCommand, execPath, method, shouldRestart);
+    const reload = reloadServiceAfterUpgrade(
+      runCommand,
+      execPath,
+      method,
+      shouldRestart,
+      opts.serviceInstalled,
+      opts.homeDir,
+      redact,
+    );
+    const reloadSuffix = reload.restarted
+      ? " (daemon restarted)"
+      : shouldRestart && opts.serviceInstalled === true
+        ? " (warning: daemon restart failed)"
+        : "";
     return {
       ok: true,
       status: "upgraded",
@@ -283,9 +362,10 @@ export async function runUpgrade(opts: RunUpgradeOptions = {}): Promise<UpgradeR
       current,
       latest: target,
       target,
-      restarted,
+      restarted: reload.restarted,
       plannedCommands,
-      message: `Upgraded herald via Homebrew: v${current} -> v${target}${restarted ? " (daemon restarted)" : ""}.`,
+      message: `Upgraded herald via Homebrew: v${current} -> v${target}${reloadSuffix}.`,
+      ...(reload.hint ? { hint: reload.hint } : {}),
     };
   }
 
@@ -316,7 +396,7 @@ export async function runUpgrade(opts: RunUpgradeOptions = {}): Promise<UpgradeR
     ["verify-sha256", asset.archiveName],
     extractCmd,
   ];
-  if (shouldRestart) plannedCommands.push([execPath, "service", "restart"]);
+  if (shouldRestart) plannedCommands.push(buildServiceCommand(execPath, "restart", opts.homeDir));
 
   if (opts.dryRun || opts.checkOnly) {
     return {
@@ -440,7 +520,20 @@ export async function runUpgrade(opts: RunUpgradeOptions = {}): Promise<UpgradeR
       renameSync(stagingExamples, destExamples);
     }
 
-    const restarted = maybeRestartService(runCommand, execPath, method, shouldRestart);
+    const reload = reloadServiceAfterUpgrade(
+      runCommand,
+      execPath,
+      method,
+      shouldRestart,
+      opts.serviceInstalled,
+      opts.homeDir,
+      redact,
+    );
+    const reloadSuffix = reload.restarted
+      ? " (daemon restarted)"
+      : shouldRestart && opts.serviceInstalled === true
+        ? " (warning: daemon restart failed)"
+        : "";
     return {
       ok: true,
       status: "upgraded",
@@ -448,9 +541,10 @@ export async function runUpgrade(opts: RunUpgradeOptions = {}): Promise<UpgradeR
       current,
       latest: target,
       target,
-      restarted,
+      restarted: reload.restarted,
       plannedCommands,
-      message: `Upgraded standalone herald: v${current} -> v${target}${restarted ? " (daemon restarted)" : ""}.`,
+      message: `Upgraded standalone herald: v${current} -> v${target}${reloadSuffix}.`,
+      ...(reload.hint ? { hint: reload.hint } : {}),
     };
   } catch (err) {
     return {

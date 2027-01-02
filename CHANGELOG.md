@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.21.0] — 2027-01-02
+
+Add explicit `--branch` task naming, autonomous `task_done` coordinator wake, and hardened macOS `launchctl` bootstrap retry.
+
+### Added
+
+- **Explicit `--branch <name>` task branch naming across CLI, waves, WS/daemon API, and MCP (`src/cli.ts`, `src/kanban/{state.ts,worktree.ts,integrator.ts}`, `src/channels/ws-server.ts`, `src/mcp-server.ts`, `README.md`, `test/{cli,kanban-state,worktree,ws-api}.test.ts`)**: allow pinning an explicit git branch name when queuing tasks (`herald task create --branch <name>`, wave JSON `branchName`, `task.create` WS/daemon API, and `herald_task_create` MCP tool) instead of the default `herald/<taskId>`, with strict validation (`validateExplicitBranchName`) rejecting empty values, invalid git ref names, and default-looking `main`/`master` branches.
+- **Standalone `task_done` event in `hub.wakeOn` (`src/config.ts`, `src/hub/wake.ts`, `src/daemon.ts`, `README.md`, `test/{config,coordinator-wake,daemon}.test.ts`)**: add `task_done` to `HUB_WAKE_EVENTS` and `DEFAULT_HUB_WAKE_ON` so the autonomous coordinator wakes up when standalone tasks (`waveId === null`) complete — while wave-member completions stay consolidated under `wave_finished` — governed by the existing coalescing, cooldown, and consecutive-wake guardrails.
+
+### Fixed
+
+- **macOS `launchctl bootout` → `bootstrap` retry & safe Homebrew service reload (`src/service/launchd.ts`, `src/upgrade.ts`, `src/cli.ts`, `test/{launchd,upgrade}.test.ts`)**: harden `bootstrapWithRetry` with expanded backoff delays (`[250, 500, 1000, 1500, 2000]` ms) and `isTransientBootstrapError` classification (retrying transient exit 5 / 37 teardown races while failing fast on permanent plist or permission errors), and update `herald upgrade` for Homebrew installs to refresh installed login services via `herald service install` (forwarding `--home` and falling back to `service restart`).
+
 ## [0.20.0] — 2027-01-02
 
 Add serialized per-repo Merge Queue and automatic conflict-resolving integrator subagent for single-pass worktree tasks.

@@ -512,18 +512,14 @@ export async function startWsServer(opts: WsServerOptions): Promise<WsServerHand
     return json(200, { tasks: listTasks(db, { status, projectSlug, waveId }) });
   };
 
-  const postTask = async (req: Request): Promise<Response> => {
-    const parsed = await readJsonBody(req, maxBodyBytes);
-    if (!parsed.ok) return json(parsed.status, { error: parsed.error });
-    if (parsed.body === null || typeof parsed.body !== "object" || Array.isArray(parsed.body)) {
-      return json(400, { error: "invalid_body" });
-    }
-    const body = parsed.body as Record<string, unknown>;
+  const createTaskFromPayload = (
+    body: Record<string, unknown>,
+  ): { ok: true; task: TaskRecord } | { ok: false; error: string } => {
     if (typeof body.title !== "string" || body.title.trim().length === 0) {
-      return json(400, { error: "invalid_title" });
+      return { ok: false, error: "invalid_title" };
     }
     if (body.body !== undefined && typeof body.body !== "string") {
-      return json(400, { error: "invalid_body" });
+      return { ok: false, error: "invalid_body" };
     }
     const currentMeta = opts.getMeta?.() ?? opts.meta;
     let projectSlug: string;
@@ -533,7 +529,7 @@ export async function startWsServer(opts: WsServerOptions): Promise<WsServerHand
     } else if (typeof rawProject === "string" && rawProject.trim().length > 0) {
       projectSlug = rawProject.trim();
     } else {
-      return json(400, { error: "invalid_project" });
+      return { ok: false, error: "invalid_project" };
     }
     if (
       projectSlug !== GENERAL_PROJECT_SLUG &&
@@ -541,7 +537,7 @@ export async function startWsServer(opts: WsServerOptions): Promise<WsServerHand
       currentMeta.projects.length > 0 &&
       !currentMeta.projects.some((project) => project.slug === projectSlug)
     ) {
-      return json(400, { error: "unknown_project" });
+      return { ok: false, error: "unknown_project" };
     }
     let workflow: TaskWorkflow;
     if (projectSlug === GENERAL_PROJECT_SLUG) {
@@ -551,19 +547,19 @@ export async function startWsServer(opts: WsServerOptions): Promise<WsServerHand
     } else if (body.workflow === "single-pass" || body.workflow === "gated") {
       workflow = body.workflow;
     } else {
-      return json(400, { error: "invalid_workflow" });
+      return { ok: false, error: "invalid_workflow" };
     }
     let complexity: TaskComplexity = "normal";
     if (body.complexity !== undefined) {
       if (body.complexity !== "normal" && body.complexity !== "complex") {
-        return json(400, { error: "invalid_complexity" });
+        return { ok: false, error: "invalid_complexity" };
       }
       complexity = body.complexity;
     }
     let priority = 0;
     if (body.priority !== undefined) {
       if (typeof body.priority !== "number" || !Number.isInteger(body.priority)) {
-        return json(400, { error: "invalid_priority" });
+        return { ok: false, error: "invalid_priority" };
       }
       priority = body.priority;
     }
@@ -573,11 +569,18 @@ export async function startWsServer(opts: WsServerOptions): Promise<WsServerHand
         !Array.isArray(body.dependsOn) ||
         !body.dependsOn.every((dep): dep is string => typeof dep === "string" && dep.trim().length > 0)
       ) {
-        return json(400, { error: "invalid_depends_on" });
+        return { ok: false, error: "invalid_depends_on" };
       }
       dependsOn = body.dependsOn;
     }
-    let task;
+    let branchName: string | undefined;
+    if (body.branchName !== undefined && body.branchName !== null) {
+      if (typeof body.branchName !== "string") {
+        return { ok: false, error: "invalid_branch_name" };
+      }
+      branchName = body.branchName;
+    }
+    let task: TaskRecord;
     try {
       task = createTask(db, {
         title: body.title,
@@ -586,14 +589,26 @@ export async function startWsServer(opts: WsServerOptions): Promise<WsServerHand
         workflow,
         complexity,
         waveId: typeof body.waveId === "string" ? body.waveId : undefined,
+        branchName,
         priority,
         dependsOn,
       });
     } catch (err) {
-      return json(400, { error: errorMessage(err) });
+      return { ok: false, error: errorMessage(err) };
     }
     wakeDispatcher();
-    return json(201, { task });
+    return { ok: true, task };
+  };
+
+  const postTask = async (req: Request): Promise<Response> => {
+    const parsed = await readJsonBody(req, maxBodyBytes);
+    if (!parsed.ok) return json(parsed.status, { error: parsed.error });
+    if (parsed.body === null || typeof parsed.body !== "object" || Array.isArray(parsed.body)) {
+      return json(400, { error: "invalid_body" });
+    }
+    const created = createTaskFromPayload(parsed.body as Record<string, unknown>);
+    if (!created.ok) return json(400, { error: created.error });
+    return json(201, { task: created.task });
   };
 
   const getTaskDetail = (taskId: string): Response => {
@@ -932,6 +947,13 @@ export async function startWsServer(opts: WsServerOptions): Promise<WsServerHand
                   : currentMeta?.executionMode === "single-pass"
                     ? "single-pass"
                     : "gated";
+            let branchName: string | undefined;
+            if (t.branchName !== undefined && t.branchName !== null) {
+              if (typeof t.branchName !== "string") {
+                return json(400, { error: "invalid_branch_name" });
+              }
+              branchName = t.branchName;
+            }
             specs.push({
               key: typeof t.key === "string" ? t.key : "",
               title: typeof t.title === "string" ? t.title : "",
@@ -939,6 +961,7 @@ export async function startWsServer(opts: WsServerOptions): Promise<WsServerHand
               projectSlug: slug,
               workflow,
               complexity: t.complexity === "complex" ? "complex" : "normal",
+              ...(branchName !== undefined ? { branchName } : {}),
               priority: typeof t.priority === "number" && Number.isInteger(t.priority) ? t.priority : 0,
               dependsOn: Array.isArray(t.dependsOn)
                 ? t.dependsOn.filter((d): d is string => typeof d === "string")
@@ -1173,6 +1196,15 @@ export async function startWsServer(opts: WsServerOptions): Promise<WsServerHand
           if (frame !== null && frame.type === "command" && typeof frame.command === "string") {
             const result = await orchestrator.handleCommand("cli", frame.command);
             sendFrame(ws, { type: "result", result });
+            return;
+          }
+          if (frame !== null && frame.type === "task.create") {
+            const created = createTaskFromPayload(frame as Record<string, unknown>);
+            if (!created.ok) {
+              sendFrame(ws, { type: "error", error: created.error });
+              return;
+            }
+            sendFrame(ws, { type: "result", result: { ok: true, task: created.task } });
             return;
           }
         } catch (err) {

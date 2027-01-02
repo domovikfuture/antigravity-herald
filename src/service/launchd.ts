@@ -279,17 +279,30 @@ export interface InstallLaunchdResult {
 
 const BOOTOUT_POLL_ATTEMPTS = 20;
 const BOOTOUT_POLL_INTERVAL_MS = 100;
-const BOOTSTRAP_RETRY_DELAYS_MS = [200, 500, 1000] as const;
+export const DEFAULT_BOOTSTRAP_RETRY_DELAYS_MS = [250, 500, 1000, 1500, 2000] as const;
 
 const defaultSleep = (ms: number): Promise<void> =>
   new Promise((resolve) => setTimeout(resolve, ms));
 
-/** True when `launchctl bootstrap` failed with the transient bootout-race I/O error. */
-function isTransientBootstrapError(result: LaunchctlResult): boolean {
-  return (
-    result.code === 5 ||
-    /Bootstrap failed:\s*5\b|Input\/output error/i.test(`${result.stderr}\n${result.stdout}`)
-  );
+/** Permanent bootstrap errors that must fail immediately without retrying. */
+const PERMANENT_BOOTSTRAP_ERROR_RE =
+  /no such file|permission denied|operation not permitted|invalid property list|property list\s+(?:is\s+)?invalid|plist.*(?:invalid|malformed|syntax|corrupt)|malformed|cannot parse|parse error|syntax error|invalid argument|domain does not support|unrecognized target|try re-running the command as root/i;
+
+/** Transient bootstrap error messages seen while launchd finishes unloading a booted-out job. */
+const TRANSIENT_BOOTSTRAP_ERROR_RE =
+  /Bootstrap failed:\s*(?:5|37)\b|Input\/output error|Operation already in progress|still unloading/i;
+
+/**
+ * True when `launchctl bootstrap` failed with a transient bootout-race error
+ * (e.g. exit code 5 `Input/output error` while launchd is still tearing down
+ * the previous job). Permanent errors (missing plist, invalid plist syntax,
+ * permission denied) always return false.
+ */
+export function isTransientBootstrapError(result: LaunchctlResult): boolean {
+  if (result.code === 0) return false;
+  const output = `${result.stderr}\n${result.stdout}`;
+  if (PERMANENT_BOOTSTRAP_ERROR_RE.test(output)) return false;
+  return result.code === 5 || result.code === 37 || TRANSIENT_BOOTSTRAP_ERROR_RE.test(output);
 }
 
 /** Runs `launchctl bootstrap gui/<uid> <plistPath>` with backoff retries on transient bootout races. */
@@ -298,9 +311,10 @@ async function bootstrapWithRetry(
   uid: number,
   plistPath: string,
   sleep: (ms: number) => Promise<void>,
+  retryDelaysMs: readonly number[] = DEFAULT_BOOTSTRAP_RETRY_DELAYS_MS,
 ): Promise<LaunchctlResult> {
   let bootstrap = await run(["bootstrap", `gui/${uid}`, plistPath]);
-  for (const delayMs of BOOTSTRAP_RETRY_DELAYS_MS) {
+  for (const delayMs of retryDelaysMs) {
     if (bootstrap.code === 0 || !isTransientBootstrapError(bootstrap)) break;
     await sleep(delayMs);
     bootstrap = await run(["bootstrap", `gui/${uid}`, plistPath]);
@@ -322,6 +336,7 @@ export async function installLaunchdService(
   opts: LaunchdPlistOptions & {
     runLaunchctl?: LaunchctlRunner;
     sleep?: (ms: number) => Promise<void>;
+    bootstrapRetryDelaysMs?: readonly number[];
   },
 ): Promise<InstallLaunchdResult> {
   const run = opts.runLaunchctl ?? defaultLaunchctlRunner;
@@ -351,7 +366,13 @@ export async function installLaunchdService(
   // mode only applies at creation: tighten a pre-existing loose plist too.
   chmodSync(plistPath, 0o600);
 
-  const bootstrap = await bootstrapWithRetry(run, uid, plistPath, sleep);
+  const bootstrap = await bootstrapWithRetry(
+    run,
+    uid,
+    plistPath,
+    sleep,
+    opts.bootstrapRetryDelaysMs,
+  );
   if (bootstrap.code !== 0) {
     const detail = bootstrap.stderr.trim() || bootstrap.stdout.trim() || `exit code ${bootstrap.code}`;
     throw new Error(`launchctl bootstrap failed for ${label}: ${detail}`);
@@ -421,6 +442,7 @@ export async function launchctlServiceAction(
     osHomeDir?: string;
     runLaunchctl?: LaunchctlRunner;
     sleep?: (ms: number) => Promise<void>;
+    bootstrapRetryDelaysMs?: readonly number[];
   },
 ): Promise<LaunchctlActionStatus> {
   const run = opts.runLaunchctl ?? defaultLaunchctlRunner;
@@ -472,6 +494,7 @@ export async function launchctlServiceAction(
     uid,
     launchAgentPath(opts.osHomeDir, opts.profile),
     sleep,
+    opts.bootstrapRetryDelaysMs,
   );
   return { ...bootstrap, loaded: bootstrap.code === 0, method: "bootstrap" };
 }

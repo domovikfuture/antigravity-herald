@@ -37,7 +37,7 @@ import { inspectProjectRepo } from "./project-onboard";
 import { startDemoServer } from "./demo";
 import { exportHeraldBackup, restoreHeraldBackup } from "./backup";
 import { runHeraldMcpServer } from "./mcp-server";
-import { assertGitRepository, checkGitRepository, runGit } from "./kanban/worktree";
+import { assertGitRepository, checkGitRepository, runGit, validateExplicitBranchName } from "./kanban/worktree";
 import { listManagedWorktrees, pruneEligibleWorktrees } from "./kanban/worktree-gc";
 import { formatTaskMarkdownReport, formatWaveMarkdownReport } from "./kanban/report";
 import { formatSearchHit, loadFactDocuments, SearchError, searchFacts, searchHub, type SearchHit } from "./search";
@@ -504,7 +504,7 @@ export function helpText(): string {
     "      Passes the token via URL hash fragment (never printed); --no-open prints the",
     "      base URL and daemon.token path instead.",
     "  task create --project <slug|general> --title <t> [--body <b>] [--workflow gated|single-pass]",
-    "              [--complexity normal|complex|--complex] [--wave <id>] [--priority <n>] [--depends-on <a,b>]...",
+    "              [--complexity normal|complex|--complex] [--wave <id>] [--branch <name>] [--priority <n>] [--depends-on <a,b>]...",
     "  task list [--status <s>] [--project <slug>] [--wave <id>]",
     "  task show <id> [--markdown]",
     "  task complete|done <id> [--summary <text>] [--pr <url>]   manually mark a task done",
@@ -1300,6 +1300,16 @@ async function cmdTask(
           }
         }
         const dependsOn = collectList(flags, "depends-on");
+        let branchName: string | undefined;
+        if (flags.branch !== undefined) {
+          const rawBranch = flags.branch[0] ?? "";
+          try {
+            branchName = validateExplicitBranchName(rawBranch);
+          } catch (err) {
+            io.stderr.write(`error: invalid --branch: ${errorMessage(err)}\n`);
+            return 1;
+          }
+        }
         if (!isGeneral && project !== undefined) {
           const repoPath = project.paths[0];
           if (repoPath === undefined || repoPath.length === 0) {
@@ -1324,6 +1334,7 @@ async function cmdTask(
             workflow,
             complexity,
             waveId: flags.wave?.[0]?.trim() || undefined,
+            branchName,
             priority,
             dependsOn,
           }),
@@ -3013,6 +3024,13 @@ async function cmdWave(
               : rec.workflow === "single-pass" || rec.workflow === "gated"
                 ? rec.workflow
                 : config.execution.mode;
+          let branchName: string | undefined;
+          if (rec.branchName !== undefined && rec.branchName !== null) {
+            if (typeof rec.branchName !== "string") {
+              throw new Error(`Task "${typeof rec.key === "string" ? rec.key : ""}" has invalid branchName (expected string)`);
+            }
+            branchName = rec.branchName;
+          }
           return {
             key: typeof rec.key === "string" ? rec.key : "",
             title: typeof rec.title === "string" ? rec.title : "",
@@ -3020,6 +3038,7 @@ async function cmdWave(
             projectSlug: slug,
             workflow,
             complexity: rec.complexity === "complex" ? "complex" : "normal",
+            ...(branchName !== undefined ? { branchName } : {}),
             priority: typeof rec.priority === "number" && Number.isInteger(rec.priority) ? rec.priority : 0,
             dependsOn: Array.isArray(rec.dependsOn)
               ? rec.dependsOn.filter((d): d is string => typeof d === "string")
@@ -5945,6 +5964,7 @@ export const VALUE_FLAGS: ReadonlySet<string> = new Set([
   "title",
   "body",
   "workflow",
+  "branch",
   "priority",
   "depends-on",
   "question",
@@ -6063,13 +6083,46 @@ export async function runCli(argv: string[], io: CliIO): Promise<number> {
           io.stderr.write(`error: upgrade is reserved for the operator session (HERALD_ROLE=${currentRole(io.env)})\n`);
           return 1;
         }
+        const upgradePlatform = io.platform ?? process.platform;
+        const upgradeOsHome = io.env.HOME?.trim() ?? "";
+        let serviceInstalled: boolean | undefined;
+        if (upgradeOsHome.length > 0) {
+          let profile: string | null = null;
+          try {
+            profile = loadConfig(home).config.profile;
+          } catch {
+            try {
+              const raw = JSON.parse(readFileSync(path.join(home, "config.json"), "utf8")) as {
+                profile?: unknown;
+              };
+              if (typeof raw.profile === "string" && raw.profile.trim().length > 0) {
+                profile = raw.profile.trim();
+              }
+            } catch {
+              profile = null;
+            }
+          }
+          if (profile !== null) {
+            const unitPath =
+              defaultServiceInit(upgradePlatform) === "systemd"
+                ? systemdUnitPath(upgradeOsHome, profile, io.env)
+                : launchAgentPath(upgradeOsHome, profile);
+            serviceInstalled = existsSync(unitPath);
+          } else {
+            serviceInstalled = false;
+          }
+        }
         const res = await runUpgrade({
           currentVersion: CLI_VERSION,
           targetVersion: flags["target-version"]?.at(-1)?.trim() || undefined,
+          execPath: io.bunPath,
+          homeDir: flags.home !== undefined ? home : undefined,
+          platform: upgradePlatform,
           dryRun: flags["dry-run"] !== undefined,
           checkOnly: flags.check !== undefined,
           force: flags.force !== undefined,
           noRestart: flags["no-restart"] !== undefined,
+          serviceInstalled,
           fetch: io.fetch,
           secrets: loadRedactionSecrets(home),
         });

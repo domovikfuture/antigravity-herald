@@ -32,6 +32,7 @@ import {
   getDiffAndCommits,
   getDirtyFiles,
   getTaskDiffSnapshot,
+  isDefaultLookingBranch,
   isInsideDirectory,
   runGit,
   type TaskDiffSnapshot,
@@ -183,11 +184,6 @@ function defaultNowSec(): number {
 
 function samePath(a: string, b: string): boolean {
   return canonicalRepoKey(a) === canonicalRepoKey(b);
-}
-
-function isDefaultLookingBranch(branchName: string): boolean {
-  const short = branchName.split("/").filter((part) => part.length > 0).pop() ?? branchName;
-  return short === "main" || short === "master";
 }
 
 function isInsideDirectoryReal(parentDir: string, candidate: string): boolean {

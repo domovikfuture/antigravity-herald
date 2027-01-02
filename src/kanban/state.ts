@@ -1,6 +1,7 @@
 import type { Database } from "bun:sqlite";
 import { randomBytes } from "node:crypto";
 import type { Attachment } from "../media";
+import { validateExplicitBranchName } from "./worktree";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -61,6 +62,7 @@ export interface CreateTaskInput {
   workflow: TaskWorkflow;
   complexity?: TaskComplexity;
   waveId?: string | null;
+  branchName?: string | null;
   priority?: number;
   dependsOn?: string[];
 }
@@ -279,6 +281,10 @@ export function createTask(db: Database, input: CreateTaskInput, nowSec?: number
     throw new Error(`Unknown workflow: ${String(input.workflow)}`);
   }
   const waveId = normalizeWaveId(input.waveId);
+  const branchName =
+    input.branchName !== undefined && input.branchName !== null
+      ? validateExplicitBranchName(input.branchName)
+      : null;
   const dependsOn = [...new Set(input.dependsOn ?? [])];
   let allDependenciesDone = true;
   for (const depId of dependsOn) {
@@ -296,15 +302,21 @@ export function createTask(db: Database, input: CreateTaskInput, nowSec?: number
   const status: TaskStatus = dependsOn.length > 0 && !allDependenciesDone ? "todo" : "ready";
   const tx = db.transaction(() => {
     db.run(
-      `INSERT INTO tasks (id, title, body, project_slug, workflow, complexity, wave_id, status, priority, depends_on_json, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [id, title, input.body ?? "", input.projectSlug, input.workflow, complexity, waveId, status, input.priority ?? 0, JSON.stringify(dependsOn), now, now],
+      `INSERT INTO tasks (id, title, body, project_slug, workflow, complexity, wave_id, branch_name, status, priority, depends_on_json, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [id, title, input.body ?? "", input.projectSlug, input.workflow, complexity, waveId, branchName, status, input.priority ?? 0, JSON.stringify(dependsOn), now, now],
     );
     insertTaskEvent(
       db,
       id,
       "created",
-      { status, dependsOn, complexity, ...(waveId !== null ? { waveId } : {}) },
+      {
+        status,
+        dependsOn,
+        complexity,
+        ...(waveId !== null ? { waveId } : {}),
+        ...(branchName !== null ? { branchName } : {}),
+      },
       now,
     );
   });
@@ -319,6 +331,7 @@ export interface WaveTaskSpec {
   projectSlug: string;
   workflow: TaskWorkflow;
   complexity?: TaskComplexity;
+  branchName?: string | null;
   priority?: number;
   dependsOn?: string[];
 }
@@ -362,6 +375,9 @@ export function createWaveTasks(
     if (complexity !== "normal" && complexity !== "complex") {
       throw new Error(`Task "${key}" has unknown complexity: ${String(complexity)}`);
     }
+    if (spec.branchName !== undefined && spec.branchName !== null) {
+      validateExplicitBranchName(spec.branchName);
+    }
     byKey.set(key, { ...spec, key });
   }
 
@@ -403,6 +419,7 @@ export function createWaveTasks(
           workflow: spec.workflow,
           complexity: spec.complexity ?? "normal",
           waveId,
+          branchName: spec.branchName,
           priority: spec.priority ?? 0,
           dependsOn: resolvedDeps,
         },

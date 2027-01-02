@@ -68,6 +68,7 @@ export const HERALD_MCP_TOOLS: readonly McpToolDefinition[] = [
         complexity: { type: "string", enum: ["normal", "complex"], description: "Routing tier for worker model." },
         priority: { type: "integer", description: "Higher priority runs sooner." },
         waveId: { type: "string", description: "Optional wave id grouping related tasks." },
+        branchName: { type: "string", description: "Optional explicit git branch name (defaults to herald/<taskId>)." },
         dependsOn: { type: "array", items: { type: "string" }, description: "Task ids that must finish first." },
       },
       required: ["title", "project"],
@@ -92,6 +93,7 @@ export const HERALD_MCP_TOOLS: readonly McpToolDefinition[] = [
               project: { type: "string" },
               workflow: { type: "string", enum: ["single-pass", "gated"] },
               complexity: { type: "string", enum: ["normal", "complex"] },
+              branchName: { type: "string" },
               priority: { type: "integer" },
               dependsOn: { type: "array", items: { type: "string" } },
             },
@@ -338,6 +340,7 @@ export function createHeraldMcpHandler(opts: HeraldMcpServerOptions) {
           ...(typeof args.complexity === "string" ? { complexity: args.complexity } : {}),
           ...(typeof args.priority === "number" ? { priority: args.priority } : {}),
           ...(typeof args.waveId === "string" ? { waveId: args.waveId } : {}),
+          ...(typeof args.branchName === "string" ? { branchName: args.branchName } : {}),
           ...(Array.isArray(args.dependsOn) ? { dependsOn: args.dependsOn } : {}),
         };
         const res = await daemonFetch("/api/tasks", { method: "POST", body });
@@ -356,6 +359,7 @@ export function createHeraldMcpHandler(opts: HeraldMcpServerOptions) {
             ...(typeof item.body === "string" ? { body: item.body } : {}),
             ...(typeof item.workflow === "string" ? { workflow: item.workflow } : {}),
             ...(typeof item.complexity === "string" ? { complexity: item.complexity } : {}),
+            ...(typeof item.branchName === "string" ? { branchName: item.branchName } : {}),
             ...(typeof item.priority === "number" ? { priority: item.priority } : {}),
             ...(Array.isArray(item.dependsOn) ? { dependsOn: item.dependsOn } : {}),
           };

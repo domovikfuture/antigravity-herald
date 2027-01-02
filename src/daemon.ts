@@ -1108,7 +1108,7 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
           ? (event.outcome as { kind: string }).kind
           : undefined;
       if (event.outcome && !Array.isArray(event.outcome)) {
-        const outcome = event.outcome as { kind?: string; reason?: string };
+        const outcome = event.outcome as { kind?: string; reason?: string; summary?: string };
         if (outcome.kind === "done") {
           void desktopNotifier.notify(
             `done:${event.task.id}`,
@@ -1124,6 +1124,18 @@ export async function runDaemon(args: { homeDir: string; deps?: Partial<DaemonDe
             branchName: event.task.branchName,
             prUrl: event.task.prUrl,
           });
+          if (!shuttingDown && event.task.status === "done" && event.task.waveId === null) {
+            coordinatorWake.notify({
+              kind: "task_done",
+              taskId: event.task.id,
+              projectSlug: event.task.projectSlug,
+              title: event.task.title,
+              summary: event.task.resultSummary ?? outcome.summary ?? null,
+              branchName: event.task.branchName,
+              prUrl: event.task.prUrl,
+              waveId: event.task.waveId,
+            });
+          }
         } else if (outcome.kind === "failed") {
           void desktopNotifier.notify(
             `failed:${event.task.id}`,

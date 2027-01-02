@@ -266,4 +266,85 @@ describe("CoordinatorWakeController", () => {
     expect(text).not.toContain("t_12");
     expect(text).toContain("(+3 more event(s))");
   });
+
+  test("wakes on standalone task_done with redacted details, ignores wave members, and respects wakeOn subscription", async () => {
+    const secret = "done-secret-token-77c1";
+    const enqueued: Array<{ prompt: string; reason?: string }> = [];
+    let wakeOn: HubWakeEvent[] = ["task_done", "task_failed", "wave_finished"];
+
+    const controller = new CoordinatorWakeController({
+      getWakeOn: () => wakeOn,
+      getSecrets: () => [secret],
+      enqueueTurn: (prompt, opts) => {
+        enqueued.push({ prompt, reason: opts?.reason });
+        return { ok: true };
+      },
+      coalesceMs: 15,
+      cooldownMs: 0,
+      maxConsecutiveWakes: 3,
+    });
+
+    // Wave-member task_done is ignored so wave_finished handles the wave cleanly.
+    expect(
+      controller.notify({
+        kind: "task_done",
+        taskId: "t_wave_member",
+        projectSlug: "demo",
+        title: "Wave card 1",
+        summary: "Merged card 1",
+        waveId: "w_1",
+      }),
+    ).toBe(false);
+
+    // Standalone task_done (waveId: null) triggers wakeOn:task_done and redacts secrets.
+    expect(
+      controller.notify({
+        kind: "task_done",
+        taskId: "t_solo",
+        projectSlug: "herald",
+        title: "Add task_done wake",
+        summary: `Landed commit with key ${secret}`,
+        branchName: `herald/t_solo-${secret}`,
+        prUrl: "https://github.com/example/repo/pull/99",
+        waveId: null,
+      }),
+    ).toBe(true);
+
+    await sleep(40);
+    expect(enqueued).toHaveLength(1);
+    expect(enqueued[0]!.reason).toBe("wakeOn:task_done");
+    expect(enqueued[0]!.prompt).toContain("Task done: t_solo");
+    expect(enqueued[0]!.prompt).toContain("herald, branch herald/t_solo-[REDACTED], PR https://github.com/example/repo/pull/99");
+    expect(enqueued[0]!.prompt).toContain('"Add task_done wake" — summary: Landed commit with key [REDACTED]');
+    expect(enqueued[0]!.prompt).not.toContain(secret);
+
+    // Omitting task_done suppresses standalone task_done wakes.
+    wakeOn = ["task_failed", "wave_finished"];
+    expect(
+      controller.notify({
+        kind: "task_done",
+        taskId: "t_suppressed",
+        projectSlug: "herald",
+        title: "Suppressed done",
+        waveId: null,
+      }),
+    ).toBe(false);
+
+    // Empty wakeOn also suppresses task_done wakes.
+    wakeOn = [];
+    expect(
+      controller.notify({
+        kind: "task_done",
+        taskId: "t_disabled",
+        projectSlug: "herald",
+        title: "Disabled done",
+        waveId: null,
+      }),
+    ).toBe(false);
+
+    await sleep(40);
+    expect(enqueued).toHaveLength(1);
+
+    controller.stop();
+  });
 });

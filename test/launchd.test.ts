@@ -4,8 +4,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   createRedactingLaunchctlRunner,
+  DEFAULT_BOOTSTRAP_RETRY_DELAYS_MS,
   defaultLaunchctlRunner,
   installLaunchdService,
+  isTransientBootstrapError,
   launchAgentPath,
   launchctlServiceAction,
   launchdLabel,
@@ -281,7 +283,41 @@ describe("installLaunchdService", () => {
       ["bootstrap", `gui/${uid}`, plistPath],
       ["bootstrap", `gui/${uid}`, plistPath],
     ]);
-    expect(sleeps).toEqual([200, 500]);
+    expect(sleeps).toEqual([250, 500]);
+  });
+
+  test("reinstall after bootout retries transient exit 5 across full backoff schedule until bootstrap succeeds", async () => {
+    const osHome = makeTempDir("herald-launchd-bootout-race-");
+    const agentsDir = join(osHome, "Library", "LaunchAgents");
+    mkdirSync(agentsDir, { recursive: true });
+    const plistPath = join(agentsDir, "com.herald.work.plist");
+    writeFileSync(plistPath, "<plist><old/></plist>", { mode: 0o600 });
+
+    const sleeps: number[] = [];
+    const { calls, runner } = recordingRunner([
+      { code: 0, stdout: "", stderr: "" }, // bootout
+      { code: 113, stdout: "", stderr: "Could not find service" }, // print returns unloaded early while launchd still tears down
+      { code: 5, stdout: "", stderr: "Bootstrap failed: 5: Input/output error" },
+      { code: 5, stdout: "", stderr: "Bootstrap failed: 5: Input/output error" },
+      { code: 5, stdout: "", stderr: "Bootstrap failed: 5: Input/output error" },
+      { code: 5, stdout: "", stderr: "Bootstrap failed: 5: Input/output error" },
+      { code: 5, stdout: "", stderr: "Bootstrap failed: 5: Input/output error" },
+      { code: 0, stdout: "", stderr: "" }, // succeeds on final retry
+    ]);
+    const result = await installLaunchdService({
+      ...plistOptions({ osHomeDir: osHome }),
+      runLaunchctl: runner,
+      sleep: async (ms) => {
+        sleeps.push(ms);
+      },
+    });
+
+    const uid = process.getuid?.() ?? -1;
+    expect(result.bootstrap.code).toBe(0);
+    expect(calls[0]).toEqual(["bootout", `gui/${uid}/com.herald.work`]);
+    expect(calls[1]).toEqual(["print", `gui/${uid}/com.herald.work`]);
+    expect(calls.slice(2)).toHaveLength(6);
+    expect(sleeps).toEqual([...DEFAULT_BOOTSTRAP_RETRY_DELAYS_MS]);
   });
 
   test("exhausts all retries on persistent transient bootstrap error and throws redacted detail", async () => {
@@ -308,36 +344,76 @@ describe("installLaunchdService", () => {
       thrown = err;
     }
 
-    expect(calls).toHaveLength(4); // initial attempt + 3 retries
-    expect(sleeps).toEqual([200, 500, 1000]);
+    expect(calls).toHaveLength(1 + DEFAULT_BOOTSTRAP_RETRY_DELAYS_MS.length);
+    expect(sleeps).toEqual([250, 500, 1000, 1500, 2000]);
     expect(thrown).toBeInstanceOf(Error);
     expect((thrown as Error).message).toContain("Bootstrap failed: 5: Input/output error");
     expect((thrown as Error).message).not.toContain(SECRET);
     expect((thrown as Error).message).toContain("[REDACTED]");
   });
 
-  test("does not retry non-transient bootstrap errors", async () => {
-    const osHome = makeTempDir("herald-launchd-no-retry-");
-    const sleeps: number[] = [];
-    const { calls, runner } = recordingRunner([
-      { code: 2, stdout: "", stderr: "Bootstrap failed: 2: No such file or directory" },
-    ]);
-    let thrown: unknown = null;
-    try {
-      await installLaunchdService({
-        ...plistOptions({ osHomeDir: osHome }),
-        runLaunchctl: runner,
-        sleep: async (ms) => {
-          sleeps.push(ms);
-        },
-      });
-    } catch (err) {
-      thrown = err;
+  test("does not retry permanent bootstrap errors (missing plist, invalid syntax, permission denied)", async () => {
+    const cases: Array<{ name: string; result: LaunchctlResult; expectedFragment: string }> = [
+      {
+        name: "missing plist",
+        result: { code: 2, stdout: "", stderr: "Bootstrap failed: 2: No such file or directory" },
+        expectedFragment: "Bootstrap failed: 2",
+      },
+      {
+        name: "invalid plist syntax (even with exit code 5)",
+        result: { code: 5, stdout: "", stderr: "Invalid property list: syntax error on line 4" },
+        expectedFragment: "Invalid property list",
+      },
+      {
+        name: "permission denied (code 13)",
+        result: { code: 13, stdout: "", stderr: "Bootstrap failed: 13: Permission denied" },
+        expectedFragment: "Permission denied",
+      },
+      {
+        name: "permission denied (even with exit code 5)",
+        result: { code: 5, stdout: "", stderr: "Bootstrap failed: 5: Permission denied" },
+        expectedFragment: "Permission denied",
+      },
+      {
+        name: "operation not permitted",
+        result: { code: 1, stdout: "", stderr: "Bootstrap failed: 1: Operation not permitted" },
+        expectedFragment: "Operation not permitted",
+      },
+    ];
+
+    for (const tc of cases) {
+      const osHome = makeTempDir("herald-launchd-no-retry-");
+      const sleeps: number[] = [];
+      const { calls, runner } = recordingRunner([tc.result]);
+      let thrown: unknown = null;
+      try {
+        await installLaunchdService({
+          ...plistOptions({ osHomeDir: osHome }),
+          runLaunchctl: runner,
+          sleep: async (ms) => {
+            sleeps.push(ms);
+          },
+        });
+      } catch (err) {
+        thrown = err;
+      }
+      expect(calls, tc.name).toHaveLength(1);
+      expect(sleeps, tc.name).toEqual([]);
+      expect(thrown, tc.name).toBeInstanceOf(Error);
+      expect((thrown as Error).message, tc.name).toContain(tc.expectedFragment);
     }
-    expect(calls).toHaveLength(1);
-    expect(sleeps).toEqual([]);
-    expect(thrown).toBeInstanceOf(Error);
-    expect((thrown as Error).message).toContain("Bootstrap failed: 2");
+  });
+
+  test("isTransientBootstrapError classifies transient vs permanent errors", () => {
+    expect(isTransientBootstrapError({ code: 0, stdout: "", stderr: "" })).toBe(false);
+    expect(isTransientBootstrapError({ code: 5, stdout: "", stderr: "Bootstrap failed: 5: Input/output error" })).toBe(true);
+    expect(isTransientBootstrapError({ code: 1, stdout: "", stderr: "Bootstrap failed: 5: Input/output error" })).toBe(true);
+    expect(isTransientBootstrapError({ code: 37, stdout: "", stderr: "Bootstrap failed: 37: Operation already in progress" })).toBe(true);
+    expect(isTransientBootstrapError({ code: 1, stdout: "", stderr: "Service is still unloading" })).toBe(true);
+    expect(isTransientBootstrapError({ code: 2, stdout: "", stderr: "Bootstrap failed: 2: No such file or directory" })).toBe(false);
+    expect(isTransientBootstrapError({ code: 5, stdout: "", stderr: "Invalid property list" })).toBe(false);
+    expect(isTransientBootstrapError({ code: 13, stdout: "", stderr: "Bootstrap failed: 13: Permission denied" })).toBe(false);
+    expect(isTransientBootstrapError({ code: 1, stdout: "", stderr: "Bootstrap failed: 50: not transient" })).toBe(false);
   });
 
   test("throws with stderr when bootstrap fails", async () => {
@@ -567,7 +643,7 @@ describe("launchctlServiceAction", () => {
       ["bootstrap", `gui/${uid}`, plistPath],
       ["bootstrap", `gui/${uid}`, plistPath],
     ]);
-    expect(delays).toEqual([200]);
+    expect(delays).toEqual([250]);
 
     delays.length = 0;
     const restartRec = recordingRunner([

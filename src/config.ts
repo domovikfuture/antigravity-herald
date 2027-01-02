@@ -85,9 +85,9 @@ const telegramSchema = z
   })
   .prefault({});
 
-export const HUB_WAKE_EVENTS = ["task_failed", "task_blocked", "wave_finished"] as const;
+export const HUB_WAKE_EVENTS = ["task_done", "task_failed", "task_blocked", "wave_finished"] as const;
 export type HubWakeEvent = (typeof HUB_WAKE_EVENTS)[number];
-export const DEFAULT_HUB_WAKE_ON: readonly HubWakeEvent[] = ["task_failed", "wave_finished"];
+export const DEFAULT_HUB_WAKE_ON: readonly HubWakeEvent[] = ["task_done", "task_failed", "wave_finished"];
 
 const hubSchema = z
   .object({

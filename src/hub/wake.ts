@@ -1,22 +1,34 @@
 // Autonomous Coordinator Wake controller (`hub.wakeOn`).
 //
-// Observes background Kanban events (task_failed, task_blocked, wave_finished)
-// and enqueues a concise, system-triggered coordinator turn on HubOrchestrator
-// so the hub agent can diagnose, summarize cleanly for the user, and propose
-// or execute safe next steps instead of leaving unattended waves in silence.
+// Observes background Kanban events (standalone task_done, task_failed,
+// task_blocked, wave_finished) and enqueues a concise, system-triggered
+// coordinator turn on HubOrchestrator so the hub agent can review or diagnose,
+// summarize cleanly for the user, and propose or execute safe next steps
+// instead of leaving unattended tasks or waves in silence.
 //
 // Anti-loop & rate-limit guarantees:
 // - Coalesces bursts of events within `coalesceMs` (default 5 s) into one turn.
 // - Enforces `cooldownMs` (default 30 s) between consecutive wakes.
 // - Caps consecutive autonomous wakes without human input at
 //   `maxConsecutiveWakes` (default 3), resetting on real human input.
-// - Never wakes on cancelled tasks, purely cancelled waves, or after stop().
+// - Never wakes on wave-member task_done events (wave_finished covers waves),
+//   cancelled tasks, purely cancelled waves, or after stop().
 // - Redacts all secrets before composing the coordinator prompt.
 
 import type { HubWakeEvent } from "../config";
 import { redactSecrets } from "../redact";
 
 export type CoordinatorWakeEvent =
+  | {
+      kind: "task_done";
+      taskId: string;
+      projectSlug: string;
+      title: string;
+      summary?: string | null;
+      branchName?: string | null;
+      prUrl?: string | null;
+      waveId?: string | null;
+    }
   | {
       kind: "task_failed";
       taskId: string;
@@ -74,6 +86,8 @@ function clampSingleLine(text: string | null | undefined, secrets: string[], max
 
 function eventKey(event: CoordinatorWakeEvent): string {
   switch (event.kind) {
+    case "task_done":
+      return `task_done:${event.taskId}`;
     case "task_failed":
       return `task_failed:${event.taskId}`;
     case "task_blocked":
@@ -91,6 +105,16 @@ export function formatCoordinatorWakePrompt(
   const shown = events.slice(0, MAX_EVENTS_PER_PROMPT);
   const bullets = shown.map((ev) => {
     switch (ev.kind) {
+      case "task_done": {
+        const title = clampSingleLine(ev.title, secrets, 140);
+        const summary = clampSingleLine(ev.summary, secrets, MAX_FIELD_CHARS);
+        const branch = clampSingleLine(ev.branchName, secrets, 120);
+        const pr = clampSingleLine(ev.prUrl, secrets, 200);
+        const metaParts: string[] = [redactSecrets(ev.projectSlug, secrets)];
+        if (branch) metaParts.push(`branch ${branch}`);
+        if (pr) metaParts.push(`PR ${pr}`);
+        return `- Task done: ${ev.taskId} (${metaParts.join(", ")}) "${title}"${summary ? ` — summary: ${summary}` : ""}`;
+      }
       case "task_failed": {
         const title = clampSingleLine(ev.title, secrets, 140);
         const err = clampSingleLine(ev.errorText, secrets, MAX_FIELD_CHARS);
@@ -119,7 +143,7 @@ export function formatCoordinatorWakePrompt(
       "Background Kanban event(s) require coordinator attention:",
       ...bullets,
       "",
-      "Diagnose what happened (inspect with `herald task show <id>` or `herald wave show <id>` if needed), summarize concisely for the user, and propose or execute safe next steps.",
+      "Review or diagnose what happened (inspect with `herald task show <id>` or `herald wave show <id>` if needed), summarize concisely for the user, and propose or execute safe next steps.",
       "Follow all hub rules: do not edit repository code directly in chat, do not invent user instructions, and clearly highlight any question or decision that requires human input.",
     ].join("\n"),
     secrets,
@@ -162,6 +186,11 @@ export class CoordinatorWakeController {
     if (this.stopped) return false;
     const subscribed = this.opts.getWakeOn();
     if (!subscribed.includes(event.kind)) return false;
+
+    // Never wake on individual wave-member completions — wave_finished covers the wave.
+    if (event.kind === "task_done" && event.waveId != null && event.waveId.length > 0) {
+      return false;
+    }
 
     // Never wake on a wave that ended purely due to cancellation.
     if (

@@ -667,6 +667,143 @@ describe("v0.5.0 Control Plane APIs & Audit CLI", () => {
       expect(await runCli(["--home", home, "permissions", "audit", "--json", "--limit", "10"], ioJson)).toBe(0);
       const cliAudit = JSON.parse(ioJson.out()) as { entries: Array<{ decision: string }> };
       expect(cliAudit.entries.length).toBe(2);
+
+      // 14. Explicit branchName on REST POST /api/tasks, POST /api/waves, and WS task.create
+      const explicitTaskRes = await fetch(`${server.url}/api/tasks`, {
+        method: "POST",
+        headers: jsonAuth,
+        body: JSON.stringify({
+          projectSlug: "alpha",
+          title: "Explicit branch task",
+          branchName: "PROJ-123_fix/auth-forms-method-post",
+        }),
+      });
+      expect(explicitTaskRes.status).toBe(201);
+      const explicitTaskBody = (await explicitTaskRes.json()) as { task: { branchName: string | null } };
+      expect(explicitTaskBody.task.branchName).toBe("PROJ-123_fix/auth-forms-method-post");
+
+      const defaultBranchTaskRes = await fetch(`${server.url}/api/tasks`, {
+        method: "POST",
+        headers: jsonAuth,
+        body: JSON.stringify({ projectSlug: "alpha", title: "Implicit branch task" }),
+      });
+      expect(defaultBranchTaskRes.status).toBe(201);
+      expect(((await defaultBranchTaskRes.json()) as { task: { branchName: string | null } }).task.branchName).toBeNull();
+
+      for (const badBranch of ["", "   ", "main", "master", "MAIN", "origin/main", "refs/heads/master", 123]) {
+        const badRes = await fetch(`${server.url}/api/tasks`, {
+          method: "POST",
+          headers: jsonAuth,
+          body: JSON.stringify({ projectSlug: "alpha", title: "Bad branch", branchName: badBranch }),
+        });
+        expect(badRes.status).toBe(400);
+      }
+
+      const waveWithBranchRes = await fetch(`${server.url}/api/waves`, {
+        method: "POST",
+        headers: jsonAuth,
+        body: JSON.stringify({
+          waveId: "api-wave-branch",
+          tasks: [
+            {
+              key: "first",
+              projectSlug: "alpha",
+              title: "Wave explicit branch",
+              branchName: "feat/custom-branch",
+            },
+            { key: "second", projectSlug: "alpha", title: "Wave default branch", dependsOn: ["first"] },
+          ],
+        }),
+      });
+      expect(waveWithBranchRes.status).toBe(201);
+      const waveWithBranchBody = (await waveWithBranchRes.json()) as {
+        tasks: Array<{ title: string; branchName: string | null }>;
+      };
+      expect(waveWithBranchBody.tasks.find((t) => t.title === "Wave explicit branch")?.branchName).toBe(
+        "feat/custom-branch",
+      );
+      expect(waveWithBranchBody.tasks.find((t) => t.title === "Wave default branch")?.branchName).toBeNull();
+
+      const badWaveBranchRes = await fetch(`${server.url}/api/waves`, {
+        method: "POST",
+        headers: jsonAuth,
+        body: JSON.stringify({
+          waveId: "api-wave-branch-bad",
+          tasks: [{ key: "bad", projectSlug: "alpha", title: "Bad wave branch", branchName: "origin/main" }],
+        }),
+      });
+      expect(badWaveBranchRes.status).toBe(400);
+
+      // WebSocket task.create frame: success with explicit branch, fallback when omitted, error frame on main/blank.
+      const wsUrl = `${server.url.replace(/^http/, "ws")}/ws?token=${encodeURIComponent(TOKEN)}`;
+      const wsFrames = await new Promise<Array<Record<string, unknown>>>((resolve, reject) => {
+        const received: Array<Record<string, unknown>> = [];
+        const ws = new WebSocket(wsUrl);
+        const timer = setTimeout(() => {
+          ws.close();
+          reject(new Error("timed out waiting for ws task.create responses"));
+        }, 5000);
+        ws.onopen = () => {
+          ws.send(
+            JSON.stringify({
+              type: "task.create",
+              projectSlug: "alpha",
+              title: "WS explicit branch",
+              branchName: "PROJ-123_fix/auth-forms-method-post",
+            }),
+          );
+          ws.send(
+            JSON.stringify({
+              type: "task.create",
+              projectSlug: "alpha",
+              title: "WS default branch",
+            }),
+          );
+          ws.send(
+            JSON.stringify({
+              type: "task.create",
+              projectSlug: "alpha",
+              title: "WS bad main branch",
+              branchName: "origin/main",
+            }),
+          );
+          ws.send(
+            JSON.stringify({
+              type: "task.create",
+              projectSlug: "alpha",
+              title: "WS blank branch",
+              branchName: "   ",
+            }),
+          );
+        };
+        ws.onmessage = (ev) => {
+          const frame = JSON.parse(String(ev.data)) as Record<string, unknown>;
+          if (frame.type === "result" || frame.type === "error") {
+            received.push(frame);
+            if (received.length === 4) {
+              clearTimeout(timer);
+              ws.close();
+              resolve(received);
+            }
+          }
+        };
+        ws.onerror = () => {
+          clearTimeout(timer);
+          reject(new Error("websocket error"));
+        };
+      });
+      expect(wsFrames[0]).toMatchObject({
+        type: "result",
+        result: { ok: true, task: { title: "WS explicit branch", branchName: "PROJ-123_fix/auth-forms-method-post" } },
+      });
+      expect(wsFrames[1]).toMatchObject({
+        type: "result",
+        result: { ok: true, task: { title: "WS default branch", branchName: null } },
+      });
+      expect(wsFrames[2]?.type).toBe("error");
+      expect(String(wsFrames[2]?.error ?? "")).toMatch(/default-looking/i);
+      expect(wsFrames[3]?.type).toBe("error");
+      expect(String(wsFrames[3]?.error ?? "")).toMatch(/must not be empty/i);
     } finally {
       await server.close();
       await orch.stop();

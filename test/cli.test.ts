@@ -523,6 +523,97 @@ describe("runCli task", () => {
     expect(created.status).toBe("ready");
   });
 
+  test("task create supports --branch <name>, omits branchName by default, and rejects blank or default-looking branches", async () => {
+    const { home } = taskHome();
+
+    const explicitIo = makeIO();
+    expect(
+      await runCli(
+        [
+          "--home", home, "task", "create",
+          "--project", "web",
+          "--title", "Fix auth forms",
+          "--branch", "PROJ-123_fix/auth-forms-method-post",
+        ],
+        explicitIo,
+      ),
+    ).toBe(0);
+    const explicit = lastJsonLine(explicitIo.out()) as { id: string; branchName: string | null };
+    expect(explicit.branchName).toBe("PROJ-123_fix/auth-forms-method-post");
+
+    const showIo = makeIO();
+    expect(await runCli(["--home", home, "task", "show", explicit.id], showIo)).toBe(0);
+    const shown = JSON.parse(showIo.out().trim()) as {
+      task: { branchName: string | null };
+      events: Array<{ kind: string; payload: Record<string, unknown> }>;
+    };
+    expect(shown.task.branchName).toBe("PROJ-123_fix/auth-forms-method-post");
+    expect(shown.events.find((e) => e.kind === "created")?.payload.branchName).toBe(
+      "PROJ-123_fix/auth-forms-method-post",
+    );
+
+    const defaultIo = makeIO();
+    expect(
+      await runCli(["--home", home, "task", "create", "--project", "web", "--title", "Default branch"], defaultIo),
+    ).toBe(0);
+    expect((lastJsonLine(defaultIo.out()) as { branchName: string | null }).branchName).toBeNull();
+
+    for (const badBranch of ["", "   ", "main", "master", "MAIN", "origin/main", "refs/heads/master"]) {
+      const badIo = makeIO();
+      const code = await runCli(
+        ["--home", home, "task", "create", "--project", "web", "--title", "Bad branch", "--branch", badBranch],
+        badIo,
+      );
+      expect(code).toBe(1);
+      expect(badIo.err()).toContain("invalid --branch");
+    }
+
+    // Bare --branch without a value is rejected by VALUE_FLAGS.
+    const missingValIo = makeIO();
+    expect(
+      await runCli(["--home", home, "task", "create", "--project", "web", "--title", "Missing val", "--branch"], missingValIo),
+    ).toBe(1);
+    expect(missingValIo.err()).toContain("--branch requires a value");
+  });
+
+  test("wave create accepts optional branchName in JSON specs and rejects default-looking branches", async () => {
+    const { home } = taskHome();
+    const okWavePath = join(home, "wave-ok.json");
+    writeFileSync(
+      okWavePath,
+      JSON.stringify([
+        {
+          key: "a",
+          projectSlug: "web",
+          title: "First with explicit branch",
+          branchName: "PROJ-123_fix/auth-forms-method-post",
+        },
+        {
+          key: "b",
+          projectSlug: "web",
+          title: "Second with default branch",
+          dependsOn: ["a"],
+        },
+      ]),
+    );
+    const okIo = makeIO();
+    expect(await runCli(["--home", home, "wave", "create", "--id", "w-branch-ok", "--file", okWavePath], okIo)).toBe(0);
+    const okRes = JSON.parse(okIo.out().trim()) as { tasks: Array<{ title: string; branchName: string | null }> };
+    expect(okRes.tasks.find((t) => t.title === "First with explicit branch")?.branchName).toBe(
+      "PROJ-123_fix/auth-forms-method-post",
+    );
+    expect(okRes.tasks.find((t) => t.title === "Second with default branch")?.branchName).toBeNull();
+
+    const badWavePath = join(home, "wave-bad.json");
+    writeFileSync(
+      badWavePath,
+      JSON.stringify([{ key: "a", projectSlug: "web", title: "Bad", branchName: "origin/main" }]),
+    );
+    const badIo = makeIO();
+    expect(await runCli(["--home", home, "wave", "create", "--id", "w-branch-bad", "--file", badWavePath], badIo)).toBe(1);
+    expect(badIo.err()).toMatch(/default-looking/i);
+  });
+
   test("task list prints a JSON array and filters by --status and --project", async () => {
     const { home, repo, io } = taskHome();
     writeConfig(home, {
@@ -2654,9 +2745,12 @@ describe("README CLI reference", () => {
       "--discover-subrepos",
       "[--group <g>]",
       "projects[].group",
+      // Explicit task branch flag
+      "--branch <name>",
     ]) {
       expect(readme).toContain(needle);
     }
+    expect(help).toContain("--branch <name>");
     // The new section sits between Files and photos and Security notes.
     const filesSection = readme.indexOf("## Files and photos");
     const cronSection = readme.indexOf("## Cron jobs");

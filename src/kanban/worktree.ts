@@ -157,10 +157,42 @@ export function sanitizeBranchName(branch: string): string {
   return branch.replace(/[^A-Za-z0-9._/-]/g, "-");
 }
 
-/** True when the branch name looks like a repository default branch. */
-function isDefaultLookingBranch(branchName: string): boolean {
+/** True when the branch name looks like a repository default branch (case-insensitive). */
+export function isDefaultLookingBranch(branchName: string): boolean {
   const short = branchName.split("/").filter((part) => part.length > 0).pop() ?? branchName;
-  return short === "main" || short === "master";
+  const lower = short.trim().toLowerCase();
+  return lower === "main" || lower === "master";
+}
+
+/**
+ * Validates and sanitizes an explicitly provided task branch name.
+ * Rejects empty/whitespace-only inputs, default-looking branch names
+ * (main, master, or refs ending in /main or /master, case-insensitive),
+ * and malformed git ref names.
+ */
+export function validateExplicitBranchName(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) {
+    throw new Error("Branch name must not be empty");
+  }
+  const sanitized = sanitizeBranchName(trimmed);
+  if (isDefaultLookingBranch(sanitized)) {
+    throw new Error(
+      `Refusing default-looking branch name "${sanitized}" (use a dedicated task branch instead of main/master)`,
+    );
+  }
+  if (
+    sanitized.startsWith("/") ||
+    sanitized.endsWith("/") ||
+    sanitized.includes("//") ||
+    sanitized.startsWith("-") ||
+    sanitized.includes("..") ||
+    sanitized.endsWith(".") ||
+    sanitized.split("/").some((seg) => seg === "." || seg.startsWith(".") || seg.endsWith(".lock"))
+  ) {
+    throw new Error(`Invalid branch name "${sanitized}"`);
+  }
+  return sanitized;
 }
 
 interface WorktreeListEntry {
@@ -353,7 +385,10 @@ export async function ensureTaskWorktree(opts: EnsureTaskWorktreeOptions): Promi
 
   const worktreesDir = opts.worktreesDir ?? join(repoPath, ".worktrees");
   const worktreePath = join(worktreesDir, opts.taskId);
-  const desiredBranch = sanitizeBranchName(opts.branchName ?? `herald/${opts.taskId}`);
+  const desiredBranch =
+    opts.branchName !== undefined && opts.branchName !== null
+      ? validateExplicitBranchName(opts.branchName)
+      : sanitizeBranchName(`herald/${opts.taskId}`);
 
   // Best-effort fetch of the default branch when an origin remote exists.
   if (opts.fetch !== false) {

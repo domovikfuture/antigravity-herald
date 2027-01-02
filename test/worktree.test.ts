@@ -11,12 +11,15 @@ import {
   ensureTaskWorktree,
   getDiffAndCommits,
   hasGitRemote,
+  isDefaultLookingBranch,
   isInsideDirectory,
   mergeBranchIntoBase,
   NotGitRepositoryError,
   pushBranch,
   removeTaskWorktree,
   runWorktreeSetup,
+  sanitizeBranchName,
+  validateExplicitBranchName,
 } from "../src/kanban/worktree";
 
 // ---------------------------------------------------------------------------
@@ -173,6 +176,74 @@ describe("ensureTaskWorktree", () => {
     // herald/<taskId> prefix only applies to the implicit default.
     const wt = await ensureTaskWorktree({ taskId: "t_wt0005abcd", project, branchName: "feature fix me!" });
     expect(wt.branchName).toBe("feature-fix-me-");
+  });
+
+  test("creates a worktree on an explicit ticket-style branch and falls back to herald/<taskId> when null/omitted", async () => {
+    const { repoPath } = setupRepo();
+    const project = { slug: "sample", paths: [repoPath], defaultBranch: "main" };
+
+    const explicit = await ensureTaskWorktree({
+      taskId: "t_wt0005expl",
+      project,
+      branchName: "PROJ-123_fix/auth-forms-method-post",
+    });
+    expect(explicit.reused).toBe(false);
+    expect(explicit.branchName).toBe("PROJ-123_fix/auth-forms-method-post");
+    expect(gitSync(explicit.worktreePath, ["rev-parse", "--abbrev-ref", "HEAD"]).stdout.trim()).toBe(
+      "PROJ-123_fix/auth-forms-method-post",
+    );
+
+    const fallback = await ensureTaskWorktree({
+      taskId: "t_wt0005null",
+      project,
+      branchName: null,
+    });
+    expect(fallback.branchName).toBe("herald/t_wt0005null");
+    expect(gitSync(fallback.worktreePath, ["rev-parse", "--abbrev-ref", "HEAD"]).stdout.trim()).toBe(
+      "herald/t_wt0005null",
+    );
+  });
+
+  test("ensureTaskWorktree rejects empty/blank and default-looking explicit branch names", async () => {
+    const { repoPath } = setupRepo();
+    const project = { slug: "sample", paths: [repoPath], defaultBranch: "main" };
+
+    for (const bad of ["", "   ", "main", "master", "MAIN", "Master", "origin/main", "origin/MAIN", "refs/heads/master"]) {
+      await expect(
+        ensureTaskWorktree({ taskId: "t_wt0005bad0", project, branchName: bad }),
+      ).rejects.toThrow();
+    }
+  });
+
+  test("isDefaultLookingBranch and validateExplicitBranchName handle valid, default-looking, and malformed branches", () => {
+    expect(isDefaultLookingBranch("main")).toBe(true);
+    expect(isDefaultLookingBranch("master")).toBe(true);
+    expect(isDefaultLookingBranch("MAIN")).toBe(true);
+    expect(isDefaultLookingBranch("Master")).toBe(true);
+    expect(isDefaultLookingBranch("origin/main")).toBe(true);
+    expect(isDefaultLookingBranch("origin/MAIN")).toBe(true);
+    expect(isDefaultLookingBranch("refs/heads/master")).toBe(true);
+    expect(isDefaultLookingBranch("feat/main")).toBe(true);
+    expect(isDefaultLookingBranch("PROJ-123_fix/auth-forms-method-post")).toBe(false);
+    expect(isDefaultLookingBranch("feat/main-fix")).toBe(false);
+    expect(isDefaultLookingBranch("herald/t_1234567890ab")).toBe(false);
+
+    expect(sanitizeBranchName("PROJ-123_fix/auth-forms-method-post")).toBe("PROJ-123_fix/auth-forms-method-post");
+    expect(validateExplicitBranchName("  PROJ-123_fix/auth-forms-method-post  ")).toBe(
+      "PROJ-123_fix/auth-forms-method-post",
+    );
+    expect(validateExplicitBranchName("feat/custom-branch")).toBe("feat/custom-branch");
+    expect(validateExplicitBranchName("feature fix me!")).toBe("feature-fix-me-");
+
+    for (const empty of ["", "   ", "\t\n"]) {
+      expect(() => validateExplicitBranchName(empty)).toThrow(/must not be empty/i);
+    }
+    for (const def of ["main", "master", "MAIN", "Master", "origin/main", "origin/MASTER", "refs/heads/main"]) {
+      expect(() => validateExplicitBranchName(def)).toThrow(/default-looking/i);
+    }
+    for (const malformed of ["/leading", "trailing/", "a//b", "-starts-dash", "a..b", "feat/foo.lock", ".hidden"]) {
+      expect(() => validateExplicitBranchName(malformed)).toThrow(/invalid branch name/i);
+    }
   });
 
   test("branches off updated origin/<defaultBranch> when local default branch is behind", async () => {
